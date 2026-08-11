@@ -26,6 +26,8 @@ def create_app(
 
     @application.get("/", response_class=HTMLResponse)
     def dashboard():
+        supervisor = coordination.get_supervisor_health()
+        issues = coordination.list_issues()
         projects = coordination.list_projects()
         options = "".join(
             f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
@@ -42,6 +44,19 @@ def create_app(
         task_rows = "".join(_task_row(item.to_dict()) for item in coordination.list_tasks())
         if not task_rows:
             task_rows = '<tr><td colspan="11">Henüz görev yok</td></tr>'
+        issue_rows = "".join(_issue_row(item) for item in issues[:50])
+        if not issue_rows:
+            issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
+        supervisor_state = html.escape(str(supervisor.get("state", "offline")).upper())
+        supervisor_summary = (
+            f"<strong>{supervisor_state}</strong> · PID "
+            f"{html.escape(str(supervisor.get('pid') or '-'))} · heartbeat "
+            f"{html.escape(str(supervisor.get('heartbeat_at') or '-'))} · active task "
+            f"{html.escape(str(supervisor.get('active_task_id') or '-'))} · lease expiry "
+            f"{html.escape(str(supervisor.get('lease_expires_at') or '-'))} · queued "
+            f"{int(supervisor.get('queued_count') or 0)} · last error "
+            f"{html.escape(str(supervisor.get('last_error') or '-')[:240])}"
+        )
         return f"""<!doctype html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Virtuoso Control Center</title>
@@ -61,10 +76,14 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <label>Agent</label><select name="agent">{agent_options}</select>
 <label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
 </form></section></div>
+<section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
-</tr></thead><tbody>{task_rows}</tbody></table></section></body></html>"""
+</tr></thead><tbody>{task_rows}</tbody></table></section>
+<section class="card"><h2>Data Issues / Quarantine</h2><table><thead><tr>
+<th>Project</th><th>Path</th><th>Type</th><th>Error</th><th>Detected</th>
+</tr></thead><tbody>{issue_rows}</tbody></table></section></body></html>"""
 
     @application.post("/upload")
     async def handle_upload(
@@ -107,6 +126,14 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             return {"tasks": [item.to_dict() for item in coordination.list_tasks(project)]}
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/supervisor")
+    def supervisor_status():
+        return coordination.get_supervisor_health()
+
+    @application.get("/issues")
+    def data_issues():
+        return {"issues": coordination.list_issues()}
 
     @application.get("/tasks/{project}/{task_id}")
     def task_detail(project: str, task_id: str):
@@ -187,4 +214,14 @@ def _task_row(task):
         f"<td>{html.escape(str(task.get('updated_at') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('last_error') or '-')[:160])}</td>"
         f'<td class="actions">{buttons}</td></tr>'
+    )
+
+
+def _issue_row(issue):
+    return (
+        f"<tr><td>{html.escape(str(issue.get('project') or '-'))}</td>"
+        f"<td><code>{html.escape(str(issue.get('path') or '-'))}</code></td>"
+        f"<td>{html.escape(str(issue.get('record_type') or '-'))}</td>"
+        f"<td>{html.escape(str(issue.get('error') or '-')[:240])}</td>"
+        f"<td>{html.escape(str(issue.get('first_seen_at') or '-'))}</td></tr>"
     )

@@ -13,6 +13,7 @@ from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.filesystem import atomic_write_bytes
 from virtuoso.storage.locking import LockManager, LockTimeoutError
+from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.task_store import TaskNotFoundError, TaskStore
@@ -216,6 +217,39 @@ class CoordinationService:
             key=lambda item: item.get("last_seen_at", ""),
             reverse=True,
         )
+
+    def get_supervisor_health(self):
+        health = self.runtime.read_health()
+        observer = SupervisorLease(
+            self.runtime.lease_path,
+            owner_id="health-observer",
+            timeout_seconds=1,
+        )
+        lease = observer.inspect()
+        healthy = bool(lease and SupervisorLease.is_healthy(lease))
+        if healthy:
+            state = health.get("state", "active")
+            if health.get("owner_id") != lease.owner_id:
+                state = "active"
+            health.update(
+                {
+                    "state": state,
+                    "owner_id": lease.owner_id,
+                    "pid": lease.pid,
+                    "started_at": lease.started_at,
+                    "heartbeat_at": lease.heartbeat_at,
+                    "lease_expires_at": lease.lease_expires_at,
+                }
+            )
+        else:
+            health["state"] = "offline"
+            health["lease_expires_at"] = (
+                lease.lease_expires_at if lease else None
+            )
+        health["queued_count"] = sum(
+            item.state.status == TaskStatus.QUEUED for item in self.list_tasks()
+        )
+        return health
 
     def record_storage_issues(self, issues) -> None:
         for issue in issues:

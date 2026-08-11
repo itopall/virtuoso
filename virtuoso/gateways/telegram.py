@@ -43,6 +43,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /tasks - Son task durumları\n"
         "• /status <task_id> - Task detayı\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
+        "• /supervisor - Supervisor health\n"
+        "• /issues - Data validation issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
         "• Metin, resim veya doküman göndererek görev başlatın."
@@ -83,6 +85,36 @@ async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for item in items
     ]
     await update.message.reply_text("📋 Son task'lar:\n" + "\n".join(lines))
+
+
+async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    health = service.get_supervisor_health()
+    await update.message.reply_text(
+        f"Supervisor: {str(health.get('state', 'offline')).upper()}\n"
+        f"PID: {health.get('pid') or '-'}\n"
+        f"Heartbeat: {health.get('heartbeat_at') or '-'}\n"
+        f"Active task: {health.get('active_task_id') or '-'}\n"
+        f"Queued: {health.get('queued_count', 0)}"
+    )
+
+
+async def issues(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    records = service.list_issues()[:10]
+    if not records:
+        await update.message.reply_text("Data issue yok.")
+        return
+    lines = [
+        f"{item['project']} | {item['record_type']} | {item['path']} | "
+        f"{item['error'][:120]}"
+        for item in records
+    ]
+    await update.message.reply_text("⚠️ Data issues:\n" + "\n".join(lines))
 
 
 async def cancel_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -206,6 +238,8 @@ def build_application(
     application.add_handler(CommandHandler("cancel", cancel_task))
     application.add_handler(CommandHandler("retry", retry_task))
     application.add_handler(CommandHandler("resume", resume_task))
+    application.add_handler(CommandHandler("supervisor", supervisor_status))
+    application.add_handler(CommandHandler("issues", issues))
     application.add_handler(CommandHandler("project", set_project))
     application.add_handler(
         MessageHandler(

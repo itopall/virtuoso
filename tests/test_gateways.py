@@ -18,10 +18,13 @@ from virtuoso.gateways.telegram import (
     resume_task as telegram_resume,
     retry_task as telegram_retry,
     status as telegram_status,
+    supervisor_status as telegram_supervisor,
     tasks as telegram_tasks,
+    issues as telegram_issues,
 )
 from virtuoso.gateways.web import create_app
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.task_store import TaskStore
 
 
@@ -60,6 +63,8 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/", paths)
             self.assertIn("/upload", paths)
             self.assertIn("/tasks", paths)
+            self.assertIn("/supervisor", paths)
+            self.assertIn("/issues", paths)
             self.assertIn("/tasks/{project}/{task_id}", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
@@ -187,6 +192,46 @@ class GatewayTests(unittest.TestCase):
                 )("demo", submission.task_id)
             self.assertEqual(invalid.exception.status_code, 409)
 
+    def test_web_supervisor_health_and_quarantine_visibility(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = self.service(root)
+            app = create_app(settings=self.settings(root), service=service)
+            offline = self.endpoint(app, "/supervisor")()
+            self.assertEqual(offline["state"], "offline")
+
+            lease = SupervisorLease(
+                service.runtime.lease_path,
+                owner_id="web-health",
+                timeout_seconds=1,
+            )
+            lease.try_acquire()
+            service.runtime.write_health(
+                {
+                    "state": "active",
+                    "owner_id": "web-health",
+                    "active_task_id": None,
+                    "active_run_id": None,
+                    "last_error": None,
+                }
+            )
+            active = self.endpoint(app, "/supervisor")()
+            self.assertEqual(active["state"], "active")
+            self.assertEqual(active["owner_id"], "web-health")
+
+            service.runtime.record_issue(
+                project="demo",
+                path="demo/.ai/tasks/broken/state.json",
+                record_type="task_state",
+                error="<script>unsafe</script>",
+            )
+            issues = self.endpoint(app, "/issues")()["issues"]
+            self.assertEqual(issues[0]["record_type"], "task_state")
+            dashboard = self.endpoint(app, "/")()
+            self.assertNotIn("<script>unsafe</script>", dashboard)
+            self.assertIn("&lt;script&gt;unsafe&lt;/script&gt;", dashboard)
+            lease.release()
+
     def test_telegram_operator_commands_and_auth_without_network(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -241,11 +286,24 @@ class GatewayTests(unittest.TestCase):
             asyncio.run(telegram_retry(update, context))
             self.assertIn("queued", replies[-1])
 
+            asyncio.run(telegram_supervisor(update, context))
+            self.assertIn("Supervisor: OFFLINE", replies[-1])
+            service.runtime.record_issue(
+                project="demo",
+                path="demo/.ai/tasks/broken/state.json",
+                record_type="task_state",
+                error="bad json",
+            )
+            asyncio.run(telegram_issues(update, context))
+            self.assertIn("task_state", replies[-1])
+
             reply_count = len(replies)
             unauthorized = SimpleNamespace(
                 effective_user=SimpleNamespace(id=99), message=Message()
             )
             asyncio.run(telegram_tasks(unauthorized, context))
+            asyncio.run(telegram_supervisor(unauthorized, context))
+            asyncio.run(telegram_issues(unauthorized, context))
             self.assertEqual(len(replies), reply_count)
 
 
