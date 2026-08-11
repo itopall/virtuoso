@@ -1,5 +1,10 @@
 # IMPLEMENTATION REPORT
 
+> Bu belge ilk extensibility refactor turunu kaydeder. Persisted supervisor,
+> crash recovery, retry, cancel, resume ve operator visibility için güncel ikinci
+> tur raporu: `SUPERVISOR_IMPLEMENTATION_REPORT.md`. Güncel contract her zaman
+> `ARCHITECTURE.md` içindedir.
+
 Bu belge, Virtuoso repository'sinde `40451aa` ile başlayan güvenli baseline'dan
 `1d19bdc` commit'ine kadar uygulanan kontrollü mimari refactor'un devir
 raporudur. Refactor öncesi repository analizi için `rapor.md`, güncel mimari
