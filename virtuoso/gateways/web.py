@@ -1,56 +1,28 @@
 """FastAPI gateway backed by the shared CoordinationService."""
 
 import html
-import logging
-from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 
-from virtuoso.bootstrap import create_service, create_supervisor
+from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.models import TaskStatus
-from virtuoso.core.supervisor import SupervisorAlreadyRunning, TaskSupervisor
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
-
-
-LOGGER = logging.getLogger(__name__)
 
 
 def create_app(
     *,
     settings: Optional[Settings] = None,
     service: Optional[CoordinationService] = None,
-    supervisor: Optional[TaskSupervisor] = None,
 ) -> FastAPI:
     selected_settings = settings or Settings.from_environment()
     coordination = service or create_service(selected_settings)
-    task_supervisor = supervisor or create_supervisor(
-        selected_settings, coordination
-    )
-
-    @asynccontextmanager
-    async def lifespan(application: FastAPI):
-        owns_supervisor = False
-        if selected_settings.supervisor_enabled:
-            try:
-                task_supervisor.start()
-                owns_supervisor = True
-                LOGGER.info("Virtuoso task supervisor started")
-            except SupervisorAlreadyRunning:
-                LOGGER.warning("Another process owns the Virtuoso task supervisor")
-        try:
-            yield
-        finally:
-            if owns_supervisor and not task_supervisor.stop():
-                LOGGER.error("Task supervisor did not stop before shutdown timeout")
-
-    application = FastAPI(title="Virtuoso Control Center", lifespan=lifespan)
+    application = FastAPI(title="Virtuoso Control Center")
     application.state.settings = selected_settings
     application.state.coordination = coordination
-    application.state.supervisor = task_supervisor
 
     @application.get("/", response_class=HTMLResponse)
     def dashboard():

@@ -1,6 +1,5 @@
 """Telegram gateway backed by the shared CoordinationService."""
 
-import logging
 import platform
 from pathlib import Path
 from typing import Optional
@@ -15,14 +14,10 @@ from telegram.ext import (
     filters,
 )
 
-from virtuoso.bootstrap import create_service, create_supervisor
+from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
-from virtuoso.core.supervisor import SupervisorAlreadyRunning
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
-
-
-LOGGER = logging.getLogger(__name__)
 
 
 def _authorized(update: Update, settings: Settings) -> bool:
@@ -225,21 +220,8 @@ def main() -> None:
     settings = Settings.from_environment()
     service = create_service(settings)
     application = build_application(settings=settings, service=service)
-    supervisor = create_supervisor(settings, service)
-    owns_supervisor = False
-    if settings.supervisor_enabled:
-        try:
-            supervisor.start()
-            owns_supervisor = True
-            print("Task supervisor started by Telegram gateway")
-        except SupervisorAlreadyRunning:
-            print("Task supervisor is owned by another Virtuoso process")
     print(f"🚀 Virtuoso Telegram Gateway Aktif [{platform.system()}]...")
-    try:
-        application.run_polling()
-    finally:
-        if owns_supervisor and not supervisor.stop():
-            LOGGER.error("Task supervisor did not stop before shutdown timeout")
+    application.run_polling()
 
 
 def _format_task(task) -> str:

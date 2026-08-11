@@ -114,7 +114,7 @@ class GatewayTests(unittest.TestCase):
             )("demo", submission.task_id)
             self.assertEqual(retried["status"], "queued")
 
-    def test_web_submission_returns_queued_and_lifespan_owns_supervisor(self):
+    def test_web_submission_returns_queued_and_lifespan_does_not_own_supervisor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             service = self.service(root)
@@ -131,18 +131,13 @@ class GatewayTests(unittest.TestCase):
             detail = service.get_task(response["project"], response["task_id"])
             self.assertEqual(detail.state.status, TaskStatus.QUEUED)
 
-            lifecycle_root = root / "lifecycle"
-            lifecycle_service = self.service(lifecycle_root)
-            lifecycle_app = create_app(
-                settings=self.settings(lifecycle_root), service=lifecycle_service
-            )
-
             async def lifespan_check():
-                async with lifecycle_app.router.lifespan_context(lifecycle_app):
-                    self.assertTrue(lifecycle_app.state.supervisor.is_running)
-                self.assertFalse(lifecycle_app.state.supervisor.is_running)
+                async with app.router.lifespan_context(app):
+                    self.assertFalse(hasattr(app.state, "supervisor"))
 
             asyncio.run(lifespan_check())
+            detail = service.get_task(response["project"], response["task_id"])
+            self.assertEqual(detail.state.status, TaskStatus.QUEUED)
 
     def test_web_invalid_task_transition_and_html_escaping(self):
         with tempfile.TemporaryDirectory() as directory:

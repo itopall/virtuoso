@@ -41,6 +41,20 @@ def fake_registry(*results):
 
 
 class ApplicationSmokeTests(unittest.TestCase):
+    def test_independent_supervisor_module_entrypoint(self):
+        repository = Path(__file__).resolve().parents[1]
+        completed = subprocess.run(
+            [sys.executable, "-m", "virtuoso.supervisor", "--help"],
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("python -m virtuoso.supervisor", completed.stdout)
+
     def test_legacy_orchestrator_init_entrypoint(self):
         with tempfile.TemporaryDirectory() as directory:
             repository = Path(__file__).resolve().parents[1]
