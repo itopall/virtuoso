@@ -9,7 +9,7 @@ from typing import Iterable, Optional
 
 from virtuoso.core.models import TaskState, TaskStatus
 
-from .filesystem import atomic_write_json, atomic_write_text
+from .filesystem import atomic_create_json, atomic_write_json, atomic_write_text
 from .project_store import ProjectBoundaryError, ProjectStore
 
 
@@ -103,6 +103,15 @@ class TaskStore:
     def iter_task_documents(self) -> Iterable[Path]:
         yield from sorted(self.project.tasks_dir.glob("task_*.md"))
         yield from sorted(self.project.tasks_dir.glob("*/task.md"))
+
+    def record_attempt(self, task_id: str, attempt: int, payload) -> Path:
+        record = self.get_task(task_id)
+        attempts_dir = record.state_path.parent / "attempts"
+        attempts_dir.mkdir(exist_ok=True)
+        attempt_path = attempts_dir / f"attempt_{attempt:03d}.json"
+        if not atomic_create_json(attempt_path, payload):
+            raise FileExistsError(f"Attempt already recorded: {task_id}/{attempt}")
+        return attempt_path
 
     def begin_attempt(self, task_id: str, agent: str) -> TaskRecord:
         record = self.get_task(task_id)

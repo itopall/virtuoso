@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "default_agent": "claude-code",
+  "agents": {
+    "claude-code": {
+      "adapter": "virtuoso.agents.claude:ClaudeAdapter",
+      "display_name": "Claude Code",
+      "enabled": true,
+      "executable": "claude",
+      "timeout_seconds": 900,
+      "fallback": ["antigravity"],
+      "fallback_on": ["quota", "unavailable"]
+    },
+    "antigravity": {
+      "adapter": "virtuoso.agents.antigravity:AntigravityAdapter",
+      "display_name": "Antigravity",
+      "enabled": true,
+      "executable": "agy",
+      "timeout_seconds": 900,
+      "fallback": [],
+      "fallback_on": []
+    },
+    "codex": {
+      "adapter": "virtuoso.agents.codex:CodexAdapter",
+      "display_name": "Codex",
+      "enabled": true,
+      "executable": "codex",
+      "timeout_seconds": 900,
+      "fallback": [],
+      "fallback_on": []
+    }
+  }
+}

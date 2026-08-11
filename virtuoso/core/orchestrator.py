@@ -1,0 +1,189 @@
+"""Vendor-neutral task orchestration and fallback policy."""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+
+from virtuoso.agents.registry import AgentRegistry
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
+
+from .events import EventDispatcher, TASK_COMPLETED, TASK_FAILED, TASK_STARTED
+from .models import Event, ExecutionResult
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class OrchestrationOutcome:
+    success: bool
+    requested_agent: str
+    completed_by: Optional[str]
+    result: ExecutionResult
+    attempts: List[ExecutionResult] = field(default_factory=list)
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        registry: AgentRegistry,
+        event_dispatcher: Optional[EventDispatcher] = None,
+    ) -> None:
+        self.registry = registry
+        self.events = event_dispatcher or EventDispatcher()
+
+    def execute_task(
+        self, task_store: TaskStore, task_id: str, agent_key: str
+    ) -> OrchestrationOutcome:
+        record = task_store.get_task(task_id)
+        return self._execute(
+            project=task_store.project,
+            task_path=record.task_path,
+            task_id=task_id,
+            requested_agent=agent_key,
+            task_store=task_store,
+        )
+
+    def execute_path(
+        self, project: ProjectStore, task_path: Path, agent_key: str
+    ) -> OrchestrationOutcome:
+        return self._execute(
+            project=project,
+            task_path=Path(task_path),
+            task_id=Path(task_path).stem,
+            requested_agent=agent_key,
+            task_store=None,
+        )
+
+    def _execute(
+        self,
+        *,
+        project: ProjectStore,
+        task_path: Path,
+        task_id: str,
+        requested_agent: str,
+        task_store: Optional[TaskStore],
+    ) -> OrchestrationOutcome:
+        pending = [requested_agent]
+        visited = set()
+        attempts: List[ExecutionResult] = []
+
+        while pending:
+            agent_key = pending.pop(0)
+            if agent_key in visited:
+                continue
+            visited.add(agent_key)
+            attempt_number = len(attempts) + 1
+            if task_store:
+                state = task_store.begin_attempt(task_id, agent_key).state
+                attempt_number = state.attempt
+            self.events.emit(
+                Event(
+                    TASK_STARTED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=task_id,
+                    agent=agent_key,
+                    payload={"attempt": attempt_number},
+                )
+            )
+            try:
+                definition = self.registry.get_definition(agent_key)
+                adapter = self.registry.get(agent_key)
+            except (KeyError, ValueError) as error:
+                result = ExecutionResult(
+                    success=False,
+                    agent=agent_key,
+                    exit_code=None,
+                    stderr=str(error),
+                    error_type="invalid_agent",
+                    started_at=_utc_now(),
+                    finished_at=_utc_now(),
+                )
+                attempts.append(result)
+                if task_store:
+                    task_store.record_attempt(
+                        task_id,
+                        attempt_number,
+                        {"attempt": attempt_number, **result.to_dict()},
+                    )
+                return self._finish_failure(
+                    project, task_id, requested_agent, result, attempts, task_store
+                )
+            result = adapter.execute(task_path, project.project_path)
+            attempts.append(result)
+            if task_store:
+                task_store.record_attempt(
+                    task_id,
+                    attempt_number,
+                    {"attempt": attempt_number, **result.to_dict()},
+                )
+
+            if result.success:
+                if task_store:
+                    task_store.mark_succeeded(task_id, result=result.stdout[-4000:])
+                self.events.emit(
+                    Event(
+                        TASK_COMPLETED,
+                        _utc_now(),
+                        project.project_name,
+                        task_id=task_id,
+                        agent=agent_key,
+                        payload={"attempt": attempt_number, "exit_code": result.exit_code},
+                    )
+                )
+                return OrchestrationOutcome(
+                    True, requested_agent, agent_key, result, attempts
+                )
+
+            if result.error_type in definition.fallback_on:
+                pending.extend(definition.fallback)
+            if not pending:
+                return self._finish_failure(
+                    project, task_id, requested_agent, result, attempts, task_store
+                )
+
+        impossible = ExecutionResult(
+            False,
+            requested_agent,
+            None,
+            stderr="No agent attempts were available",
+            error_type="invalid_agent",
+        )
+        return self._finish_failure(
+            project, task_id, requested_agent, impossible, attempts, task_store
+        )
+
+    def _finish_failure(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        requested_agent: str,
+        result: ExecutionResult,
+        attempts: List[ExecutionResult],
+        task_store: Optional[TaskStore],
+    ) -> OrchestrationOutcome:
+        if task_store:
+            task_store.mark_failed(
+                task_id, result.stderr or result.error_type or "Agent execution failed"
+            )
+        self.events.emit(
+            Event(
+                TASK_FAILED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=result.agent,
+                payload={
+                    "attempt": len(attempts),
+                    "error_type": result.error_type,
+                    "exit_code": result.exit_code,
+                },
+            )
+        )
+        return OrchestrationOutcome(
+            False, requested_agent, None, result, attempts
+        )
