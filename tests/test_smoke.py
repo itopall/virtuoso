@@ -1,0 +1,205 @@
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+import uvicorn
+
+from fakes import FakeAdapter
+from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.configuration import Settings
+from virtuoso.core.models import Event, ExecutionResult, TaskStatus
+from virtuoso.core.task_service import CoordinationService
+from virtuoso.gateways.telegram import build_application
+from virtuoso.gateways.web import create_app
+from virtuoso.scripts.registry import ScriptRegistry
+from virtuoso.scripts.runner import ScriptRunner
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
+
+
+def fake_registry(*results):
+    definition = AgentDefinition(
+        key="fake",
+        adapter_path="tests.fakes:FakeAdapter",
+        display_name="Fake Agent",
+        enabled=True,
+        executable="fake",
+        timeout_seconds=1,
+    )
+    registry = AgentRegistry([definition], default_agent="fake")
+    registry.register_instance(definition, FakeAdapter("fake", list(results)))
+    return registry
+
+
+class ApplicationSmokeTests(unittest.TestCase):
+    def test_legacy_orchestrator_init_entrypoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(__file__).resolve().parents[1]
+            project = Path(directory) / "legacy-entrypoint"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(repository / "orchestrator.py"),
+                    "--init-project",
+                    "--project",
+                    str(project),
+                ],
+                cwd=repository,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue((project / ".ai" / "meta.json").is_file())
+
+    def test_project_task_fake_agent_and_example_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            plugin_root = Path(__file__).resolve().parents[1] / "scripts" / "plugins"
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(
+                    ExecutionResult(True, "fake", 0, stdout="completed")
+                ),
+                plugin_roots=[plugin_root],
+            )
+            submission = service.submit_task(
+                "Smoke test task", project_name="smoke", source="smoke"
+            )
+            outcome = service.execute_task(
+                submission.project, submission.task_id, submission.agent
+            )
+
+            self.assertTrue(outcome.success)
+            project = ProjectStore.from_name(service.projects_root, "smoke")
+            state = TaskStore(project).get_task(submission.task_id).state
+            self.assertEqual(state.status, TaskStatus.SUCCEEDED)
+
+            registry = ScriptRegistry([plugin_root])
+            manifest = registry.discover()["completion_message"]
+            hook_result = ScriptRunner().run(
+                manifest,
+                Event(
+                    "task.completed",
+                    "now",
+                    "smoke",
+                    task_id=submission.task_id,
+                    agent="fake",
+                ),
+                project_path=project.project_path,
+                repository_path=repository,
+            )
+            self.assertTrue(hook_result.success)
+            self.assertIn(submission.task_id, hook_result.stdout)
+
+    def test_fake_failure_remains_durable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(
+                    ExecutionResult(
+                        False,
+                        "fake",
+                        3,
+                        stderr="expected smoke failure",
+                        error_type="nonzero_exit",
+                    )
+                ),
+            )
+            submission = service.submit_task("Fail safely", project_name="failure")
+            outcome = service.execute_task(
+                submission.project, submission.task_id, submission.agent
+            )
+            self.assertFalse(outcome.success)
+            project = ProjectStore.from_name(service.projects_root, "failure")
+            self.assertEqual(
+                TaskStore(project).get_task(submission.task_id).state.status,
+                TaskStatus.FAILED,
+            )
+
+    def test_web_and_telegram_app_construction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
+            settings = Settings(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_config=config,
+                plugin_root=repository / "plugins",
+                telegram_token="123456:fake-token-for-construction-only",
+                allowed_user_id=123456,
+            )
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(),
+            )
+            web = create_app(settings=settings, service=service)
+            telegram = build_application(settings=settings, service=service)
+            self.assertIn("/upload", {route.path for route in web.routes})
+            self.assertGreaterEqual(len(telegram.handlers), 1)
+
+    def test_web_server_starts_and_serves_dashboard_on_loopback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            settings = Settings(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_config=Path(__file__).resolve().parents[1]
+                / "config"
+                / "agents.json",
+                plugin_root=repository / "plugins",
+            )
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(),
+            )
+            application = create_app(settings=settings, service=service)
+            try:
+                listener = socket.socket()
+            except PermissionError:
+                if os.environ.get("VIRTUOSO_REQUIRE_SOCKET_SMOKE") == "1":
+                    raise
+                self.skipTest("Current sandbox does not permit loopback sockets")
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(5)
+            port = listener.getsockname()[1]
+            server = uvicorn.Server(
+                uvicorn.Config(application, log_level="critical", lifespan="off")
+            )
+            thread = threading.Thread(
+                target=server.run, kwargs={"sockets": [listener]}, daemon=True
+            )
+            thread.start()
+            try:
+                deadline = time.monotonic() + 3
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(server.started)
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/", timeout=2
+                ) as response:
+                    body = response.read().decode("utf-8")
+                self.assertIn("Fake Agent", body)
+            finally:
+                server.should_exit = True
+                thread.join(timeout=3)
+                listener.close()
+            self.assertFalse(thread.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

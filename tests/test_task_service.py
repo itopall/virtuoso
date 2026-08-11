@@ -72,6 +72,31 @@ class CoordinationServiceTests(unittest.TestCase):
             service.submit_task("work", agent="missing")
         self.assertEqual(list(service.projects_root.iterdir()), [])
 
+    def test_oversized_upload_is_rejected_before_project_creation(self):
+        service = self.service(max_upload_bytes=3)
+        with self.assertRaisesRegex(ValueError, "Upload exceeds"):
+            service.submit_task(
+                "work",
+                agent="fake",
+                project_name="should-not-exist",
+                asset_name="file.bin",
+                asset_content=b"four",
+            )
+        self.assertEqual(list(service.projects_root.iterdir()), [])
+
+    def test_asset_filename_is_sanitized_inside_project(self):
+        service = self.service()
+        submission = service.submit_task(
+            "work",
+            agent="fake",
+            project_name="safe",
+            asset_name="../../secret.txt",
+            asset_content=b"content",
+        )
+        self.assertIsNotNone(submission.asset_path)
+        self.assertEqual(submission.asset_path.parent.name, "assets")
+        self.assertTrue(submission.asset_path.name.endswith("_secret.txt"))
+
     def test_execution_updates_state_handoff_and_failure_audit(self):
         registry = registry_with(
             ExecutionResult(

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
-def _sync_directory(directory: Path) -> None:
+def sync_directory(directory: Path) -> None:
     if os.name == "nt":
         return
     descriptor = os.open(str(directory), os.O_RDONLY)
@@ -30,7 +30,7 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(str(temporary_path), str(destination))
-        _sync_directory(destination.parent)
+        sync_directory(destination.parent)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -61,7 +61,7 @@ def atomic_create_text(path: Path, content: str) -> bool:
             os.link(str(temporary_path), str(destination))
         except FileExistsError:
             return False
-        _sync_directory(destination.parent)
+        sync_directory(destination.parent)
         return True
     finally:
         temporary_path.unlink(missing_ok=True)

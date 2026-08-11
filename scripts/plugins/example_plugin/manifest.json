@@ -1,0 +1,22 @@
+{
+  "name": "completion_message",
+  "version": "1.0.0",
+  "entrypoint": [
+    "python3",
+    "run.py"
+  ],
+  "events": [
+    "task.completed"
+  ],
+  "timeout_seconds": 30,
+  "failure_policy": "continue",
+  "working_directory": "project",
+  "idempotent": true,
+  "inputs": {
+    "event": "VIRTUOSO_EVENT_JSON"
+  },
+  "outputs": {
+    "stdout": "Human-readable completion message"
+  },
+  "permissions": []
+}

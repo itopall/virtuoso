@@ -122,6 +122,8 @@ class CoordinationService:
             raise ValueError("Task description must not be empty")
         agent_key = agent or self.agent_registry.default_agent
         self.agent_registry.get_definition(agent_key)
+        if asset_content is not None and len(asset_content) > self.max_upload_bytes:
+            raise ValueError(f"Upload exceeds {self.max_upload_bytes} byte limit")
         selected_project = project_name or generate_project_slug(description)
         project_path = self.projects_root / selected_project
         project_existed = project_path.exists()
@@ -137,10 +139,6 @@ class CoordinationService:
         ):
             stored_asset = None
             if asset_content is not None:
-                if len(asset_content) > self.max_upload_bytes:
-                    raise ValueError(
-                        f"Upload exceeds {self.max_upload_bytes} byte limit"
-                    )
                 safe_name = Path(asset_name or "upload.bin").name
                 stored_asset = project.resolve_asset(f"{task_id}_{safe_name}")
                 atomic_write_bytes(stored_asset, asset_content)

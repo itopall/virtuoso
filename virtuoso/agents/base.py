@@ -57,7 +57,7 @@ class BaseAgentAdapter(ABC):
             available=True,
             executable=executable,
             version=version,
-            supported=True,
+            supported=result.success,
             reason=None if result.success else "Version probe returned non-zero",
         )
 
@@ -89,13 +89,17 @@ class BaseAgentAdapter(ABC):
             )
 
         capability = self.detect()
-        if not capability.available or not capability.executable:
+        if (
+            not capability.available
+            or not capability.supported
+            or not capability.executable
+        ):
             return ExecutionResult(
                 success=False,
                 agent=self.key,
                 exit_code=None,
                 stderr=capability.reason or "Agent unavailable",
-                error_type="unavailable",
+                error_type="unavailable" if not capability.available else "unsupported",
             )
         prompt = self.build_prompt(relative_task)
         argv = self.build_command(capability.executable, prompt, project)

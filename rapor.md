@@ -1,5 +1,8 @@
 # Teknik Sistem Özeti
 
+> Bu belge refactor öncesi repository durumunun tarihsel analizidir. Güncel
+> mimari ve extension contract’ları için `ARCHITECTURE.md` dosyasına bakın.
+
 İnceleme salt-okunur yapıldı; hiçbir dosya değiştirilmedi. Python dosyaları AST ile, `start_system.sh` ise `bash -n` ile sözdizimsel olarak doğrulandı.
 
 En kritik sonuçlar:

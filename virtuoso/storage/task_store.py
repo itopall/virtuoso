@@ -1,6 +1,8 @@
 """Durable task documents and validated state transitions."""
 
+import os
 import re
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,7 +11,12 @@ from typing import Iterable, Optional
 
 from virtuoso.core.models import TaskState, TaskStatus
 
-from .filesystem import atomic_create_json, atomic_write_json, atomic_write_text
+from .filesystem import (
+    atomic_create_json,
+    atomic_write_json,
+    atomic_write_text,
+    sync_directory,
+)
 from .project_store import ProjectBoundaryError, ProjectStore
 
 
@@ -73,13 +80,8 @@ class TaskStore:
     ) -> TaskRecord:
         identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
-        try:
-            task_dir.mkdir(parents=False, exist_ok=False)
-        except FileExistsError as error:
-            raise FileExistsError(f"Task already exists: {identifier}") from error
-
-        task_path = task_dir / "task.md"
-        state_path = task_dir / "state.json"
+        if task_dir.exists():
+            raise FileExistsError(f"Task already exists: {identifier}")
         state = TaskState(
             id=identifier,
             project=self.project.project_name,
@@ -88,8 +90,24 @@ class TaskStore:
             attempt=0,
             created_at=_utc_now(),
         )
-        atomic_write_text(task_path, task_markdown)
-        atomic_write_json(state_path, state.to_dict())
+        temporary_dir = Path(
+            tempfile.mkdtemp(prefix=".task.", dir=str(self.project.tasks_dir))
+        )
+        try:
+            atomic_write_text(temporary_dir / "task.md", task_markdown)
+            atomic_write_json(temporary_dir / "state.json", state.to_dict())
+            try:
+                os.rename(str(temporary_dir), str(task_dir))
+                sync_directory(self.project.tasks_dir)
+            except FileExistsError as error:
+                raise FileExistsError(f"Task already exists: {identifier}") from error
+        finally:
+            if temporary_dir.exists():
+                for temporary_file in (temporary_dir / "task.md", temporary_dir / "state.json"):
+                    temporary_file.unlink(missing_ok=True)
+                temporary_dir.rmdir()
+        task_path = task_dir / "task.md"
+        state_path = task_dir / "state.json"
         return TaskRecord(state, task_path, state_path)
 
     def get_task(self, task_id: str) -> TaskRecord:
