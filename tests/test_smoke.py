@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
@@ -16,6 +17,7 @@ from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
 from virtuoso.core.models import Event, ExecutionResult, TaskStatus
 from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.gateways.telegram import build_application
 from virtuoso.gateways.web import create_app
 from virtuoso.scripts.registry import ScriptRegistry
@@ -199,6 +201,53 @@ class ApplicationSmokeTests(unittest.TestCase):
                 thread.join(timeout=3)
                 listener.close()
             self.assertFalse(thread.is_alive())
+
+    def test_supervisor_crash_restart_recovery_flow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(
+                    ExecutionResult(True, "fake", 0, stdout="completed")
+                ),
+            )
+
+            completed = service.submit_task("complete", project_name="recovery")
+            TaskSupervisor(service).run_once()
+            project = ProjectStore.from_name(service.projects_root, "recovery")
+            tasks = TaskStore(project)
+            self.assertEqual(
+                tasks.get_task(completed.task_id).state.status,
+                TaskStatus.SUCCEEDED,
+            )
+
+            cancelled = service.submit_task("cancel", project_name="recovery")
+            _, cancel_run = tasks.begin_run(cancelled.task_id, "fake")
+            tasks.update_run(cancelled.task_id, cancel_run.state.run_id, pid=99999999)
+            service.cancel_task("recovery", cancelled.task_id)
+            TaskSupervisor(service).run_once()
+            self.assertEqual(
+                tasks.get_task(cancelled.task_id).state.status,
+                TaskStatus.CANCELLED,
+            )
+
+            orphan = service.submit_task("orphan", project_name="recovery")
+            _, orphan_run = tasks.begin_run(orphan.task_id, "fake")
+            tasks.update_run(
+                orphan.task_id,
+                orphan_run.state.run_id,
+                pid=99999999,
+                heartbeat_at=(
+                    datetime.now(timezone.utc) - timedelta(minutes=10)
+                ).isoformat(),
+            )
+            restarted = TaskSupervisor(service, orphan_after_seconds=1)
+            restarted.run_once()
+            self.assertEqual(
+                tasks.get_task(orphan.task_id).state.status,
+                TaskStatus.BLOCKED,
+            )
 
 
 if __name__ == "__main__":

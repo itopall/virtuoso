@@ -296,6 +296,23 @@ class CoordinationService:
                 timeout_seconds=self.lock_timeout_seconds,
                 stale_after_seconds=self.stale_lock_seconds,
             ):
+                claimed = tasks.get_task(task_id)
+                if claimed.state.status != TaskStatus.QUEUED:
+                    result = ExecutionResult(
+                        False,
+                        agent_key,
+                        None,
+                        stderr=(
+                            "Task is not runnable: "
+                            f"{claimed.state.status.value}"
+                        ),
+                        error_type="task_not_runnable",
+                        started_at=_utc_now(),
+                        finished_at=_utc_now(),
+                    )
+                    return OrchestrationOutcome(
+                        False, agent_key, None, result, [result]
+                    )
                 outcome = Orchestrator(
                     self.agent_registry,
                     event_dispatcher=dispatcher,

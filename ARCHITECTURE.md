@@ -12,6 +12,9 @@ Web / Telegram / legacy CLI
               ▼
      CoordinationService
               │
+              ▼
+        TaskSupervisor
+              │
    ┌──────────┼───────────┐
    ▼          ▼           ▼
 TaskStore  AgentRegistry  EventDispatcher
@@ -32,6 +35,8 @@ argv, or specific script names.
 - `virtuoso/core/models.py`: typed task, execution, and event data.
 - `virtuoso/core/orchestrator.py`: attempts, normalized failure, and fallback.
 - `virtuoso/core/task_service.py`: shared project/task application workflow.
+- `virtuoso/core/supervisor.py`: persisted execution tracking, polling, recovery,
+  retry scheduling, cancellation recovery, and single-owner supervision.
 - `virtuoso/core/events.py`: synchronous local events and failure isolation.
 
 ## `.ai` v0/v1 contract
@@ -59,7 +64,8 @@ V1 adds, without rewriting v0 files:
 └── tasks/<unique-task-id>/
     ├── task.md
     ├── state.json
-    └── attempts/attempt_001.json
+    ├── attempts/attempt_001.json
+    └── runs/run_<uuid>.json
 ```
 
 `meta.json` contains `schema_version`, stable `project_id`, `created_at`, and
@@ -71,19 +77,187 @@ by Git. VCS snapshots deliberately exclude assets and locks.
 
 ## Task lifecycle
 
-Supported states are `queued`, `running`, `succeeded`, `failed`, and `blocked`.
+Supported states are `queued`, `running`, `succeeded`, `failed`, `blocked`,
+`cancel_requested`, `cancelled`, and `retry_wait`.
 
 ```text
-queued ──► running ──► succeeded
-   │           ├────► failed
-   │           └────► blocked
-   └────────────────► blocked
+queued ──────► running ─────────────► succeeded
+  │              ├─────────────────► failed ──────┐
+  │              ├─────────────────► blocked ─────┤
+  │              ├──► cancel_requested ──► cancelled
+  │              └─────────────────► retry_wait   │
+  │                                      │        │
+  └──────────────────────────────────────┴◄───────┘
+                                         │
+                                         ▼
+                                       queued
 ```
 
 Invalid transitions raise `InvalidTaskTransition`. Each agent attempt increments
 `attempt` and writes a separate immutable attempt JSON. UUID-based task IDs avoid
 the old one-second filename collision. Legacy flat Markdown tasks remain
 discoverable and can still be passed to the compatibility CLI.
+
+`requested_agent` preserves the operator's selected entry adapter while `agent`
+tracks the current/last adapter. This keeps an orchestrator fallback attempt
+separate from a later supervisor-level retry.
+
+## Supervisor
+
+`TaskSupervisor` is a single-owner, in-process background worker. The Web
+lifespan or Telegram main process may own it, but a projects-root lock prevents
+two processes from polling the same root. It discovers durable tasks from the
+filesystem, promotes due retries, recovers incomplete state, and calls
+`CoordinationService.execute_task()`. The service still constructs the
+vendor-neutral `Orchestrator`; the supervisor never knows Claude, Codex,
+Antigravity, or vendor argv.
+
+```text
+Gateway submit
+     │
+     ▼
+durable queued task
+     │
+     ▼
+TaskSupervisor ──► project lock ──► task claim + run record
+     │                                  │
+     │                                  ▼
+     └──────────────────────────► Orchestrator
+                                        │
+                                        ▼
+                                  AgentAdapter
+                                        │
+                                        ▼
+                                  ProcessRunner
+```
+
+HTTP/Telegram submission returns after `queued` persistence. Agent execution is
+not tied to the request lifetime.
+
+## Durable execution records
+
+Each actual agent attempt gets a new `.ai/tasks/<task-id>/runs/<run-id>.json`.
+Attempt JSON history is retained unchanged. A run record has this schema:
+
+```json
+{
+  "run_id": "run_0123456789abcdef0123456789abcdef",
+  "task_id": "task_0123456789abcdef0123456789abcdef",
+  "attempt": 1,
+  "agent": "codex",
+  "status": "running",
+  "pid": 12345,
+  "owner_pid": 12300,
+  "started_at": "2026-08-12T10:00:00+00:00",
+  "heartbeat_at": "2026-08-12T10:00:30+00:00",
+  "finished_at": null,
+  "exit_code": null,
+  "error_type": null
+}
+```
+
+All updates use the existing atomic temp-file, `fsync`, and replace primitives.
+Missing supervisor fields in an older v1 `state.json` receive safe defaults; no
+eager migration or overwrite is performed.
+
+## Heartbeat
+
+`ProcessRunner` exposes process-start, heartbeat, and cancellation callbacks.
+`DurableRunTracker` writes the child PID when the vendor command starts and
+updates `heartbeat_at` every `VIRTUOSO_HEARTBEAT_SECONDS` (default 30 seconds).
+The heartbeat write is atomic. Version detection remains adapter-owned; a run is
+`starting` until the actual vendor command PID exists.
+
+## Orphan detection
+
+Startup and every supervisor poll inspect `running` tasks conservatively:
+
+1. Resolve `active_run_id`; missing new fields remain readable.
+2. If the recorded child PID is alive, do nothing even when heartbeat is old.
+3. If the project lock has a live owner PID, do nothing because the owner may be
+   persisting the process result.
+4. Require the run heartbeat (or safe task/file timestamp fallback) to exceed
+   `orphan_after_seconds`.
+5. Only dead/missing child + no live project owner + stale heartbeat is orphaned.
+
+This ordering deliberately prefers a stranded visible task over duplicate agent
+execution.
+
+## Recovery policy
+
+The default `orphan_policy` is `blocked`. Recovery marks the old run `orphaned`,
+clears active ownership, persists the task resolution, and emits
+`task.orphaned` plus `task.recovered`.
+
+`orphan_policy=retry` is explicit opt-in. It schedules `retry_wait` only when
+`retry_count < max_retries`; otherwise the task is blocked. Recovery never
+deletes old attempt/run records.
+
+## Retry semantics
+
+Supervisor retry and orchestrator fallback are different:
+
+- Orchestrator fallback selects another adapter inside one task execution.
+- Supervisor retry creates a later task execution and new attempt/run records.
+
+Automatic retry is limited to normalized `timeout`, `temporary_failure`,
+`rate_limit`, and `quota`. It uses fixed `retry_delay_seconds`, increments
+`retry_count`, and respects `max_retries`. `invalid_task_path`, `invalid_agent`,
+`unavailable`, configuration errors, and arbitrary non-zero exits are not
+automatic retries.
+
+Manual Retry is an explicit operator decision for `failed` or `blocked` tasks.
+It requeues immediately, increments `retry_count`, and preserves all history.
+Succeeded tasks cannot be retried.
+
+## Cancel semantics
+
+Cancellation is durable and two-stage: `running -> cancel_requested ->
+cancelled`. Duplicate requests while `cancel_requested` are idempotent.
+`ProcessRunner` polls durable state, sends terminate, waits the configured grace
+period, then kills if required. Task/run finalization uses task locking, so a
+success already persisted rejects cancellation; a cancel request persisted
+before success finalization resolves to `cancelled` without state corruption.
+
+After restart, a dead recorded process is finalized as cancelled. A surviving
+orphan child can be terminated by PID on POSIX. Standard-library Windows cannot
+safely terminate an arbitrary non-child PID, so restart-time cancellation stays
+pending and logs an explicit error there; it is never reported as successful.
+
+## Resume semantics
+
+Resume is **not OS process checkpoint resume**. It changes a `blocked` or
+`cancelled` task back to `queued` for a new execution attempt. Attempt files,
+run files, retry counters, and audit history are preserved. Failed tasks use the
+separate Retry operation. Unsupported transitions raise
+`InvalidTaskTransition`.
+
+## Supervisor locking
+
+`<projects-root>/.virtuoso-supervisor.lock` stores owner, PID, timestamp, and a
+random token using `FileLock`. A live owner prevents duplicate supervisors; a
+dead stale owner can be recovered. The lock order is:
+
+```text
+supervisor lock → project lock → task lock → audit lock
+```
+
+The project lock is retained across agent execution to preserve the existing
+one-writer-per-project contract. Cancel/Retry/Resume use task locks and therefore
+remain reachable while an execution holds the project lock. Before execution,
+the service re-reads the queued state under project serialization; a second
+worker receives `task_not_runnable` and does not launch a duplicate adapter.
+
+## Operator controls
+
+`CoordinationService` owns `list_tasks`, `get_task`, `find_task`, `cancel_task`,
+`retry_task`, and `resume_task`. Gateways contain no transition policy.
+
+Web exposes a task table, `GET /tasks`, `GET /tasks/{project}/{task_id}`, and
+state-aware POST Cancel/Retry/Resume endpoints. Operator strings are HTML
+escaped and arbitrary stdout/stderr is not rendered as HTML. Telegram keeps
+`ALLOWED_USER_ID` authorization and adds `/tasks`, `/status <task_id>`,
+`/cancel`, `/retry`, and `/resume`.
 
 ## Agent adapter contract
 
@@ -143,6 +317,13 @@ Current events:
 - `task.started`
 - `task.failed`
 - `task.completed`
+- `task.cancel_requested`
+- `task.cancelled`
+- `task.retry_scheduled`
+- `task.retried`
+- `task.resumed`
+- `task.orphaned`
+- `task.recovered`
 - `handoff.created`
 
 Handlers subscribe through `EventDispatcher.subscribe`. Non-critical failures are
@@ -246,6 +427,14 @@ Important environment variables:
 - `VIRTUOSO_MAX_UPLOAD_BYTES` defaults to 10 MiB.
 - `VIRTUOSO_PROJECTS_ROOT`, `VIRTUOSO_AGENT_CONFIG`, `VIRTUOSO_PLUGIN_ROOT` may
   override their repository defaults.
+- `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
+- `VIRTUOSO_SUPERVISOR_POLL_SECONDS` defaults to `1`.
+- `VIRTUOSO_HEARTBEAT_SECONDS` defaults to `30`.
+- `VIRTUOSO_ORPHAN_AFTER_SECONDS` defaults to `120`.
+- `VIRTUOSO_ORPHAN_POLICY` defaults to `blocked`; `retry` is explicit opt-in.
+- `VIRTUOSO_MAX_RETRIES` defaults to `0` (no automatic retry).
+- `VIRTUOSO_RETRY_DELAY_SECONDS` defaults to `30`.
+- `VIRTUOSO_CANCEL_GRACE_SECONDS` defaults to `5`.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
@@ -265,6 +454,9 @@ invoke a real agent API.
 ## Deliberate limitations
 
 - No branch/worktree parallelism yet; project writes are serialized.
+- The supervisor is local/in-process and not a distributed queue.
+- Restart-time termination of a surviving arbitrary PID is POSIX-only; Windows
+  leaves the durable cancel request visible instead of claiming success.
 - No remote orchestrator, broker, database, Redis, Celery, or Kubernetes.
 - Plugin permission declarations are not yet enforced.
 - Plugin idempotence is declared but does not yet have an execution ledger.

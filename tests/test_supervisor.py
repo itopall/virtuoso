@@ -15,6 +15,7 @@ from virtuoso.core.task_service import CoordinationService
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.task_store import InvalidTaskTransition
+from virtuoso.storage.audit import read_audit_log
 
 
 def fake_registry(*results):
@@ -40,6 +41,18 @@ class BlockingSuccessAdapter:
         self.started.set()
         self.release.wait(timeout=3)
         return ExecutionResult(True, "blocking", 0, stdout="finished")
+
+
+class CountingBlockingAdapter(BlockingSuccessAdapter):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def execute(self, task_path, project_path, *, control=None):
+        with self._lock:
+            self.calls += 1
+        return super().execute(task_path, project_path, control=control)
 
 
 class TaskSupervisorTests(unittest.TestCase):
@@ -131,6 +144,9 @@ class TaskSupervisorTests(unittest.TestCase):
             tasks.get_run(submission.task_id, run.state.run_id).state.status.value,
             "orphaned",
         )
+        events = [item["event"] for item in read_audit_log(project.log_path)]
+        self.assertIn("task.orphaned", events)
+        self.assertIn("task.recovered", events)
 
     def test_live_pid_is_never_reexecuted_even_with_stale_heartbeat(self):
         service = self.service()
@@ -357,6 +373,18 @@ class TaskSupervisorTests(unittest.TestCase):
         else:
             self.fail("agent process did not start")
 
+        first_heartbeat = run.heartbeat_at
+        heartbeat_deadline = time.monotonic() + 1
+        while time.monotonic() < heartbeat_deadline:
+            current_run = tasks.get_run(
+                submission.task_id, state.active_run_id
+            ).state
+            if current_run.heartbeat_at != first_heartbeat:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("durable heartbeat was not updated")
+
         first = service.cancel_task("demo", submission.task_id)
         second = service.cancel_task("demo", submission.task_id)
         self.assertEqual(first.state.status, TaskStatus.CANCEL_REQUESTED)
@@ -368,6 +396,55 @@ class TaskSupervisorTests(unittest.TestCase):
         self.assertEqual(final.status, TaskStatus.CANCELLED)
         runs = list(tasks.iter_runs(submission.task_id))
         self.assertEqual(runs[-1].state.status.value, "cancelled")
+        events = [item["event"] for item in read_audit_log(project.log_path)]
+        self.assertIn("task.cancel_requested", events)
+        self.assertIn("task.cancelled", events)
+
+    def test_concurrent_claim_does_not_duplicate_agent_execution(self):
+        definition = AgentDefinition(
+            key="counting",
+            adapter_path="tests.fakes:FakeAdapter",
+            display_name="Counting",
+            enabled=True,
+            executable="counting",
+            timeout_seconds=3,
+        )
+        registry = AgentRegistry([definition], default_agent="counting")
+        adapter = CountingBlockingAdapter()
+        registry.register_instance(definition, adapter)
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+        )
+        submission = service.submit_task("work", project_name="demo")
+        outcomes = []
+
+        def execute():
+            outcomes.append(service.execute_task("demo", submission.task_id))
+
+        first = threading.Thread(target=execute)
+        second = threading.Thread(target=execute)
+        first.start()
+        self.assertTrue(adapter.started.wait(timeout=2))
+        second.start()
+        time.sleep(0.05)
+        adapter.release.set()
+        first.join(timeout=3)
+        second.join(timeout=3)
+
+        self.assertEqual(adapter.calls, 1)
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(
+            {item.result.error_type for item in outcomes},
+            {None, "task_not_runnable"},
+        )
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        self.assertEqual(
+            tasks.get_task(submission.task_id).state.status, TaskStatus.SUCCEEDED
+        )
+        self.assertEqual(len(list(tasks.iter_runs(submission.task_id))), 1)
 
     def test_cancel_after_success_is_rejected_without_corruption(self):
         service = self.service(ExecutionResult(True, "fake", 0))
