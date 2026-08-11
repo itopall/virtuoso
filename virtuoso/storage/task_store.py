@@ -6,7 +6,7 @@ import re
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -47,6 +47,7 @@ ALLOWED_TRANSITIONS = {
         TaskStatus.FAILED,
         TaskStatus.BLOCKED,
         TaskStatus.CANCEL_REQUESTED,
+        TaskStatus.RETRY_WAIT,
     },
     TaskStatus.CANCEL_REQUESTED: {
         TaskStatus.CANCELLED,
@@ -71,6 +72,10 @@ class TaskNotFoundError(FileNotFoundError):
 
 
 class InvalidTaskTransition(ValueError):
+    pass
+
+
+class RetryLimitReached(InvalidTaskTransition):
     pass
 
 
@@ -143,6 +148,7 @@ class TaskStore:
             project=self.project.project_name,
             status=TaskStatus.QUEUED,
             agent=agent,
+            requested_agent=agent,
             attempt=0,
             created_at=created_at,
             updated_at=created_at,
@@ -395,6 +401,127 @@ class TaskStore:
 
     def mark_blocked(self, task_id: str, error: str) -> TaskRecord:
         return self.update_state(task_id, TaskStatus.BLOCKED, error=error)
+
+    def schedule_retry(
+        self,
+        task_id: str,
+        *,
+        max_retries: int,
+        delay_seconds: float,
+        error_type: Optional[str],
+    ) -> TaskRecord:
+        with self._task_lock(task_id, "schedule-retry"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status not in {
+                TaskStatus.FAILED,
+                TaskStatus.BLOCKED,
+                TaskStatus.RUNNING,
+            }:
+                raise InvalidTaskTransition(
+                    f"Cannot schedule retry from {state.status.value}"
+                )
+            if state.retry_count >= max_retries:
+                raise RetryLimitReached(
+                    f"Retry limit reached: {state.retry_count}/{max_retries}"
+                )
+            now = datetime.now(timezone.utc)
+            state.status = TaskStatus.RETRY_WAIT
+            state.retry_count += 1
+            state.max_retries = max_retries
+            state.next_retry_at = (
+                now + timedelta(seconds=max(0.0, delay_seconds))
+            ).isoformat()
+            state.updated_at = now.isoformat()
+            state.completed_at = None
+            state.active_run_id = None
+            state.last_failure_type = error_type
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def activate_retry(self, task_id: str) -> TaskRecord:
+        with self._task_lock(task_id, "activate-retry"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RETRY_WAIT:
+                raise InvalidTaskTransition(
+                    f"Cannot activate retry from {state.status.value}"
+                )
+            state.status = TaskStatus.QUEUED
+            state.next_retry_at = None
+            state.updated_at = _utc_now()
+            state.error = None
+            state.completed_at = None
+            state.active_run_id = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def manual_retry(self, task_id: str) -> TaskRecord:
+        with self._task_lock(task_id, "manual-retry"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status not in {TaskStatus.FAILED, TaskStatus.BLOCKED}:
+                raise InvalidTaskTransition(
+                    f"Cannot retry task from {state.status.value}"
+                )
+            state.status = TaskStatus.QUEUED
+            state.retry_count += 1
+            state.next_retry_at = None
+            state.updated_at = _utc_now()
+            state.completed_at = None
+            state.active_run_id = None
+            state.error = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def recover_orphan(
+        self,
+        task_id: str,
+        *,
+        policy: str,
+        max_retries: int,
+        retry_delay_seconds: float,
+    ) -> TaskRecord:
+        with self._task_lock(task_id, "recover-orphan"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RUNNING:
+                raise InvalidTaskTransition(
+                    f"Cannot recover orphan from {state.status.value}"
+                )
+            now = datetime.now(timezone.utc)
+            run_id = state.active_run_id
+            if run_id:
+                try:
+                    run = self.get_run(task_id, run_id)
+                except TaskNotFoundError:
+                    run = None
+                if run:
+                    run.state.status = RunStatus.ORPHANED
+                    run.state.finished_at = now.isoformat()
+                    run.state.heartbeat_at = now.isoformat()
+                    run.state.error_type = "orphaned"
+                    atomic_write_json(run.state_path, run.state.to_dict())
+
+            state.active_run_id = None
+            state.updated_at = now.isoformat()
+            state.last_failure_type = "orphaned"
+            state.last_error_message = "Execution owner disappeared after stale heartbeat"
+            state.error = state.last_error_message
+            if policy == "retry" and state.retry_count < max_retries:
+                state.status = TaskStatus.RETRY_WAIT
+                state.retry_count += 1
+                state.max_retries = max_retries
+                state.next_retry_at = (
+                    now + timedelta(seconds=max(0.0, retry_delay_seconds))
+                ).isoformat()
+                state.completed_at = None
+            else:
+                state.status = TaskStatus.BLOCKED
+                state.next_retry_at = None
+                state.completed_at = now.isoformat()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
 
     def _run_path(self, task_id: str, run_id: str) -> Path:
         if not RUN_ID_PATTERN.fullmatch(run_id):

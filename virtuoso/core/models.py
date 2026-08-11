@@ -5,6 +5,11 @@ from enum import Enum
 from typing import Any, Dict, Optional
 
 
+RETRYABLE_ERROR_TYPES = frozenset(
+    {"timeout", "temporary_failure", "rate_limit", "quota"}
+)
+
+
 class TaskStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -32,6 +37,7 @@ class TaskState:
     project: str
     status: TaskStatus = TaskStatus.QUEUED
     agent: Optional[str] = None
+    requested_agent: Optional[str] = None
     attempt: int = 0
     created_at: str = ""
     updated_at: str = ""

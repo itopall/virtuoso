@@ -29,6 +29,8 @@ def create_service(
         heartbeat_seconds=settings.heartbeat_seconds,
         cancel_grace_seconds=settings.cancel_grace_seconds,
         max_retries=settings.max_retries,
+        retry_delay_seconds=settings.retry_delay_seconds,
+        orphan_policy=settings.orphan_policy,
     )
 
 
@@ -39,4 +41,5 @@ def create_supervisor(
         service,
         poll_interval_seconds=settings.supervisor_poll_interval_seconds,
         stale_lock_seconds=settings.orphan_after_seconds,
+        orphan_after_seconds=settings.orphan_after_seconds,
     )

@@ -21,7 +21,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _process_is_alive(pid: object) -> bool:
+def process_is_alive(pid: object) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     if pid == os.getpid():
@@ -95,7 +95,7 @@ class FileLock:
             if timestamp.tzinfo is None:
                 timestamp = timestamp.replace(tzinfo=timezone.utc)
             age = (datetime.now(timezone.utc) - timestamp).total_seconds()
-            stale = age > self.stale_after_seconds and not _process_is_alive(
+            stale = age > self.stale_after_seconds and not process_is_alive(
                 payload.get("pid")
             )
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):

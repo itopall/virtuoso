@@ -33,7 +33,7 @@ from .events import (
     TASK_STARTED,
     EventDispatcher,
 )
-from .models import Event, ExecutionResult, TaskStatus
+from .models import RETRYABLE_ERROR_TYPES, Event, ExecutionResult, TaskStatus
 from .orchestrator import OrchestrationOutcome, Orchestrator
 from .supervisor import DurableRunTracker
 
@@ -93,6 +93,8 @@ class CoordinationService:
         heartbeat_seconds: float = 30.0,
         cancel_grace_seconds: float = 5.0,
         max_retries: int = 0,
+        retry_delay_seconds: float = 30.0,
+        orphan_policy: str = "blocked",
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -108,6 +110,8 @@ class CoordinationService:
         self.heartbeat_seconds = heartbeat_seconds
         self.cancel_grace_seconds = cancel_grace_seconds
         self.max_retries = max_retries
+        self.retry_delay_seconds = retry_delay_seconds
+        self.orphan_policy = orphan_policy
 
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
@@ -271,6 +275,109 @@ class CoordinationService:
                 )
             )
             return OrchestrationOutcome(False, agent_key, None, result, [result])
+
+    def retry_task(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record = TaskStore(project).manual_retry(task_id)
+        self._dispatcher(project).emit(
+            Event(
+                TASK_RETRIED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.requested_agent or record.state.agent,
+                payload={"retry_count": record.state.retry_count, "manual": True},
+            )
+        )
+        return record
+
+    def schedule_automatic_retry(
+        self,
+        project_name: str,
+        task_id: str,
+        error_type: Optional[str],
+    ) -> bool:
+        if error_type not in RETRYABLE_ERROR_TYPES or self.max_retries <= 0:
+            return False
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        try:
+            record = tasks.schedule_retry(
+                task_id,
+                max_retries=self.max_retries,
+                delay_seconds=self.retry_delay_seconds,
+                error_type=error_type,
+            )
+        except (ValueError,):
+            return False
+        self._dispatcher(project).emit(
+            Event(
+                TASK_RETRY_SCHEDULED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.requested_agent or record.state.agent,
+                payload={
+                    "retry_count": record.state.retry_count,
+                    "max_retries": record.state.max_retries,
+                    "next_retry_at": record.state.next_retry_at,
+                    "error_type": error_type,
+                },
+            )
+        )
+        return True
+
+    def activate_retry(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record = TaskStore(project).activate_retry(task_id)
+        self._dispatcher(project).emit(
+            Event(
+                TASK_RETRIED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.requested_agent or record.state.agent,
+                payload={"retry_count": record.state.retry_count, "manual": False},
+            )
+        )
+        return record
+
+    def recover_orphan(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        before = tasks.get_task(task_id).state
+        dispatcher = self._dispatcher(project)
+        dispatcher.emit(
+            Event(
+                TASK_ORPHANED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=before.agent,
+                payload={"run_id": before.active_run_id},
+            )
+        )
+        record = tasks.recover_orphan(
+            task_id,
+            policy=self.orphan_policy,
+            max_retries=self.max_retries,
+            retry_delay_seconds=self.retry_delay_seconds,
+        )
+        dispatcher.emit(
+            Event(
+                TASK_RECOVERED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.agent,
+                payload={
+                    "resolution": record.state.status.value,
+                    "orphan_policy": self.orphan_policy,
+                    "retry_count": record.state.retry_count,
+                },
+            )
+        )
+        return record
 
     def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
         dispatcher = EventDispatcher()

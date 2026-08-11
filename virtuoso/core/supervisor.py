@@ -1,14 +1,16 @@
 """Restart-safe task supervision built on durable project-local state."""
 
 import logging
+import json
 import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 from virtuoso.process import ProcessControl
-from virtuoso.storage.locking import FileLock, LockTimeoutError
+from virtuoso.storage.locking import FileLock, LockTimeoutError, process_is_alive
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 
@@ -109,10 +111,12 @@ class TaskSupervisor:
         *,
         poll_interval_seconds: float = 1.0,
         stale_lock_seconds: float = 120.0,
+        orphan_after_seconds: float = 120.0,
     ) -> None:
         self.coordination = coordination
         self.poll_interval_seconds = poll_interval_seconds
         self.stale_lock_seconds = stale_lock_seconds
+        self.orphan_after_seconds = orphan_after_seconds
         self.lock_path = coordination.projects_root / ".virtuoso-supervisor.lock"
         self._lock: Optional[FileLock] = None
         self._thread: Optional[threading.Thread] = None
@@ -162,6 +166,16 @@ class TaskSupervisor:
                 self.coordination.projects_root, project_path.name
             )
             tasks = TaskStore(project)
+            for record in list(tasks.iter_tasks()):
+                if record.state.status == TaskStatus.RUNNING:
+                    self._recover_if_orphaned(project, tasks, record.state.id)
+                elif (
+                    record.state.status == TaskStatus.RETRY_WAIT
+                    and self._retry_is_due(record.state.next_retry_at)
+                ):
+                    self.coordination.activate_retry(
+                        project.project_name, record.state.id
+                    )
             queued = [
                 record
                 for record in tasks.iter_tasks()
@@ -173,11 +187,17 @@ class TaskSupervisor:
                 current = tasks.get_task(record.state.id)
                 if current.state.status != TaskStatus.QUEUED:
                     continue
-                self.coordination.execute_task(
+                outcome = self.coordination.execute_task(
                     project.project_name,
                     current.state.id,
-                    current.state.agent,
+                    current.state.requested_agent or current.state.agent,
                 )
+                if not outcome.success:
+                    self.coordination.schedule_automatic_retry(
+                        project.project_name,
+                        current.state.id,
+                        outcome.result.error_type,
+                    )
                 executed += 1
         return executed
 
@@ -205,8 +225,65 @@ class TaskSupervisor:
             if path.is_dir() and not path.name.startswith(".")
         )
 
+    def _recover_if_orphaned(
+        self, project: ProjectStore, tasks: TaskStore, task_id: str
+    ) -> bool:
+        task = tasks.get_task(task_id)
+        run = None
+        if task.state.active_run_id:
+            try:
+                run = tasks.get_run(task_id, task.state.active_run_id)
+            except (FileNotFoundError, ValueError):
+                run = None
+
+        if run and process_is_alive(run.state.pid):
+            return False
+        if self._project_lock_has_live_owner(project):
+            return False
+
+        heartbeat = (
+            run.state.heartbeat_at
+            if run
+            else task.state.updated_at or task.state.started_at
+        )
+        if not self._is_stale(heartbeat, task.state_path):
+            return False
+        self.coordination.recover_orphan(project.project_name, task_id)
+        return True
+
+    def _project_lock_has_live_owner(self, project: ProjectStore) -> bool:
+        path = project.ai_dir / "locks" / "project.lock"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        return process_is_alive(payload.get("pid"))
+
+    def _is_stale(self, timestamp: Optional[str], fallback_path: Path) -> bool:
+        try:
+            observed = datetime.fromisoformat(timestamp or "")
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - observed).total_seconds()
+        except ValueError:
+            try:
+                age = datetime.now(timezone.utc).timestamp() - fallback_path.stat().st_mtime
+            except OSError:
+                return False
+        return age > self.orphan_after_seconds
+
+    @staticmethod
+    def _retry_is_due(timestamp: Optional[str]) -> bool:
+        if not timestamp:
+            return True
+        try:
+            due = datetime.fromisoformat(timestamp)
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        return datetime.now(timezone.utc) >= due
+
 
 def _utc_now() -> str:
-    from datetime import datetime, timezone
-
     return datetime.now(timezone.utc).isoformat()
