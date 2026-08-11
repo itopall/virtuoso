@@ -3,7 +3,9 @@
 import logging
 import json
 import os
+import signal
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
@@ -169,6 +171,8 @@ class TaskSupervisor:
             for record in list(tasks.iter_tasks()):
                 if record.state.status == TaskStatus.RUNNING:
                     self._recover_if_orphaned(project, tasks, record.state.id)
+                elif record.state.status == TaskStatus.CANCEL_REQUESTED:
+                    self._recover_cancel_requested(project, tasks, record.state.id)
                 elif (
                     record.state.status == TaskStatus.RETRY_WAIT
                     and self._retry_is_due(record.state.next_retry_at)
@@ -250,6 +254,58 @@ class TaskSupervisor:
             return False
         self.coordination.recover_orphan(project.project_name, task_id)
         return True
+
+    def _recover_cancel_requested(
+        self, project: ProjectStore, tasks: TaskStore, task_id: str
+    ) -> bool:
+        task = tasks.get_task(task_id)
+        run = None
+        if task.state.active_run_id:
+            try:
+                run = tasks.get_run(task_id, task.state.active_run_id)
+            except (FileNotFoundError, ValueError):
+                run = None
+        pid = run.state.pid if run else None
+        if process_is_alive(pid):
+            if self._project_lock_has_live_owner(project):
+                return False
+            if not self._terminate_external_process(pid):
+                return False
+        self.coordination.complete_cancel(project.project_name, task_id)
+        return True
+
+    def _terminate_external_process(self, pid: Optional[int]) -> bool:
+        if not isinstance(pid, int) or pid <= 0:
+            return True
+        if os.name != "posix":
+            LOGGER.error(
+                "Restart-time cancellation of PID %s is unsupported on %s",
+                pid,
+                os.name,
+            )
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            LOGGER.exception("Could not terminate recovered process %s", pid)
+            return False
+        deadline = time.monotonic() + self.coordination.cancel_grace_seconds
+        while process_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if process_is_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return True
+            except (PermissionError, OSError):
+                LOGGER.exception("Could not kill recovered process %s", pid)
+                return False
+            deadline = time.monotonic() + 1.0
+            while process_is_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        return not process_is_alive(pid)
 
     def _project_lock_has_live_owner(self, project: ProjectStore) -> bool:
         path = project.ai_dir / "locks" / "project.lock"

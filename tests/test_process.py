@@ -1,5 +1,7 @@
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from virtuoso.process import ProcessControl, ProcessRunner
 
@@ -50,6 +52,28 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertIsInstance(seen["pid"], int)
         self.assertGreaterEqual(seen["heartbeats"], 1)
         self.assertEqual(result.error_type, "cancelled")
+
+    @unittest.skipUnless(sys.platform != "win32", "POSIX signal behavior")
+    def test_cancel_forces_process_that_ignores_termination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            script = (
+                "import pathlib, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"pathlib.Path({str(ready)!r}).write_text('ready'); "
+                "time.sleep(10)"
+            )
+            result = ProcessRunner().run(
+                [sys.executable, "-c", script],
+                actor="forced-cancel",
+                timeout_seconds=5,
+                control=ProcessControl(
+                    is_cancel_requested=ready.exists,
+                    cancel_grace_seconds=0.05,
+                ),
+            )
+        self.assertEqual(result.error_type, "cancelled")
+        self.assertEqual(result.exit_code, -9)
 
 
 if __name__ == "__main__":

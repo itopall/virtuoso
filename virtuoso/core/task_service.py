@@ -291,6 +291,52 @@ class CoordinationService:
         )
         return record
 
+    def cancel_task(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record, changed = TaskStore(project).request_cancel(task_id)
+        if changed:
+            self._dispatcher(project).emit(
+                Event(
+                    TASK_CANCEL_REQUESTED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=task_id,
+                    agent=record.state.agent,
+                    payload={"run_id": record.state.active_run_id},
+                )
+            )
+        return record
+
+    def complete_cancel(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record = TaskStore(project).complete_cancel(task_id)
+        self._dispatcher(project).emit(
+            Event(
+                TASK_CANCELLED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.agent,
+                payload={"recovered": True},
+            )
+        )
+        return record
+
+    def resume_task(self, project_name: str, task_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record = TaskStore(project).resume(task_id)
+        self._dispatcher(project).emit(
+            Event(
+                TASK_RESUMED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.requested_agent or record.state.agent,
+                payload={"attempt": record.state.attempt},
+            )
+        )
+        return record
+
     def schedule_automatic_retry(
         self,
         project_name: str,

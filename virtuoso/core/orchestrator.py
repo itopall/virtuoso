@@ -212,11 +212,23 @@ class Orchestrator:
                         task_status=TaskStatus.SUCCEEDED,
                     )
                     if resolved == TaskStatus.CANCELLED:
+                        cancelled = ExecutionResult(
+                            success=False,
+                            agent=result.agent,
+                            exit_code=result.exit_code,
+                            stdout=result.stdout,
+                            stderr=result.stderr,
+                            error_type="cancelled",
+                            started_at=result.started_at,
+                            finished_at=result.finished_at or _utc_now(),
+                            duration_seconds=result.duration_seconds,
+                        )
+                        attempts[-1] = cancelled
                         return self._cancelled_outcome(
                             project,
                             task_id,
                             requested_agent,
-                            result,
+                            cancelled,
                             attempts,
                         )
                 elif task_store:

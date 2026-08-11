@@ -474,6 +474,80 @@ class TaskStore:
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
+    def request_cancel(self, task_id: str) -> tuple[TaskRecord, bool]:
+        with self._task_lock(task_id, "request-cancel"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status == TaskStatus.CANCEL_REQUESTED:
+                return record, False
+            if state.status != TaskStatus.RUNNING:
+                raise InvalidTaskTransition(
+                    f"Cannot cancel task from {state.status.value}"
+                )
+            now = _utc_now()
+            state.status = TaskStatus.CANCEL_REQUESTED
+            state.updated_at = now
+            if state.active_run_id:
+                try:
+                    run = self.get_run(task_id, state.active_run_id)
+                except TaskNotFoundError:
+                    run = None
+                if run:
+                    run.state.status = RunStatus.CANCEL_REQUESTED
+                    run.state.heartbeat_at = now
+                    atomic_write_json(run.state_path, run.state.to_dict())
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path), True
+
+    def complete_cancel(self, task_id: str) -> TaskRecord:
+        with self._task_lock(task_id, "complete-cancel"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status == TaskStatus.CANCELLED:
+                return record
+            if state.status != TaskStatus.CANCEL_REQUESTED:
+                raise InvalidTaskTransition(
+                    f"Cannot complete cancel from {state.status.value}"
+                )
+            now = _utc_now()
+            if state.active_run_id:
+                try:
+                    run = self.get_run(task_id, state.active_run_id)
+                except TaskNotFoundError:
+                    run = None
+                if run:
+                    run.state.status = RunStatus.CANCELLED
+                    run.state.finished_at = now
+                    run.state.heartbeat_at = now
+                    run.state.error_type = "cancelled"
+                    atomic_write_json(run.state_path, run.state.to_dict())
+            state.status = TaskStatus.CANCELLED
+            state.active_run_id = None
+            state.updated_at = now
+            state.completed_at = now
+            state.last_failure_type = "cancelled"
+            state.last_error_message = "Cancelled by operator"
+            state.error = state.last_error_message
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def resume(self, task_id: str) -> TaskRecord:
+        with self._task_lock(task_id, "resume"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status not in {TaskStatus.BLOCKED, TaskStatus.CANCELLED}:
+                raise InvalidTaskTransition(
+                    f"Cannot resume task from {state.status.value}"
+                )
+            state.status = TaskStatus.QUEUED
+            state.active_run_id = None
+            state.next_retry_at = None
+            state.updated_at = _utc_now()
+            state.completed_at = None
+            state.error = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
     def recover_orphan(
         self,
         task_id: str,

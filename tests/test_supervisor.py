@@ -1,17 +1,20 @@
 import json
 import os
+import threading
+import time
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fakes import FakeAdapter
+from fakes import FakeAdapter, ScriptAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.models import ExecutionResult, TaskStatus
 from virtuoso.core.supervisor import SupervisorAlreadyRunning, TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.task_store import InvalidTaskTransition
 
 
 def fake_registry(*results):
@@ -26,6 +29,17 @@ def fake_registry(*results):
     registry = AgentRegistry([definition], default_agent="fake")
     registry.register_instance(definition, FakeAdapter("fake", list(results)))
     return registry
+
+
+class BlockingSuccessAdapter:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def execute(self, task_path, project_path, *, control=None):
+        self.started.set()
+        self.release.wait(timeout=3)
+        return ExecutionResult(True, "blocking", 0, stdout="finished")
 
 
 class TaskSupervisorTests(unittest.TestCase):
@@ -304,6 +318,160 @@ class TaskSupervisorTests(unittest.TestCase):
         self.assertEqual(state.requested_agent, "primary")
         self.assertEqual(state.attempt, 3)
         self.assertEqual(len(list(tasks.iter_runs(submission.task_id))), 3)
+
+    def test_running_process_cancel_is_durable_and_terminates(self):
+        definition = AgentDefinition(
+            key="script",
+            adapter_path="tests.fakes:ScriptAdapter",
+            display_name="Script",
+            enabled=True,
+            executable="python",
+            timeout_seconds=10,
+        )
+        registry = AgentRegistry([definition], default_agent="script")
+        registry.register_instance(
+            definition,
+            ScriptAdapter("script", "import time; time.sleep(10)"),
+        )
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+            heartbeat_seconds=0.1,
+            cancel_grace_seconds=0.1,
+        )
+        submission = service.submit_task("work", project_name="demo")
+        supervisor = TaskSupervisor(service)
+        worker = threading.Thread(target=supervisor.run_once)
+        worker.start()
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            state = tasks.get_task(submission.task_id).state
+            if state.active_run_id:
+                run = tasks.get_run(submission.task_id, state.active_run_id).state
+                if run.pid:
+                    break
+            time.sleep(0.01)
+        else:
+            self.fail("agent process did not start")
+
+        first = service.cancel_task("demo", submission.task_id)
+        second = service.cancel_task("demo", submission.task_id)
+        self.assertEqual(first.state.status, TaskStatus.CANCEL_REQUESTED)
+        self.assertEqual(second.state.status, TaskStatus.CANCEL_REQUESTED)
+        worker.join(timeout=3)
+
+        self.assertFalse(worker.is_alive())
+        final = tasks.get_task(submission.task_id).state
+        self.assertEqual(final.status, TaskStatus.CANCELLED)
+        runs = list(tasks.iter_runs(submission.task_id))
+        self.assertEqual(runs[-1].state.status.value, "cancelled")
+
+    def test_cancel_after_success_is_rejected_without_corruption(self):
+        service = self.service(ExecutionResult(True, "fake", 0))
+        submission = service.submit_task("work", project_name="demo")
+        TaskSupervisor(service).run_once()
+        with self.assertRaises(InvalidTaskTransition):
+            service.cancel_task("demo", submission.task_id)
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        self.assertEqual(
+            TaskStore(project).get_task(submission.task_id).state.status,
+            TaskStatus.SUCCEEDED,
+        )
+
+    def test_cancel_request_wins_race_before_success_is_persisted(self):
+        definition = AgentDefinition(
+            key="blocking",
+            adapter_path="tests.fakes:FakeAdapter",
+            display_name="Blocking",
+            enabled=True,
+            executable="blocking",
+            timeout_seconds=3,
+        )
+        registry = AgentRegistry([definition], default_agent="blocking")
+        adapter = BlockingSuccessAdapter()
+        registry.register_instance(definition, adapter)
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+        )
+        submission = service.submit_task("work", project_name="demo")
+        worker = threading.Thread(target=TaskSupervisor(service).run_once)
+        worker.start()
+        self.assertTrue(adapter.started.wait(timeout=2))
+
+        service.cancel_task("demo", submission.task_id)
+        adapter.release.set()
+        worker.join(timeout=3)
+
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        self.assertEqual(
+            TaskStore(project).get_task(submission.task_id).state.status,
+            TaskStatus.CANCELLED,
+        )
+
+    def test_restart_completes_dead_cancel_requested_run(self):
+        service = self.service()
+        submission = service.submit_task("work", project_name="demo")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        _, run = tasks.begin_run(submission.task_id, "fake")
+        tasks.update_run(submission.task_id, run.state.run_id, pid=99999999)
+        service.cancel_task("demo", submission.task_id)
+
+        TaskSupervisor(service).run_once()
+
+        self.assertEqual(
+            tasks.get_task(submission.task_id).state.status, TaskStatus.CANCELLED
+        )
+
+    def test_resume_requeues_without_deleting_run_history(self):
+        service = self.service()
+        submission = service.submit_task("work", project_name="demo")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        _, run = tasks.begin_run(submission.task_id, "fake")
+        tasks.request_cancel(submission.task_id)
+        tasks.complete_cancel(submission.task_id)
+
+        resumed = service.resume_task("demo", submission.task_id)
+
+        self.assertEqual(resumed.state.status, TaskStatus.QUEUED)
+        self.assertEqual(resumed.state.attempt, 1)
+        self.assertEqual(len(list(tasks.iter_runs(submission.task_id))), 1)
+
+    def test_blocked_task_can_resume_without_incrementing_retry(self):
+        service = self.service()
+        submission = service.submit_task("work", project_name="demo")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        tasks.mark_blocked(submission.task_id, "operator review")
+
+        resumed = service.resume_task("demo", submission.task_id)
+
+        self.assertEqual(resumed.state.status, TaskStatus.QUEUED)
+        self.assertEqual(resumed.state.retry_count, 0)
+
+    def test_cancel_already_failed_task_is_rejected(self):
+        service = self.service(
+            ExecutionResult(False, "fake", 2, error_type="nonzero_exit")
+        )
+        submission = service.submit_task("work", project_name="demo")
+        TaskSupervisor(service).run_once()
+        with self.assertRaises(InvalidTaskTransition):
+            service.cancel_task("demo", submission.task_id)
+
+    def test_resume_and_retry_reject_unsupported_states(self):
+        service = self.service(ExecutionResult(True, "fake", 0))
+        submission = service.submit_task("work", project_name="demo")
+        TaskSupervisor(service).run_once()
+        with self.assertRaises(InvalidTaskTransition):
+            service.resume_task("demo", submission.task_id)
+        with self.assertRaises(InvalidTaskTransition):
+            service.retry_task("demo", submission.task_id)
 
 
 if __name__ == "__main__":
