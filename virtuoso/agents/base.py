@@ -63,7 +63,12 @@ class BaseAgentAdapter(ABC):
 
     def execute(self, task_path: Path, project_path: Path) -> ExecutionResult:
         project = Path(project_path).resolve()
-        task = Path(task_path).resolve()
+        provided_task = Path(task_path)
+        task = (
+            provided_task.resolve()
+            if provided_task.is_absolute()
+            else (project / provided_task).resolve()
+        )
         try:
             relative_task = task.relative_to(project)
         except ValueError:

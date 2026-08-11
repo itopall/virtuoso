@@ -9,7 +9,13 @@ from virtuoso.agents.registry import AgentRegistry
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 
-from .events import EventDispatcher, TASK_COMPLETED, TASK_FAILED, TASK_STARTED
+from .events import (
+    EventDispatchError,
+    EventDispatcher,
+    TASK_COMPLETED,
+    TASK_FAILED,
+    TASK_STARTED,
+)
 from .models import Event, ExecutionResult
 
 
@@ -123,18 +129,43 @@ class Orchestrator:
                 )
 
             if result.success:
+                try:
+                    self.events.emit(
+                        Event(
+                            TASK_COMPLETED,
+                            _utc_now(),
+                            project.project_name,
+                            task_id=task_id,
+                            agent=agent_key,
+                            payload={
+                                "attempt": attempt_number,
+                                "exit_code": result.exit_code,
+                            },
+                        )
+                    )
+                except EventDispatchError as error:
+                    result = ExecutionResult(
+                        success=False,
+                        agent=agent_key,
+                        exit_code=result.exit_code,
+                        stdout=result.stdout,
+                        stderr=str(error),
+                        error_type="event_handler_failed",
+                        started_at=result.started_at,
+                        finished_at=_utc_now(),
+                        duration_seconds=result.duration_seconds,
+                    )
+                    attempts[-1] = result
+                    return self._finish_failure(
+                        project,
+                        task_id,
+                        requested_agent,
+                        result,
+                        attempts,
+                        task_store,
+                    )
                 if task_store:
                     task_store.mark_succeeded(task_id, result=result.stdout[-4000:])
-                self.events.emit(
-                    Event(
-                        TASK_COMPLETED,
-                        _utc_now(),
-                        project.project_name,
-                        task_id=task_id,
-                        agent=agent_key,
-                        payload={"attempt": attempt_number, "exit_code": result.exit_code},
-                    )
-                )
                 return OrchestrationOutcome(
                     True, requested_agent, agent_key, result, attempts
                 )

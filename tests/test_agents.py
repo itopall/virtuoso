@@ -63,6 +63,18 @@ class AgentTests(unittest.TestCase):
             result = adapter.execute(outside, project)
             self.assertEqual(result.error_type, "invalid_task_path")
 
+    def test_project_relative_task_path_is_resolved_from_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            task = project / ".ai" / "tasks" / "legacy.md"
+            task.parent.mkdir(parents=True)
+            task.write_text("work", encoding="utf-8")
+            adapter = ClaudeAdapter(
+                "missing", "Missing", "virtuoso-missing-executable", 1
+            )
+            result = adapter.execute(Path(".ai/tasks/legacy.md"), project)
+            self.assertEqual(result.error_type, "unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

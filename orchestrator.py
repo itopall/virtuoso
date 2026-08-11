@@ -3,7 +3,6 @@
 
 import argparse
 import platform
-import subprocess
 from pathlib import Path
 
 from virtuoso.agents.antigravity import AntigravityAdapter
@@ -13,6 +12,7 @@ from virtuoso.agents.codex import CodexAdapter
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.core.orchestrator import Orchestrator
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.vcs.git import GitAdapter
 
 
 SYSTEM_OS = platform.system()
@@ -63,20 +63,18 @@ class AgentOrchestrator:
         return False
 
     def commit_to_git(self, agent_name: str, task_file: str) -> None:
-        """Legacy Git behavior retained until the VCS adapter phase."""
+        """Commit only coordination paths without consuming unrelated staging."""
         try:
-            subprocess.run(
-                ["git", "add", ".ai/"], cwd=self.memory.project_path, check=True
-            )
             message = (
                 f"ai({agent_name})[{SYSTEM_OS}]: {Path(task_file).name} işlendi"
             )
-            subprocess.run(
-                ["git", "commit", "-m", message],
-                cwd=self.memory.project_path,
-                check=True,
+            result = GitAdapter.discover(self.memory.project_path).commit(
+                message, self.memory.coordination_snapshot_paths()
             )
-            print(f"✔ [.ai/] Git katmanına commit edildi ({SYSTEM_OS}).")
+            if not result.success:
+                raise RuntimeError(result.stderr or result.error_type)
+            if result.changed:
+                print(f"✔ [.ai/] Git katmanına commit edildi ({SYSTEM_OS}).")
         except Exception as error:
             print(f"Git commit uyarısı: {error}")
 

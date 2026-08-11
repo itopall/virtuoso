@@ -16,7 +16,7 @@ from .project_store import ProjectBoundaryError, ProjectStore
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 TERMINAL_STATUSES = {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.BLOCKED}
 ALLOWED_TRANSITIONS = {
-    TaskStatus.QUEUED: {TaskStatus.RUNNING},
+    TaskStatus.QUEUED: {TaskStatus.RUNNING, TaskStatus.BLOCKED},
     TaskStatus.RUNNING: TERMINAL_STATUSES,
     TaskStatus.SUCCEEDED: set(),
     TaskStatus.FAILED: set(),
@@ -52,6 +52,10 @@ class TaskStore:
             raise ProjectBoundaryError(f"Invalid task id: {task_id!r}")
         return task_id
 
+    @staticmethod
+    def generate_task_id() -> str:
+        return f"task_{uuid.uuid4().hex}"
+
     def _task_directory(self, task_id: str) -> Path:
         valid_id = self._validate_task_id(task_id)
         path = (self.project.tasks_dir / valid_id).resolve()
@@ -67,7 +71,7 @@ class TaskStore:
         agent: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> TaskRecord:
-        identifier = self._validate_task_id(task_id or f"task_{uuid.uuid4().hex}")
+        identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
         try:
             task_dir.mkdir(parents=False, exist_ok=False)

@@ -1,12 +1,15 @@
 """Project-scoped coordination storage with legacy-compatible paths."""
 
 import json
+import os
 import platform
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from .filesystem import atomic_create_text
+from .audit import append_jsonl
+from .locking import FileLock
 from .metadata import ensure_metadata
 
 
@@ -64,6 +67,19 @@ class ProjectStore:
             raise ProjectBoundaryError(f"Asset path escapes project: {filename!r}")
         return path
 
+    def coordination_snapshot_paths(self):
+        """Durable `.ai` files, excluding uploads and ephemeral locks."""
+        excluded_roots = {self.assets_dir.resolve(), (self.ai_dir / "locks").resolve()}
+        paths = []
+        for path in self.ai_dir.rglob("*"):
+            if not path.is_file() or path.name.endswith(".tmp"):
+                continue
+            resolved = path.resolve()
+            if any(root == resolved or root in resolved.parents for root in excluded_roots):
+                continue
+            paths.append(resolved)
+        return sorted(paths)
+
     def initialize(self) -> None:
         self.project_path.mkdir(parents=True, exist_ok=True)
         for directory in (self.tasks_dir, self.assets_dir, self.decisions_dir):
@@ -111,19 +127,40 @@ class ProjectStore:
 
     def log_action(self, agent_name: str, action: str, status: str) -> None:
         payload = {
+            "schema_version": 1,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "os": platform.system(),
+            "event": "agent.action",
+            "project": self.project_name,
+            "task_id": None,
             "agent": agent_name,
-            "action": action,
             "status": status,
+            "payload": {"action": action, "os": platform.system()},
         }
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        append_jsonl(
+            self.log_path,
+            payload,
+            lock_path=self.ai_dir / "locks" / "audit.lock",
+        )
 
     def update_handoff(self, agent_name: str, summary: str) -> None:
         content = (
             f"\n\n## [{datetime.now().strftime('%Y-%m-%d %H:%M')}] "
             f"[{platform.system()}] {agent_name}\n{summary}\n"
         )
-        with self.handoff_path.open("a", encoding="utf-8") as handle:
-            handle.write(content)
+        with FileLock(
+            self.ai_dir / "locks" / "handoff.lock",
+            owner="handoff",
+            timeout_seconds=5,
+            stale_after_seconds=300,
+        ):
+            descriptor = os.open(
+                str(self.handoff_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600
+            )
+            try:
+                encoded = content.encode("utf-8")
+                written = os.write(descriptor, encoded)
+                if written != len(encoded):
+                    raise OSError("Partial handoff write")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)

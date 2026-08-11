@@ -40,6 +40,21 @@ class ProjectStoreTests(unittest.TestCase):
             with self.assertRaises(ProjectBoundaryError):
                 store.resolve_asset("../secret")
 
+    def test_snapshot_excludes_assets_and_locks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProjectStore.from_name(Path(directory), "demo")
+            asset = store.resolve_asset("private.bin")
+            asset.write_bytes(b"private")
+            lock = store.ai_dir / "locks" / "project.lock"
+            lock.parent.mkdir()
+            lock.write_text("runtime", encoding="utf-8")
+
+            paths = store.coordination_snapshot_paths()
+
+            self.assertIn(store.meta_path, paths)
+            self.assertNotIn(asset, paths)
+            self.assertNotIn(lock, paths)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,273 @@
+"""Application service shared by CLI, Web, and Telegram gateways."""
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, List, Optional
+
+from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.scripts.registry import ScriptRegistry
+from virtuoso.scripts.runner import ScriptRunner
+from virtuoso.storage.audit import AuditLogger
+from virtuoso.storage.filesystem import atomic_write_bytes
+from virtuoso.storage.locking import LockManager, LockTimeoutError
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
+from virtuoso.vcs.base import VCSAdapter
+
+from .events import (
+    HANDOFF_CREATED,
+    PROJECT_CREATED,
+    TASK_COMPLETED,
+    TASK_CREATED,
+    TASK_FAILED,
+    TASK_STARTED,
+    EventDispatcher,
+)
+from .models import Event, ExecutionResult, TaskStatus
+from .orchestrator import OrchestrationOutcome, Orchestrator
+
+
+ALL_EVENTS = (
+    PROJECT_CREATED,
+    TASK_CREATED,
+    TASK_STARTED,
+    TASK_FAILED,
+    TASK_COMPLETED,
+    HANDOFF_CREATED,
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def generate_project_slug(text: str) -> str:
+    text = text.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU"))
+    normalized = unicodedata.normalize("NFKD", text)
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    cleaned = re.sub(r"[^a-z0-9\s-]", "", ascii_text)
+    words = [word for word in cleaned.split() if len(word) > 2]
+    slug = "-".join(words[:4])
+    return slug or f"project-{datetime.now().strftime('%M%S')}"
+
+
+@dataclass(frozen=True)
+class TaskSubmission:
+    project: str
+    task_id: str
+    agent: str
+    task_path: Path
+    asset_path: Optional[Path] = None
+
+
+class CoordinationService:
+    def __init__(
+        self,
+        *,
+        repository_root: Path,
+        projects_root: Path,
+        agent_registry: AgentRegistry,
+        plugin_roots: Iterable[Path] = (),
+        vcs: Optional[VCSAdapter] = None,
+        max_upload_bytes: int = 10 * 1024 * 1024,
+        lock_timeout_seconds: float = 5.0,
+        stale_lock_seconds: float = 3600.0,
+    ) -> None:
+        self.repository_root = Path(repository_root).resolve()
+        self.projects_root = Path(projects_root).resolve()
+        self.projects_root.mkdir(parents=True, exist_ok=True)
+        self.agent_registry = agent_registry
+        self.script_registry = ScriptRegistry(plugin_roots)
+        self.script_registry.discover()
+        self.script_runner = ScriptRunner()
+        self.vcs = vcs
+        self.max_upload_bytes = max_upload_bytes
+        self.lock_timeout_seconds = lock_timeout_seconds
+        self.stale_lock_seconds = stale_lock_seconds
+
+    def agent_definitions(self) -> List[AgentDefinition]:
+        return self.agent_registry.definitions()
+
+    def list_projects(self) -> List[str]:
+        names = sorted(
+            path.name
+            for path in self.projects_root.iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        )
+        for name in names:
+            ProjectStore.from_name(self.projects_root, name)
+        return names
+
+    def ensure_project(self, project_name: str) -> str:
+        return ProjectStore.from_name(self.projects_root, project_name).project_name
+
+    def read_context(self, project_name: str) -> str:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        return project.context_path.read_text(encoding="utf-8")
+
+    def submit_task(
+        self,
+        description: str,
+        *,
+        agent: Optional[str] = None,
+        project_name: Optional[str] = None,
+        source: str = "CLI",
+        asset_name: Optional[str] = None,
+        asset_content: Optional[bytes] = None,
+    ) -> TaskSubmission:
+        if not description.strip():
+            raise ValueError("Task description must not be empty")
+        agent_key = agent or self.agent_registry.default_agent
+        self.agent_registry.get_definition(agent_key)
+        selected_project = project_name or generate_project_slug(description)
+        project_path = self.projects_root / selected_project
+        project_existed = project_path.exists()
+        project = ProjectStore.from_name(self.projects_root, selected_project)
+        tasks = TaskStore(project)
+        task_id = tasks.generate_task_id()
+        lock_manager = LockManager(project.ai_dir)
+
+        with lock_manager.project_lock(
+            owner=f"submit:{task_id}",
+            timeout_seconds=self.lock_timeout_seconds,
+            stale_after_seconds=self.stale_lock_seconds,
+        ):
+            stored_asset = None
+            if asset_content is not None:
+                if len(asset_content) > self.max_upload_bytes:
+                    raise ValueError(
+                        f"Upload exceeds {self.max_upload_bytes} byte limit"
+                    )
+                safe_name = Path(asset_name or "upload.bin").name
+                stored_asset = project.resolve_asset(f"{task_id}_{safe_name}")
+                atomic_write_bytes(stored_asset, asset_content)
+
+            asset_reference = (
+                stored_asset.relative_to(project.project_path).as_posix()
+                if stored_asset
+                else "Yok"
+            )
+            markdown = (
+                f"# Task {task_id}\n"
+                f"- **Project:** {project.project_name}\n"
+                f"- **Agent:** {agent_key}\n"
+                f"- **Asset:** {asset_reference}\n"
+                f"- **Source:** {source}\n\n"
+                f"## Görev\n{description}\n"
+            )
+            record = tasks.create_task(markdown, agent=agent_key, task_id=task_id)
+            dispatcher = self._dispatcher(project)
+            if not project_existed:
+                dispatcher.emit(
+                    Event(PROJECT_CREATED, _utc_now(), project.project_name)
+                )
+            dispatcher.emit(
+                Event(
+                    TASK_CREATED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=task_id,
+                    agent=agent_key,
+                    payload={"source": source, "asset": asset_reference},
+                )
+            )
+        return TaskSubmission(
+            project.project_name,
+            task_id,
+            agent_key,
+            record.task_path,
+            stored_asset,
+        )
+
+    def execute_task(
+        self, project_name: str, task_id: str, agent: Optional[str] = None
+    ) -> OrchestrationOutcome:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        record = tasks.get_task(task_id)
+        agent_key = agent or record.state.agent or self.agent_registry.default_agent
+        dispatcher = self._dispatcher(project)
+        lock_manager = LockManager(project.ai_dir)
+        try:
+            with lock_manager.project_lock(
+                owner=f"execute:{task_id}:{agent_key}",
+                timeout_seconds=self.lock_timeout_seconds,
+                stale_after_seconds=self.stale_lock_seconds,
+            ):
+                outcome = Orchestrator(
+                    self.agent_registry, event_dispatcher=dispatcher
+                ).execute_task(tasks, task_id, agent_key)
+                completing_agent = outcome.completed_by or outcome.result.agent
+                summary = (
+                    f"`{record.task_path}` görevi {completing_agent} tarafından tamamlandı."
+                    if outcome.success
+                    else f"`{record.task_path}` görevi başarısız: {outcome.result.error_type}."
+                )
+                project.update_handoff(completing_agent, summary)
+                dispatcher.emit(
+                    Event(
+                        HANDOFF_CREATED,
+                        _utc_now(),
+                        project.project_name,
+                        task_id=task_id,
+                        agent=completing_agent,
+                        payload={"success": outcome.success},
+                    )
+                )
+                return outcome
+        except LockTimeoutError as error:
+            current = tasks.get_task(task_id)
+            if current.state.status == TaskStatus.QUEUED:
+                tasks.mark_blocked(task_id, str(error))
+            result = ExecutionResult(
+                False,
+                agent_key,
+                None,
+                stderr=str(error),
+                error_type="lock_timeout",
+                started_at=_utc_now(),
+                finished_at=_utc_now(),
+            )
+            dispatcher.emit(
+                Event(
+                    TASK_FAILED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=task_id,
+                    agent=agent_key,
+                    payload={"status": "blocked", "error_type": "lock_timeout"},
+                )
+            )
+            return OrchestrationOutcome(False, agent_key, None, result, [result])
+
+    def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
+        dispatcher = EventDispatcher()
+        AuditLogger(project.log_path, project.project_name).subscribe(
+            dispatcher, ALL_EVENTS
+        )
+        self.script_registry.subscribe_all(
+            dispatcher,
+            self.script_runner,
+            project_path=project.project_path,
+            repository_path=self.repository_root,
+        )
+        if self.vcs is not None:
+            def snapshot(event: Event):
+                result = self.vcs.commit(
+                    f"ai({event.agent}): {event.task_id} coordination snapshot",
+                    project.coordination_snapshot_paths(),
+                )
+                if not result.success:
+                    raise RuntimeError(result.stderr or result.error_type or "VCS failed")
+                return result
+
+            dispatcher.subscribe(
+                HANDOFF_CREATED,
+                snapshot,
+                critical=False,
+                name="vcs:coordination-snapshot",
+            )
+        return dispatcher

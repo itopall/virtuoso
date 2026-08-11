@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.events import EventDispatcher, TASK_COMPLETED
 from virtuoso.core.models import ExecutionResult, TaskStatus
 from virtuoso.core.orchestrator import Orchestrator
 from virtuoso.storage.project_store import ProjectStore
@@ -101,6 +102,33 @@ class OrchestratorTests(unittest.TestCase):
         state = self.tasks.get_task(task.state.id).state
         self.assertEqual(state.status, TaskStatus.FAILED)
         self.assertEqual(state.attempt, 1)
+
+    def test_critical_completion_hook_failure_fails_workflow(self):
+        successful = definition("successful")
+        registry = AgentRegistry([successful], default_agent="successful")
+        registry.register_instance(
+            successful,
+            FakeAdapter("successful", [ExecutionResult(True, "successful", 0)]),
+        )
+        dispatcher = EventDispatcher()
+        dispatcher.subscribe(
+            TASK_COMPLETED,
+            lambda event: 1 / 0,
+            critical=True,
+            name="required-hook",
+        )
+        task = self.tasks.create_task("work")
+
+        with self.assertLogs("virtuoso.core.events", level="ERROR"):
+            outcome = Orchestrator(registry, dispatcher).execute_task(
+                self.tasks, task.state.id, "successful"
+            )
+
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.result.error_type, "event_handler_failed")
+        self.assertEqual(
+            self.tasks.get_task(task.state.id).state.status, TaskStatus.FAILED
+        )
 
 
 if __name__ == "__main__":
