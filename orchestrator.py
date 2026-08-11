@@ -4,12 +4,13 @@ Cross-Platform Agent Orchestrator
 Windows 11 ve Linux Ubuntu Uyumlu
 """
 
-import json
 import os
 import platform
 import subprocess
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from pathlib import Path
+
+from virtuoso.storage.project_store import ProjectStore
 
 # ==========================================
 # 1. PLATFORM TESPİTİ VE AYARLAR
@@ -42,84 +43,11 @@ def get_cli_command(tool_name: str) -> str:
 # ==========================================
 # 2. ORTAK HAFIZA YÖNETİCİSİ (.ai/ MANAGER)
 # ==========================================
-class MemoryManager:
-    """Bir projenin kalıcı ``.ai`` hafıza katmanını yönetir."""
+class MemoryManager(ProjectStore):
+    """Backward-compatible alias for the package-level ProjectStore."""
 
     def __init__(self, project_path: str = "."):
-        self.project_path = os.path.abspath(project_path)
-        self.ai_dir = os.path.join(self.project_path, ".ai")
-        self.decisions_dir = os.path.join(self.ai_dir, "decisions")
-        self.assets_dir = os.path.join(self.ai_dir, "assets")
-        self.tasks_dir = os.path.join(self.ai_dir, "tasks")
-        self._ensure_structure()
-
-    def _ensure_structure(self):
-        for directory in (
-            self.decisions_dir,
-            self.tasks_dir,
-            self.assets_dir,
-        ):
-            os.makedirs(directory, exist_ok=True)
-
-        project_name = os.path.basename(self.project_path) or "project"
-        today = datetime.now().strftime("%Y-%m-%d")
-        templates = {
-            "CONTEXT.md": (
-                f"# {project_name} - Proje Bağlamı\n\n"
-                f"## Amaç\n\n{project_name} projesinin amaç ve kapsamı burada tutulur.\n\n"
-                "## Mevcut Durum\n\n- **Durum:** Yeni Başlatıldı\n"
-                f"- **Oluşturulma Tarihi:** {today}\n\n"
-                "## Modüller ve Bileşenler\n\nHenüz tanımlanmadı.\n"
-            ),
-            "conventions.md": (
-                "# Geliştirme Kuralları\n\n"
-                "## Kod Standartları\n\n"
-                "- Okunabilir, test edilebilir ve küçük değişiklikler yapın.\n"
-                "- Projenin mevcut biçimlendirme ve adlandırma kurallarını izleyin.\n"
-                "- Değişikliklerle birlikte ilgili testleri güncelleyin.\n\n"
-                "## Commit Kuralları\n\n"
-                "- Her commit tek bir mantıksal değişiklik içermelidir.\n"
-                "- Açıklayıcı ve emir kipinde commit mesajları kullanın.\n"
-                "- Gizli bilgi, üretilmiş dosya veya gereksiz çıktıları commit etmeyin.\n"
-            ),
-            "handoff.md": (
-                "# Ajan Devir Teslimi\n\n"
-                "## Son Yapılan İşler\n\nHenüz tamamlanan bir iş yok.\n\n"
-                "## Devir Notları\n\nYeni görev için proje bağlamını ve kuralları inceleyin.\n"
-            ),
-        }
-        for filename, content in templates.items():
-            path = os.path.join(self.ai_dir, filename)
-            if not os.path.exists(path):
-                with open(path, "w", encoding="utf-8") as file_handle:
-                    file_handle.write(content)
-
-        log_file = os.path.join(self.ai_dir, "log.jsonl")
-        if not os.path.exists(log_file):
-            payload = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "event": "PROJECT_INIT",
-            }
-            with open(log_file, "w", encoding="utf-8") as file_handle:
-                file_handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-    def log_action(self, agent_name: str, action: str, status: str):
-        log_file = os.path.join(self.ai_dir, "log.jsonl")
-        payload = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "os": SYSTEM_OS,
-            "agent": agent_name,
-            "action": action,
-            "status": status,
-        }
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-    def update_handoff(self, agent_name: str, summary: str):
-        handoff_file = os.path.join(self.ai_dir, "handoff.md")
-        content = f"\n\n## [{datetime.now().strftime('%Y-%m-%d %H:%M')}] [{SYSTEM_OS}] {agent_name}\n{summary}\n"
-        with open(handoff_file, "a", encoding="utf-8") as f:
-            f.write(content)
+        super().__init__(Path(project_path))
 
 
 # ==========================================

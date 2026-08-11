@@ -1,0 +1,104 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from virtuoso.core.events import EventDispatcher
+from virtuoso.core.models import Event
+from virtuoso.scripts.registry import ManifestError, ScriptManifest, ScriptRegistry
+from virtuoso.scripts.runner import ScriptRunner
+
+
+def write_manifest(plugin: Path, **overrides):
+    plugin.mkdir(parents=True)
+    payload = {
+        "name": plugin.name,
+        "version": "1.0",
+        "entrypoint": [sys.executable, "-c", "print('ok')"],
+        "events": ["task.completed"],
+        "timeout_seconds": 1,
+        "failure_policy": "continue",
+        "working_directory": "plugin",
+        "idempotent": True,
+    }
+    payload.update(overrides)
+    (plugin / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+class ScriptPluginTests(unittest.TestCase):
+    def test_registry_discovers_valid_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_manifest(root / "example")
+            registry = ScriptRegistry([root])
+            self.assertIn("example", registry.discover())
+
+    def test_invalid_manifest_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin = root / "broken"
+            plugin.mkdir()
+            (plugin / "manifest.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ManifestError, "missing"):
+                ScriptRegistry([root]).discover()
+
+    def test_duplicate_name_is_rejected(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            write_manifest(Path(first) / "a", name="duplicate")
+            write_manifest(Path(second) / "b", name="duplicate")
+            with self.assertRaisesRegex(ManifestError, "Duplicate"):
+                ScriptRegistry([Path(first), Path(second)]).discover()
+
+    def test_runner_captures_output_and_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin = root / "runner"
+            write_manifest(plugin)
+            manifest = ScriptManifest.from_file(plugin / "manifest.json")
+            event = Event("task.completed", "now", "demo")
+            runner = ScriptRunner()
+
+            success = runner.run(
+                manifest, event, project_path=root, repository_path=root
+            )
+            self.assertTrue(success.success)
+            self.assertEqual(success.stdout.strip(), "ok")
+
+            write_manifest(
+                root / "timeout",
+                entrypoint=[sys.executable, "-c", "import time; time.sleep(2)"],
+                timeout_seconds=0.05,
+            )
+            timeout_manifest = ScriptManifest.from_file(
+                root / "timeout" / "manifest.json"
+            )
+            timed_out = runner.run(
+                timeout_manifest, event, project_path=root, repository_path=root
+            )
+            self.assertFalse(timed_out.success)
+            self.assertEqual(timed_out.error_type, "timeout")
+
+    def test_discovered_script_is_invoked_by_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_manifest(root / "hook")
+            registry = ScriptRegistry([root])
+            registry.discover()
+            dispatcher = EventDispatcher()
+            registry.subscribe_all(
+                dispatcher,
+                ScriptRunner(),
+                project_path=root,
+                repository_path=root,
+            )
+
+            results = dispatcher.emit(Event("task.completed", "now", "demo"))
+
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].success)
+            self.assertTrue(results[0].value.success)
+
+
+if __name__ == "__main__":
+    unittest.main()

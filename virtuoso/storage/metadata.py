@@ -1,12 +1,12 @@
 """Backward-compatible metadata for project-local ``.ai`` stores."""
 
 import json
-import os
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+from .filesystem import atomic_create_json
 
 
 AI_SCHEMA_VERSION = 1
@@ -54,20 +54,6 @@ def ensure_metadata(project_path: Path) -> Dict[str, Any]:
         "coordination_version": COORDINATION_VERSION,
     }
     meta_path = ai_dir / "meta.json"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".meta.", suffix=".tmp", dir=str(ai_dir)
-    )
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(str(temporary_path), str(meta_path))
-        except FileExistsError:
-            return load_metadata(project) or payload
-    finally:
-        temporary_path.unlink(missing_ok=True)
-    return payload
+    if atomic_create_json(meta_path, payload):
+        return payload
+    return load_metadata(project) or payload
