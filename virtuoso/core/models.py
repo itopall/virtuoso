@@ -74,6 +74,9 @@ class RunState:
     status: RunStatus = RunStatus.STARTING
     pid: Optional[int] = None
     owner_pid: Optional[int] = None
+    process_start_identity: Optional[str] = None
+    owner_supervisor_id: Optional[str] = None
+    owner_process_start_identity: Optional[str] = None
     started_at: str = ""
     heartbeat_at: str = ""
     finished_at: Optional[str] = None

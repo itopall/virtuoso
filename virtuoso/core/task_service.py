@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.scripts.registry import ScriptRegistry
@@ -282,7 +282,14 @@ class CoordinationService:
         )
 
     def execute_task(
-        self, project_name: str, task_id: str, agent: Optional[str] = None
+        self,
+        project_name: str,
+        task_id: str,
+        agent: Optional[str] = None,
+        *,
+        supervisor_id: Optional[str] = None,
+        on_run_started: Optional[Callable[[str], None]] = None,
+        on_process_started: Optional[Callable[[str, int], None]] = None,
     ) -> OrchestrationOutcome:
         project = ProjectStore.from_name(self.projects_root, project_name)
         tasks = TaskStore(project)
@@ -319,6 +326,9 @@ class CoordinationService:
                     run_tracker=DurableRunTracker(
                         heartbeat_seconds=self.heartbeat_seconds,
                         cancel_grace_seconds=self.cancel_grace_seconds,
+                        supervisor_id=supervisor_id,
+                        on_run_started=on_run_started,
+                        on_process_started=on_process_started,
                     ),
                 ).execute_task(tasks, task_id, agent_key)
                 completing_agent = outcome.completed_by or outcome.result.agent

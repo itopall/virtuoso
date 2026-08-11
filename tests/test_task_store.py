@@ -43,13 +43,23 @@ class TaskStoreTests(unittest.TestCase):
 
     def test_run_records_are_unique_persisted_and_linked_to_attempt(self):
         task = self.tasks.create_task("work", agent="fake")
-        claimed, run = self.tasks.begin_run(task.state.id, "fake", owner_pid=123)
+        claimed, run = self.tasks.begin_run(
+            task.state.id,
+            "fake",
+            owner_pid=123,
+            owner_supervisor_id="supervisor-one",
+            owner_process_start_identity="owner-start-token",
+        )
 
         self.assertEqual(claimed.state.status, TaskStatus.RUNNING)
         self.assertEqual(claimed.state.active_run_id, run.state.run_id)
         self.assertEqual(run.state.status, RunStatus.STARTING)
         self.assertEqual(run.state.attempt, 1)
         self.assertEqual(run.state.owner_pid, 123)
+        self.assertEqual(run.state.owner_supervisor_id, "supervisor-one")
+        self.assertEqual(
+            run.state.owner_process_start_identity, "owner-start-token"
+        )
 
         self.tasks.update_run(
             task.state.id, run.state.run_id, pid=456, status=RunStatus.RUNNING
@@ -75,6 +85,17 @@ class TaskStoreTests(unittest.TestCase):
         restored = self.tasks.get_task(task.state.id).state
         self.assertEqual(restored.retry_count, 0)
         self.assertIsNone(restored.active_run_id)
+
+        run = self.tasks.begin_run(task.state.id, "fake")[1]
+        run.state_path.write_text(
+            '{"run_id": "%s", "task_id": "%s", "attempt": 1, '
+            '"agent": "fake", "status": "running"}\n'
+            % (run.state.run_id, task.state.id),
+            encoding="utf-8",
+        )
+        restored_run = self.tasks.get_run(task.state.id, run.state.run_id).state
+        self.assertIsNone(restored_run.owner_supervisor_id)
+        self.assertIsNone(restored_run.process_start_identity)
 
 
 if __name__ == "__main__":

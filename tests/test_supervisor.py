@@ -16,6 +16,7 @@ from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.task_store import InvalidTaskTransition
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.lease import SupervisorLease
+from virtuoso.storage.process_identity import get_process_identity
 
 
 def fake_registry(*results):
@@ -241,6 +242,28 @@ class TaskSupervisorTests(unittest.TestCase):
         )
         self.assertEqual(
             tasks.get_task(submission.task_id).state.status, TaskStatus.RUNNING
+        )
+
+    def test_pid_identity_mismatch_is_treated_as_orphan(self):
+        service = self.service()
+        submission = service.submit_task("work", project_name="demo")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        _, run = tasks.begin_run(submission.task_id, "fake")
+        tasks.update_run(
+            submission.task_id,
+            run.state.run_id,
+            pid=os.getpid(),
+            process_start_identity="reused-pid-token",
+            heartbeat_at=(
+                datetime.now(timezone.utc) - timedelta(hours=1)
+            ).isoformat(),
+        )
+
+        TaskSupervisor(service, orphan_after_seconds=1).run_once()
+
+        self.assertEqual(
+            tasks.get_task(submission.task_id).state.status, TaskStatus.BLOCKED
         )
 
     def test_orphan_retry_policy_requeues_only_with_budget(self):
@@ -518,6 +541,112 @@ class TaskSupervisorTests(unittest.TestCase):
             tasks.get_task(submission.task_id).state.status, TaskStatus.SUCCEEDED
         )
         self.assertEqual(len(list(tasks.iter_runs(submission.task_id))), 1)
+
+    def test_run_records_supervisor_ownership(self):
+        service = self.service(ExecutionResult(True, "fake", 0, stdout="done"))
+        submission = service.submit_task("work", project_name="demo")
+        supervisor = TaskSupervisor(service, owner_id="owner-test")
+
+        supervisor.run_once()
+
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        run = list(TaskStore(project).iter_runs(submission.task_id))[0].state
+        owner_identity = get_process_identity(os.getpid())
+        self.assertEqual(run.owner_supervisor_id, "owner-test")
+        self.assertEqual(
+            run.owner_process_start_identity,
+            owner_identity.start_token if owner_identity else None,
+        )
+
+    def test_bounded_drain_stops_new_claims_and_allows_active_task_to_finish(self):
+        definition = AgentDefinition(
+            key="blocking",
+            adapter_path="tests.fakes:FakeAdapter",
+            display_name="Blocking",
+            enabled=True,
+            executable="blocking",
+            timeout_seconds=3,
+        )
+        registry = AgentRegistry([definition], default_agent="blocking")
+        adapter = BlockingSuccessAdapter()
+        registry.register_instance(definition, adapter)
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+        )
+        first = service.submit_task("first", project_name="demo")
+        second = service.submit_task("second", project_name="demo")
+        supervisor = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.3,
+            drain_seconds=1,
+        )
+        supervisor.start()
+        self.assertTrue(adapter.started.wait(timeout=2))
+        active_task_id = supervisor.active_task_id
+        self.assertIn(active_task_id, {first.task_id, second.task_id})
+        queued_task_id = (
+            second.task_id if active_task_id == first.task_id else first.task_id
+        )
+        stop_result = []
+        stopper = threading.Thread(target=lambda: stop_result.append(supervisor.stop()))
+        stopper.start()
+        self.wait_state(supervisor, "draining")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        self.assertEqual(tasks.get_task(queued_task_id).state.status, TaskStatus.QUEUED)
+
+        adapter.release.set()
+        stopper.join(timeout=2)
+
+        self.assertEqual(stop_result, [True])
+        self.assertEqual(
+            tasks.get_task(active_task_id).state.status, TaskStatus.SUCCEEDED
+        )
+        self.assertEqual(tasks.get_task(queued_task_id).state.status, TaskStatus.QUEUED)
+        self.assertEqual(supervisor.state, "stopped")
+
+    def test_drain_timeout_is_visible_without_forcing_active_execution(self):
+        definition = AgentDefinition(
+            key="blocking",
+            adapter_path="tests.fakes:FakeAdapter",
+            display_name="Blocking",
+            enabled=True,
+            executable="blocking",
+            timeout_seconds=3,
+        )
+        registry = AgentRegistry([definition], default_agent="blocking")
+        adapter = BlockingSuccessAdapter()
+        registry.register_instance(definition, adapter)
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+        )
+        service.submit_task("work", project_name="demo")
+        supervisor = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.3,
+            drain_seconds=0.02,
+        )
+        supervisor.start()
+        self.assertTrue(adapter.started.wait(timeout=2))
+
+        self.assertFalse(supervisor.stop())
+        self.assertEqual(supervisor.state, "degraded")
+        self.assertFalse(adapter.release.is_set())
+
+        adapter.release.set()
+        deadline = time.monotonic() + 2
+        while supervisor.is_running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(supervisor.is_running)
+        self.assertEqual(supervisor.state, "stopped")
 
     def test_cancel_after_success_is_rejected_without_corruption(self):
         service = self.service(ExecutionResult(True, "fake", 0))

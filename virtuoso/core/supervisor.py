@@ -10,12 +10,17 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from virtuoso.process import ProcessControl
 from virtuoso.storage.lease import LeaseOwnershipError, SupervisorLease
 from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.process_identity import (
+    ProcessMatch,
+    compare_process_identity,
+    get_process_identity,
+)
 from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.task_store import TaskStore
 
@@ -47,26 +52,46 @@ class DurableRunTracker:
         *,
         heartbeat_seconds: float = 30.0,
         cancel_grace_seconds: float = 5.0,
+        supervisor_id: Optional[str] = None,
+        on_run_started: Optional[Callable[[str], None]] = None,
+        on_process_started: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         self.heartbeat_seconds = heartbeat_seconds
         self.cancel_grace_seconds = cancel_grace_seconds
+        self.supervisor_id = supervisor_id
+        self.on_run_started = on_run_started
+        self.on_process_started = on_process_started
+        owner_identity = get_process_identity(os.getpid())
+        self.owner_process_start_identity = (
+            owner_identity.start_token if owner_identity else None
+        )
 
     def begin_attempt(
         self, task_store: TaskStore, task_id: str, agent: str
     ) -> TrackedAttempt:
         task, run = task_store.begin_run(
-            task_id, agent, owner_pid=os.getpid()
+            task_id,
+            agent,
+            owner_pid=os.getpid(),
+            owner_supervisor_id=self.supervisor_id,
+            owner_process_start_identity=self.owner_process_start_identity,
         )
         run_id = run.state.run_id
+        if self.on_run_started:
+            self.on_run_started(run_id)
 
         def process_started(pid: int) -> None:
+            identity = get_process_identity(pid)
             task_store.update_run(
                 task_id,
                 run_id,
                 pid=pid,
+                process_start_identity=(identity.start_token if identity else None),
                 status=RunStatus.RUNNING,
                 heartbeat_at=_utc_now(),
             )
+            if self.on_process_started:
+                self.on_process_started(run_id, pid)
 
         def heartbeat() -> None:
             task_store.update_run(task_id, run_id, heartbeat_at=_utc_now())
@@ -168,9 +193,15 @@ class TaskSupervisor:
         self._thread.start()
 
     def stop(self, timeout_seconds: Optional[float] = None) -> bool:
-        if self.lease.owned:
-            self._set_state("draining", event="supervisor.draining")
+        # Claiming must stop before any runtime/audit I/O can block.
         self._stop_event.set()
+        if self.lease.owned:
+            try:
+                self._set_state("draining", event="supervisor.draining")
+            except OSError as error:
+                self.last_error = error
+                self.state = "draining"
+                LOGGER.exception("Could not persist supervisor draining state")
         thread = self._thread
         if thread:
             wait_seconds = self.drain_seconds if timeout_seconds is None else timeout_seconds
@@ -218,6 +249,9 @@ class TaskSupervisor:
                         project.project_name,
                         current.state.id,
                         current.state.requested_agent or current.state.agent,
+                        supervisor_id=self.owner_id,
+                        on_run_started=self._on_run_started,
+                        on_process_started=self._on_process_started,
                     )
                     if not outcome.success:
                         self.coordination.schedule_automatic_retry(
@@ -349,6 +383,14 @@ class TaskSupervisor:
             if path.is_dir() and not path.name.startswith(".")
         )
 
+    def _on_run_started(self, run_id: str) -> None:
+        self.active_run_id = run_id
+        self._write_health()
+
+    def _on_process_started(self, run_id: str, pid: int) -> None:
+        if self.active_run_id == run_id:
+            self._write_health()
+
     def _recover_if_orphaned(
         self, project: ProjectStore, tasks: TaskStore, task_id: str
     ) -> bool:
@@ -360,7 +402,10 @@ class TaskSupervisor:
             except (FileNotFoundError, ValueError):
                 run = None
 
-        if run and process_is_alive(run.state.pid):
+        if run and self._run_process_match(run.state) in {
+            ProcessMatch.SAME,
+            ProcessMatch.UNKNOWN,
+        }:
             return False
         if self._project_lock_has_live_owner(project):
             return False
@@ -386,13 +431,27 @@ class TaskSupervisor:
             except (FileNotFoundError, ValueError):
                 run = None
         pid = run.state.pid if run else None
-        if process_is_alive(pid):
+        process_match = self._run_process_match(run.state) if run else ProcessMatch.DEAD
+        if process_match in {ProcessMatch.SAME, ProcessMatch.UNKNOWN}:
             if self._project_lock_has_live_owner(project):
                 return False
             if not self._terminate_external_process(pid):
                 return False
         self.coordination.complete_cancel(project.project_name, task_id)
         return True
+
+    @staticmethod
+    def _run_process_match(run_state) -> ProcessMatch:
+        match = compare_process_identity(
+            run_state.pid, run_state.process_start_identity
+        )
+        if match == ProcessMatch.UNKNOWN and process_is_alive(run_state.pid):
+            LOGGER.warning(
+                "Process start identity unavailable for run %s; using conservative "
+                "PID-liveness fallback",
+                run_state.run_id,
+            )
+        return match
 
     def _terminate_external_process(self, pid: Optional[int]) -> bool:
         if not isinstance(pid, int) or pid <= 0:

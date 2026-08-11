@@ -231,6 +231,8 @@ class TaskStore:
         *,
         run_id: Optional[str] = None,
         owner_pid: Optional[int] = None,
+        owner_supervisor_id: Optional[str] = None,
+        owner_process_start_identity: Optional[str] = None,
     ) -> tuple[TaskRecord, RunRecord]:
         identifier = run_id or self.generate_run_id()
         if not RUN_ID_PATTERN.fullmatch(identifier):
@@ -251,6 +253,8 @@ class TaskStore:
                 agent=agent,
                 status=RunStatus.STARTING,
                 owner_pid=owner_pid if owner_pid is not None else os.getpid(),
+                owner_supervisor_id=owner_supervisor_id,
+                owner_process_start_identity=owner_process_start_identity,
                 started_at=now,
                 heartbeat_at=now,
             )
