@@ -5,6 +5,7 @@ from typing import Optional
 from .agents.registry import AgentRegistry
 from .configuration import Settings
 from .core.task_service import CoordinationService
+from .core.supervisor import TaskSupervisor
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 
@@ -25,4 +26,17 @@ def create_service(
         plugin_roots=[settings.plugin_root],
         vcs=selected_vcs,
         max_upload_bytes=settings.max_upload_bytes,
+        heartbeat_seconds=settings.heartbeat_seconds,
+        cancel_grace_seconds=settings.cancel_grace_seconds,
+        max_retries=settings.max_retries,
+    )
+
+
+def create_supervisor(
+    settings: Settings, service: CoordinationService
+) -> TaskSupervisor:
+    return TaskSupervisor(
+        service,
+        poll_interval_seconds=settings.supervisor_poll_interval_seconds,
+        stale_lock_seconds=settings.orphan_after_seconds,
     )

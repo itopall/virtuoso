@@ -2,16 +2,26 @@
 
 import os
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
-from typing import Mapping, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from .core.models import ExecutionResult
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class ProcessControl:
+    on_started: Optional[Callable[[int], None]] = None
+    on_heartbeat: Optional[Callable[[], None]] = None
+    is_cancel_requested: Optional[Callable[[], bool]] = None
+    heartbeat_seconds: float = 30.0
+    cancel_grace_seconds: float = 5.0
 
 
 class ProcessRunner:
@@ -23,6 +33,7 @@ class ProcessRunner:
         cwd: Optional[Path] = None,
         timeout_seconds: Optional[float] = None,
         environment: Optional[Mapping[str, str]] = None,
+        control: Optional[ProcessControl] = None,
     ) -> ExecutionResult:
         started_at = _utc_now()
         started = monotonic()
@@ -30,35 +41,105 @@ class ProcessRunner:
         if environment:
             env.update(environment)
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 list(argv),
                 cwd=Path(cwd).resolve() if cwd else None,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
-                timeout=timeout_seconds,
-                check=False,
             )
+            if control and control.on_started:
+                try:
+                    control.on_started(process.pid)
+                except Exception as error:
+                    stdout, stderr = _terminate(process, control.cancel_grace_seconds)
+                    return ExecutionResult(
+                        success=False,
+                        agent=actor,
+                        exit_code=process.returncode,
+                        stdout=stdout,
+                        stderr=f"Execution tracking failed: {error}",
+                        error_type="tracking_error",
+                        started_at=started_at,
+                        finished_at=_utc_now(),
+                        duration_seconds=monotonic() - started,
+                    )
+
+            last_heartbeat = monotonic()
+            while True:
+                elapsed = monotonic() - started
+                if timeout_seconds is not None and elapsed >= timeout_seconds:
+                    stdout, stderr = _terminate(
+                        process,
+                        control.cancel_grace_seconds if control else 1.0,
+                    )
+                    return ExecutionResult(
+                        success=False,
+                        agent=actor,
+                        exit_code=process.returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                        error_type="timeout",
+                        started_at=started_at,
+                        finished_at=_utc_now(),
+                        duration_seconds=monotonic() - started,
+                    )
+
+                if control:
+                    try:
+                        if (
+                            control.is_cancel_requested
+                            and control.is_cancel_requested()
+                        ):
+                            stdout, stderr = _terminate(
+                                process, control.cancel_grace_seconds
+                            )
+                            return ExecutionResult(
+                                success=False,
+                                agent=actor,
+                                exit_code=process.returncode,
+                                stdout=stdout,
+                                stderr=stderr,
+                                error_type="cancelled",
+                                started_at=started_at,
+                                finished_at=_utc_now(),
+                                duration_seconds=monotonic() - started,
+                            )
+                        if (
+                            control.on_heartbeat
+                            and monotonic() - last_heartbeat
+                            >= max(0.1, control.heartbeat_seconds)
+                        ):
+                            control.on_heartbeat()
+                            last_heartbeat = monotonic()
+                    except Exception as error:
+                        stdout, _ = _terminate(process, control.cancel_grace_seconds)
+                        return ExecutionResult(
+                            success=False,
+                            agent=actor,
+                            exit_code=process.returncode,
+                            stdout=stdout,
+                            stderr=f"Execution tracking failed: {error}",
+                            error_type="tracking_error",
+                            started_at=started_at,
+                            finished_at=_utc_now(),
+                            duration_seconds=monotonic() - started,
+                        )
+                try:
+                    stdout, stderr = process.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
             return ExecutionResult(
-                success=completed.returncode == 0,
+                success=process.returncode == 0,
                 agent=actor,
-                exit_code=completed.returncode,
-                stdout=completed.stdout or "",
-                stderr=completed.stderr or "",
-                error_type=None if completed.returncode == 0 else "nonzero_exit",
-                started_at=started_at,
-                finished_at=_utc_now(),
-                duration_seconds=monotonic() - started,
-            )
-        except subprocess.TimeoutExpired as error:
-            return ExecutionResult(
-                success=False,
-                agent=actor,
-                exit_code=None,
-                stdout=_as_text(error.stdout),
-                stderr=_as_text(error.stderr),
-                error_type="timeout",
+                exit_code=process.returncode,
+                stdout=stdout or "",
+                stderr=stderr or "",
+                error_type=None if process.returncode == 0 else "nonzero_exit",
                 started_at=started_at,
                 finished_at=_utc_now(),
                 duration_seconds=monotonic() - started,
@@ -74,9 +155,12 @@ class ProcessRunner:
                 finished_at=_utc_now(),
                 duration_seconds=monotonic() - started,
             )
-
-
-def _as_text(value) -> str:
-    if value is None:
-        return ""
-    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+def _terminate(process: subprocess.Popen, grace_seconds: float) -> tuple[str, str]:
+    if process.poll() is None:
+        process.terminate()
+    try:
+        stdout, stderr = process.communicate(timeout=max(0.0, grace_seconds))
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout, stderr = process.communicate()
+    return stdout or "", stderr or ""

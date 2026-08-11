@@ -39,6 +39,14 @@ class Settings:
     web_port: int = 8000
     allow_external_web: bool = False
     max_upload_bytes: int = 10 * 1024 * 1024
+    supervisor_enabled: bool = True
+    supervisor_poll_interval_seconds: float = 1.0
+    heartbeat_seconds: float = 30.0
+    orphan_after_seconds: float = 120.0
+    orphan_policy: str = "blocked"
+    max_retries: int = 0
+    retry_delay_seconds: float = 30.0
+    cancel_grace_seconds: float = 5.0
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -47,6 +55,20 @@ class Settings:
             raise ConfigurationError("Web port must be between 1 and 65535")
         if self.max_upload_bytes <= 0:
             raise ConfigurationError("Upload limit must be positive")
+        if self.supervisor_poll_interval_seconds <= 0:
+            raise ConfigurationError("Supervisor poll interval must be positive")
+        if self.heartbeat_seconds <= 0:
+            raise ConfigurationError("Heartbeat interval must be positive")
+        if self.orphan_after_seconds <= 0:
+            raise ConfigurationError("Orphan threshold must be positive")
+        if self.orphan_policy not in {"blocked", "retry"}:
+            raise ConfigurationError("Orphan policy must be 'blocked' or 'retry'")
+        if self.max_retries < 0:
+            raise ConfigurationError("Maximum retries must not be negative")
+        if self.retry_delay_seconds < 0:
+            raise ConfigurationError("Retry delay must not be negative")
+        if self.cancel_grace_seconds < 0:
+            raise ConfigurationError("Cancel grace period must not be negative")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -88,6 +110,26 @@ class Settings:
             ),
             max_upload_bytes=int(
                 values.get("VIRTUOSO_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))
+            ),
+            supervisor_enabled=_boolean(
+                values.get("VIRTUOSO_SUPERVISOR_ENABLED", "true")
+            ),
+            supervisor_poll_interval_seconds=float(
+                values.get("VIRTUOSO_SUPERVISOR_POLL_SECONDS", "1")
+            ),
+            heartbeat_seconds=float(
+                values.get("VIRTUOSO_HEARTBEAT_SECONDS", "30")
+            ),
+            orphan_after_seconds=float(
+                values.get("VIRTUOSO_ORPHAN_AFTER_SECONDS", "120")
+            ),
+            orphan_policy=values.get("VIRTUOSO_ORPHAN_POLICY", "blocked").lower(),
+            max_retries=int(values.get("VIRTUOSO_MAX_RETRIES", "0")),
+            retry_delay_seconds=float(
+                values.get("VIRTUOSO_RETRY_DELAY_SECONDS", "30")
+            ),
+            cancel_grace_seconds=float(
+                values.get("VIRTUOSO_CANCEL_GRACE_SECONDS", "5")
             ),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),

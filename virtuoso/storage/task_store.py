@@ -1,5 +1,6 @@
 """Durable task documents and validated state transitions."""
 
+import json
 import os
 import re
 import tempfile
@@ -9,7 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
-from virtuoso.core.models import TaskState, TaskStatus
+from virtuoso.core.models import (
+    ExecutionResult,
+    RunState,
+    RunStatus,
+    TaskState,
+    TaskStatus,
+)
 
 from .filesystem import (
     atomic_create_json,
@@ -18,16 +25,44 @@ from .filesystem import (
     sync_directory,
 )
 from .project_store import ProjectBoundaryError, ProjectStore
+from .locking import LockManager
 
 
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-TERMINAL_STATUSES = {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.BLOCKED}
+RUN_ID_PATTERN = re.compile(r"^run_[a-f0-9]{32}$")
+TERMINAL_STATUSES = {
+    TaskStatus.SUCCEEDED,
+    TaskStatus.FAILED,
+    TaskStatus.BLOCKED,
+    TaskStatus.CANCELLED,
+}
 ALLOWED_TRANSITIONS = {
-    TaskStatus.QUEUED: {TaskStatus.RUNNING, TaskStatus.BLOCKED},
-    TaskStatus.RUNNING: TERMINAL_STATUSES,
+    TaskStatus.QUEUED: {
+        TaskStatus.RUNNING,
+        TaskStatus.BLOCKED,
+        TaskStatus.CANCELLED,
+    },
+    TaskStatus.RUNNING: {
+        TaskStatus.SUCCEEDED,
+        TaskStatus.FAILED,
+        TaskStatus.BLOCKED,
+        TaskStatus.CANCEL_REQUESTED,
+    },
+    TaskStatus.CANCEL_REQUESTED: {
+        TaskStatus.CANCELLED,
+        TaskStatus.SUCCEEDED,
+        TaskStatus.FAILED,
+        TaskStatus.BLOCKED,
+    },
     TaskStatus.SUCCEEDED: set(),
-    TaskStatus.FAILED: set(),
-    TaskStatus.BLOCKED: set(),
+    TaskStatus.FAILED: {TaskStatus.RETRY_WAIT, TaskStatus.QUEUED},
+    TaskStatus.BLOCKED: {TaskStatus.RETRY_WAIT, TaskStatus.QUEUED},
+    TaskStatus.CANCELLED: {TaskStatus.QUEUED},
+    TaskStatus.RETRY_WAIT: {
+        TaskStatus.QUEUED,
+        TaskStatus.BLOCKED,
+        TaskStatus.CANCELLED,
+    },
 }
 
 
@@ -46,13 +81,28 @@ class TaskRecord:
     state_path: Path
 
 
+@dataclass(frozen=True)
+class RunRecord:
+    state: RunState
+    state_path: Path
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 class TaskStore:
-    def __init__(self, project: ProjectStore) -> None:
+    def __init__(
+        self,
+        project: ProjectStore,
+        *,
+        lock_timeout_seconds: float = 5.0,
+        stale_lock_seconds: float = 3600.0,
+    ) -> None:
         self.project = project
+        self.lock_timeout_seconds = lock_timeout_seconds
+        self.stale_lock_seconds = stale_lock_seconds
+        self.lock_manager = LockManager(project.ai_dir)
 
     def _validate_task_id(self, task_id: str) -> str:
         if not TASK_ID_PATTERN.fullmatch(task_id):
@@ -62,6 +112,10 @@ class TaskStore:
     @staticmethod
     def generate_task_id() -> str:
         return f"task_{uuid.uuid4().hex}"
+
+    @staticmethod
+    def generate_run_id() -> str:
+        return f"run_{uuid.uuid4().hex}"
 
     def _task_directory(self, task_id: str) -> Path:
         valid_id = self._validate_task_id(task_id)
@@ -77,18 +131,22 @@ class TaskStore:
         task_markdown: str,
         agent: Optional[str] = None,
         task_id: Optional[str] = None,
+        max_retries: int = 0,
     ) -> TaskRecord:
         identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
         if task_dir.exists():
             raise FileExistsError(f"Task already exists: {identifier}")
+        created_at = _utc_now()
         state = TaskState(
             id=identifier,
             project=self.project.project_name,
             status=TaskStatus.QUEUED,
             agent=agent,
             attempt=0,
-            created_at=_utc_now(),
+            created_at=created_at,
+            updated_at=created_at,
+            max_retries=max(0, max_retries),
         )
         temporary_dir = Path(
             tempfile.mkdtemp(prefix=".task.", dir=str(self.project.tasks_dir))
@@ -116,11 +174,17 @@ class TaskStore:
         state_path = task_dir / "state.json"
         if not task_path.is_file() or not state_path.is_file():
             raise TaskNotFoundError(task_id)
-        import json
-
         with state_path.open("r", encoding="utf-8") as handle:
             state = TaskState.from_dict(json.load(handle))
         return TaskRecord(state, task_path, state_path)
+
+    def iter_tasks(self) -> Iterable[TaskRecord]:
+        for state_path in sorted(self.project.tasks_dir.glob("*/state.json")):
+            task_id = state_path.parent.name
+            try:
+                yield self.get_task(task_id)
+            except (TaskNotFoundError, ValueError, json.JSONDecodeError):
+                continue
 
     def iter_task_documents(self) -> Iterable[Path]:
         yield from sorted(self.project.tasks_dir.glob("task_*.md"))
@@ -136,19 +200,159 @@ class TaskStore:
         return attempt_path
 
     def begin_attempt(self, task_id: str, agent: str) -> TaskRecord:
-        record = self.get_task(task_id)
-        state = record.state
-        if state.status not in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
-            raise InvalidTaskTransition(
-                f"Cannot start attempt from terminal status {state.status.value}"
+        with self._task_lock(task_id, f"begin-attempt:{agent}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status not in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+                raise InvalidTaskTransition(
+                    f"Cannot start attempt from status {state.status.value}"
+                )
+            now = _utc_now()
+            state.status = TaskStatus.RUNNING
+            state.agent = agent
+            state.attempt += 1
+            state.started_at = state.started_at or now
+            state.updated_at = now
+            state.completed_at = None
+            state.error = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def begin_run(
+        self,
+        task_id: str,
+        agent: str,
+        *,
+        run_id: Optional[str] = None,
+        owner_pid: Optional[int] = None,
+    ) -> tuple[TaskRecord, RunRecord]:
+        identifier = run_id or self.generate_run_id()
+        if not RUN_ID_PATTERN.fullmatch(identifier):
+            raise ProjectBoundaryError(f"Invalid run id: {identifier!r}")
+        with self._task_lock(task_id, f"claim:{identifier}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status not in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+                raise InvalidTaskTransition(
+                    f"Cannot claim run from status {state.status.value}"
+                )
+            now = _utc_now()
+            attempt = state.attempt + 1
+            run_state = RunState(
+                run_id=identifier,
+                task_id=task_id,
+                attempt=attempt,
+                agent=agent,
+                status=RunStatus.STARTING,
+                owner_pid=owner_pid if owner_pid is not None else os.getpid(),
+                started_at=now,
+                heartbeat_at=now,
             )
-        state.status = TaskStatus.RUNNING
-        state.agent = agent
-        state.attempt += 1
-        state.started_at = state.started_at or _utc_now()
-        state.error = None
-        atomic_write_json(record.state_path, state.to_dict())
-        return TaskRecord(state, record.task_path, record.state_path)
+            run_path = self._run_path(task_id, identifier)
+            if not atomic_create_json(run_path, run_state.to_dict()):
+                raise FileExistsError(f"Run already exists: {task_id}/{identifier}")
+            state.status = TaskStatus.RUNNING
+            state.agent = agent
+            state.attempt = attempt
+            state.started_at = state.started_at or now
+            state.updated_at = now
+            state.completed_at = None
+            state.active_run_id = identifier
+            state.error = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return (
+                TaskRecord(state, record.task_path, record.state_path),
+                RunRecord(run_state, run_path),
+            )
+
+    def get_run(self, task_id: str, run_id: str) -> RunRecord:
+        path = self._run_path(task_id, run_id)
+        if not path.is_file():
+            raise TaskNotFoundError(f"{task_id}/{run_id}")
+        with path.open("r", encoding="utf-8") as handle:
+            state = RunState.from_dict(json.load(handle))
+        if state.task_id != task_id or state.run_id != run_id:
+            raise ValueError(f"Run identity mismatch: {task_id}/{run_id}")
+        return RunRecord(state, path)
+
+    def iter_runs(self, task_id: str) -> Iterable[RunRecord]:
+        runs_dir = self._task_directory(task_id) / "runs"
+        if not runs_dir.is_dir():
+            return
+        for path in sorted(runs_dir.glob("run_*.json")):
+            yield self.get_run(task_id, path.stem)
+
+    def update_run(self, task_id: str, run_id: str, **changes) -> RunRecord:
+        with self._task_lock(task_id, f"update-run:{run_id}"):
+            record = self.get_run(task_id, run_id)
+            state = record.state
+            for key, value in changes.items():
+                if not hasattr(state, key):
+                    raise ValueError(f"Unknown run field: {key}")
+                if key == "status" and not isinstance(value, RunStatus):
+                    value = RunStatus(value)
+                setattr(state, key, value)
+            atomic_write_json(record.state_path, state.to_dict())
+            return RunRecord(state, record.state_path)
+
+    def finish_run(
+        self,
+        task_id: str,
+        run_id: str,
+        execution: ExecutionResult,
+        *,
+        task_status: Optional[TaskStatus],
+    ) -> tuple[TaskRecord, RunRecord, Optional[TaskStatus]]:
+        with self._task_lock(task_id, f"finish-run:{run_id}"):
+            task = self.get_task(task_id)
+            run = self.get_run(task_id, run_id)
+            now = _utc_now()
+            resolved_status = task_status
+            if task.state.status == TaskStatus.CANCEL_REQUESTED:
+                resolved_status = TaskStatus.CANCELLED
+
+            run.state.exit_code = execution.exit_code
+            run.state.error_type = execution.error_type
+            run.state.finished_at = execution.finished_at or now
+            run.state.heartbeat_at = now
+            if resolved_status == TaskStatus.CANCELLED or execution.error_type == "cancelled":
+                run.state.status = RunStatus.CANCELLED
+            elif execution.success:
+                run.state.status = RunStatus.SUCCEEDED
+            else:
+                run.state.status = RunStatus.FAILED
+
+            task.state.active_run_id = None
+            task.state.updated_at = now
+            if resolved_status is not None:
+                if resolved_status not in ALLOWED_TRANSITIONS[task.state.status]:
+                    raise InvalidTaskTransition(
+                        f"Invalid transition: {task.state.status.value} -> "
+                        f"{resolved_status.value}"
+                    )
+                task.state.status = resolved_status
+                if resolved_status == TaskStatus.SUCCEEDED:
+                    task.state.result = execution.stdout[-4000:]
+                    task.state.error = None
+                else:
+                    message = (
+                        execution.stderr
+                        or execution.error_type
+                        or "Agent execution failed"
+                    )[-4000:]
+                    task.state.error = message
+                    task.state.last_failure_type = execution.error_type
+                    task.state.last_error_message = message[:1000]
+                if resolved_status in TERMINAL_STATUSES:
+                    task.state.completed_at = now
+
+            atomic_write_json(run.state_path, run.state.to_dict())
+            atomic_write_json(task.state_path, task.state.to_dict())
+            return (
+                TaskRecord(task.state, task.task_path, task.state_path),
+                RunRecord(run.state, run.state_path),
+                resolved_status,
+            )
 
     def update_state(
         self,
@@ -157,19 +361,28 @@ class TaskStore:
         result: Optional[str] = None,
         error: Optional[str] = None,
     ) -> TaskRecord:
-        record = self.get_task(task_id)
-        state = record.state
-        if status not in ALLOWED_TRANSITIONS[state.status]:
-            raise InvalidTaskTransition(
-                f"Invalid transition: {state.status.value} -> {status.value}"
-            )
-        state.status = status
-        state.result = result
-        state.error = error
-        if status in TERMINAL_STATUSES:
-            state.completed_at = _utc_now()
-        atomic_write_json(record.state_path, state.to_dict())
-        return TaskRecord(state, record.task_path, record.state_path)
+        with self._task_lock(task_id, f"transition:{status.value}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if status not in ALLOWED_TRANSITIONS[state.status]:
+                raise InvalidTaskTransition(
+                    f"Invalid transition: {state.status.value} -> {status.value}"
+                )
+            now = _utc_now()
+            state.status = status
+            state.result = result
+            state.error = error
+            state.updated_at = now
+            if error:
+                state.last_error_message = error[:1000]
+            if status in TERMINAL_STATUSES:
+                state.completed_at = now
+                state.active_run_id = None
+            elif status == TaskStatus.QUEUED:
+                state.completed_at = None
+                state.active_run_id = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
 
     def mark_running(self, task_id: str, agent: str) -> TaskRecord:
         return self.begin_attempt(task_id, agent)
@@ -182,3 +395,16 @@ class TaskStore:
 
     def mark_blocked(self, task_id: str, error: str) -> TaskRecord:
         return self.update_state(task_id, TaskStatus.BLOCKED, error=error)
+
+    def _run_path(self, task_id: str, run_id: str) -> Path:
+        if not RUN_ID_PATTERN.fullmatch(run_id):
+            raise ProjectBoundaryError(f"Invalid run id: {run_id!r}")
+        return self._task_directory(task_id) / "runs" / f"{run_id}.json"
+
+    def _task_lock(self, task_id: str, action: str):
+        return self.lock_manager.task_lock(
+            task_id,
+            owner=f"task-store:{action}",
+            timeout_seconds=self.lock_timeout_seconds,
+            stale_after_seconds=self.stale_lock_seconds,
+        )

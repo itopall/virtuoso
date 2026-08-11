@@ -22,6 +22,26 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(settings.web_host, "0.0.0.0")
 
+    def test_supervisor_defaults_are_safe_and_overridable(self):
+        defaults = Settings.from_environment({})
+        self.assertTrue(defaults.supervisor_enabled)
+        self.assertEqual(defaults.orphan_policy, "blocked")
+        self.assertEqual(defaults.max_retries, 0)
+
+        configured = Settings.from_environment(
+            {
+                "VIRTUOSO_ORPHAN_POLICY": "retry",
+                "VIRTUOSO_MAX_RETRIES": "2",
+                "VIRTUOSO_HEARTBEAT_SECONDS": "10",
+            }
+        )
+        self.assertEqual(configured.orphan_policy, "retry")
+        self.assertEqual(configured.max_retries, 2)
+        self.assertEqual(configured.heartbeat_seconds, 10)
+
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({"VIRTUOSO_ORPHAN_POLICY": "unsafe"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.storage.project_store import ProjectStore
@@ -13,10 +13,11 @@ from .events import (
     EventDispatchError,
     EventDispatcher,
     TASK_COMPLETED,
+    TASK_CANCELLED,
     TASK_FAILED,
     TASK_STARTED,
 )
-from .models import Event, ExecutionResult
+from .models import Event, ExecutionResult, TaskStatus
 
 
 def _utc_now() -> str:
@@ -37,9 +38,11 @@ class Orchestrator:
         self,
         registry: AgentRegistry,
         event_dispatcher: Optional[EventDispatcher] = None,
+        run_tracker: Optional[Any] = None,
     ) -> None:
         self.registry = registry
         self.events = event_dispatcher or EventDispatcher()
+        self.run_tracker = run_tracker
 
     def execute_task(
         self, task_store: TaskStore, task_id: str, agent_key: str
@@ -83,9 +86,16 @@ class Orchestrator:
                 continue
             visited.add(agent_key)
             attempt_number = len(attempts) + 1
+            tracked = None
             if task_store:
-                state = task_store.begin_attempt(task_id, agent_key).state
-                attempt_number = state.attempt
+                if self.run_tracker is not None:
+                    tracked = self.run_tracker.begin_attempt(
+                        task_store, task_id, agent_key
+                    )
+                    attempt_number = tracked.attempt
+                else:
+                    state = task_store.begin_attempt(task_id, agent_key).state
+                    attempt_number = state.attempt
             self.events.emit(
                 Event(
                     TASK_STARTED,
@@ -93,7 +103,10 @@ class Orchestrator:
                     project.project_name,
                     task_id=task_id,
                     agent=agent_key,
-                    payload={"attempt": attempt_number},
+                    payload={
+                        "attempt": attempt_number,
+                        "run_id": tracked.run_id if tracked else None,
+                    },
                 )
             )
             try:
@@ -117,15 +130,40 @@ class Orchestrator:
                         {"attempt": attempt_number, **result.to_dict()},
                     )
                 return self._finish_failure(
-                    project, task_id, requested_agent, result, attempts, task_store
+                    project,
+                    task_id,
+                    requested_agent,
+                    result,
+                    attempts,
+                    task_store,
+                    tracked,
                 )
-            result = adapter.execute(task_path, project.project_path)
+            result = adapter.execute(
+                task_path,
+                project.project_path,
+                control=tracked.control if tracked else None,
+            )
             attempts.append(result)
             if task_store:
                 task_store.record_attempt(
                     task_id,
                     attempt_number,
                     {"attempt": attempt_number, **result.to_dict()},
+                    )
+
+            if task_store and (
+                result.error_type == "cancelled"
+                or task_store.get_task(task_id).state.status
+                == TaskStatus.CANCEL_REQUESTED
+            ):
+                return self._finish_cancelled(
+                    project,
+                    task_id,
+                    requested_agent,
+                    result,
+                    attempts,
+                    task_store,
+                    tracked,
                 )
 
             if result.success:
@@ -163,8 +201,25 @@ class Orchestrator:
                         result,
                         attempts,
                         task_store,
+                        tracked,
                     )
-                if task_store:
+                if task_store and tracked:
+                    resolved = self.run_tracker.finish_attempt(
+                        task_store,
+                        task_id,
+                        tracked,
+                        result,
+                        task_status=TaskStatus.SUCCEEDED,
+                    )
+                    if resolved == TaskStatus.CANCELLED:
+                        return self._cancelled_outcome(
+                            project,
+                            task_id,
+                            requested_agent,
+                            result,
+                            attempts,
+                        )
+                elif task_store:
                     task_store.mark_succeeded(task_id, result=result.stdout[-4000:])
                 return OrchestrationOutcome(
                     True, requested_agent, agent_key, result, attempts
@@ -172,9 +227,23 @@ class Orchestrator:
 
             if result.error_type in definition.fallback_on:
                 pending.extend(definition.fallback)
+            if pending and task_store and tracked:
+                self.run_tracker.finish_attempt(
+                    task_store,
+                    task_id,
+                    tracked,
+                    result,
+                    task_status=None,
+                )
             if not pending:
                 return self._finish_failure(
-                    project, task_id, requested_agent, result, attempts, task_store
+                    project,
+                    task_id,
+                    requested_agent,
+                    result,
+                    attempts,
+                    task_store,
+                    tracked,
                 )
 
         impossible = ExecutionResult(
@@ -196,8 +265,17 @@ class Orchestrator:
         result: ExecutionResult,
         attempts: List[ExecutionResult],
         task_store: Optional[TaskStore],
+        tracked=None,
     ) -> OrchestrationOutcome:
-        if task_store:
+        if task_store and tracked:
+            self.run_tracker.finish_attempt(
+                task_store,
+                task_id,
+                tracked,
+                result,
+                task_status=TaskStatus.FAILED,
+            )
+        elif task_store:
             task_store.mark_failed(
                 task_id, result.stderr or result.error_type or "Agent execution failed"
             )
@@ -218,3 +296,59 @@ class Orchestrator:
         return OrchestrationOutcome(
             False, requested_agent, None, result, attempts
         )
+
+    def _finish_cancelled(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        requested_agent: str,
+        result: ExecutionResult,
+        attempts: List[ExecutionResult],
+        task_store: TaskStore,
+        tracked,
+    ) -> OrchestrationOutcome:
+        cancelled = ExecutionResult(
+            success=False,
+            agent=result.agent,
+            exit_code=result.exit_code,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error_type="cancelled",
+            started_at=result.started_at,
+            finished_at=result.finished_at or _utc_now(),
+            duration_seconds=result.duration_seconds,
+        )
+        attempts[-1] = cancelled
+        if tracked:
+            self.run_tracker.finish_attempt(
+                task_store,
+                task_id,
+                tracked,
+                cancelled,
+                task_status=TaskStatus.CANCELLED,
+            )
+        else:
+            task_store.update_state(task_id, TaskStatus.CANCELLED, error="cancelled")
+        return self._cancelled_outcome(
+            project, task_id, requested_agent, cancelled, attempts
+        )
+
+    def _cancelled_outcome(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        requested_agent: str,
+        result: ExecutionResult,
+        attempts: List[ExecutionResult],
+    ) -> OrchestrationOutcome:
+        self.events.emit(
+            Event(
+                TASK_CANCELLED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=result.agent,
+                payload={"attempt": len(attempts)},
+            )
+        )
+        return OrchestrationOutcome(False, requested_agent, None, result, attempts)

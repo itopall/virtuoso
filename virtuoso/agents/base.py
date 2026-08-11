@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 from virtuoso.core.models import ExecutionResult
-from virtuoso.process import ProcessRunner
+from virtuoso.process import ProcessControl, ProcessRunner
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,13 @@ class BaseAgentAdapter(ABC):
             reason=None if result.success else "Version probe returned non-zero",
         )
 
-    def execute(self, task_path: Path, project_path: Path) -> ExecutionResult:
+    def execute(
+        self,
+        task_path: Path,
+        project_path: Path,
+        *,
+        control: Optional[ProcessControl] = None,
+    ) -> ExecutionResult:
         project = Path(project_path).resolve()
         provided_task = Path(task_path)
         task = (
@@ -108,6 +114,7 @@ class BaseAgentAdapter(ABC):
             actor=self.key,
             cwd=project,
             timeout_seconds=self.timeout_seconds,
+            control=control,
         )
         combined = f"{result.stdout}\n{result.stderr}".lower()
         if "rate limit" in combined or "quota" in combined:

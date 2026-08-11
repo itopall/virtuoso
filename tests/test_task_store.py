@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from virtuoso.core.models import TaskStatus
+from virtuoso.core.models import ExecutionResult, RunStatus, TaskStatus
 from virtuoso.storage.project_store import ProjectBoundaryError, ProjectStore
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskStore
 
@@ -40,6 +40,41 @@ class TaskStoreTests(unittest.TestCase):
     def test_task_traversal_is_rejected(self):
         with self.assertRaises(ProjectBoundaryError):
             self.tasks.get_task("../escape")
+
+    def test_run_records_are_unique_persisted_and_linked_to_attempt(self):
+        task = self.tasks.create_task("work", agent="fake")
+        claimed, run = self.tasks.begin_run(task.state.id, "fake", owner_pid=123)
+
+        self.assertEqual(claimed.state.status, TaskStatus.RUNNING)
+        self.assertEqual(claimed.state.active_run_id, run.state.run_id)
+        self.assertEqual(run.state.status, RunStatus.STARTING)
+        self.assertEqual(run.state.attempt, 1)
+        self.assertEqual(run.state.owner_pid, 123)
+
+        self.tasks.update_run(
+            task.state.id, run.state.run_id, pid=456, status=RunStatus.RUNNING
+        )
+        state, finished, resolved = self.tasks.finish_run(
+            task.state.id,
+            run.state.run_id,
+            ExecutionResult(True, "fake", 0, stdout="done"),
+            task_status=TaskStatus.SUCCEEDED,
+        )
+        self.assertEqual(resolved, TaskStatus.SUCCEEDED)
+        self.assertEqual(state.state.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(finished.state.status, RunStatus.SUCCEEDED)
+        self.assertEqual(len(list(self.tasks.iter_runs(task.state.id))), 1)
+
+    def test_old_v1_state_missing_supervisor_fields_is_readable(self):
+        task = self.tasks.create_task("work")
+        task.state_path.write_text(
+            '{"id": "%s", "project": "demo", "status": "queued"}\n'
+            % task.state.id,
+            encoding="utf-8",
+        )
+        restored = self.tasks.get_task(task.state.id).state
+        self.assertEqual(restored.retry_count, 0)
+        self.assertIsNone(restored.active_run_id)
 
 
 if __name__ == "__main__":

@@ -72,7 +72,8 @@ class FileLock:
                     str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
                 )
             except FileExistsError:
-                self._recover_stale_lock()
+                if self._recover_stale_lock():
+                    continue
                 if time.monotonic() >= deadline:
                     raise LockTimeoutError(f"Timed out waiting for lock: {self.path}")
                 time.sleep(self.poll_seconds)

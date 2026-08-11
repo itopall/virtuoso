@@ -21,13 +21,21 @@ from .events import (
     HANDOFF_CREATED,
     PROJECT_CREATED,
     TASK_COMPLETED,
+    TASK_CANCELLED,
+    TASK_CANCEL_REQUESTED,
     TASK_CREATED,
     TASK_FAILED,
+    TASK_ORPHANED,
+    TASK_RECOVERED,
+    TASK_RESUMED,
+    TASK_RETRIED,
+    TASK_RETRY_SCHEDULED,
     TASK_STARTED,
     EventDispatcher,
 )
 from .models import Event, ExecutionResult, TaskStatus
 from .orchestrator import OrchestrationOutcome, Orchestrator
+from .supervisor import DurableRunTracker
 
 
 ALL_EVENTS = (
@@ -36,6 +44,13 @@ ALL_EVENTS = (
     TASK_STARTED,
     TASK_FAILED,
     TASK_COMPLETED,
+    TASK_CANCEL_REQUESTED,
+    TASK_CANCELLED,
+    TASK_RETRY_SCHEDULED,
+    TASK_RETRIED,
+    TASK_RESUMED,
+    TASK_ORPHANED,
+    TASK_RECOVERED,
     HANDOFF_CREATED,
 )
 
@@ -75,6 +90,9 @@ class CoordinationService:
         max_upload_bytes: int = 10 * 1024 * 1024,
         lock_timeout_seconds: float = 5.0,
         stale_lock_seconds: float = 3600.0,
+        heartbeat_seconds: float = 30.0,
+        cancel_grace_seconds: float = 5.0,
+        max_retries: int = 0,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -87,6 +105,9 @@ class CoordinationService:
         self.max_upload_bytes = max_upload_bytes
         self.lock_timeout_seconds = lock_timeout_seconds
         self.stale_lock_seconds = stale_lock_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+        self.cancel_grace_seconds = cancel_grace_seconds
+        self.max_retries = max_retries
 
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
@@ -156,7 +177,12 @@ class CoordinationService:
                 f"- **Source:** {source}\n\n"
                 f"## Görev\n{description}\n"
             )
-            record = tasks.create_task(markdown, agent=agent_key, task_id=task_id)
+            record = tasks.create_task(
+                markdown,
+                agent=agent_key,
+                task_id=task_id,
+                max_retries=self.max_retries,
+            )
             dispatcher = self._dispatcher(project)
             if not project_existed:
                 dispatcher.emit(
@@ -196,7 +222,12 @@ class CoordinationService:
                 stale_after_seconds=self.stale_lock_seconds,
             ):
                 outcome = Orchestrator(
-                    self.agent_registry, event_dispatcher=dispatcher
+                    self.agent_registry,
+                    event_dispatcher=dispatcher,
+                    run_tracker=DurableRunTracker(
+                        heartbeat_seconds=self.heartbeat_seconds,
+                        cancel_grace_seconds=self.cancel_grace_seconds,
+                    ),
                 ).execute_task(tasks, task_id, agent_key)
                 completing_agent = outcome.completed_by or outcome.result.agent
                 summary = (
