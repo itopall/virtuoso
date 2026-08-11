@@ -1,0 +1,4 @@
+fastapi>=0.110,<1
+python-multipart>=0.0.9,<1
+python-telegram-bot>=22,<23
+uvicorn>=0.30,<1
