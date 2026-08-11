@@ -27,20 +27,33 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(defaults.supervisor_enabled)
         self.assertEqual(defaults.orphan_policy, "blocked")
         self.assertEqual(defaults.max_retries, 0)
+        self.assertEqual(defaults.supervisor_lease_heartbeat_seconds, 5)
+        self.assertEqual(defaults.supervisor_lease_timeout_seconds, 30)
 
         configured = Settings.from_environment(
             {
                 "VIRTUOSO_ORPHAN_POLICY": "retry",
                 "VIRTUOSO_MAX_RETRIES": "2",
                 "VIRTUOSO_HEARTBEAT_SECONDS": "10",
+                "VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS": "2",
+                "VIRTUOSO_SUPERVISOR_LEASE_TIMEOUT_SECONDS": "9",
             }
         )
         self.assertEqual(configured.orphan_policy, "retry")
         self.assertEqual(configured.max_retries, 2)
         self.assertEqual(configured.heartbeat_seconds, 10)
+        self.assertEqual(configured.supervisor_lease_heartbeat_seconds, 2)
+        self.assertEqual(configured.supervisor_lease_timeout_seconds, 9)
 
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_ORPHAN_POLICY": "unsafe"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment(
+                {
+                    "VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS": "30",
+                    "VIRTUOSO_SUPERVISOR_LEASE_TIMEOUT_SECONDS": "30",
+                }
+            )
 
 
 if __name__ == "__main__":

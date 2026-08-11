@@ -41,6 +41,10 @@ class Settings:
     max_upload_bytes: int = 10 * 1024 * 1024
     supervisor_enabled: bool = True
     supervisor_poll_interval_seconds: float = 1.0
+    supervisor_lease_heartbeat_seconds: float = 5.0
+    supervisor_lease_timeout_seconds: float = 30.0
+    supervisor_standby_poll_seconds: float = 2.0
+    supervisor_drain_seconds: float = 30.0
     heartbeat_seconds: float = 30.0
     orphan_after_seconds: float = 120.0
     orphan_policy: str = "blocked"
@@ -57,6 +61,21 @@ class Settings:
             raise ConfigurationError("Upload limit must be positive")
         if self.supervisor_poll_interval_seconds <= 0:
             raise ConfigurationError("Supervisor poll interval must be positive")
+        if self.supervisor_lease_heartbeat_seconds <= 0:
+            raise ConfigurationError("Supervisor lease heartbeat must be positive")
+        if self.supervisor_lease_timeout_seconds <= 0:
+            raise ConfigurationError("Supervisor lease timeout must be positive")
+        if (
+            self.supervisor_lease_heartbeat_seconds
+            >= self.supervisor_lease_timeout_seconds
+        ):
+            raise ConfigurationError(
+                "Supervisor lease heartbeat must be shorter than lease timeout"
+            )
+        if self.supervisor_standby_poll_seconds <= 0:
+            raise ConfigurationError("Supervisor standby poll must be positive")
+        if self.supervisor_drain_seconds < 0:
+            raise ConfigurationError("Supervisor drain must not be negative")
         if self.heartbeat_seconds <= 0:
             raise ConfigurationError("Heartbeat interval must be positive")
         if self.orphan_after_seconds <= 0:
@@ -116,6 +135,18 @@ class Settings:
             ),
             supervisor_poll_interval_seconds=float(
                 values.get("VIRTUOSO_SUPERVISOR_POLL_SECONDS", "1")
+            ),
+            supervisor_lease_heartbeat_seconds=float(
+                values.get("VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS", "5")
+            ),
+            supervisor_lease_timeout_seconds=float(
+                values.get("VIRTUOSO_SUPERVISOR_LEASE_TIMEOUT_SECONDS", "30")
+            ),
+            supervisor_standby_poll_seconds=float(
+                values.get("VIRTUOSO_SUPERVISOR_STANDBY_POLL_SECONDS", "2")
+            ),
+            supervisor_drain_seconds=float(
+                values.get("VIRTUOSO_SUPERVISOR_DRAIN_SECONDS", "30")
             ),
             heartbeat_seconds=float(
                 values.get("VIRTUOSO_HEARTBEAT_SECONDS", "30")

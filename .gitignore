@@ -29,6 +29,7 @@ coverage/
 
 # Ephemeral coordination locks are runtime state, not durable project history.
 **/.ai/locks/
+**/.virtuoso/
 
 # Editor and operating-system artifacts
 .DS_Store

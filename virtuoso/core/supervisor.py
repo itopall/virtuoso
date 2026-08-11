@@ -6,14 +6,17 @@ import os
 import signal
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 from virtuoso.process import ProcessControl
-from virtuoso.storage.locking import FileLock, LockTimeoutError, process_is_alive
+from virtuoso.storage.lease import LeaseOwnershipError, SupervisorLease
+from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.task_store import TaskStore
 
 from .models import ExecutionResult, RunStatus, TaskStatus
@@ -114,16 +117,36 @@ class TaskSupervisor:
         poll_interval_seconds: float = 1.0,
         stale_lock_seconds: float = 120.0,
         orphan_after_seconds: float = 120.0,
+        lease_heartbeat_seconds: float = 5.0,
+        lease_timeout_seconds: float = 30.0,
+        standby_poll_seconds: float = 2.0,
+        drain_seconds: float = 30.0,
+        owner_id: Optional[str] = None,
     ) -> None:
         self.coordination = coordination
         self.poll_interval_seconds = poll_interval_seconds
         self.stale_lock_seconds = stale_lock_seconds
         self.orphan_after_seconds = orphan_after_seconds
-        self.lock_path = coordination.projects_root / ".virtuoso-supervisor.lock"
-        self._lock: Optional[FileLock] = None
+        self.lease_heartbeat_seconds = lease_heartbeat_seconds
+        self.lease_timeout_seconds = lease_timeout_seconds
+        self.standby_poll_seconds = standby_poll_seconds
+        self.drain_seconds = drain_seconds
+        self.owner_id = owner_id or f"supervisor_{uuid.uuid4().hex}"
+        self.runtime = RuntimeStore(coordination.projects_root)
+        self.lease = SupervisorLease(
+            self.runtime.lease_path,
+            owner_id=self.owner_id,
+            timeout_seconds=self.lease_timeout_seconds,
+        )
         self._thread: Optional[threading.Thread] = None
+        self._renew_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._renew_stop = threading.Event()
+        self._lease_lost = threading.Event()
         self.last_error: Optional[BaseException] = None
+        self.state = "stopped"
+        self.active_task_id: Optional[str] = None
+        self.active_run_id: Optional[str] = None
 
     @property
     def is_running(self) -> bool:
@@ -132,21 +155,11 @@ class TaskSupervisor:
     def start(self) -> None:
         if self.is_running:
             return
-        lock = FileLock(
-            self.lock_path,
-            owner="task-supervisor",
-            timeout_seconds=0.0,
-            stale_after_seconds=self.stale_lock_seconds,
-        )
-        try:
-            lock.acquire()
-        except LockTimeoutError as error:
-            raise SupervisorAlreadyRunning(
-                f"A supervisor already owns {self.coordination.projects_root}"
-            ) from error
-        self._lock = lock
         self._stop_event.clear()
+        self._renew_stop.clear()
+        self._lease_lost.clear()
         self.last_error = None
+        self.state = "starting"
         self._thread = threading.Thread(
             target=self._run_loop,
             name="virtuoso-task-supervisor",
@@ -154,12 +167,19 @@ class TaskSupervisor:
         )
         self._thread.start()
 
-    def stop(self, timeout_seconds: float = 10.0) -> bool:
+    def stop(self, timeout_seconds: Optional[float] = None) -> bool:
+        if self.lease.owned:
+            self._set_state("draining", event="supervisor.draining")
         self._stop_event.set()
         thread = self._thread
         if thread:
-            thread.join(timeout=max(0.0, timeout_seconds))
-        return not bool(thread and thread.is_alive())
+            wait_seconds = self.drain_seconds if timeout_seconds is None else timeout_seconds
+            thread.join(timeout=max(0.0, wait_seconds))
+        stopped = not bool(thread and thread.is_alive())
+        if not stopped:
+            self.last_error = TimeoutError("Supervisor drain timed out")
+            self._set_state("degraded", event="supervisor.degraded")
+        return stopped
 
     def run_once(self) -> int:
         executed = 0
@@ -191,23 +211,59 @@ class TaskSupervisor:
                 current = tasks.get_task(record.state.id)
                 if current.state.status != TaskStatus.QUEUED:
                     continue
-                outcome = self.coordination.execute_task(
-                    project.project_name,
-                    current.state.id,
-                    current.state.requested_agent or current.state.agent,
-                )
-                if not outcome.success:
-                    self.coordination.schedule_automatic_retry(
+                self.active_task_id = current.state.id
+                self._write_health()
+                try:
+                    outcome = self.coordination.execute_task(
                         project.project_name,
                         current.state.id,
-                        outcome.result.error_type,
+                        current.state.requested_agent or current.state.agent,
                     )
-                executed += 1
+                    if not outcome.success:
+                        self.coordination.schedule_automatic_retry(
+                            project.project_name,
+                            current.state.id,
+                            outcome.result.error_type,
+                        )
+                    executed += 1
+                finally:
+                    self.active_task_id = None
+                    self.active_run_id = None
+                    self._write_health()
         return executed
 
     def _run_loop(self) -> None:
+        self.runtime.append_event("supervisor.started", owner_id=self.owner_id)
         try:
             while not self._stop_event.is_set():
+                if not self.lease.owned:
+                    acquired = self.lease.try_acquire()
+                    if not acquired.acquired:
+                        if self.state != "standby":
+                            self._set_state(
+                                "standby",
+                                event="supervisor.standby",
+                                write_health=False,
+                            )
+                        self._stop_event.wait(self.standby_poll_seconds)
+                        continue
+                    self._lease_lost.clear()
+                    self._start_lease_renewal()
+                    self._set_state(
+                        "active",
+                        event=(
+                            "supervisor.takeover"
+                            if acquired.takeover
+                            else "supervisor.active"
+                        ),
+                    )
+                if self._lease_lost.is_set():
+                    self._stop_lease_renewal()
+                    self._set_state(
+                        "degraded", event="supervisor.degraded", write_health=False
+                    )
+                    self._stop_event.wait(self.standby_poll_seconds)
+                    continue
                 try:
                     self.run_once()
                 except Exception as error:
@@ -215,12 +271,76 @@ class TaskSupervisor:
                     LOGGER.exception("Task supervisor iteration failed")
                 self._stop_event.wait(self.poll_interval_seconds)
         finally:
-            if self._lock is not None:
+            self._stop_lease_renewal()
+            if self.lease.owned:
                 try:
-                    self._lock.release()
+                    self.lease.release()
                 except Exception:
-                    LOGGER.exception("Could not release supervisor lock")
-                self._lock = None
+                    LOGGER.exception("Could not release supervisor lease")
+            self._set_state("stopped", event="supervisor.stopped")
+
+    def _start_lease_renewal(self) -> None:
+        self._renew_stop.clear()
+        self._renew_thread = threading.Thread(
+            target=self._renew_lease_loop,
+            name=f"virtuoso-lease-{self.owner_id}",
+            daemon=True,
+        )
+        self._renew_thread.start()
+
+    def _stop_lease_renewal(self) -> None:
+        self._renew_stop.set()
+        thread = self._renew_thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=max(1.0, self.lease_heartbeat_seconds * 2))
+        self._renew_thread = None
+
+    def _renew_lease_loop(self) -> None:
+        while not self._renew_stop.wait(self.lease_heartbeat_seconds):
+            try:
+                self.lease.renew()
+                self._write_health()
+            except (LeaseOwnershipError, OSError, ValueError) as error:
+                self.last_error = error
+                self.lease.mark_lost()
+                self._lease_lost.set()
+                LOGGER.exception("Supervisor lease renewal failed")
+                return
+
+    def _set_state(
+        self,
+        state: str,
+        *,
+        event: Optional[str] = None,
+        write_health: bool = True,
+    ) -> None:
+        self.state = state
+        if write_health:
+            self._write_health()
+        if event:
+            self.runtime.append_event(
+                event,
+                owner_id=self.owner_id,
+                payload={"state": state},
+            )
+
+    def _write_health(self) -> None:
+        lease = self.lease.inspect()
+        if lease is not None and lease.owner_id != self.owner_id:
+            return
+        self.runtime.write_health(
+            {
+                "state": self.state,
+                "owner_id": self.owner_id,
+                "pid": os.getpid(),
+                "started_at": lease.started_at if lease else None,
+                "heartbeat_at": lease.heartbeat_at if lease else _utc_now(),
+                "lease_expires_at": lease.lease_expires_at if lease else None,
+                "active_task_id": self.active_task_id,
+                "active_run_id": self.active_run_id,
+                "last_error": str(self.last_error) if self.last_error else None,
+            }
+        )
 
     def _project_paths(self):
         return sorted(

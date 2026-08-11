@@ -1,4 +1,3 @@
-import json
 import os
 import threading
 import time
@@ -10,12 +9,13 @@ from pathlib import Path
 from fakes import FakeAdapter, ScriptAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.models import ExecutionResult, TaskStatus
-from virtuoso.core.supervisor import SupervisorAlreadyRunning, TaskSupervisor
+from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.task_store import InvalidTaskTransition
 from virtuoso.storage.audit import read_audit_log
+from virtuoso.storage.lease import SupervisorLease
 
 
 def fake_registry(*results):
@@ -71,6 +71,14 @@ class TaskSupervisorTests(unittest.TestCase):
             **overrides,
         )
 
+    def wait_state(self, supervisor, expected, timeout=2):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if supervisor.state == expected:
+                return
+            time.sleep(0.01)
+        self.fail(f"Supervisor did not reach {expected}; current={supervisor.state}")
+
     def test_queued_task_is_executed_once_with_durable_run(self):
         service = self.service(ExecutionResult(True, "fake", 0, stdout="done"))
         submission = service.submit_task("work", project_name="demo")
@@ -88,37 +96,102 @@ class TaskSupervisorTests(unittest.TestCase):
 
     def test_single_supervisor_ownership_and_graceful_stop(self):
         service = self.service()
-        first = TaskSupervisor(service, poll_interval_seconds=0.01)
-        second = TaskSupervisor(service, poll_interval_seconds=0.01)
+        options = {
+            "poll_interval_seconds": 0.01,
+            "lease_heartbeat_seconds": 0.02,
+            "lease_timeout_seconds": 0.2,
+            "standby_poll_seconds": 0.01,
+        }
+        first = TaskSupervisor(service, **options)
+        second = TaskSupervisor(service, **options)
         first.start()
+        self.wait_state(first, "active")
+        second.start()
+        self.wait_state(second, "standby")
         try:
-            with self.assertRaises(SupervisorAlreadyRunning):
-                second.start()
+            self.assertEqual(first.state, "active")
+            self.assertEqual(second.state, "standby")
         finally:
             self.assertTrue(first.stop())
-        second.start()
+        self.wait_state(second, "active")
         self.assertTrue(second.stop())
 
-    def test_stale_supervisor_lock_is_recovered(self):
+    def test_expired_supervisor_lease_is_recovered(self):
         service = self.service()
-        lock_path = service.projects_root / ".virtuoso-supervisor.lock"
-        lock_path.write_text(
-            json.dumps(
-                {
-                    "owner": "dead",
-                    "pid": 99999999,
-                    "timestamp": (
-                        datetime.now(timezone.utc) - timedelta(hours=1)
-                    ).isoformat(),
-                    "token": "old",
-                }
-            ),
-            encoding="utf-8",
+        lease = SupervisorLease(
+            service.projects_root / ".virtuoso" / "supervisor.lease",
+            owner_id="expired",
+            timeout_seconds=0.02,
         )
+        lease.try_acquire()
+        time.sleep(0.04)
         supervisor = TaskSupervisor(
-            service, poll_interval_seconds=0.01, stale_lock_seconds=1
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.2,
+            standby_poll_seconds=0.01,
         )
         supervisor.start()
+        self.wait_state(supervisor, "active")
+        self.assertTrue(supervisor.stop())
+
+    def test_standby_waits_for_healthy_owner_then_takes_over(self):
+        service = self.service(ExecutionResult(True, "fake", 0, stdout="done"))
+        submission = service.submit_task("work", project_name="demo")
+        active = SupervisorLease(
+            service.projects_root / ".virtuoso" / "supervisor.lease",
+            owner_id="crashed-active",
+            timeout_seconds=0.15,
+        )
+        active.try_acquire()
+        standby = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.2,
+            standby_poll_seconds=0.01,
+        )
+        standby.start()
+        self.wait_state(standby, "standby")
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        self.assertEqual(
+            tasks.get_task(submission.task_id).state.status, TaskStatus.QUEUED
+        )
+
+        self.wait_state(standby, "active", timeout=2)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if tasks.get_task(submission.task_id).state.status == TaskStatus.SUCCEEDED:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("standby takeover did not execute queued task")
+        self.assertTrue(standby.stop())
+        events = standby.runtime.read_events()
+        self.assertIn("supervisor.standby", [item["event"] for item in events])
+        self.assertIn("supervisor.takeover", [item["event"] for item in events])
+
+    def test_supervisor_lease_heartbeat_updates_runtime_health(self):
+        service = self.service()
+        supervisor = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.03,
+            lease_timeout_seconds=0.3,
+        )
+        supervisor.start()
+        self.wait_state(supervisor, "active")
+        first = supervisor.runtime.read_health()["heartbeat_at"]
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            current = supervisor.runtime.read_health()["heartbeat_at"]
+            if current != first:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("supervisor lease heartbeat did not renew")
         self.assertTrue(supervisor.stop())
 
     def test_stale_dead_run_is_orphaned_and_blocked_by_default(self):

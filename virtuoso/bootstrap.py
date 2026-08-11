@@ -42,4 +42,8 @@ def create_supervisor(
         poll_interval_seconds=settings.supervisor_poll_interval_seconds,
         stale_lock_seconds=settings.orphan_after_seconds,
         orphan_after_seconds=settings.orphan_after_seconds,
+        lease_heartbeat_seconds=settings.supervisor_lease_heartbeat_seconds,
+        lease_timeout_seconds=settings.supervisor_lease_timeout_seconds,
+        standby_poll_seconds=settings.supervisor_standby_poll_seconds,
+        drain_seconds=settings.supervisor_drain_seconds,
     )

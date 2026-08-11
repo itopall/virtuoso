@@ -1,0 +1,74 @@
+"""Projects-root operational state, separate from project `.ai` history."""
+
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .audit import append_jsonl
+from .filesystem import atomic_write_json
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class RuntimeStore:
+    def __init__(self, projects_root: Path) -> None:
+        self.root = Path(projects_root) / ".virtuoso"
+        self.health_path = self.root / "supervisor.json"
+        self.lease_path = self.root / "supervisor.lease"
+        self.audit_path = self.root / "audit.jsonl"
+        self.audit_lock_path = self.root / "audit.lock"
+
+    def write_health(self, payload: Dict[str, Any]) -> None:
+        record = {"schema_version": 1, **payload}
+        atomic_write_json(self.health_path, record)
+
+    def read_health(self) -> Dict[str, Any]:
+        try:
+            with self.health_path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError, TypeError):
+            return {
+                "schema_version": 1,
+                "state": "offline",
+                "owner_id": None,
+                "pid": None,
+                "started_at": None,
+                "heartbeat_at": None,
+                "lease_expires_at": None,
+                "active_task_id": None,
+                "active_run_id": None,
+                "last_error": None,
+            }
+
+    def append_event(
+        self,
+        event: str,
+        *,
+        owner_id: Optional[str],
+        payload: Optional[Dict[str, Any]] = None,
+        event_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        record = {
+            "schema_version": 1,
+            "event_id": event_id or f"event_{uuid.uuid4().hex}",
+            "timestamp": utc_now(),
+            "event": event,
+            "owner_id": owner_id,
+            "payload": payload or {},
+        }
+        append_jsonl(self.audit_path, record, lock_path=self.audit_lock_path)
+        return record
+
+    def read_events(self) -> List[Dict[str, Any]]:
+        if not self.audit_path.exists():
+            return []
+        records = []
+        with self.audit_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    records.append(json.loads(line))
+        return records
