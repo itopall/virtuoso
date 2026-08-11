@@ -167,20 +167,20 @@ class Orchestrator:
                 )
 
             if result.success:
+                completed_event = Event(
+                    TASK_COMPLETED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=task_id,
+                    agent=agent_key,
+                    payload={
+                        "attempt": attempt_number,
+                        "exit_code": result.exit_code,
+                        "run_id": tracked.run_id if tracked else None,
+                    },
+                )
                 try:
-                    self.events.emit(
-                        Event(
-                            TASK_COMPLETED,
-                            _utc_now(),
-                            project.project_name,
-                            task_id=task_id,
-                            agent=agent_key,
-                            payload={
-                                "attempt": attempt_number,
-                                "exit_code": result.exit_code,
-                            },
-                        )
-                    )
+                    self.events.emit_critical(completed_event)
                 except EventDispatchError as error:
                     result = ExecutionResult(
                         success=False,
@@ -230,9 +230,17 @@ class Orchestrator:
                             requested_agent,
                             cancelled,
                             attempts,
+                            task_store=task_store,
+                            tracked=tracked,
                         )
                 elif task_store:
                     task_store.mark_succeeded(task_id, result=result.stdout[-4000:])
+                self._publish_terminal(
+                    completed_event,
+                    task_store=task_store,
+                    tracked=tracked,
+                    critical_already_emitted=True,
+                )
                 return OrchestrationOutcome(
                     True, requested_agent, agent_key, result, attempts
                 )
@@ -291,7 +299,7 @@ class Orchestrator:
             task_store.mark_failed(
                 task_id, result.stderr or result.error_type or "Agent execution failed"
             )
-        self.events.emit(
+        self._publish_terminal(
             Event(
                 TASK_FAILED,
                 _utc_now(),
@@ -302,8 +310,11 @@ class Orchestrator:
                     "attempt": len(attempts),
                     "error_type": result.error_type,
                     "exit_code": result.exit_code,
+                    "run_id": tracked.run_id if tracked else None,
                 },
-            )
+            ),
+            task_store=task_store,
+            tracked=tracked,
         )
         return OrchestrationOutcome(
             False, requested_agent, None, result, attempts
@@ -342,7 +353,13 @@ class Orchestrator:
         else:
             task_store.update_state(task_id, TaskStatus.CANCELLED, error="cancelled")
         return self._cancelled_outcome(
-            project, task_id, requested_agent, cancelled, attempts
+            project,
+            task_id,
+            requested_agent,
+            cancelled,
+            attempts,
+            task_store=task_store,
+            tracked=tracked,
         )
 
     def _cancelled_outcome(
@@ -352,15 +369,47 @@ class Orchestrator:
         requested_agent: str,
         result: ExecutionResult,
         attempts: List[ExecutionResult],
+        *,
+        task_store: Optional[TaskStore] = None,
+        tracked=None,
     ) -> OrchestrationOutcome:
-        self.events.emit(
+        self._publish_terminal(
             Event(
                 TASK_CANCELLED,
                 _utc_now(),
                 project.project_name,
                 task_id=task_id,
                 agent=result.agent,
-                payload={"attempt": len(attempts)},
-            )
+                payload={
+                    "attempt": len(attempts),
+                    "run_id": tracked.run_id if tracked else None,
+                },
+            ),
+            task_store=task_store,
+            tracked=tracked,
         )
         return OrchestrationOutcome(False, requested_agent, None, result, attempts)
+
+    def _publish_terminal(
+        self,
+        event: Event,
+        *,
+        task_store: Optional[TaskStore],
+        tracked,
+        critical_already_emitted: bool = False,
+    ) -> None:
+        if task_store is not None and tracked is not None:
+            event_id = task_store.claim_terminal_event(
+                event.task_id, tracked.run_id
+            )
+            if event_id is None:
+                return
+            event.event_id = event_id
+        if not critical_already_emitted:
+            try:
+                self.events.emit_critical(event)
+            except EventDispatchError:
+                # The durable outcome is already authoritative. A terminal hook
+                # cannot rewrite it; noncritical audit/visibility must still run.
+                pass
+        self.events.emit_noncritical(event)

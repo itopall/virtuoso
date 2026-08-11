@@ -1,5 +1,6 @@
 """Typed domain models shared across Virtuoso boundaries."""
 
+import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import Any, Dict, Optional
@@ -82,6 +83,12 @@ class RunState:
     finished_at: Optional[str] = None
     exit_code: Optional[int] = None
     error_type: Optional[str] = None
+    requested_outcome: Optional[str] = None
+    effective_outcome: Optional[str] = None
+    finalization_reason: Optional[str] = None
+    finalized_at: Optional[str] = None
+    terminal_event_id: Optional[str] = None
+    terminal_event_emitted: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -120,6 +127,7 @@ class Event:
     task_id: Optional[str] = None
     agent: Optional[str] = None
     payload: Dict[str, Any] = field(default_factory=dict)
+    event_id: str = field(default_factory=lambda: f"event_{uuid.uuid4().hex}")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

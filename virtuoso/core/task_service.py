@@ -14,6 +14,7 @@ from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.filesystem import atomic_write_bytes
 from virtuoso.storage.locking import LockManager, LockTimeoutError
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.task_store import TaskNotFoundError, TaskStore
 from virtuoso.vcs.base import VCSAdapter
 
@@ -143,6 +144,7 @@ class CoordinationService:
         self.max_retries = max_retries
         self.retry_delay_seconds = retry_delay_seconds
         self.orphan_policy = orphan_policy
+        self.runtime = RuntimeStore(self.projects_root)
 
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
@@ -170,7 +172,9 @@ class CoordinationService:
         for name in projects:
             project = ProjectStore.from_name(self.projects_root, name)
             tasks = TaskStore(project)
-            for record in tasks.iter_tasks():
+            records, issues = tasks.scan_tasks()
+            self.record_storage_issues(issues)
+            for record in records:
                 details.append(self._task_details(tasks, record.state.id))
         return sorted(
             details,
@@ -190,19 +194,41 @@ class CoordinationService:
                 continue
         raise TaskNotFoundError(task_id)
 
-    @staticmethod
-    def _task_details(tasks: TaskStore, task_id: str) -> TaskDetails:
+    def _task_details(self, tasks: TaskStore, task_id: str) -> TaskDetails:
         record = tasks.get_task(task_id)
-        runs = [item.state for item in tasks.iter_runs(task_id)]
-        active = None
-        if record.state.active_run_id:
-            try:
-                active = tasks.get_run(
-                    task_id, record.state.active_run_id
-                ).state
-            except TaskNotFoundError:
-                active = None
+        run_records, issues = tasks.scan_runs(task_id)
+        self.record_storage_issues(issues)
+        runs = [item.state for item in run_records]
+        active = next(
+            (
+                run
+                for run in runs
+                if run.run_id == record.state.active_run_id
+            ),
+            None,
+        )
         return TaskDetails(record.state, runs, active)
+
+    def list_issues(self):
+        self.list_tasks()
+        return sorted(
+            self.runtime.read_issues(),
+            key=lambda item: item.get("last_seen_at", ""),
+            reverse=True,
+        )
+
+    def record_storage_issues(self, issues) -> None:
+        for issue in issues:
+            try:
+                display_path = issue.path.relative_to(self.projects_root).as_posix()
+            except ValueError:
+                display_path = issue.path.name
+            self.runtime.record_issue(
+                project=issue.project,
+                path=display_path,
+                record_type=issue.record_type,
+                error=issue.error,
+            )
 
     def submit_task(
         self,
@@ -407,17 +433,23 @@ class CoordinationService:
 
     def complete_cancel(self, project_name: str, task_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)
-        record = TaskStore(project).complete_cancel(task_id)
-        self._dispatcher(project).emit(
-            Event(
+        tasks = TaskStore(project)
+        before = tasks.get_task(task_id).state
+        run_id = before.active_run_id
+        record = tasks.complete_cancel(task_id)
+        event_id = tasks.claim_terminal_event(task_id, run_id) if run_id else None
+        if not run_id or event_id:
+            event = Event(
                 TASK_CANCELLED,
                 _utc_now(),
                 project.project_name,
                 task_id=task_id,
                 agent=record.state.agent,
-                payload={"recovered": True},
+                payload={"recovered": True, "run_id": run_id},
             )
-        )
+            if event_id:
+                event.event_id = event_id
+            self._dispatcher(project).emit(event)
         return record
 
     def resume_task(self, project_name: str, task_id: str):

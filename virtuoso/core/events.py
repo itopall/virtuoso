@@ -50,8 +50,21 @@ class EventDispatcher:
         self._handlers.setdefault(event_name, []).append(registration)
 
     def emit(self, event: Event) -> List[HandlerResult]:
+        results = self.emit_critical(event)
+        results.extend(self.emit_noncritical(event))
+        return results
+
+    def emit_critical(self, event: Event) -> List[HandlerResult]:
+        return self._emit(event, critical=True)
+
+    def emit_noncritical(self, event: Event) -> List[HandlerResult]:
+        return self._emit(event, critical=False)
+
+    def _emit(self, event: Event, *, critical: bool) -> List[HandlerResult]:
         results: List[HandlerResult] = []
         for registration in tuple(self._handlers.get(event.name, ())):
+            if registration.critical != critical:
+                continue
             try:
                 value = registration.handler(event)
                 results.append(HandlerResult(registration.name, True, value=value))

@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from .audit import append_jsonl
 from .filesystem import atomic_write_json
+from .locking import FileLock
 
 
 def utc_now() -> str:
@@ -21,6 +22,8 @@ class RuntimeStore:
         self.lease_path = self.root / "supervisor.lease"
         self.audit_path = self.root / "audit.jsonl"
         self.audit_lock_path = self.root / "audit.lock"
+        self.issues_path = self.root / "issues.json"
+        self.issues_lock_path = self.root / "issues.lock"
 
     def write_health(self, payload: Dict[str, Any]) -> None:
         record = {"schema_version": 1, **payload}
@@ -72,3 +75,51 @@ class RuntimeStore:
                 if line.strip():
                     records.append(json.loads(line))
         return records
+
+    def record_issue(
+        self,
+        *,
+        project: str,
+        path: str,
+        record_type: str,
+        error: str,
+    ) -> Dict[str, Any]:
+        now = utc_now()
+        key = f"{project}:{record_type}:{path}"
+        with FileLock(
+            self.issues_lock_path,
+            owner="runtime-issues",
+            timeout_seconds=5,
+            stale_after_seconds=300,
+        ):
+            issues = self._read_issues_unlocked()
+            existing = next((item for item in issues if item["key"] == key), None)
+            if existing is None:
+                existing = {
+                    "schema_version": 1,
+                    "issue_id": f"issue_{uuid.uuid4().hex}",
+                    "key": key,
+                    "project": project,
+                    "path": path,
+                    "record_type": record_type,
+                    "error": error[:1000],
+                    "first_seen_at": now,
+                    "last_seen_at": now,
+                }
+                issues.append(existing)
+            else:
+                existing["error"] = error[:1000]
+                existing["last_seen_at"] = now
+            atomic_write_json(self.issues_path, issues)
+            return dict(existing)
+
+    def read_issues(self) -> List[Dict[str, Any]]:
+        return self._read_issues_unlocked()
+
+    def _read_issues_unlocked(self) -> List[Dict[str, Any]]:
+        try:
+            with self.issues_path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            return payload if isinstance(payload, list) else []
+        except (OSError, ValueError, TypeError):
+            return []

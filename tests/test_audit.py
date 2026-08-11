@@ -25,19 +25,19 @@ class AuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "log.jsonl"
             logger = AuditLogger(path, "demo")
-            logger(
-                Event(
-                    "task.failed",
-                    "now",
-                    "demo",
-                    task_id="task-1",
-                    agent="fake",
-                    payload={"error_type": "boom"},
-                )
+            event = Event(
+                "task.failed",
+                "now",
+                "demo",
+                task_id="task-1",
+                agent="fake",
+                payload={"error_type": "boom"},
             )
+            logger(event)
             record = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(record["schema_version"], 1)
             self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["event_id"], event.event_id)
 
     def test_concurrent_appends_remain_valid_jsonl(self):
         with tempfile.TemporaryDirectory() as directory:

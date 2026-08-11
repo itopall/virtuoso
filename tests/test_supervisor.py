@@ -691,6 +691,13 @@ class TaskSupervisorTests(unittest.TestCase):
             TaskStore(project).get_task(submission.task_id).state.status,
             TaskStatus.CANCELLED,
         )
+        terminal_events = [
+            item["event"]
+            for item in read_audit_log(project.log_path)
+            if item["event"]
+            in {"task.completed", "task.failed", "task.cancelled"}
+        ]
+        self.assertEqual(terminal_events, ["task.cancelled"])
 
     def test_restart_completes_dead_cancel_requested_run(self):
         service = self.service()

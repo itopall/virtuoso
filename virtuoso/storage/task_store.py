@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional, Tuple
 
 from virtuoso.core.models import (
     ExecutionResult,
@@ -90,6 +90,14 @@ class TaskRecord:
 class RunRecord:
     state: RunState
     state_path: Path
+
+
+@dataclass(frozen=True)
+class StorageIssue:
+    project: str
+    path: Path
+    record_type: str
+    error: str
 
 
 def _utc_now() -> str:
@@ -185,12 +193,35 @@ class TaskStore:
         return TaskRecord(state, task_path, state_path)
 
     def iter_tasks(self) -> Iterable[TaskRecord]:
-        for state_path in sorted(self.project.tasks_dir.glob("*/state.json")):
-            task_id = state_path.parent.name
-            try:
-                yield self.get_task(task_id)
-            except (TaskNotFoundError, ValueError, json.JSONDecodeError):
+        records, _ = self.scan_tasks()
+        yield from records
+
+    def scan_tasks(self) -> Tuple[List[TaskRecord], List[StorageIssue]]:
+        records: List[TaskRecord] = []
+        issues: List[StorageIssue] = []
+        for task_dir in sorted(self.project.tasks_dir.iterdir()):
+            if not task_dir.is_dir() or task_dir.name.startswith("."):
                 continue
+            state_path = task_dir / "state.json"
+            task_path = task_dir / "task.md"
+            if not state_path.exists() and not task_path.exists():
+                continue
+            try:
+                record = self.get_task(task_dir.name)
+            except (TaskNotFoundError, ValueError, json.JSONDecodeError) as error:
+                issues.append(
+                    StorageIssue(
+                        self.project.project_name,
+                        state_path if state_path.exists() else task_path,
+                        "task_state",
+                        str(error) or error.__class__.__name__,
+                    )
+                )
+                continue
+            records.append(record)
+            _, run_issues = self.scan_runs(record.state.id)
+            issues.extend(run_issues)
+        return records, issues
 
     def iter_task_documents(self) -> Iterable[Path]:
         yield from sorted(self.project.tasks_dir.glob("task_*.md"))
@@ -286,11 +317,28 @@ class TaskStore:
         return RunRecord(state, path)
 
     def iter_runs(self, task_id: str) -> Iterable[RunRecord]:
+        records, _ = self.scan_runs(task_id)
+        yield from records
+
+    def scan_runs(self, task_id: str) -> Tuple[List[RunRecord], List[StorageIssue]]:
+        records: List[RunRecord] = []
+        issues: List[StorageIssue] = []
         runs_dir = self._task_directory(task_id) / "runs"
         if not runs_dir.is_dir():
-            return
+            return records, issues
         for path in sorted(runs_dir.glob("run_*.json")):
-            yield self.get_run(task_id, path.stem)
+            try:
+                records.append(self.get_run(task_id, path.stem))
+            except (TaskNotFoundError, ValueError, json.JSONDecodeError) as error:
+                issues.append(
+                    StorageIssue(
+                        self.project.project_name,
+                        path,
+                        "run_state",
+                        str(error) or error.__class__.__name__,
+                    )
+                )
+        return records, issues
 
     def update_run(self, task_id: str, run_id: str, **changes) -> RunRecord:
         with self._task_lock(task_id, f"update-run:{run_id}"):
@@ -316,10 +364,33 @@ class TaskStore:
         with self._task_lock(task_id, f"finish-run:{run_id}"):
             task = self.get_task(task_id)
             run = self.get_run(task_id, run_id)
+            if run.state.effective_outcome:
+                return (
+                    TaskRecord(task.state, task.task_path, task.state_path),
+                    RunRecord(run.state, run.state_path),
+                    TaskStatus(run.state.effective_outcome),
+                )
             now = _utc_now()
             resolved_status = task_status
             if task.state.status == TaskStatus.CANCEL_REQUESTED:
                 resolved_status = TaskStatus.CANCELLED
+
+            requested_outcome = task_status
+            if requested_outcome is None:
+                requested_outcome = (
+                    TaskStatus.SUCCEEDED if execution.success else TaskStatus.FAILED
+                )
+            effective_outcome = resolved_status or requested_outcome
+            run.state.requested_outcome = requested_outcome.value
+            run.state.effective_outcome = effective_outcome.value
+            run.state.finalization_reason = (
+                "cancel_request_won"
+                if resolved_status == TaskStatus.CANCELLED
+                and requested_outcome != TaskStatus.CANCELLED
+                else "requested_outcome"
+            )
+            run.state.finalized_at = now
+            run.state.terminal_event_id = f"event_{uuid.uuid4().hex}"
 
             run.state.exit_code = execution.exit_code
             run.state.error_type = execution.error_type
@@ -363,6 +434,15 @@ class TaskStore:
                 RunRecord(run.state, run.state_path),
                 resolved_status,
             )
+
+    def claim_terminal_event(self, task_id: str, run_id: str) -> Optional[str]:
+        with self._task_lock(task_id, f"terminal-event:{run_id}"):
+            run = self.get_run(task_id, run_id)
+            if not run.state.effective_outcome or run.state.terminal_event_emitted:
+                return None
+            run.state.terminal_event_emitted = True
+            atomic_write_json(run.state_path, run.state.to_dict())
+            return run.state.terminal_event_id
 
     def update_state(
         self,
@@ -524,6 +604,13 @@ class TaskStore:
                     run.state.finished_at = now
                     run.state.heartbeat_at = now
                     run.state.error_type = "cancelled"
+                    run.state.requested_outcome = TaskStatus.CANCELLED.value
+                    run.state.effective_outcome = TaskStatus.CANCELLED.value
+                    run.state.finalization_reason = "recovered_cancel_request"
+                    run.state.finalized_at = now
+                    run.state.terminal_event_id = (
+                        run.state.terminal_event_id or f"event_{uuid.uuid4().hex}"
+                    )
                     atomic_write_json(run.state_path, run.state.to_dict())
             state.status = TaskStatus.CANCELLED
             state.active_run_id = None

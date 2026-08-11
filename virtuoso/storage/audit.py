@@ -30,6 +30,8 @@ def _event_status(event: Event) -> Optional[str]:
         return "succeeded"
     if event.name == "task.failed":
         return "failed"
+    if event.name == "task.cancelled":
+        return "cancelled"
     return None
 
 
@@ -42,6 +44,7 @@ class AuditLogger:
     def __call__(self, event: Event) -> Dict[str, Any]:
         record = {
             "schema_version": AUDIT_SCHEMA_VERSION,
+            "event_id": event.event_id,
             "timestamp": event.timestamp,
             "event": event.name,
             "project": event.project or self.project,

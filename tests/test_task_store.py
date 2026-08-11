@@ -97,6 +97,57 @@ class TaskStoreTests(unittest.TestCase):
         self.assertIsNone(restored_run.owner_supervisor_id)
         self.assertIsNone(restored_run.process_start_identity)
 
+    def test_run_finalization_is_idempotent_and_event_is_claimed_once(self):
+        task = self.tasks.create_task("work", agent="fake")
+        _, run = self.tasks.begin_run(task.state.id, "fake")
+        success = ExecutionResult(True, "fake", 0, stdout="done")
+
+        first = self.tasks.finish_run(
+            task.state.id,
+            run.state.run_id,
+            success,
+            task_status=TaskStatus.SUCCEEDED,
+        )
+        second = self.tasks.finish_run(
+            task.state.id,
+            run.state.run_id,
+            ExecutionResult(False, "fake", 1, stderr="late failure"),
+            task_status=TaskStatus.FAILED,
+        )
+
+        self.assertEqual(first[2], TaskStatus.SUCCEEDED)
+        self.assertEqual(second[2], TaskStatus.SUCCEEDED)
+        finalized = self.tasks.get_run(task.state.id, run.state.run_id).state
+        self.assertEqual(finalized.requested_outcome, "succeeded")
+        self.assertEqual(finalized.effective_outcome, "succeeded")
+        event_id = self.tasks.claim_terminal_event(task.state.id, run.state.run_id)
+        self.assertTrue(event_id.startswith("event_"))
+        self.assertIsNone(
+            self.tasks.claim_terminal_event(task.state.id, run.state.run_id)
+        )
+
+    def test_cancel_request_wins_success_and_failure_finalization(self):
+        for execution, requested in (
+            (ExecutionResult(True, "fake", 0), TaskStatus.SUCCEEDED),
+            (ExecutionResult(False, "fake", 1), TaskStatus.FAILED),
+        ):
+            task = self.tasks.create_task("work", agent="fake")
+            _, run = self.tasks.begin_run(task.state.id, "fake")
+            self.tasks.request_cancel(task.state.id)
+
+            finished = self.tasks.finish_run(
+                task.state.id,
+                run.state.run_id,
+                execution,
+                task_status=requested,
+            )
+
+            self.assertEqual(finished[2], TaskStatus.CANCELLED)
+            self.assertEqual(finished[1].state.effective_outcome, "cancelled")
+            self.assertEqual(
+                finished[1].state.finalization_reason, "cancel_request_won"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

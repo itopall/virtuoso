@@ -219,7 +219,9 @@ class TaskSupervisor:
                 self.coordination.projects_root, project_path.name
             )
             tasks = TaskStore(project)
-            for record in list(tasks.iter_tasks()):
+            records, issues = tasks.scan_tasks()
+            self.coordination.record_storage_issues(issues)
+            for record in records:
                 if record.state.status == TaskStatus.RUNNING:
                     self._recover_if_orphaned(project, tasks, record.state.id)
                 elif record.state.status == TaskStatus.CANCEL_REQUESTED:
@@ -231,9 +233,11 @@ class TaskSupervisor:
                     self.coordination.activate_retry(
                         project.project_name, record.state.id
                     )
+            records, issues = tasks.scan_tasks()
+            self.coordination.record_storage_issues(issues)
             queued = [
                 record
-                for record in tasks.iter_tasks()
+                for record in records
                 if record.state.status == TaskStatus.QUEUED
             ]
             for record in queued:
