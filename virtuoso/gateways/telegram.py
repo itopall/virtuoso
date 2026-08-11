@@ -1,6 +1,6 @@
 """Telegram gateway backed by the shared CoordinationService."""
 
-import asyncio
+import logging
 import platform
 from pathlib import Path
 from typing import Optional
@@ -15,9 +15,14 @@ from telegram.ext import (
     filters,
 )
 
-from virtuoso.bootstrap import create_service
+from virtuoso.bootstrap import create_service, create_supervisor
 from virtuoso.configuration import Settings
+from virtuoso.core.supervisor import SupervisorAlreadyRunning
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
+from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _authorized(update: Update, settings: Settings) -> bool:
@@ -40,6 +45,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         f"🤖 Virtuoso AI Orchestrator Online [{platform.system()}]\n\n"
+        "• /tasks - Son task durumları\n"
+        "• /status <task_id> - Task detayı\n"
+        "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
         "• Metin, resim veya doküman göndererek görev başlatın."
@@ -50,12 +58,74 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
         return
+    if context.args:
+        task_id = context.args[0]
+        try:
+            detail = service.find_task(task_id).to_dict()
+        except TaskNotFoundError:
+            await update.message.reply_text("❌ Task bulunamadı.")
+            return
+        await update.message.reply_text(_format_task(detail))
+        return
     project = context.application.bot_data.get("current_project")
     if not project:
         await update.message.reply_text("⚠️ Aktif proje seçili değil; otomatik mod açık.")
         return
     text = service.read_context(project)
     await update.message.reply_text(f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}")
+
+
+async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    items = service.list_tasks()[:10]
+    if not items:
+        await update.message.reply_text("Henüz task yok.")
+        return
+    lines = [
+        f"{item.state.status.value} | {item.state.project} | {item.state.id}"
+        for item in items
+    ]
+    await update.message.reply_text("📋 Son task'lar:\n" + "\n".join(lines))
+
+
+async def cancel_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _task_action(update, context, "cancel")
+
+
+async def retry_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _task_action(update, context, "retry")
+
+
+async def resume_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _task_action(update, context, "resume")
+
+
+async def _task_action(update, context, action: str):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text(f"Kullanım: /{action} <task_id>")
+        return
+    try:
+        detail = service.find_task(context.args[0])
+        operation = {
+            "cancel": service.cancel_task,
+            "retry": service.retry_task,
+            "resume": service.resume_task,
+        }[action]
+        record = operation(detail.state.project, detail.state.id)
+    except TaskNotFoundError:
+        await update.message.reply_text("❌ Task bulunamadı.")
+        return
+    except InvalidTaskTransition as error:
+        await update.message.reply_text(f"⚠️ İşlem uygulanamadı: {error}")
+        return
+    await update.message.reply_text(
+        f"✅ {record.state.id}: {record.state.status.value}"
+    )
 
 
 async def set_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -116,19 +186,8 @@ async def handle_media_and_task(
     await update.message.reply_text(
         f"🎯 Proje: `{submission.project}`\n"
         f"📥 Görev alındı: `{submission.task_id}`\n"
-        f"🚀 {submission.agent} tetikleniyor."
+        f"⏳ {submission.agent} için queued."
     )
-    task = asyncio.create_task(
-        asyncio.to_thread(
-            service.execute_task,
-            submission.project,
-            submission.task_id,
-            submission.agent,
-        )
-    )
-    background = context.application.bot_data.setdefault("background_tasks", set())
-    background.add(task)
-    task.add_done_callback(background.discard)
 
 
 def build_application(
@@ -147,7 +206,11 @@ def build_application(
     application.bot_data["coordination"] = coordination
     application.bot_data["current_project"] = None
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("tasks", tasks))
     application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("cancel", cancel_task))
+    application.add_handler(CommandHandler("retry", retry_task))
+    application.add_handler(CommandHandler("resume", resume_task))
     application.add_handler(CommandHandler("project", set_project))
     application.add_handler(
         MessageHandler(
@@ -159,6 +222,36 @@ def build_application(
 
 
 def main() -> None:
-    application = build_application()
+    settings = Settings.from_environment()
+    service = create_service(settings)
+    application = build_application(settings=settings, service=service)
+    supervisor = create_supervisor(settings, service)
+    owns_supervisor = False
+    if settings.supervisor_enabled:
+        try:
+            supervisor.start()
+            owns_supervisor = True
+            print("Task supervisor started by Telegram gateway")
+        except SupervisorAlreadyRunning:
+            print("Task supervisor is owned by another Virtuoso process")
     print(f"🚀 Virtuoso Telegram Gateway Aktif [{platform.system()}]...")
-    application.run_polling()
+    try:
+        application.run_polling()
+    finally:
+        if owns_supervisor and not supervisor.stop():
+            LOGGER.error("Task supervisor did not stop before shutdown timeout")
+
+
+def _format_task(task) -> str:
+    return (
+        f"Task: {task['id']}\n"
+        f"Project: {task['project']}\n"
+        f"Status: {task['status']}\n"
+        f"Selected/Current: {task.get('selected_agent') or '-'} / "
+        f"{task.get('current_agent') or '-'}\n"
+        f"Attempts/Retries: {task.get('attempt_count', 0)} / "
+        f"{task.get('retry_count', 0)}\n"
+        f"PID: {task.get('active_pid') or '-'}\n"
+        f"Heartbeat: {task.get('last_heartbeat') or '-'}\n"
+        f"Last error: {(task.get('last_error') or '-')[:500]}"
+    )

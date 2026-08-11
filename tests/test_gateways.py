@@ -1,12 +1,28 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+from fastapi import HTTPException
+
+from fakes import FakeAdapter
+from virtuoso.agents.registry import AgentDefinition
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
+from virtuoso.core.models import ExecutionResult, TaskStatus
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.gateways.telegram import build_application
+from virtuoso.gateways.telegram import (
+    build_application,
+    cancel_task as telegram_cancel,
+    resume_task as telegram_resume,
+    retry_task as telegram_retry,
+    status as telegram_status,
+    tasks as telegram_tasks,
+)
 from virtuoso.gateways.web import create_app
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
 
 
 class GatewayTests(unittest.TestCase):
@@ -27,6 +43,13 @@ class GatewayTests(unittest.TestCase):
             agent_registry=AgentRegistry.from_file(default_agent_config_path()),
         )
 
+    @staticmethod
+    def endpoint(app, path, method="GET"):
+        for route in app.routes:
+            if route.path == path and method in getattr(route, "methods", set()):
+                return route.endpoint
+        raise AssertionError(f"Route not found: {method} {path}")
+
     def test_web_app_imports_with_dynamic_agents(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -36,6 +59,8 @@ class GatewayTests(unittest.TestCase):
             paths = {route.path for route in app.routes}
             self.assertIn("/", paths)
             self.assertIn("/upload", paths)
+            self.assertIn("/tasks", paths)
+            self.assertIn("/tasks/{project}/{task_id}", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
                 ["claude-code", "antigravity", "codex"],
@@ -47,6 +72,186 @@ class GatewayTests(unittest.TestCase):
             settings = self.settings(root)
             with self.assertRaisesRegex(RuntimeError, "TELEGRAM_BOT_TOKEN"):
                 build_application(settings=settings, service=self.service(root))
+
+    def test_web_task_list_detail_and_operator_transitions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = self.service(root)
+            app = create_app(settings=self.settings(root), service=service)
+            submission = service.submit_task("work", project_name="demo")
+            project = ProjectStore.from_name(service.projects_root, "demo")
+            store = TaskStore(project)
+            store.begin_run(submission.task_id, submission.agent)
+
+            listing = self.endpoint(app, "/tasks")()
+            self.assertEqual(listing["tasks"][0]["id"], submission.task_id)
+            detail = self.endpoint(
+                app, "/tasks/{project}/{task_id}"
+            )("demo", submission.task_id)
+            self.assertEqual(detail["status"], "running")
+
+            cancelled = self.endpoint(
+                app, "/tasks/{project}/{task_id}/cancel", "POST"
+            )("demo", submission.task_id)
+            self.assertEqual(cancelled["status"], "cancel_requested")
+
+            store.complete_cancel(submission.task_id)
+            resumed = self.endpoint(
+                app, "/tasks/{project}/{task_id}/resume", "POST"
+            )("demo", submission.task_id)
+            self.assertEqual(resumed["status"], "queued")
+
+            store.begin_run(submission.task_id, submission.agent)
+            active = store.get_task(submission.task_id).state.active_run_id
+            store.finish_run(
+                submission.task_id,
+                active,
+                ExecutionResult(False, submission.agent, 2, stderr="failed"),
+                task_status=TaskStatus.FAILED,
+            )
+            retried = self.endpoint(
+                app, "/tasks/{project}/{task_id}/retry", "POST"
+            )("demo", submission.task_id)
+            self.assertEqual(retried["status"], "queued")
+
+    def test_web_submission_returns_queued_and_lifespan_owns_supervisor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = self.service(root)
+            app = create_app(settings=self.settings(root), service=service)
+            response = asyncio.run(
+                self.endpoint(app, "/upload", "POST")(
+                    selected_project=None,
+                    description="queued web work",
+                    agent=service.agent_registry.default_agent,
+                    file=None,
+                )
+            )
+            self.assertEqual(response["status"], "queued")
+            detail = service.get_task(response["project"], response["task_id"])
+            self.assertEqual(detail.state.status, TaskStatus.QUEUED)
+
+            lifecycle_root = root / "lifecycle"
+            lifecycle_service = self.service(lifecycle_root)
+            lifecycle_app = create_app(
+                settings=self.settings(lifecycle_root), service=lifecycle_service
+            )
+
+            async def lifespan_check():
+                async with lifecycle_app.router.lifespan_context(lifecycle_app):
+                    self.assertTrue(lifecycle_app.state.supervisor.is_running)
+                self.assertFalse(lifecycle_app.state.supervisor.is_running)
+
+            asyncio.run(lifespan_check())
+
+    def test_web_invalid_task_transition_and_html_escaping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            definition = AgentDefinition(
+                key="fake",
+                adapter_path="tests.fakes:FakeAdapter",
+                display_name="<Fake>",
+                enabled=True,
+                executable="fake",
+                timeout_seconds=1,
+            )
+            registry = AgentRegistry([definition], default_agent="fake")
+            registry.register_instance(
+                definition,
+                FakeAdapter(
+                    "fake",
+                    [
+                        ExecutionResult(
+                            False,
+                            "fake",
+                            2,
+                            stderr="<script>alert(1)</script>",
+                            error_type="nonzero_exit",
+                        )
+                    ],
+                ),
+            )
+            service = CoordinationService(
+                repository_root=root,
+                projects_root=root / "projects",
+                agent_registry=registry,
+            )
+            app = create_app(settings=self.settings(root), service=service)
+            submission = service.submit_task("work", project_name="demo")
+            service.execute_task("demo", submission.task_id)
+            dashboard = self.endpoint(app, "/")()
+            self.assertNotIn("<script>alert(1)</script>", dashboard)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", dashboard)
+
+            with self.assertRaises(HTTPException) as missing:
+                self.endpoint(app, "/tasks/{project}/{task_id}")("demo", "missing")
+            self.assertEqual(missing.exception.status_code, 404)
+            with self.assertRaises(HTTPException) as invalid:
+                self.endpoint(
+                    app, "/tasks/{project}/{task_id}/cancel", "POST"
+                )("demo", submission.task_id)
+            self.assertEqual(invalid.exception.status_code, 409)
+
+    def test_telegram_operator_commands_and_auth_without_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = self.settings(
+                root,
+                telegram_token="123456:fake-token-for-construction-only",
+                allowed_user_id=42,
+            )
+            service = self.service(root)
+            submission = service.submit_task("work", project_name="demo")
+            project = ProjectStore.from_name(service.projects_root, "demo")
+            store = TaskStore(project)
+            store.begin_run(submission.task_id, submission.agent)
+            replies = []
+
+            class Message:
+                async def reply_text(self, text):
+                    replies.append(text)
+
+            application = SimpleNamespace(
+                bot_data={
+                    "settings": settings,
+                    "coordination": service,
+                    "current_project": None,
+                }
+            )
+            update = SimpleNamespace(
+                effective_user=SimpleNamespace(id=42), message=Message()
+            )
+            context = SimpleNamespace(application=application, args=[])
+            asyncio.run(telegram_tasks(update, context))
+            self.assertIn(submission.task_id, replies[-1])
+
+            context.args = [submission.task_id]
+            asyncio.run(telegram_status(update, context))
+            self.assertIn("Status: running", replies[-1])
+            asyncio.run(telegram_cancel(update, context))
+            self.assertIn("cancel_requested", replies[-1])
+
+            store.complete_cancel(submission.task_id)
+            asyncio.run(telegram_resume(update, context))
+            self.assertIn("queued", replies[-1])
+
+            store.begin_run(submission.task_id, submission.agent)
+            active = store.get_task(submission.task_id).state.active_run_id
+            store.finish_run(
+                submission.task_id,
+                active,
+                ExecutionResult(False, submission.agent, 2),
+                task_status=TaskStatus.FAILED,
+            )
+            asyncio.run(telegram_retry(update, context))
+            self.assertIn("queued", replies[-1])
+
+            reply_count = len(replies)
+            unauthorized = SimpleNamespace(
+                effective_user=SimpleNamespace(id=99), message=Message()
+            )
+            asyncio.run(telegram_tasks(unauthorized, context))
+            self.assertEqual(len(replies), reply_count)
 
 
 if __name__ == "__main__":

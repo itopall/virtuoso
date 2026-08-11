@@ -14,7 +14,7 @@ from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.filesystem import atomic_write_bytes
 from virtuoso.storage.locking import LockManager, LockTimeoutError
 from virtuoso.storage.project_store import ProjectStore
-from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.task_store import TaskNotFoundError, TaskStore
 from virtuoso.vcs.base import VCSAdapter
 
 from .events import (
@@ -33,7 +33,14 @@ from .events import (
     TASK_STARTED,
     EventDispatcher,
 )
-from .models import RETRYABLE_ERROR_TYPES, Event, ExecutionResult, TaskStatus
+from .models import (
+    RETRYABLE_ERROR_TYPES,
+    Event,
+    ExecutionResult,
+    RunState,
+    TaskState,
+    TaskStatus,
+)
 from .orchestrator import OrchestrationOutcome, Orchestrator
 from .supervisor import DurableRunTracker
 
@@ -76,6 +83,30 @@ class TaskSubmission:
     agent: str
     task_path: Path
     asset_path: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class TaskDetails:
+    state: TaskState
+    runs: List[RunState]
+    active_run: Optional[RunState] = None
+
+    def to_dict(self):
+        payload = self.state.to_dict()
+        payload.update(
+            {
+                "selected_agent": self.state.requested_agent or self.state.agent,
+                "current_agent": self.state.agent,
+                "attempt_count": self.state.attempt,
+                "last_error": self.state.last_error_message or self.state.error,
+                "active_pid": self.active_run.pid if self.active_run else None,
+                "last_heartbeat": (
+                    self.active_run.heartbeat_at if self.active_run else None
+                ),
+                "runs": [run.to_dict() for run in self.runs],
+            }
+        )
+        return payload
 
 
 class CoordinationService:
@@ -132,6 +163,46 @@ class CoordinationService:
     def read_context(self, project_name: str) -> str:
         project = ProjectStore.from_name(self.projects_root, project_name)
         return project.context_path.read_text(encoding="utf-8")
+
+    def list_tasks(self, project_name: Optional[str] = None) -> List[TaskDetails]:
+        projects = [project_name] if project_name else self.list_projects()
+        details: List[TaskDetails] = []
+        for name in projects:
+            project = ProjectStore.from_name(self.projects_root, name)
+            tasks = TaskStore(project)
+            for record in tasks.iter_tasks():
+                details.append(self._task_details(tasks, record.state.id))
+        return sorted(
+            details,
+            key=lambda item: item.state.updated_at or item.state.created_at,
+            reverse=True,
+        )
+
+    def get_task(self, project_name: str, task_id: str) -> TaskDetails:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        return self._task_details(TaskStore(project), task_id)
+
+    def find_task(self, task_id: str) -> TaskDetails:
+        for project_name in self.list_projects():
+            try:
+                return self.get_task(project_name, task_id)
+            except TaskNotFoundError:
+                continue
+        raise TaskNotFoundError(task_id)
+
+    @staticmethod
+    def _task_details(tasks: TaskStore, task_id: str) -> TaskDetails:
+        record = tasks.get_task(task_id)
+        runs = [item.state for item in tasks.iter_runs(task_id)]
+        active = None
+        if record.state.active_run_id:
+            try:
+                active = tasks.get_run(
+                    task_id, record.state.active_run_id
+                ).state
+            except TaskNotFoundError:
+                active = None
+        return TaskDetails(record.state, runs, active)
 
     def submit_task(
         self,
