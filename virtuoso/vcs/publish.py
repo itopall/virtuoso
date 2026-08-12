@@ -1,0 +1,501 @@
+"""Git publish implementation with isolated preflight and serialized ref updates."""
+
+import hashlib
+import re
+import shutil
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional, Sequence, Tuple
+
+from virtuoso.core.models import IntegrationWorkspaceState
+from virtuoso.process import ProcessRunner
+from virtuoso.storage.locking import FileLock, LockTimeoutError
+from virtuoso.storage.project_store import ProjectBoundaryError
+
+from .base import (
+    IntegrationPreparation,
+    PublishMergeResult,
+    PublishReconciliation,
+    PublishTarget,
+    PublishVCS,
+)
+
+
+COMMIT = re.compile(r"^[0-9a-f]{40,64}$")
+BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class GitPublishManager(PublishVCS):
+    """Owns Git argv and preserves every integration worktree for inspection."""
+
+    def __init__(
+        self,
+        projects_root: Path,
+        integration_root: Path,
+        *,
+        process_runner: Optional[ProcessRunner] = None,
+    ) -> None:
+        self.projects_root = Path(projects_root).resolve()
+        self.integration_root = Path(integration_root).resolve()
+        try:
+            self.integration_root.relative_to(self.projects_root)
+        except ValueError as error:
+            raise ProjectBoundaryError(
+                "Integration root must be inside the configured projects root"
+            ) from error
+        self.process_runner = process_runner or ProcessRunner()
+        self.executable = shutil.which("git") or "git"
+
+    def resolve_target(
+        self,
+        repository: Path,
+        requested_branch: Optional[str],
+        allowed_branches: Sequence[str],
+    ) -> PublishTarget:
+        repository = self._repository(repository)
+        current = self._git(repository, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if not current.success or not current.stdout.strip():
+            raise ValueError("Canonical repository must have an attached branch")
+        default = current.stdout.strip()
+        branch = (requested_branch or default).strip()
+        if not BRANCH.fullmatch(branch) or branch.startswith(("refs/", "origin/", "-")):
+            raise ValueError("publish_target_invalid")
+        checked = self._git(repository, ["check-ref-format", "--branch", branch])
+        if not checked.success:
+            raise ValueError("publish_target_invalid")
+        allowlist = tuple(allowed_branches) if allowed_branches else (default,)
+        if branch not in allowlist:
+            raise ValueError("publish_target_not_allowed")
+        head = self._branch_head(repository, branch)
+        if not head:
+            raise ValueError("publish_target_missing")
+        return PublishTarget(branch, head)
+
+    def verify_snapshot(
+        self, repository: Path, source_branch: str, snapshot_commit: str
+    ) -> bool:
+        repository = self._repository(repository)
+        if not COMMIT.fullmatch(snapshot_commit) or not BRANCH.fullmatch(source_branch):
+            return False
+        commit = self._git(repository, ["cat-file", "-e", f"{snapshot_commit}^{{commit}}"])
+        branch = self._branch_head(repository, source_branch)
+        if not commit.success or not branch:
+            return False
+        ancestor = self._git(
+            repository,
+            ["merge-base", "--is-ancestor", snapshot_commit, f"refs/heads/{source_branch}"],
+        )
+        return ancestor.exit_code == 0
+
+    def canonical_is_clean(self, repository: Path) -> bool:
+        repository = self._repository(repository)
+        result = self._git(
+            repository,
+            [
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--",
+                ".",
+                ":(exclude).ai",
+                ":(exclude).ai/**",
+            ],
+        )
+        if not result.success:
+            raise ValueError("publish_target_invalid")
+        return not result.stdout.strip()
+
+    def prepare_integration_workspace(
+        self,
+        repository: Path,
+        integration_root: Path,
+        publish_id: str,
+        target: PublishTarget,
+        source_commit: str,
+    ) -> IntegrationPreparation:
+        repository = self._repository(repository)
+        requested_root = Path(integration_root).resolve()
+        if requested_root != self.integration_root:
+            raise ProjectBoundaryError("Unexpected integration root")
+        if not self.canonical_is_clean(repository):
+            return IntegrationPreparation(False, reason="publish_target_dirty")
+        if self._target_checked_out_elsewhere(repository, target.branch):
+            return IntegrationPreparation(
+                False, reason="publish_target_checked_out_elsewhere"
+            )
+        current = self._branch_head(repository, target.branch)
+        if current != target.head:
+            return IntegrationPreparation(False, reason="publish_target_stale")
+        if not self.verify_snapshot(repository, self._source_branch(repository, source_commit), source_commit):
+            return IntegrationPreparation(False, reason="publish_source_invalid")
+
+        destination = (
+            self.integration_root
+            / repository.name
+            / publish_id
+            / f"preflight-{uuid.uuid4().hex[:12]}"
+        ).resolve()
+        try:
+            destination.relative_to(self.integration_root)
+        except ValueError as error:
+            raise ProjectBoundaryError("Integration path escapes configured root") from error
+        _, common = self._discover(repository)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self._repository_lock(common, publish_id):
+                created = self._git(
+                    repository,
+                    ["worktree", "add", "--detach", str(destination), target.head],
+                    timeout_seconds=60,
+                )
+                if not created.success:
+                    return IntegrationPreparation(False, reason="integration_workspace_failed")
+                merged = self._git(
+                    destination,
+                    ["merge", "--no-commit", "--no-ff", source_commit],
+                    timeout_seconds=120,
+                )
+        except LockTimeoutError:
+            return IntegrationPreparation(False, reason="publish_lock_timeout")
+
+        conflicts_result = self._git(
+            destination, ["diff", "--name-only", "--diff-filter=U", "-z"]
+        )
+        conflicts = sorted(item for item in conflicts_result.stdout.split("\0") if item)
+        workspace = IntegrationWorkspaceState(
+            publish_id=publish_id,
+            path=self._relative(destination),
+            target_branch=target.branch,
+            target_head=target.head,
+            source_commit=source_commit,
+            created_at=_utc_now(),
+            status="conflicted" if conflicts else "merged",
+            conflicts=conflicts,
+        )
+        summary = self._diff_summary(repository, target.head, source_commit)
+        if conflicts:
+            return IntegrationPreparation(
+                True, workspace=workspace, reason="publish_conflicted", diff_summary=summary
+            )
+        if not merged.success:
+            return IntegrationPreparation(
+                False, workspace=workspace, reason="publish_merge_check_failed", diff_summary=summary
+            )
+        merge_head = self._git(destination, ["rev-parse", "--verify", "MERGE_HEAD"])
+        if not merge_head.success or merge_head.stdout.strip() != source_commit:
+            return IntegrationPreparation(
+                False, workspace=workspace, reason="publish_no_changes", diff_summary=summary
+            )
+        return IntegrationPreparation(
+            True,
+            workspace=workspace,
+            fingerprint=self.integration_fingerprint(workspace),
+            diff_summary=summary,
+        )
+
+    def integration_path(self, workspace: IntegrationWorkspaceState) -> Path:
+        raw = Path(workspace.path)
+        if raw.is_absolute():
+            raise ProjectBoundaryError("Absolute integration path is invalid")
+        resolved = (self.projects_root / raw).resolve()
+        try:
+            resolved.relative_to(self.integration_root)
+        except ValueError as error:
+            raise ProjectBoundaryError("Integration path escapes configured root") from error
+        if not resolved.is_dir():
+            raise ValueError("integration_workspace_missing")
+        return resolved
+
+    def integration_fingerprint(self, workspace: IntegrationWorkspaceState) -> str:
+        path = self.integration_path(workspace)
+        status = self._git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        cached = self._git(path, ["diff", "--cached", "--binary", "--no-color"])
+        unstaged = self._git(path, ["diff", "--binary", "--no-color"])
+        if not status.success or not cached.success or not unstaged.success:
+            raise ValueError("integration_workspace_invalid")
+        digest = hashlib.sha256()
+        for value in (status.stdout, cached.stdout, unstaged.stdout):
+            digest.update(value.encode("utf-8", errors="surrogateescape"))
+            digest.update(b"\0")
+        untracked = self._git(path, ["ls-files", "--others", "--exclude-standard", "-z"])
+        if not untracked.success:
+            raise ValueError("integration_workspace_invalid")
+        for raw in sorted(item for item in untracked.stdout.split("\0") if item):
+            candidate = (path / raw).resolve()
+            try:
+                candidate.relative_to(path)
+            except ValueError as error:
+                raise ValueError("integration_workspace_invalid") from error
+            digest.update(raw.encode("utf-8", errors="surrogateescape"))
+            digest.update(b"\0")
+            if candidate.is_file():
+                digest.update(candidate.read_bytes())
+            digest.update(b"\0")
+        return f"sha256:{digest.hexdigest()}"
+
+    def merge_snapshot(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        expected_fingerprint: str,
+        publish_id: str,
+        operator: str,
+    ) -> PublishMergeResult:
+        repository = self._repository(repository)
+        path = self.integration_path(workspace)
+        _, common = self._discover(repository)
+        try:
+            with self._repository_lock(common, publish_id):
+                before = self._branch_head(repository, workspace.target_branch)
+                if before != workspace.target_head:
+                    return PublishMergeResult(
+                        False, "publish_target_stale", target_head_before=before
+                    )
+                if not self.canonical_is_clean(repository):
+                    return PublishMergeResult(
+                        False, "publish_target_dirty", target_head_before=before
+                    )
+                if self._target_checked_out_elsewhere(
+                    repository, workspace.target_branch
+                ):
+                    return PublishMergeResult(
+                        False,
+                        "publish_target_checked_out_elsewhere",
+                        target_head_before=before,
+                    )
+                if self.integration_fingerprint(workspace) != expected_fingerprint:
+                    return PublishMergeResult(
+                        False, "integration_workspace_dirty", target_head_before=before
+                    )
+                if not self._verify_merge_state(path, workspace):
+                    return PublishMergeResult(
+                        False, "integration_workspace_invalid", target_head_before=before
+                    )
+                message = f"merge: Virtuoso publish {publish_id} by {operator[:128]}"
+                committed = self._git(
+                    path,
+                    [
+                        "-c", "user.name=Virtuoso Publisher",
+                        "-c", "user.email=virtuoso@localhost",
+                        "commit", "-m", message,
+                    ],
+                    timeout_seconds=60,
+                )
+                if not committed.success:
+                    return PublishMergeResult(
+                        False, "publish_merge_commit_failed", target_head_before=before
+                    )
+                merge_commit = self._git(path, ["rev-parse", "HEAD"]).stdout.strip()
+                if not self._verify_commit_parents(
+                    path, merge_commit, workspace.target_head, workspace.source_commit
+                ):
+                    return PublishMergeResult(
+                        False, "publish_merge_provenance_invalid", target_head_before=before
+                    )
+                advanced = self._advance_target(
+                    repository, workspace.target_branch, before, merge_commit
+                )
+                if not advanced:
+                    return PublishMergeResult(
+                        False,
+                        "publish_target_update_failed",
+                        merge_commit=merge_commit,
+                        target_head_before=before,
+                    )
+                return PublishMergeResult(
+                    True,
+                    merge_commit=merge_commit,
+                    target_head_before=before,
+                    target_head_after=merge_commit,
+                )
+        except LockTimeoutError:
+            return PublishMergeResult(False, "publish_lock_timeout")
+
+    def reconcile_merge(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        publish_id: str,
+    ) -> PublishReconciliation:
+        repository = self._repository(repository)
+        target = self._branch_head(repository, workspace.target_branch)
+        try:
+            path = self.integration_path(workspace)
+        except (ValueError, ProjectBoundaryError):
+            return PublishReconciliation("uncertain", target_head=target)
+        candidate = self._git(path, ["rev-parse", "HEAD"]).stdout.strip()
+        message = self._git(path, ["show", "-s", "--format=%s", candidate])
+        exact = (
+            COMMIT.fullmatch(candidate or "")
+            and message.success
+            and publish_id in message.stdout
+            and self._verify_commit_parents(
+                path, candidate, workspace.target_head, workspace.source_commit
+            )
+        )
+        if exact and target == candidate:
+            return PublishReconciliation("published", candidate, target)
+        if target == workspace.target_head:
+            return PublishReconciliation("not_merged", target_head=target)
+        return PublishReconciliation("uncertain", candidate if exact else None, target)
+
+    def _advance_target(
+        self, repository: Path, branch: str, before: str, merge_commit: str
+    ) -> bool:
+        current = self._git(repository, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if current.success and current.stdout.strip() == branch:
+            advanced = self._git(
+                repository, ["merge", "--ff-only", merge_commit], timeout_seconds=60
+            )
+            return advanced.success and self._branch_head(repository, branch) == merge_commit
+        if self._target_checked_out_elsewhere(repository, branch):
+            return False
+        updated = self._git(
+            repository,
+            ["update-ref", f"refs/heads/{branch}", merge_commit, before],
+        )
+        return updated.success and self._branch_head(repository, branch) == merge_commit
+
+    def _target_checked_out_elsewhere(self, repository: Path, branch: str) -> bool:
+        result = self._git(repository, ["worktree", "list", "--porcelain"])
+        if not result.success:
+            raise ValueError("publish_target_invalid")
+        selected_path = None
+        for line in [*result.stdout.splitlines(), ""]:
+            if line.startswith("worktree "):
+                selected_path = Path(line.removeprefix("worktree ")).resolve()
+            elif line == f"branch refs/heads/{branch}":
+                if selected_path is not None and selected_path != repository:
+                    return True
+            elif not line:
+                selected_path = None
+        return False
+
+    def _verify_merge_state(
+        self, path: Path, workspace: IntegrationWorkspaceState
+    ) -> bool:
+        head = self._git(path, ["rev-parse", "HEAD"])
+        merge_head = self._git(path, ["rev-parse", "--verify", "MERGE_HEAD"])
+        conflicts = self._git(path, ["diff", "--name-only", "--diff-filter=U"])
+        return bool(
+            head.success
+            and head.stdout.strip() == workspace.target_head
+            and merge_head.success
+            and merge_head.stdout.strip() == workspace.source_commit
+            and conflicts.success
+            and not conflicts.stdout.strip()
+        )
+
+    def _verify_commit_parents(
+        self, path: Path, commit: str, first: str, second: str
+    ) -> bool:
+        parents = self._git(path, ["show", "-s", "--format=%P", commit])
+        return parents.success and parents.stdout.strip().split() == [first, second]
+
+    def _diff_summary(self, repository: Path, target: str, source: str):
+        result = self._git(repository, ["diff", "--numstat", target, source, "--"])
+        if not result.success:
+            return {
+                "changed_files": [],
+                "insertions": 0,
+                "deletions": 0,
+                "relationship": self._relationship(repository, target, source),
+            }
+        files = []
+        insertions = deletions = 0
+        for line in result.stdout.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            files.append(parts[2])
+            if parts[0].isdigit():
+                insertions += int(parts[0])
+            if parts[1].isdigit():
+                deletions += int(parts[1])
+        return {
+            "changed_files": sorted(files),
+            "insertions": insertions,
+            "deletions": deletions,
+            "relationship": self._relationship(repository, target, source),
+        }
+
+    def _relationship(self, repository: Path, target: str, source: str) -> str:
+        source_is_ancestor = self._git(
+            repository, ["merge-base", "--is-ancestor", source, target]
+        ).exit_code == 0
+        target_is_ancestor = self._git(
+            repository, ["merge-base", "--is-ancestor", target, source]
+        ).exit_code == 0
+        if source_is_ancestor and target_is_ancestor:
+            return "identical"
+        if source_is_ancestor:
+            return "source_ancestor"
+        if target_is_ancestor:
+            return "target_ancestor"
+        return "diverged"
+
+    def _source_branch(self, repository: Path, commit: str) -> str:
+        result = self._git(
+            repository,
+            ["for-each-ref", "--format=%(refname:short)", "--contains", commit, "refs/heads"],
+        )
+        branches = [item for item in result.stdout.splitlines() if item]
+        if not branches:
+            return ""
+        return branches[0]
+
+    def _branch_head(self, repository: Path, branch: str) -> Optional[str]:
+        result = self._git(
+            repository, ["rev-parse", "--verify", f"refs/heads/{branch}"]
+        )
+        value = result.stdout.strip()
+        return value if result.success and COMMIT.fullmatch(value) else None
+
+    def _repository(self, repository: Path) -> Path:
+        resolved = Path(repository).resolve()
+        try:
+            resolved.relative_to(self.projects_root)
+        except ValueError as error:
+            raise ProjectBoundaryError("Publish repository escapes projects root") from error
+        root, _ = self._discover(resolved)
+        if root != resolved:
+            raise ValueError("publish_target_invalid")
+        return resolved
+
+    def _discover(self, path: Path) -> Tuple[Path, Path]:
+        root = self._git(path, ["rev-parse", "--show-toplevel"])
+        common = self._git(path, ["rev-parse", "--git-common-dir"])
+        if not root.success or not common.success:
+            raise ValueError("publish_target_invalid")
+        root_path = Path(root.stdout.strip()).resolve()
+        raw_common = Path(common.stdout.strip())
+        common_path = raw_common.resolve() if raw_common.is_absolute() else (path / raw_common).resolve()
+        return root_path, common_path
+
+    def _relative(self, path: Path) -> str:
+        try:
+            return Path(path).resolve().relative_to(self.projects_root).as_posix()
+        except ValueError as error:
+            raise ProjectBoundaryError("Integration path escapes projects root") from error
+
+    def _git(self, cwd: Path, arguments: Sequence[str], *, timeout_seconds: float = 30):
+        return self.process_runner.run(
+            [self.executable, *arguments],
+            actor="git-publish",
+            cwd=Path(cwd).resolve(),
+            timeout_seconds=timeout_seconds,
+        )
+
+    @staticmethod
+    def _repository_lock(common_dir: Path, publish_id: str) -> FileLock:
+        return FileLock(
+            common_dir / "virtuoso-worktrees.lock",
+            owner=f"publish:{publish_id}",
+            timeout_seconds=30,
+            stale_after_seconds=300,
+        )

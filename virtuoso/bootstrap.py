@@ -10,6 +10,7 @@ from .core.validation import ValidationPipeline, ValidationProfile
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 from .vcs.worktree import GitWorktreeManager
+from .vcs.publish import GitPublishManager
 
 
 def create_service(
@@ -40,6 +41,14 @@ def create_service(
         if workspace_manager is not None
         else None
     )
+    integration_root = settings.integration_root or (
+        settings.projects_root / ".virtuoso" / "integration"
+    )
+    publish_vcs = (
+        GitPublishManager(settings.projects_root, integration_root)
+        if workspace_manager is not None
+        else None
+    )
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
@@ -58,6 +67,9 @@ def create_service(
         validation_pipeline=validation_pipeline,
         review_mode=settings.review_mode,
         max_diff_bytes=settings.max_diff_bytes,
+        publish_vcs=publish_vcs,
+        integration_root=integration_root,
+        allowed_publish_branches=settings.publish_targets,
     )
 
 

@@ -3,7 +3,9 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
+
+from virtuoso.core.models import IntegrationWorkspaceState
 
 
 @dataclass(frozen=True)
@@ -14,6 +16,99 @@ class VCSResult:
     stdout: str = ""
     stderr: str = ""
     error_type: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PublishTarget:
+    branch: str
+    head: str
+
+
+@dataclass(frozen=True)
+class IntegrationPreparation:
+    success: bool
+    workspace: Optional[IntegrationWorkspaceState] = None
+    reason: Optional[str] = None
+    fingerprint: Optional[str] = None
+    diff_summary: Optional[Dict[str, object]] = None
+
+
+@dataclass(frozen=True)
+class PublishMergeResult:
+    success: bool
+    reason: Optional[str] = None
+    merge_commit: Optional[str] = None
+    target_head_before: Optional[str] = None
+    target_head_after: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PublishReconciliation:
+    outcome: str
+    merge_commit: Optional[str] = None
+    target_head: Optional[str] = None
+
+
+class PublishVCS(ABC):
+    @abstractmethod
+    def resolve_target(
+        self,
+        repository: Path,
+        requested_branch: Optional[str],
+        allowed_branches: Sequence[str],
+    ) -> PublishTarget:
+        raise NotImplementedError
+
+    @abstractmethod
+    def verify_snapshot(
+        self, repository: Path, source_branch: str, snapshot_commit: str
+    ) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def canonical_is_clean(self, repository: Path) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def prepare_integration_workspace(
+        self,
+        repository: Path,
+        integration_root: Path,
+        publish_id: str,
+        target: PublishTarget,
+        source_commit: str,
+    ) -> IntegrationPreparation:
+        raise NotImplementedError
+
+    @abstractmethod
+    def integration_path(self, workspace: IntegrationWorkspaceState) -> Path:
+        raise NotImplementedError
+
+    @abstractmethod
+    def integration_fingerprint(
+        self, workspace: IntegrationWorkspaceState
+    ) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def merge_snapshot(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        expected_fingerprint: str,
+        publish_id: str,
+        operator: str,
+    ) -> PublishMergeResult:
+        raise NotImplementedError
+
+    @abstractmethod
+    def reconcile_merge(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        publish_id: str,
+    ) -> PublishReconciliation:
+        raise NotImplementedError
 
 
 class VCSAdapter(ABC):
