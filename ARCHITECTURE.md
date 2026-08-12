@@ -246,6 +246,161 @@ status, and change counts. Telegram `/status <task-id>` shows the latest
 workspace summary. Supervisor health exposes active task IDs and
 `active_task_count / max_parallel_tasks`.
 
+## Validation boundary
+
+Execution, validation, and review are independent facts:
+
+```text
+agent execution succeeded
+          │
+          ▼
+workspace completed
+          │
+          ▼
+validation passed / failed / error
+          │
+          ▼
+review pending
+   ┌──────┼─────────────┐
+   ▼      ▼             ▼
+accepted rework_requested rejected
+```
+
+Task status remains the execution result. A task may be `succeeded` while its
+workspace validation is failed or its review is rejected. No additional task
+terminal state conflates those concepts.
+
+In configured worktree mode, a successful workspace execution runs the
+validation pipeline after diff collection and creates one pending operator
+review for that workspace generation. Shared-mode execution remains backward
+compatible and does not fabricate a workspace review.
+
+## Validation profiles
+
+`config/validation.json` contains named profiles. The default profile is empty,
+so enabling worktree mode does not impose repository-specific commands. Each
+check declares a unique name, argv-list command, positive timeout, required
+flag, `task_workspace` working directory, and optional string environment.
+
+`ValidationPipeline` reuses `ProcessRunner`: no `shell=True`, canonical-project
+CWD, or embedded shell command is accepted. Required failure produces `failed`;
+an unavailable/timeout required command may produce `error`. Optional failure is
+a bounded warning and does not fail the whole validation. Records store check
+status, exit code, duration, required flag, and at most 1,000 message characters;
+full stdout/stderr is not persisted.
+
+Configuration:
+
+- `VIRTUOSO_VALIDATION_CONFIG` defaults to `config/validation.json`.
+- `VIRTUOSO_REVIEW_MODE` defaults to and currently only accepts `operator`.
+- `VIRTUOSO_MAX_DIFF_BYTES` defaults to 256 KiB and must be positive.
+
+## Review model
+
+Validation history lives at
+`.ai/tasks/<task-id>/validations/validation_<uuid>.json`. Review history lives at
+`.ai/tasks/<task-id>/reviews/review_<uuid>.json`. Workspace metadata only links
+the current generation's validation/review IDs and optional snapshot commit.
+Malformed records are exposed through the existing issue/quarantine surface and
+are never repaired automatically.
+
+`Reviewer` and `ReviewContext` define a vendor-neutral future automated reviewer
+boundary, but no reviewer agent is invoked in this phase. Operator decisions use
+the service operations `snapshot_workspace` and `review_task`.
+
+## Review lifecycle
+
+```text
+pending ──► in_review ──┬──► accepted
+                       ├──► rework_requested
+                       └──► rejected
+```
+
+The current manual flow may finalize directly from `pending`; `in_review` is a
+typed future-safe state. Terminal decisions are immutable and idempotent when
+the same decision is repeated. A conflicting decision raises
+`InvalidReviewTransition`. Rework and reject require a nonempty reason bounded
+to 2,000 characters.
+
+## Snapshot commit
+
+Snapshot is an explicit operator action. Preconditions are:
+
+- workspace is `completed`, path/repository/common-dir/branch validate;
+- latest workspace validation is `passed`;
+- current workspace fingerprint equals the validation fingerprint; and
+- source changes exist, unless the same recorded snapshot already represents
+  the unchanged current `HEAD`.
+
+The task worktree stages only its source tree with argv-based `git add -A -- .`
+and commits on the expected task branch with deterministic message:
+
+```text
+virtuoso(task): snapshot <task-id> attempt <n>
+```
+
+Repository Git `user.name`/`user.email` are used. Missing identity yields a
+visible `snapshot_failed`; Virtuoso does not spoof an operator or secret. Git
+common metadata is held only under the existing short repository worktree lock.
+Two same-repository task branches may snapshot safely. Canonical/main `HEAD` is
+never updated.
+
+Repeated snapshot of an unchanged already-recorded workspace returns the same
+commit with `created=false`, so it does not create duplicate commits.
+
+## Workspace fingerprint
+
+Validation freshness is a deterministic SHA-256 over sorted tracked and
+untracked workspace paths plus their current file bytes, deletion markers, or
+symlink targets. It includes uncommitted and untracked content while excluding
+Git-ignored runtime data. The stored form is `sha256:<hex>`.
+
+## Stale validation
+
+Both snapshot and accept recompute the current fingerprint. Any edit after
+validation produces `validation_stale`; the review remains pending, the
+workspace remains preserved, and no commit/accept event is created. The
+operator must rerun validation through a new controlled service flow (current UI
+does not expose a manual revalidate button) before acceptance.
+
+## Rework flow
+
+`rework_requested` is a review decision, not a failure retry. It stores an
+immutable terminal review with reason, increments `rework_count`, saves bounded
+`review_feedback`, and requeues the succeeded task without incrementing
+`retry_count`. The supervisor then creates the next clean workspace generation.
+
+The prior workspace, branch, validation, snapshot (if any), and review stay
+intact. The agent prompt points at canonical review history so the next attempt
+can read the newest reason; original task Markdown is not rewritten.
+
+## Reject flow
+
+Reject preserves the succeeded execution task state, workspace, branch,
+validation, optional snapshot, and review history. It does not requeue, delete,
+commit automatically, or modify main.
+
+## Publish-ready semantics
+
+The operator surface reports publish-ready only when the latest review is
+`accepted` and links a snapshot commit. Acceptance additionally requires a
+passed, fresh validation. No separate publish state was added.
+
+Terminal review decisions (`review.accepted`, `review.rework_requested`, and
+`review.rejected`) carry stable event IDs and project outbox records. Restart
+reconciliation rebuilds a missing outbox record from a terminal review record;
+audit deduplication remains event-ID based. Validation lifecycle,
+`review.created`, and `workspace.snapshotted` use normal local dispatcher/audit
+events because their durable source records are already operator-visible.
+
+## Why acceptance does not merge
+
+Accepted means the recorded snapshot changeset passed configured validation and
+an operator accepted it for future publication. It is not merged, rebased, or
+applied to main. No merge endpoint or automatic main mutation exists. The task
+branch and workspace remain preserved for a later, separately designed publish
+architecture.
+
 ## Independent supervisor process
 
 `python -m virtuoso.supervisor` is the explicit worker entrypoint. It loads the
