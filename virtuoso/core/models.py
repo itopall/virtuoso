@@ -88,6 +88,8 @@ class RunState:
     finalization_reason: Optional[str] = None
     finalized_at: Optional[str] = None
     terminal_event_id: Optional[str] = None
+    terminal_event_name: Optional[str] = None
+    terminal_event_critical_completed: bool = False
     terminal_event_emitted: bool = False
 
     def to_dict(self) -> Dict[str, Any]:

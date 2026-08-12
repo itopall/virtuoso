@@ -46,6 +46,7 @@ class ProjectStore:
         self.tasks_dir = self.ai_dir / "tasks"
         self.assets_dir = self.ai_dir / "assets"
         self.decisions_dir = self.ai_dir / "decisions"
+        self.outbox_dir = self.ai_dir / "outbox"
         self.meta_path = self.ai_dir / "meta.json"
         self.initialize()
 

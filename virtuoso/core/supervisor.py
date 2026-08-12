@@ -122,16 +122,16 @@ class DurableRunTracker:
         result: ExecutionResult,
         *,
         task_status: Optional[TaskStatus],
-        before_finalize: Optional[Callable[[TaskStatus], None]] = None,
         terminal_event_id: Optional[str] = None,
+        critical_handlers_completed: bool = False,
     ) -> Optional[TaskStatus]:
         _, _, resolved = task_store.finish_run(
             task_id,
             tracked.run_id,
             result,
             task_status=task_status,
-            before_finalize=before_finalize,
             terminal_event_id=terminal_event_id,
+            critical_handlers_completed=critical_handlers_completed,
         )
         return resolved
 
@@ -218,6 +218,7 @@ class TaskSupervisor:
 
     def run_once(self) -> int:
         executed = 0
+        self.coordination.reconcile_events(limit=50)
         for project_path in self._project_paths():
             project = ProjectStore.from_name(
                 self.coordination.projects_root, project_path.name

@@ -1,6 +1,7 @@
 """Durable task documents and validated state transitions."""
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -8,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from virtuoso.core.models import (
     ExecutionResult,
@@ -26,10 +27,12 @@ from .filesystem import (
 )
 from .project_store import ProjectBoundaryError, ProjectStore
 from .locking import LockManager
+from .outbox import OutboxRecord, OutboxStore
 
 
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 RUN_ID_PATTERN = re.compile(r"^run_[a-f0-9]{32}$")
+LOGGER = logging.getLogger(__name__)
 TERMINAL_STATUSES = {
     TaskStatus.SUCCEEDED,
     TaskStatus.FAILED,
@@ -360,8 +363,8 @@ class TaskStore:
         execution: ExecutionResult,
         *,
         task_status: Optional[TaskStatus],
-        before_finalize: Optional[Callable[[TaskStatus], None]] = None,
         terminal_event_id: Optional[str] = None,
+        critical_handlers_completed: bool = False,
     ) -> tuple[TaskRecord, RunRecord, Optional[TaskStatus]]:
         with self._task_lock(task_id, f"finish-run:{run_id}"):
             task = self.get_task(task_id)
@@ -383,8 +386,6 @@ class TaskStore:
                     TaskStatus.SUCCEEDED if execution.success else TaskStatus.FAILED
                 )
             effective_outcome = resolved_status or requested_outcome
-            if before_finalize is not None:
-                before_finalize(effective_outcome)
             run.state.requested_outcome = requested_outcome.value
             run.state.effective_outcome = effective_outcome.value
             run.state.finalization_reason = (
@@ -394,9 +395,19 @@ class TaskStore:
                 else "requested_outcome"
             )
             run.state.finalized_at = now
-            run.state.terminal_event_id = (
-                terminal_event_id or f"event_{uuid.uuid4().hex}"
-            )
+            if resolved_status is not None:
+                run.state.terminal_event_id = (
+                    terminal_event_id or f"event_{uuid.uuid4().hex}"
+                )
+                run.state.terminal_event_name = {
+                    TaskStatus.SUCCEEDED: "task.completed",
+                    TaskStatus.FAILED: "task.failed",
+                    TaskStatus.CANCELLED: "task.cancelled",
+                    TaskStatus.BLOCKED: "task.failed",
+                }.get(effective_outcome)
+                run.state.terminal_event_critical_completed = (
+                    critical_handlers_completed
+                )
 
             run.state.exit_code = execution.exit_code
             run.state.error_type = execution.error_type
@@ -435,6 +446,14 @@ class TaskStore:
 
             atomic_write_json(run.state_path, run.state.to_dict())
             atomic_write_json(task.state_path, task.state.to_dict())
+            if run.state.terminal_event_name:
+                try:
+                    self._ensure_terminal_outbox_unlocked(task.state, run.state)
+                except (OSError, ValueError):
+                    LOGGER.exception(
+                        "Could not persist terminal outbox event %s",
+                        run.state.terminal_event_id,
+                    )
             return (
                 TaskRecord(task.state, task.task_path, task.state_path),
                 RunRecord(run.state, run.state_path),
@@ -442,13 +461,94 @@ class TaskStore:
             )
 
     def claim_terminal_event(self, task_id: str, run_id: str) -> Optional[str]:
+        """Compatibility helper; delivery ownership now lives in the outbox."""
         with self._task_lock(task_id, f"terminal-event:{run_id}"):
             run = self.get_run(task_id, run_id)
             if not run.state.effective_outcome or run.state.terminal_event_emitted:
                 return None
-            run.state.terminal_event_emitted = True
-            atomic_write_json(run.state_path, run.state.to_dict())
+            self._ensure_terminal_outbox_unlocked(
+                self.get_task(task_id).state, run.state
+            )
             return run.state.terminal_event_id
+
+    def ensure_terminal_outbox(
+        self, task_id: str, run_id: str
+    ) -> Optional[OutboxRecord]:
+        with self._task_lock(task_id, f"ensure-outbox:{run_id}"):
+            task = self.get_task(task_id)
+            run = self.get_run(task_id, run_id)
+            return self._ensure_terminal_outbox_unlocked(task.state, run.state)
+
+    def reconcile_terminal_outboxes(self) -> int:
+        rebuilt = 0
+        records, _ = self.scan_tasks()
+        outbox = OutboxStore(self.project)
+        for task in records:
+            runs, _ = self.scan_runs(task.state.id)
+            for run in runs:
+                state = run.state
+                if not state.terminal_event_id or not state.terminal_event_name:
+                    continue
+                try:
+                    existing = outbox.get(state.terminal_event_id)
+                except FileNotFoundError:
+                    self.ensure_terminal_outbox(task.state.id, state.run_id)
+                    rebuilt += 1
+                    continue
+                if (
+                    existing.delivery_status == "delivered"
+                    and not state.terminal_event_emitted
+                ):
+                    self.mark_terminal_event_delivered(
+                        task.state.id, state.run_id, state.terminal_event_id
+                    )
+        return rebuilt
+
+    def mark_terminal_event_delivered(
+        self, task_id: str, run_id: str, event_id: str
+    ) -> RunRecord:
+        with self._task_lock(task_id, f"outbox-delivered:{run_id}"):
+            run = self.get_run(task_id, run_id)
+            if run.state.terminal_event_id != event_id:
+                raise ValueError(
+                    f"Terminal event identity mismatch: {task_id}/{run_id}"
+                )
+            if not run.state.terminal_event_emitted:
+                run.state.terminal_event_emitted = True
+                atomic_write_json(run.state_path, run.state.to_dict())
+            return RunRecord(run.state, run.state_path)
+
+    def _ensure_terminal_outbox_unlocked(
+        self, task: TaskState, run: RunState
+    ) -> Optional[OutboxRecord]:
+        if not run.terminal_event_id or not run.terminal_event_name:
+            return None
+        delivered = bool(run.terminal_event_emitted)
+        record = OutboxRecord(
+            schema_version=1,
+            event_id=run.terminal_event_id,
+            event_name=run.terminal_event_name,
+            scope="project",
+            project=task.project,
+            task_id=task.id,
+            run_id=run.run_id,
+            agent=run.agent,
+            created_at=run.finalized_at or run.finished_at or _utc_now(),
+            payload={
+                "run_id": run.run_id,
+                "attempt": run.attempt,
+                "status": run.effective_outcome,
+                "error_type": run.error_type,
+                "reason": run.finalization_reason,
+            },
+            delivery_status="delivered" if delivered else "pending",
+            delivery_attempts=0,
+            delivered_at=run.finalized_at if delivered else None,
+            critical_handlers_completed=(
+                run.terminal_event_critical_completed
+            ),
+        )
+        return OutboxStore(self.project).create(record)
 
     def update_state(
         self,
@@ -600,9 +700,11 @@ class TaskStore:
                     f"Cannot complete cancel from {state.status.value}"
                 )
             now = _utc_now()
-            if state.active_run_id:
+            run_id = state.active_run_id
+            run = None
+            if run_id:
                 try:
-                    run = self.get_run(task_id, state.active_run_id)
+                    run = self.get_run(task_id, run_id)
                 except TaskNotFoundError:
                     run = None
                 if run:
@@ -617,6 +719,7 @@ class TaskStore:
                     run.state.terminal_event_id = (
                         run.state.terminal_event_id or f"event_{uuid.uuid4().hex}"
                     )
+                    run.state.terminal_event_name = "task.cancelled"
                     atomic_write_json(run.state_path, run.state.to_dict())
             state.status = TaskStatus.CANCELLED
             state.active_run_id = None
@@ -626,6 +729,14 @@ class TaskStore:
             state.last_error_message = "Cancelled by operator"
             state.error = state.last_error_message
             atomic_write_json(record.state_path, state.to_dict())
+            if run_id and run:
+                try:
+                    self._ensure_terminal_outbox_unlocked(state, run.state)
+                except (OSError, ValueError):
+                    LOGGER.exception(
+                        "Could not persist recovered cancellation outbox %s",
+                        run.state.terminal_event_id,
+                    )
             return TaskRecord(state, record.task_path, record.state_path)
 
     def resume(self, task_id: str) -> TaskRecord:

@@ -51,6 +51,7 @@ class Settings:
     max_retries: int = 0
     retry_delay_seconds: float = 30.0
     cancel_grace_seconds: float = 5.0
+    event_outbox_retry_seconds: float = 30.0
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -88,6 +89,8 @@ class Settings:
             raise ConfigurationError("Retry delay must not be negative")
         if self.cancel_grace_seconds < 0:
             raise ConfigurationError("Cancel grace period must not be negative")
+        if self.event_outbox_retry_seconds <= 0:
+            raise ConfigurationError("Event outbox retry interval must be positive")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -161,6 +164,9 @@ class Settings:
             ),
             cancel_grace_seconds=float(
                 values.get("VIRTUOSO_CANCEL_GRACE_SECONDS", "5")
+            ),
+            event_outbox_retry_seconds=float(
+                values.get("VIRTUOSO_EVENT_OUTBOX_RETRY_SECONDS", "30")
             ),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),

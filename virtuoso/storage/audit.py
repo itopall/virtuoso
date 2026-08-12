@@ -53,7 +53,12 @@ class AuditLogger:
             "status": _event_status(event),
             "payload": event.payload,
         }
-        append_jsonl(self.log_path, record, lock_path=self.lock_path)
+        append_jsonl(
+            self.log_path,
+            record,
+            lock_path=self.lock_path,
+            dedupe_event_id=event.event_id,
+        )
         return record
 
     def subscribe(self, dispatcher: EventDispatcher, event_names: Iterable[str]) -> None:
@@ -66,7 +71,13 @@ class AuditLogger:
             )
 
 
-def append_jsonl(path: Path, record: Dict[str, Any], *, lock_path: Path) -> None:
+def append_jsonl(
+    path: Path,
+    record: Dict[str, Any],
+    *,
+    lock_path: Path,
+    dedupe_event_id: Optional[str] = None,
+) -> bool:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
@@ -76,6 +87,8 @@ def append_jsonl(path: Path, record: Dict[str, Any], *, lock_path: Path) -> None
         timeout_seconds=5,
         stale_after_seconds=300,
     ):
+        if dedupe_event_id and _contains_event_id(destination, dedupe_event_id):
+            return False
         descriptor = os.open(
             str(destination), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600
         )
@@ -86,6 +99,25 @@ def append_jsonl(path: Path, record: Dict[str, Any], *, lock_path: Path) -> None
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+    return True
+
+
+def _contains_event_id(path: Path, event_id: str) -> bool:
+    if not path.exists():
+        return False
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise MalformedAuditLog(
+                    f"Malformed JSONL at {path}:{line_number}: {error.msg}"
+                ) from error
+            if payload.get("event_id") == event_id:
+                return True
+    return False
 
 
 def read_audit_log(path: Path, *, project: Optional[str] = None) -> List[Dict[str, Any]]:

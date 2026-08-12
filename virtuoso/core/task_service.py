@@ -1,5 +1,6 @@
 """Application service shared by CLI, Web, and Telegram gateways."""
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from .models import (
     TaskStatus,
 )
 from .orchestrator import OrchestrationOutcome, Orchestrator
+from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 
 
@@ -62,6 +64,7 @@ ALL_EVENTS = (
     TASK_RECOVERED,
     HANDOFF_CREATED,
 )
+LOGGER = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -128,6 +131,7 @@ class CoordinationService:
         max_retries: int = 0,
         retry_delay_seconds: float = 30.0,
         orphan_policy: str = "blocked",
+        event_outbox_retry_seconds: float = 30.0,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -145,6 +149,7 @@ class CoordinationService:
         self.max_retries = max_retries
         self.retry_delay_seconds = retry_delay_seconds
         self.orphan_policy = orphan_policy
+        self.event_outbox_retry_seconds = event_outbox_retry_seconds
         self.runtime = RuntimeStore(self.projects_root)
 
     def agent_definitions(self) -> List[AgentDefinition]:
@@ -471,8 +476,15 @@ class CoordinationService:
         before = tasks.get_task(task_id).state
         run_id = before.active_run_id
         record = tasks.complete_cancel(task_id)
-        event_id = tasks.claim_terminal_event(task_id, run_id) if run_id else None
-        if not run_id or event_id:
+        if run_id:
+            terminal = tasks.ensure_terminal_outbox(task_id, run_id)
+            if terminal is not None:
+                EventOutboxReconciler(
+                    tasks,
+                    self._dispatcher(project),
+                    retry_seconds=0,
+                ).deliver(terminal.event_id)
+        elif before.status != TaskStatus.CANCELLED:
             event = Event(
                 TASK_CANCELLED,
                 _utc_now(),
@@ -481,10 +493,42 @@ class CoordinationService:
                 agent=record.state.agent,
                 payload={"recovered": True, "run_id": run_id},
             )
-            if event_id:
-                event.event_id = event_id
             self._dispatcher(project).emit(event)
         return record
+
+    def reconcile_events(
+        self,
+        project_name: Optional[str] = None,
+        *,
+        limit: int = 50,
+        force: bool = False,
+    ):
+        projects = [project_name] if project_name else self.list_projects()
+        summaries = []
+        remaining = max(0, limit)
+        for name in projects:
+            if remaining <= 0:
+                break
+            project = ProjectStore.from_name(self.projects_root, name)
+            tasks = TaskStore(project)
+            try:
+                result = EventOutboxReconciler(
+                    tasks,
+                    self._dispatcher(project),
+                    retry_seconds=self.event_outbox_retry_seconds,
+                ).reconcile(limit=remaining, force=force)
+                self.record_storage_issues(result.issues)
+                summaries.append((name, result))
+                remaining -= result.attempted
+            except Exception as error:
+                LOGGER.exception("Event reconciliation failed for %s", name)
+                self.runtime.record_issue(
+                    project=name,
+                    path=f"{name}/.ai/outbox",
+                    record_type="event_delivery",
+                    error=str(error),
+                )
+        return summaries
 
     def resume_task(self, project_name: str, task_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)

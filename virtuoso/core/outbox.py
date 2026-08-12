@@ -1,0 +1,132 @@
+"""Durable project-event delivery and restart reconciliation."""
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from virtuoso.storage.outbox import OutboxIssue, OutboxRecord, OutboxStore
+from virtuoso.storage.task_store import TaskStore
+
+from .events import EventDispatchError, EventDispatcher
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReconciliationResult:
+    rebuilt: int
+    attempted: int
+    delivered: int
+    failed: int
+    issues: List[OutboxIssue]
+
+
+class EventOutboxReconciler:
+    def __init__(
+        self,
+        task_store: TaskStore,
+        dispatcher: EventDispatcher,
+        *,
+        retry_seconds: float = 30.0,
+    ) -> None:
+        self.task_store = task_store
+        self.dispatcher = dispatcher
+        self.retry_seconds = retry_seconds
+        self.outbox = OutboxStore(task_store.project)
+
+    def reconcile(
+        self, *, limit: int = 50, force: bool = False
+    ) -> ReconciliationResult:
+        rebuilt = self.task_store.reconcile_terminal_outboxes()
+        records, issues = self.outbox.scan()
+        attempted = delivered = failed = 0
+        for record in records:
+            if attempted >= max(0, limit):
+                break
+            if record.delivery_status == "delivered":
+                self._sync_delivered_link(record)
+                continue
+            if not force and not self._is_due(record):
+                continue
+            attempted += 1
+            try:
+                succeeded = self.deliver(record.event_id)
+            except (OSError, ValueError):
+                LOGGER.exception(
+                    "Unexpected outbox storage failure for %s", record.event_id
+                )
+                succeeded = False
+            if succeeded:
+                delivered += 1
+            else:
+                failed += 1
+        return ReconciliationResult(
+            rebuilt, attempted, delivered, failed, issues
+        )
+
+    def deliver(self, event_id: str) -> bool:
+        try:
+            record = self.outbox.begin_delivery(event_id)
+        except (OSError, ValueError) as error:
+            LOGGER.exception("Could not begin outbox delivery %s", event_id)
+            return False
+        if record is None:
+            existing = self.outbox.get(event_id)
+            self._sync_delivered_link(existing)
+            return True
+
+        event = record.to_event()
+        if not record.critical_handlers_completed:
+            try:
+                self.dispatcher.emit_critical(event)
+                self.outbox.mark_critical_completed(event_id)
+            except (EventDispatchError, OSError, ValueError) as error:
+                self.outbox.mark_failed(event_id, str(error))
+                return False
+
+        results = self.dispatcher.emit_noncritical(event)
+        audit_results = [item for item in results if item.handler == "audit-jsonl"]
+        if not audit_results or not all(item.success for item in audit_results):
+            error = "Required audit delivery failed"
+            if audit_results:
+                error = audit_results[-1].error or error
+            self.outbox.mark_failed(event_id, error)
+            return False
+
+        failed_noncritical = [
+            item
+            for item in results
+            if item.handler != "audit-jsonl" and not item.success
+        ]
+        warning: Optional[str] = None
+        if failed_noncritical:
+            warning = "Noncritical handlers failed: " + ", ".join(
+                item.handler for item in failed_noncritical
+            )
+        delivered = self.outbox.mark_delivered(event_id, warning=warning)
+        self._sync_delivered_link(delivered)
+        return True
+
+    def _sync_delivered_link(self, record: OutboxRecord) -> None:
+        try:
+            self.task_store.mark_terminal_event_delivered(
+                record.task_id, record.run_id, record.event_id
+            )
+        except (FileNotFoundError, ValueError):
+            LOGGER.exception(
+                "Delivered outbox event has no matching run: %s", record.event_id
+            )
+
+    def _is_due(self, record: OutboxRecord) -> bool:
+        if not record.last_attempt_at:
+            return True
+        try:
+            observed = datetime.fromisoformat(record.last_attempt_at)
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        return age >= self.retry_seconds

@@ -31,6 +31,7 @@ def create_service(
         max_retries=settings.max_retries,
         retry_delay_seconds=settings.retry_delay_seconds,
         orphan_policy=settings.orphan_policy,
+        event_outbox_retry_seconds=settings.event_outbox_retry_seconds,
     )
 
 

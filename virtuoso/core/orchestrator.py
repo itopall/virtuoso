@@ -18,6 +18,7 @@ from .events import (
     TASK_STARTED,
 )
 from .models import Event, ExecutionResult, TaskStatus
+from .outbox import EventOutboxReconciler
 
 
 def _utc_now() -> str:
@@ -187,11 +188,6 @@ class Orchestrator:
                             tracked,
                             result,
                             task_status=TaskStatus.SUCCEEDED,
-                            before_finalize=lambda outcome: (
-                                self.events.emit_critical(completed_event)
-                                if outcome == TaskStatus.SUCCEEDED
-                                else None
-                            ),
                             terminal_event_id=completed_event.event_id,
                         )
                     except EventDispatchError as error:
@@ -433,12 +429,14 @@ class Orchestrator:
         critical_already_emitted: bool = False,
     ) -> None:
         if task_store is not None and tracked is not None:
-            event_id = task_store.claim_terminal_event(
+            terminal = task_store.ensure_terminal_outbox(
                 event.task_id, tracked.run_id
             )
-            if event_id is None:
-                return
-            event.event_id = event_id
+            if terminal is not None:
+                EventOutboxReconciler(
+                    task_store, self.events, retry_seconds=0
+                ).deliver(terminal.event_id)
+            return
         if not critical_already_emitted:
             try:
                 self.events.emit_critical(event)
