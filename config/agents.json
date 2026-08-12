@@ -8,6 +8,19 @@
       "enabled": true,
       "executable": "claude",
       "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.refactor",
+        "code.debug",
+        "test.write",
+        "test.fix",
+        "architecture.analyze",
+        "documentation.write",
+        "review.suggest",
+        "shell.execute"
+      ],
+      "priority": 60,
       "fallback": ["antigravity"],
       "fallback_on": ["quota", "unavailable"]
     },
@@ -17,6 +30,14 @@
       "enabled": true,
       "executable": "agy",
       "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.debug",
+        "test.write",
+        "shell.execute"
+      ],
+      "priority": 40,
       "fallback": [],
       "fallback_on": []
     },
@@ -26,6 +47,17 @@
       "enabled": true,
       "executable": "codex",
       "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.refactor",
+        "code.debug",
+        "test.write",
+        "test.fix",
+        "documentation.write",
+        "shell.execute"
+      ],
+      "priority": 50,
       "fallback": [],
       "fallback_on": []
     }

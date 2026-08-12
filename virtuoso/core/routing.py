@@ -1,0 +1,214 @@
+"""Deterministic, explainable initial agent routing."""
+
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Optional, Tuple
+
+from virtuoso.agents.capabilities import AgentTaskCapability
+from virtuoso.agents.registry import AgentRegistry
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class RoutingMode(str):
+    EXPLICIT = "explicit"
+    AUTOMATIC = "automatic"
+
+
+@dataclass(frozen=True)
+class RoutingRequest:
+    task_id: str
+    project: str
+    requested_agent: str
+    required_capabilities: Tuple[AgentTaskCapability, ...]
+    preferred_capabilities: Tuple[AgentTaskCapability, ...] = ()
+    excluded_agents: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RoutingCandidate:
+    agent: str
+    eligible: bool
+    available: bool
+    matched_required: Tuple[str, ...]
+    missing_required: Tuple[str, ...]
+    matched_preferred: Tuple[str, ...]
+    priority: int
+    score: int
+    reason: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> "RoutingCandidate":
+        values = dict(payload)
+        for name in ("matched_required", "missing_required", "matched_preferred"):
+            values[name] = tuple(values.get(name, ()))
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    schema_version: int
+    routing_id: str
+    task_id: str
+    project: str
+    attempt: int
+    selected_agent: Optional[str]
+    mode: str
+    required_capabilities: Tuple[str, ...]
+    preferred_capabilities: Tuple[str, ...]
+    excluded_agents: Tuple[str, ...]
+    matched_capabilities: Tuple[str, ...]
+    candidate_scores: Tuple[RoutingCandidate, ...]
+    reason: str
+    created_at: str
+    event_id: str = field(default_factory=lambda: f"event_{uuid.uuid4().hex}")
+
+    @property
+    def succeeded(self) -> bool:
+        return self.selected_agent is not None
+
+    def to_dict(self) -> dict:
+        payload = asdict(self)
+        payload["candidate_scores"] = [item.to_dict() for item in self.candidate_scores]
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> "RoutingDecision":
+        values = dict(payload)
+        for name in (
+            "required_capabilities",
+            "preferred_capabilities",
+            "excluded_agents",
+            "matched_capabilities",
+        ):
+            values[name] = tuple(values.get(name, ()))
+        values["candidate_scores"] = tuple(
+            RoutingCandidate.from_dict(item) for item in values.get("candidate_scores", ())
+        )
+        return cls(**values)
+
+
+class AgentRouter:
+    """Routes only from declared metadata; task prose is never inspected."""
+
+    def __init__(self, registry: AgentRegistry) -> None:
+        self.registry = registry
+
+    def route(self, request: RoutingRequest, *, attempt: int) -> RoutingDecision:
+        mode = (
+            RoutingMode.AUTOMATIC
+            if request.requested_agent == "auto"
+            else RoutingMode.EXPLICIT
+        )
+        candidates = tuple(
+            self._candidate(
+                definition,
+                request,
+                mode,
+                evaluate=(
+                    mode == RoutingMode.AUTOMATIC
+                    or definition.key == request.requested_agent
+                ),
+            )
+            for definition in self.registry.definitions(enabled_only=False)
+        )
+        selected = None
+        reason = "no_eligible_agent"
+        matched: Tuple[str, ...] = ()
+        if mode == RoutingMode.EXPLICIT:
+            candidate = next(
+                (item for item in candidates if item.agent == request.requested_agent),
+                None,
+            )
+            if candidate is not None and candidate.eligible:
+                selected = candidate.agent
+                matched = candidate.matched_required + candidate.matched_preferred
+                reason = candidate.reason
+        else:
+            eligible = [item for item in candidates if item.eligible]
+            if eligible:
+                # score desc, then stable key asc. No randomness or runtime history.
+                eligible.sort(key=lambda item: (-item.score, item.agent))
+                chosen = eligible[0]
+                selected = chosen.agent
+                matched = chosen.matched_required + chosen.matched_preferred
+                reason = chosen.reason
+        return RoutingDecision(
+            schema_version=1,
+            routing_id=f"routing_{uuid.uuid4().hex}",
+            task_id=request.task_id,
+            project=request.project,
+            attempt=attempt,
+            selected_agent=selected,
+            mode=mode,
+            required_capabilities=tuple(item.value for item in request.required_capabilities),
+            preferred_capabilities=tuple(item.value for item in request.preferred_capabilities),
+            excluded_agents=request.excluded_agents,
+            matched_capabilities=tuple(dict.fromkeys(matched)),
+            candidate_scores=candidates,
+            reason=reason,
+            created_at=_utc_now(),
+        )
+
+    def _candidate(
+        self,
+        definition,
+        request: RoutingRequest,
+        mode: str,
+        *,
+        evaluate: bool,
+    ) -> RoutingCandidate:
+        capabilities = set(definition.capabilities)
+        required = set(request.required_capabilities)
+        preferred = set(request.preferred_capabilities)
+        matched_required = tuple(sorted(item.value for item in required & capabilities))
+        missing_required = tuple(sorted(item.value for item in required - capabilities))
+        matched_preferred = tuple(sorted(item.value for item in preferred & capabilities))
+        available = False
+        probe_reason = None
+        if definition.enabled and evaluate:
+            probe = self.registry.detect(definition.key)
+            available = bool(probe.available and probe.supported)
+            probe_reason = "unsupported" if probe.available else "unavailable"
+        excluded = definition.key in request.excluded_agents
+        explicit = mode == RoutingMode.EXPLICIT and definition.key == request.requested_agent
+        eligible = definition.enabled and available and not excluded
+        if not explicit:
+            eligible = eligible and not missing_required
+        elif missing_required and eligible:
+            probe_reason = "explicit capability override"
+        score = len(matched_preferred) * 1000 + definition.priority
+        if not evaluate:
+            reason = "not evaluated in explicit mode"
+        elif not definition.enabled:
+            reason = "disabled"
+        elif excluded:
+            reason = "excluded"
+        elif not available:
+            reason = (probe_reason or "unavailable")[:160]
+        elif missing_required and not explicit:
+            reason = "missing " + ", ".join(missing_required)
+        elif explicit and missing_required:
+            reason = "explicit override; missing " + ", ".join(missing_required)
+        else:
+            reason = (
+                f"matched {len(matched_required)} required, "
+                f"{len(matched_preferred)} preferred; priority {definition.priority}"
+            )
+        return RoutingCandidate(
+            agent=definition.key,
+            eligible=eligible,
+            available=available,
+            matched_required=matched_required,
+            missing_required=missing_required,
+            matched_preferred=matched_preferred,
+            priority=definition.priority,
+            score=score,
+            reason=reason[:200],
+        )

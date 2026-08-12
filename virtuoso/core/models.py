@@ -96,6 +96,12 @@ class TaskState:
     status: TaskStatus = TaskStatus.QUEUED
     agent: Optional[str] = None
     requested_agent: Optional[str] = None
+    selected_agent: Optional[str] = None
+    routing_mode: str = "explicit"
+    required_capabilities: List[str] = field(default_factory=list)
+    preferred_capabilities: List[str] = field(default_factory=list)
+    excluded_agents: List[str] = field(default_factory=list)
+    routing_decision_id: Optional[str] = None
     attempt: int = 0
     created_at: str = ""
     updated_at: str = ""
@@ -122,6 +128,12 @@ class TaskState:
         accepted = {item.name for item in fields(cls)}
         values = {key: value for key, value in payload.items() if key in accepted}
         values["status"] = TaskStatus(values.get("status", TaskStatus.QUEUED))
+        requested = values.get("requested_agent") or values.get("agent")
+        values.setdefault("requested_agent", requested)
+        values.setdefault("selected_agent", values.get("agent"))
+        values.setdefault(
+            "routing_mode", "automatic" if requested == "auto" else "explicit"
+        )
         return cls(**values)
 
 

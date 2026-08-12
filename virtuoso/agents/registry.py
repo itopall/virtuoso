@@ -4,9 +4,14 @@ import importlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Type
+from typing import Dict, Iterable, List, Optional, Tuple, Type
 
-from .base import BaseAgentAdapter
+from .base import AgentCapability, BaseAgentAdapter
+from .capabilities import (
+    DEFAULT_TASK_CAPABILITIES,
+    AgentTaskCapability,
+    parse_agent_capabilities,
+)
 
 
 class AgentConfigError(ValueError):
@@ -23,6 +28,8 @@ class AgentDefinition:
     timeout_seconds: float
     fallback: List[str] = field(default_factory=list)
     fallback_on: List[str] = field(default_factory=list)
+    capabilities: Tuple[AgentTaskCapability, ...] = DEFAULT_TASK_CAPABILITIES
+    priority: int = 50
 
 
 class AgentRegistry:
@@ -38,6 +45,7 @@ class AgentRegistry:
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
+            self._validate_definition(definition)
             self._definitions[definition.key] = definition
         if default_agent not in self._definitions:
             raise AgentConfigError(f"Unknown default agent: {default_agent}")
@@ -81,6 +89,14 @@ class AgentRegistry:
                     fallback_on=_string_list(
                         values.get("fallback_on", []), "fallback_on", key
                     ),
+                    capabilities=parse_agent_capabilities(
+                        values.get(
+                            "capabilities",
+                            [item.value for item in DEFAULT_TASK_CAPABILITIES],
+                        ),
+                        field_name=f"agent {key} capabilities",
+                    ),
+                    priority=values.get("priority", 50),
                 )
             except (TypeError, ValueError) as error:
                 raise AgentConfigError(f"Invalid agent {key}: {error}") from error
@@ -122,11 +138,54 @@ class AgentRegistry:
             )
         return self._adapters[key]
 
+    def detect(self, key: str):
+        """Return the adapter's existing normalized executable probe result."""
+        adapter = self.get(key)
+        detect = getattr(adapter, "detect", None)
+        if detect is None:
+            # Backward compatibility for explicitly injected legacy adapters.
+            # Config-loaded adapters must still satisfy BaseAgentAdapter.
+            return AgentCapability(
+                available=True,
+                executable="configured-instance",
+                version=None,
+                supported=True,
+                reason="legacy configured adapter instance",
+            )
+        return detect()
+
+    def supports(
+        self, key: str, required: Iterable[AgentTaskCapability]
+    ) -> bool:
+        definition = self.get_definition(key)
+        return set(required).issubset(definition.capabilities)
+
     def register_instance(
         self, definition: AgentDefinition, adapter: BaseAgentAdapter
     ) -> None:
+        self._validate_definition(definition)
         self._definitions[definition.key] = definition
         self._adapters[definition.key] = adapter
+
+    @staticmethod
+    def _validate_definition(definition: AgentDefinition) -> None:
+        try:
+            parsed = parse_agent_capabilities(
+                definition.capabilities,
+                field_name=f"agent {definition.key} capabilities",
+            )
+        except ValueError as error:
+            raise AgentConfigError(str(error)) from error
+        if tuple(definition.capabilities) != parsed:
+            raise AgentConfigError(
+                f"Agent {definition.key} capabilities must be typed and unique"
+            )
+        if isinstance(definition.priority, bool) or not isinstance(
+            definition.priority, int
+        ) or not 0 <= definition.priority <= 100:
+            raise AgentConfigError(
+                f"Agent {definition.key} priority must be an integer from 0 to 100"
+            )
 
 
 def _load_adapter(path: str) -> Type[BaseAgentAdapter]:

@@ -9,6 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 
+from virtuoso.agents.capabilities import (
+    DEFAULT_TASK_CAPABILITIES,
+    AgentTaskCapability,
+    parse_agent_capabilities,
+)
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
@@ -21,6 +26,7 @@ from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.outbox import OutboxRecord
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
+from virtuoso.storage.routing_store import RoutingStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.task_store import (
     InvalidTaskTransition,
@@ -37,6 +43,8 @@ from .events import (
     CLEANUP_AUTHORIZED,
     CLEANUP_COMPLETED,
     CLEANUP_FAILED,
+    ROUTING_FAILED,
+    ROUTING_SELECTED,
     CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
@@ -92,6 +100,7 @@ from .models import (
     PublishStatus,
 )
 from .orchestrator import OrchestrationOutcome, Orchestrator
+from .routing import AgentRouter, RoutingDecision, RoutingRequest
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
@@ -137,6 +146,8 @@ ALL_EVENTS = (
     CLEANUP_AUTHORIZED,
     CLEANUP_COMPLETED,
     CLEANUP_FAILED,
+    ROUTING_SELECTED,
+    ROUTING_FAILED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -173,6 +184,7 @@ class TaskDetails:
     validations: List[ValidationResult] = field(default_factory=list)
     reviews: List[ReviewRecord] = field(default_factory=list)
     publishes: List[PublishRecord] = field(default_factory=list)
+    routings: List[RoutingDecision] = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -192,8 +204,11 @@ class TaskDetails:
         )
         payload.update(
             {
-                "selected_agent": self.state.requested_agent or self.state.agent,
+                "requested_agent": self.state.requested_agent,
+                "selected_agent": self.state.selected_agent or self.state.agent,
                 "current_agent": self.state.agent,
+                "routing": self.routings[-1].to_dict() if self.routings else None,
+                "routings": [item.to_dict() for item in self.routings],
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -258,6 +273,7 @@ class CoordinationService:
         self.projects_root = Path(projects_root).resolve()
         self.projects_root.mkdir(parents=True, exist_ok=True)
         self.agent_registry = agent_registry
+        self.agent_router = AgentRouter(agent_registry)
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
@@ -392,6 +408,40 @@ class CoordinationService:
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
 
+    def agent_statuses(self) -> List[dict]:
+        statuses = []
+        for definition in self.agent_registry.definitions(enabled_only=False):
+            available = False
+            supported = False
+            version = None
+            reason = "disabled" if not definition.enabled else None
+            if definition.enabled:
+                try:
+                    probe = self.agent_registry.detect(definition.key)
+                    available = probe.available
+                    supported = probe.supported
+                    version = probe.version
+                    reason = (
+                        None
+                        if probe.available and probe.supported
+                        else "unsupported" if probe.available else "unavailable"
+                    )
+                except (KeyError, ValueError, OSError) as error:
+                    reason = str(error)[:160]
+            statuses.append(
+                {
+                    "key": definition.key,
+                    "display_name": definition.display_name,
+                    "enabled": definition.enabled,
+                    "available": available and supported,
+                    "version": version,
+                    "capabilities": [item.value for item in definition.capabilities],
+                    "priority": definition.priority,
+                    "reason": reason,
+                }
+            )
+        return statuses
+
     def list_projects(self) -> List[str]:
         names = sorted(
             path.name
@@ -457,9 +507,11 @@ class CoordinationService:
         validations, validation_issues = ValidationStore(tasks.project).scan(task_id)
         reviews, review_issues = ReviewStore(tasks.project).scan(task_id)
         publishes, publish_issues = PublishStore(tasks.project).scan(task_id)
+        routings, routing_issues = RoutingStore(tasks.project).scan(task_id)
         self.record_storage_issues(validation_issues)
         self.record_storage_issues(review_issues)
         self.record_storage_issues(publish_issues)
+        self.record_storage_issues(routing_issues)
         return TaskDetails(
             record.state,
             runs,
@@ -468,6 +520,7 @@ class CoordinationService:
             validations,
             reviews,
             publishes,
+            routings,
         )
 
     def list_workspaces(self, project_name: Optional[str] = None):
@@ -643,11 +696,35 @@ class CoordinationService:
         source: str = "CLI",
         asset_name: Optional[str] = None,
         asset_content: Optional[bytes] = None,
+        required_capabilities: Iterable[str | AgentTaskCapability] = (),
+        preferred_capabilities: Iterable[str | AgentTaskCapability] = (),
+        excluded_agents: Iterable[str] = (),
     ) -> TaskSubmission:
         if not description.strip():
             raise ValueError("Task description must not be empty")
         agent_key = agent or self.agent_registry.default_agent
-        self.agent_registry.get_definition(agent_key)
+        routing_mode = "automatic" if agent_key == "auto" else "explicit"
+        if routing_mode == "explicit":
+            self.agent_registry.get_definition(agent_key)
+        required = parse_agent_capabilities(
+            required_capabilities or DEFAULT_TASK_CAPABILITIES,
+            field_name="required_capabilities",
+        )
+        preferred = parse_agent_capabilities(
+            preferred_capabilities,
+            field_name="preferred_capabilities",
+            allow_empty=True,
+        )
+        excluded = tuple(excluded_agents)
+        if len(excluded) != len(set(excluded)):
+            raise ValueError("excluded_agents contains duplicates")
+        unknown_excluded = set(excluded) - set(
+            self.agent_registry.keys(enabled_only=False)
+        )
+        if unknown_excluded:
+            raise ValueError(
+                "Unknown excluded agents: " + ", ".join(sorted(unknown_excluded))
+            )
         if asset_content is not None and len(asset_content) > self.max_upload_bytes:
             raise ValueError(f"Upload exceeds {self.max_upload_bytes} byte limit")
         selected_project = project_name or generate_project_slug(description)
@@ -686,6 +763,8 @@ class CoordinationService:
                 f"# Task {task_id}\n"
                 f"- **Project:** {project.project_name}\n"
                 f"- **Agent:** {agent_key}\n"
+                f"- **Required capabilities:** {', '.join(item.value for item in required)}\n"
+                f"- **Preferred capabilities:** {', '.join(item.value for item in preferred) or 'Yok'}\n"
                 f"- **Asset:** {asset_reference}\n"
                 f"- **Source:** {source}\n\n"
                 f"## Görev\n{description}\n"
@@ -695,6 +774,10 @@ class CoordinationService:
                 agent=agent_key,
                 task_id=task_id,
                 max_retries=self.max_retries,
+                routing_mode=routing_mode,
+                required_capabilities=(item.value for item in required),
+                preferred_capabilities=(item.value for item in preferred),
+                excluded_agents=excluded,
             )
             dispatcher = self._dispatcher(project)
             if not project_existed:
@@ -743,13 +826,14 @@ class CoordinationService:
         tasks = TaskStore(project)
         record = tasks.get_task(task_id)
         agent_key = agent or record.state.agent or self.agent_registry.default_agent
+        requested_agent = agent or record.state.requested_agent or self.agent_registry.default_agent
         dispatcher = self._dispatcher(project)
         if self.workspace_mode == "worktree":
             return self._execute_worktree_task(
                 project,
                 tasks,
                 record,
-                agent_key,
+                requested_agent,
                 dispatcher,
                 supervisor_id=supervisor_id,
                 on_run_started=on_run_started,
@@ -762,32 +846,37 @@ class CoordinationService:
                 timeout_seconds=self.lock_timeout_seconds,
                 stale_after_seconds=self.stale_lock_seconds,
             ):
-                claimed = tasks.get_task(task_id)
-                if claimed.state.status != TaskStatus.QUEUED:
+                current = tasks.get_task(task_id)
+                if current.state.status != TaskStatus.QUEUED:
                     result = ExecutionResult(
                         False,
                         agent_key,
                         None,
                         stderr=(
                             "Task is not runnable: "
-                            f"{claimed.state.status.value}"
+                            f"{current.state.status.value}"
                         ),
                         error_type="task_not_runnable",
                         started_at=_utc_now(),
                         finished_at=_utc_now(),
                     )
-                    return OrchestrationOutcome(
-                        False, agent_key, None, result, [result]
-                    )
+                    return OrchestrationOutcome(False, requested_agent, None, result, [result])
+                claimed = tasks.claim_for_execution(task_id)
+                routed = self._route_claimed_task(
+                    project, tasks, claimed, requested_agent, dispatcher
+                )
+                if isinstance(routed, OrchestrationOutcome):
+                    return routed
                 return self._run_claimed_task(
                     project,
                     tasks,
                     record,
-                    agent_key,
+                    routed.selected_agent,
                     dispatcher,
                     supervisor_id=supervisor_id,
                     on_run_started=on_run_started,
                     on_process_started=on_process_started,
+                    required_capabilities=routed.required_capabilities,
                 )
         except LockTimeoutError as error:
             current = tasks.get_task(task_id)
@@ -827,11 +916,17 @@ class CoordinationService:
         on_process_started: Optional[Callable[[str, int], None]],
     ) -> OrchestrationOutcome:
         try:
-            claimed = tasks.claim_for_workspace(record.state.id, agent_key)
+            claimed = tasks.claim_for_execution(record.state.id)
         except InvalidTaskTransition:
             return self._not_runnable_outcome(
                 tasks, record.state.id, agent_key
             )
+        routed = self._route_claimed_task(
+            project, tasks, claimed, agent_key, dispatcher
+        )
+        if isinstance(routed, OrchestrationOutcome):
+            return routed
+        agent_key = routed.selected_agent
         manager = self.workspace_manager
         if manager is None:  # validated at construction; defensive boundary
             raise RuntimeError("Workspace manager is unavailable")
@@ -879,7 +974,73 @@ class CoordinationService:
             on_run_started=on_run_started,
             on_process_started=on_process_started,
             workspace=workspace,
+            required_capabilities=routed.required_capabilities,
         )
+
+    def _route_claimed_task(
+        self,
+        project: ProjectStore,
+        tasks: TaskStore,
+        claimed,
+        requested_agent: str,
+        dispatcher: EventDispatcher,
+    ):
+        required = parse_agent_capabilities(
+            claimed.state.required_capabilities or DEFAULT_TASK_CAPABILITIES,
+            field_name="required_capabilities",
+        )
+        preferred = parse_agent_capabilities(
+            claimed.state.preferred_capabilities,
+            field_name="preferred_capabilities",
+            allow_empty=True,
+        )
+        request = RoutingRequest(
+            task_id=claimed.state.id,
+            project=project.project_name,
+            requested_agent=requested_agent,
+            required_capabilities=required,
+            preferred_capabilities=preferred,
+            excluded_agents=tuple(claimed.state.excluded_agents),
+        )
+        decision = self.agent_router.route(request, attempt=claimed.state.attempt + 1)
+        RoutingStore(project).create(decision)
+        event_name = ROUTING_SELECTED if decision.succeeded else ROUTING_FAILED
+        dispatcher.emit(
+            Event(
+                event_name,
+                decision.created_at,
+                project.project_name,
+                task_id=claimed.state.id,
+                agent=decision.selected_agent,
+                event_id=decision.event_id,
+                payload={
+                    "routing_id": decision.routing_id,
+                    "mode": decision.mode,
+                    "selected_agent": decision.selected_agent,
+                    "required_capabilities": list(decision.required_capabilities),
+                    "reason": decision.reason[:200],
+                },
+            )
+        )
+        if decision.selected_agent is None:
+            tasks.block_routing_failure(claimed.state.id, decision.reason)
+            result = ExecutionResult(
+                False,
+                requested_agent,
+                None,
+                stderr=decision.reason,
+                error_type="no_eligible_agent",
+                started_at=decision.created_at,
+                finished_at=_utc_now(),
+            )
+            return OrchestrationOutcome(False, requested_agent, None, result, [result])
+        tasks.record_routing(
+            claimed.state.id,
+            routing_decision_id=decision.routing_id,
+            selected_agent=decision.selected_agent,
+            routing_mode=decision.mode,
+        )
+        return decision
 
     def _run_claimed_task(
         self,
@@ -893,6 +1054,7 @@ class CoordinationService:
         on_run_started: Optional[Callable[[str], None]],
         on_process_started: Optional[Callable[[str, int], None]],
         workspace: Optional[WorkspaceState] = None,
+        required_capabilities: Iterable[str] = (),
     ) -> OrchestrationOutcome:
         manager = self.workspace_manager
 
@@ -931,6 +1093,7 @@ class CoordinationService:
                 record.state.id,
                 agent_key,
                 execution_path=execution_path,
+                required_capabilities=required_capabilities,
             )
         finally:
             if workspace is not None and manager is not None:

@@ -10,7 +10,9 @@ from virtuoso.agents.base import BaseAgentAdapter
 from virtuoso.agents.claude import ClaudeAdapter, ClaudeCodeAdapter
 from virtuoso.agents.codex import CodexAdapter
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
+from virtuoso.agents.capabilities import DEFAULT_TASK_CAPABILITIES, parse_agent_capabilities
 from virtuoso.core.orchestrator import Orchestrator
+from virtuoso.core.routing import AgentRouter, RoutingRequest
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.vcs.git import GitAdapter
 
@@ -43,8 +45,39 @@ class AgentOrchestrator:
     def registry(self):
         return {key: self.agent_registry.get(key) for key in self.agent_registry.keys()}
 
-    def run_task(self, agent_key: str, task_file: str) -> bool:
-        outcome = self.core.execute_path(self.memory, Path(task_file), agent_key)
+    def run_task(
+        self,
+        agent_key: str,
+        task_file: str,
+        *,
+        required_capabilities=(),
+        preferred_capabilities=(),
+    ) -> bool:
+        required = parse_agent_capabilities(
+            required_capabilities or DEFAULT_TASK_CAPABILITIES,
+            field_name="required_capabilities",
+        )
+        preferred = parse_agent_capabilities(
+            preferred_capabilities,
+            field_name="preferred_capabilities",
+            allow_empty=True,
+        )
+        decision = AgentRouter(self.agent_registry).route(
+            RoutingRequest(
+                task_id=Path(task_file).stem,
+                project=self.memory.project_name,
+                requested_agent=agent_key,
+                required_capabilities=required,
+                preferred_capabilities=preferred,
+            ),
+            attempt=1,
+        )
+        if decision.selected_agent is None:
+            self.memory.log_action("router", decision.reason, "BLOCKED")
+            return False
+        outcome = self.core.execute_path(
+            self.memory, Path(task_file), decision.selected_agent
+        )
         if outcome.success and outcome.completed_by:
             self.memory.log_action(
                 outcome.completed_by, f"Processed {task_file}", "SUCCESS"
@@ -90,6 +123,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Yeni proje için .ai/ yapısını sıfırdan kurar",
     )
     parser.add_argument("--agent", help="Tetiklenecek ajan adı")
+    parser.add_argument(
+        "--require-capability",
+        action="append",
+        default=[],
+        help="Required declarative agent capability (repeatable)",
+    )
+    parser.add_argument(
+        "--prefer-capability",
+        action="append",
+        default=[],
+        help="Preferred declarative agent capability (repeatable)",
+    )
     parser.add_argument("--task", help="Çalıştırılacak task dosyasının yolu")
     parser.add_argument("--project", default=".", help="Projenin kök dizini")
     parser.add_argument("--agent-config", help="Agent registry JSON yolu")
@@ -103,7 +148,12 @@ def main() -> int:
         print("✅ Proje için .ai/ altyapısı başarıyla kuruldu!")
         return 0
     if args.agent and args.task:
-        return 0 if orchestrator.run_task(args.agent, args.task) else 1
+        return 0 if orchestrator.run_task(
+            args.agent,
+            args.task,
+            required_capabilities=args.require_capability,
+            preferred_capabilities=args.prefer_capability,
+        ) else 1
     print(
         "⚠️ Lütfen geçerli bir komut girin. Örn: python3 orchestrator.py "
         "--init-project veya --agent claude-code --task .ai/tasks/task_001.md"

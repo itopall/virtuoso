@@ -320,7 +320,6 @@ class TaskSupervisor:
             outcome = self.coordination.execute_task(
                 project_name,
                 task_id,
-                record.state.requested_agent or record.state.agent,
                 supervisor_id=self.owner_id,
                 on_run_started=lambda run_id: self._on_run_started(
                     task_id, run_id

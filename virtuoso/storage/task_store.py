@@ -148,6 +148,11 @@ class TaskStore:
         agent: Optional[str] = None,
         task_id: Optional[str] = None,
         max_retries: int = 0,
+        *,
+        routing_mode: str = "explicit",
+        required_capabilities: Iterable[str] = (),
+        preferred_capabilities: Iterable[str] = (),
+        excluded_agents: Iterable[str] = (),
     ) -> TaskRecord:
         identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
@@ -160,6 +165,11 @@ class TaskStore:
             status=TaskStatus.QUEUED,
             agent=agent,
             requested_agent=agent,
+            selected_agent=None if routing_mode == "automatic" else agent,
+            routing_mode=routing_mode,
+            required_capabilities=list(required_capabilities),
+            preferred_capabilities=list(preferred_capabilities),
+            excluded_agents=list(excluded_agents),
             attempt=0,
             created_at=created_at,
             updated_at=created_at,
@@ -258,9 +268,9 @@ class TaskStore:
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
-    def claim_for_workspace(self, task_id: str, agent: str) -> TaskRecord:
-        """Atomically reserve a queued task before external workspace creation."""
-        with self._task_lock(task_id, f"workspace-claim:{agent}"):
+    def claim_for_execution(self, task_id: str) -> TaskRecord:
+        """Atomically reserve a queued task before routing and external mutation."""
+        with self._task_lock(task_id, "execution-claim"):
             record = self.get_task(task_id)
             state = record.state
             if state.status != TaskStatus.QUEUED:
@@ -269,7 +279,6 @@ class TaskStore:
                 )
             now = _utc_now()
             state.status = TaskStatus.RUNNING
-            state.agent = agent
             state.started_at = state.started_at or now
             state.updated_at = now
             state.completed_at = None
@@ -277,6 +286,44 @@ class TaskStore:
             state.error = None
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
+
+    def claim_for_workspace(self, task_id: str, agent: Optional[str] = None) -> TaskRecord:
+        """Backward-compatible wrapper around the route-before-workspace claim."""
+        record = self.claim_for_execution(task_id)
+        if agent is not None:
+            return self.record_routing(
+                task_id,
+                routing_decision_id=None,
+                selected_agent=agent,
+                routing_mode=record.state.routing_mode,
+            )
+        return record
+
+    def record_routing(
+        self,
+        task_id: str,
+        *,
+        routing_decision_id: Optional[str],
+        selected_agent: str,
+        routing_mode: str,
+    ) -> TaskRecord:
+        with self._task_lock(task_id, f"routing:{routing_decision_id or selected_agent}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RUNNING or state.active_run_id is not None:
+                raise InvalidTaskTransition(
+                    f"Cannot record routing from {state.status.value}"
+                )
+            state.agent = selected_agent
+            state.selected_agent = selected_agent
+            state.routing_mode = routing_mode
+            state.routing_decision_id = routing_decision_id
+            state.updated_at = _utc_now()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def block_routing_failure(self, task_id: str, message: str) -> TaskRecord:
+        return self.block_workspace_failure(task_id, message, "no_eligible_agent")
 
     def block_workspace_failure(
         self, task_id: str, message: str, error_type: str

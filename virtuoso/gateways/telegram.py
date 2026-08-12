@@ -440,7 +440,7 @@ async def handle_media_and_task(
         submission = service.submit_task(
             caption,
             principal=_principal(update, service),
-            agent=service.agent_registry.default_agent,
+            agent=settings.telegram_default_agent or service.agent_registry.default_agent,
             project_name=project,
             source="Telegram Remote Gateway",
             asset_name=asset_name,
@@ -544,12 +544,16 @@ def _format_task(task) -> str:
     validation = task.get("validation") or {}
     review = task.get("review") or {}
     publish = task.get("publish") or {}
+    routing = task.get("routing") or {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
         f"Status: {task['status']}\n"
+        f"Routing: {task.get('routing_mode') or '-'} · requested "
+        f"{task.get('requested_agent') or '-'}\n"
         f"Selected/Current: {task.get('selected_agent') or '-'} / "
         f"{task.get('current_agent') or '-'}\n"
+        f"Routing reason: {routing.get('reason') or '-'}\n"
         f"Attempts/Retries: {task.get('attempt_count', 0)} / "
         f"{task.get('retry_count', 0)}\n"
         f"PID: {task.get('active_pid') or '-'}\n"

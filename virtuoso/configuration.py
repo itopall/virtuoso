@@ -65,6 +65,7 @@ class Settings:
     web_principal: str = "operator:local"
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
+    telegram_default_agent: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.web_port <= 0 or self.web_port > 65535:
@@ -278,4 +279,7 @@ class Settings:
             ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
+            telegram_default_agent=(
+                values.get("VIRTUOSO_TELEGRAM_DEFAULT_AGENT") or None
+            ),
         )

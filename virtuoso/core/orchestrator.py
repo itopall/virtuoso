@@ -3,8 +3,9 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Iterable, List, Optional
 
+from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
@@ -52,6 +53,7 @@ class Orchestrator:
         agent_key: str,
         *,
         execution_path: Optional[Path] = None,
+        required_capabilities: Iterable[str | AgentTaskCapability] = (),
     ) -> OrchestrationOutcome:
         record = task_store.get_task(task_id)
         return self._execute(
@@ -61,6 +63,11 @@ class Orchestrator:
             requested_agent=agent_key,
             task_store=task_store,
             execution_path=execution_path,
+            required_capabilities=parse_agent_capabilities(
+                required_capabilities,
+                field_name="required_capabilities",
+                allow_empty=True,
+            ),
         )
 
     def execute_path(
@@ -73,6 +80,7 @@ class Orchestrator:
             requested_agent=agent_key,
             task_store=None,
             execution_path=None,
+            required_capabilities=(),
         )
 
     def _execute(
@@ -84,6 +92,7 @@ class Orchestrator:
         requested_agent: str,
         task_store: Optional[TaskStore],
         execution_path: Optional[Path],
+        required_capabilities: Iterable[AgentTaskCapability],
     ) -> OrchestrationOutcome:
         pending = [requested_agent]
         visited = set()
@@ -287,7 +296,17 @@ class Orchestrator:
                 )
 
             if result.error_type in definition.fallback_on:
-                pending.extend(definition.fallback)
+                for fallback_key in definition.fallback:
+                    try:
+                        if not self.registry.supports(
+                            fallback_key, required_capabilities
+                        ):
+                            continue
+                        availability = self.registry.detect(fallback_key)
+                    except (KeyError, ValueError):
+                        continue
+                    if availability.available and availability.supported:
+                        pending.append(fallback_key)
             if pending and task_store and tracked:
                 self.run_tracker.finish_attempt(
                     task_store,

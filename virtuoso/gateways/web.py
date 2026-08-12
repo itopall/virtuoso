@@ -77,11 +77,12 @@ def create_app(
         project_items = "".join(
             f"<li>📁 {html.escape(name)}</li>" for name in projects
         ) or "<li>Henüz aktif proje yok</li>"
-        agent_options = "".join(
+        agent_options = '<option value="auto">Auto (deterministic routing)</option>' + "".join(
             f'<option value="{html.escape(agent.key)}">'
             f"{html.escape(agent.display_name)}</option>"
             for agent in coordination.agent_definitions()
         )
+        agent_rows = "".join(_agent_row(item) for item in coordination.agent_statuses())
         visible_tasks = [
             item for item in coordination.list_tasks()
             if coordination.can(principal, Capability.TASK_READ, item.state.project)
@@ -169,6 +170,11 @@ def create_app(
 <label>Var Olan Proje</label><select name="selected_project"><option value="">Otomatik yeni proje</option>{options}</select>
 <label>Görev Açıklaması</label><textarea name="description" required></textarea>
 <label>Agent</label><select name="agent">{agent_options}</select>
+<details><summary>Advanced routing</summary>
+<label>Required capabilities (comma-separated)</label><input name="required_capabilities" placeholder="code.modify">
+<label>Preferred capabilities (comma-separated)</label><input name="preferred_capabilities" placeholder="test.write">
+<label>Excluded agents (comma-separated)</label><input name="excluded_agents">
+</details>
 <label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
 </form>"""
         return f"""<!doctype html>
@@ -187,6 +193,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 {submit_form}</section></div>
 <section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p><p>{parallel_summary}</p></section>
 <section class="card"><h2>Event Outbox</h2><p>{outbox_summary}</p></section>
+<section class="card"><h2>Agents</h2><table><thead><tr>
+<th>Agent</th><th>Enabled</th><th>Available</th><th>Version</th><th>Capabilities</th><th>Priority</th>
+</tr></thead><tbody>{agent_rows}</tbody></table></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>Validation</th><th>Review</th><th>Snapshot</th>
@@ -209,6 +218,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         selected_project: Optional[str] = Form(None),
         description: str = Form(...),
         agent: str = Form(...),
+        required_capabilities: str = Form(""),
+        preferred_capabilities: str = Form(""),
+        excluded_agents: str = Form(""),
         file: Optional[UploadFile] = File(None),
     ):
         project = selected_project.strip() if selected_project else None
@@ -230,6 +242,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 source="Web Gateway",
                 asset_name=asset_name,
                 asset_content=asset_content,
+                required_capabilities=_csv(required_capabilities),
+                preferred_capabilities=_csv(preferred_capabilities),
+                excluded_agents=_csv(excluded_agents),
             )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -554,6 +569,7 @@ def _task_row(task, permissions=None):
     review = task.get("review") or {}
     workspace = task.get("workspace") or {}
     publish = task.get("publish") or {}
+    routing = task.get("routing") or {}
     preflight = publish.get("preflight_result") or {}
     conflicts = preflight.get("conflicted_files") or []
     publish_summary = (
@@ -662,7 +678,9 @@ def _task_row(task, permissions=None):
     return (
         f'<tr><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
         f"<td>{project}</td><td>{status}</td>"
-        f"<td>{html.escape(str(task.get('selected_agent') or '-'))}</td>"
+        f"<td>{html.escape(str(task.get('selected_agent') or '-'))}<br>"
+        f"<small>{html.escape(str(routing.get('mode') or task.get('routing_mode') or '-'))}: "
+        f"{html.escape(str(routing.get('reason') or '-'))}</small></td>"
         f"<td>{html.escape(str(task.get('current_agent') or '-'))}</td>"
         f"<td>{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}</td>"
         f"<td>{html.escape(str(validation.get('status') or '-'))}</td>"
@@ -754,6 +772,25 @@ def _cleanup_plan_row(plan, permissions):
         f"<td>{int(plan.get('estimated_reclaim_bytes') or 0)} bytes</td>"
         f"<td>{action or 'preserved / no action'}</td></tr>"
     )
+
+
+def _agent_row(agent):
+    return (
+        f"<tr><td>{html.escape(str(agent['display_name']))}<br>"
+        f"<code>{html.escape(str(agent['key']))}</code></td>"
+        f"<td>{'yes' if agent.get('enabled') else 'no'}</td>"
+        f"<td>{'yes' if agent.get('available') else 'no'}"
+        f"<br><small>{html.escape(str(agent.get('reason') or '-'))}</small></td>"
+        f"<td>{html.escape(str(agent.get('version') or '-'))}</td>"
+        f"<td>{html.escape(', '.join(agent.get('capabilities') or []))}</td>"
+        f"<td>{int(agent.get('priority') or 0)}</td></tr>"
+    )
+
+
+def _csv(value):
+    if not isinstance(value, str):
+        return ()
+    return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
 def _has(permissions, capability: Capability) -> bool:
