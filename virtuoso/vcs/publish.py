@@ -268,6 +268,36 @@ class GitPublishManager(PublishVCS):
                         "publish_target_checked_out_elsewhere",
                         target_head_before=before,
                     )
+                existing = self._git(path, ["rev-parse", "HEAD"]).stdout.strip()
+                subject = self._git(
+                    path, ["show", "-s", "--format=%s", existing]
+                )
+                if (
+                    COMMIT.fullmatch(existing or "")
+                    and subject.success
+                    and publish_id in subject.stdout
+                    and self._verify_commit_parents(
+                        path,
+                        existing,
+                        workspace.target_head,
+                        workspace.source_commit,
+                    )
+                ):
+                    if not self._advance_target(
+                        repository, workspace.target_branch, before, existing
+                    ):
+                        return PublishMergeResult(
+                            False,
+                            "publish_target_update_failed",
+                            merge_commit=existing,
+                            target_head_before=before,
+                        )
+                    return PublishMergeResult(
+                        True,
+                        merge_commit=existing,
+                        target_head_before=before,
+                        target_head_after=existing,
+                    )
                 if self.integration_fingerprint(workspace) != expected_fingerprint:
                     return PublishMergeResult(
                         False, "integration_workspace_dirty", target_head_before=before

@@ -277,6 +277,35 @@ class PublishBoundaryTests(unittest.TestCase):
         commits = git(self.project.project_path, "log", "--format=%H", "--merges").splitlines()
         self.assertEqual(commits.count(result.merge_commit), 1)
 
+    def test_crash_after_commit_before_target_update_resumes_on_operator_action(self):
+        submission, _, _, _, ready = self.proposal_ready()
+        authorized = self.service.authorize_publish(
+            "demo", submission.task_id, ready.publish_id, "alice"
+        )
+        integration = self.publisher.integration_path(
+            authorized.integration_workspace
+        )
+        git(
+            integration,
+            "-c", "user.name=Virtuoso Publisher",
+            "-c", "user.email=virtuoso@localhost",
+            "commit", "-m", f"merge: Virtuoso publish {ready.publish_id} by alice",
+        )
+        candidate = git(integration, "rev-parse", "HEAD")
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
+
+        published = self.service.publish(
+            "demo", submission.task_id, ready.publish_id, "alice"
+        )
+
+        self.assertEqual(published.status, PublishStatus.PUBLISHED)
+        self.assertEqual(published.merge_commit, candidate)
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), candidate)
+        self.assertEqual(
+            git(self.project.project_path, "log", "--format=%H", "--merges").splitlines().count(candidate),
+            1,
+        )
+
     def test_two_ready_publishes_serialize_and_second_becomes_stale(self):
         first = self.proposal_ready("one.txt", "one\n")
         second = self.proposal_ready("two.txt", "two\n")
