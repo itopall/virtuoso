@@ -171,6 +171,7 @@ class TaskStoreTests(unittest.TestCase):
                     ExecutionResult(True, "fake", 0),
                     task_status=TaskStatus.SUCCEEDED,
                     before_finalize=completion_precondition,
+                    terminal_event_id="event_serialized_success",
                 )
             )
 
@@ -192,6 +193,9 @@ class TaskStoreTests(unittest.TestCase):
         canceller.join(timeout=2)
 
         self.assertEqual(result[0][2], TaskStatus.SUCCEEDED)
+        self.assertEqual(
+            result[0][1].state.terminal_event_id, "event_serialized_success"
+        )
         self.assertEqual(len(cancel_error), 1)
         self.assertEqual(
             self.tasks.get_task(task.state.id).state.status, TaskStatus.SUCCEEDED

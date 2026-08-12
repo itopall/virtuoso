@@ -361,6 +361,7 @@ class TaskStore:
         *,
         task_status: Optional[TaskStatus],
         before_finalize: Optional[Callable[[TaskStatus], None]] = None,
+        terminal_event_id: Optional[str] = None,
     ) -> tuple[TaskRecord, RunRecord, Optional[TaskStatus]]:
         with self._task_lock(task_id, f"finish-run:{run_id}"):
             task = self.get_task(task_id)
@@ -393,7 +394,9 @@ class TaskStore:
                 else "requested_outcome"
             )
             run.state.finalized_at = now
-            run.state.terminal_event_id = f"event_{uuid.uuid4().hex}"
+            run.state.terminal_event_id = (
+                terminal_event_id or f"event_{uuid.uuid4().hex}"
+            )
 
             run.state.exit_code = execution.exit_code
             run.state.error_type = execution.error_type

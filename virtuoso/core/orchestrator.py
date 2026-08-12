@@ -192,6 +192,7 @@ class Orchestrator:
                                 if outcome == TaskStatus.SUCCEEDED
                                 else None
                             ),
+                            terminal_event_id=completed_event.event_id,
                         )
                     except EventDispatchError as error:
                         result = ExecutionResult(
