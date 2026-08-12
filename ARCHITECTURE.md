@@ -12,14 +12,16 @@ Web / Telegram / legacy CLI ──► CoordinationService ──► durable Task
                                                               │
 Independent supervisor process ──► TaskSupervisor ────────────┘
                                          │
-                              ┌──────────┼───────────┐
-                              ▼          ▼           ▼
-                         Orchestrator AgentRegistry EventDispatcher
-                              │          │           ├── AuditLogger
-                              │          ▼           ├── ScriptRunner
-                              │      AgentAdapter     └── VCSAdapter
-                              │          │
-                              └──────────► ProcessRunner
+                              ┌──────────┼──────────────┐
+                              ▼          ▼              ▼
+                         Orchestrator AgentRegistry EventOutboxReconciler
+                              │          │              │
+                              │          ▼              ▼
+                              │      AgentAdapter  EventDispatcher
+                              │          │        ├── AuditLogger
+                              └──────────┤        └── ScriptRunner
+                                         ▼
+                                    ProcessRunner
 ```
 
 Core does not import FastAPI, the Telegram SDK, Git command details, vendor CLI
@@ -33,6 +35,8 @@ argv, or specific script names.
 - `virtuoso/core/supervisor.py`: persisted execution tracking, polling, recovery,
   retry scheduling, cancellation recovery, and single-owner supervision.
 - `virtuoso/core/events.py`: synchronous local events and failure isolation.
+- `virtuoso/core/outbox.py`: bounded durable event reconciliation and delivery
+  policy.
 
 ## `.ai` v0/v1 contract
 
@@ -56,6 +60,7 @@ V1 adds, without rewriting v0 files:
 ```text
 .ai/
 ├── meta.json
+├── outbox/event_<id>.json
 └── tasks/<unique-task-id>/
     ├── task.md
     ├── state.json
@@ -353,13 +358,109 @@ the index without rendering raw file contents.
 
 ## Terminal finalization
 
-Each run persists one requested/effective outcome, finalization reason/time, and
-stable terminal event ID under the task lock. If cancellation was durable before
-completion finalization, effective outcome is `cancelled`; once finalized, a
-later contradictory request cannot rewrite it. `claim_terminal_event()` is an
-atomic at-most-once claim, so repeated finalization cannot append contradictory
-`task.completed`, `task.failed`, and `task.cancelled` events for the same run.
-`task.cancel_requested` remains a separate non-terminal audit event.
+Each run persists one requested/effective outcome, finalization reason/time,
+stable terminal event ID, and event name under the task lock. If cancellation
+was durable before completion finalization, effective outcome is `cancelled`;
+once finalized, a later contradictory request cannot rewrite it. Terminal event
+delivery is no longer represented by an at-most-once claim. A durable outbox
+record remains pending until audit and required handlers complete, then the run's
+`terminal_event_emitted` link is updated idempotently. `task.cancel_requested`
+remains a separate non-terminal audit event.
+
+## Durable event outbox
+
+Project terminal events (`task.completed`, `task.failed`, and `task.cancelled`)
+use project-local records under `.ai/outbox/event_<id>.json`. Task/run state
+remains authoritative; the outbox only records undelivered work.
+
+```text
+terminal run/task state
+        │
+        ▼
+atomic .ai/outbox record (pending)
+        │
+        ▼
+EventOutboxReconciler
+        ├──► critical handlers
+        ├──► required audit-jsonl handler
+        └──► best-effort noncritical handlers
+                  │
+                  ▼
+         outbox delivered + run link
+```
+
+Each schema-v1 record contains `event_id`, event/scope/project/task/run identity,
+agent, a normalized payload, creation and delivery timestamps, attempt count,
+last error, status, and the durable critical-handler checkpoint. Full
+stdout/stderr, tokens, and secrets are not copied into the outbox.
+
+Finalization writes run state, task state, then attempts atomic outbox creation.
+These files cannot form one filesystem transaction. The stable event identity
+and terminal run metadata therefore form the recovery link. If a crash occurs
+after terminal state but before outbox creation, reconciliation rebuilds the
+record. If task state still identifies that same terminal run as active, the
+state is inconsistent: no event is guessed or delivered, and an `outbox_link`
+issue is exposed for operator repair.
+
+## Delivery semantics
+
+Delivery is considered successful when all critical handlers and the named
+`audit-jsonl` handler succeed. A critical or audit failure leaves the record
+pending and stores a bounded error for retry. A noncritical handler/plugin
+failure is logged and retained as a warning but does not keep the core event
+pending forever. The task outcome is never rewritten because event delivery
+fails.
+
+Critical handlers are checkpointed before audit/noncritical delivery. This
+reduces repeated critical effects after later failures, but a crash inside a
+handler remains an at-least-once boundary. Delivery never holds the task lock
+while running plugins.
+
+## Reconciliation
+
+The active supervisor invokes `CoordinationService.reconcile_events()` at the
+start of each polling iteration. Work is bounded to 50 attempted records per
+iteration. It performs:
+
+1. reconstruction of safely derivable missing terminal outbox records;
+2. explicit reporting of malformed records and inconsistent task/run links;
+3. fixed-delay selection of pending records;
+4. delivery attempts isolated per record;
+5. atomic delivered/error updates and synchronization of the run delivery link.
+
+The default delivery retry delay is 30 seconds. A poison event is retried at low
+frequency and remains operator-visible; it cannot stop task polling or other
+events. `CoordinationService.reconcile_events(force=True)` is the service-level
+manual reconciliation surface; no additional mutation endpoint was added.
+
+## Event idempotence boundary
+
+The stable `event_id` survives finalization, outbox reconstruction, dispatcher
+delivery, audit, and plugin invocation. Plugins receive it inside
+`VIRTUOSO_EVENT_JSON`. Delivered records are skipped on later scans. Semantics
+are at least once for arbitrary handlers: there is intentionally no plugin
+execution ledger in this release, so plugin authors must use `event_id` for
+their own idempotence when side effects matter.
+
+## Audit deduplication
+
+Audit append is required for outbox delivery. Under the existing audit lock,
+the logger scans `.ai/log.jsonl` for the same `event_id` before append. This
+closes the crash window where audit persisted but the outbox delivered flag did
+not. A malformed audit line is an explicit delivery failure, not an excuse to
+append past unknown state. The O(N) scan is accepted for the current local-first
+scale; no database or secondary index was introduced.
+
+## Remaining delivery limitations
+
+- Global projects-root supervisor events still use `.virtuoso/audit.jsonl` and
+  do not yet use a global outbox.
+- Arbitrary plugin/handler side effects are at least once; no execution ledger
+  exists.
+- Run/task/outbox files do not share a single transaction. Uncertain partial
+  task/run finalization is blocked and surfaced rather than auto-repaired.
+- Audit deduplication scans JSONL under lock and may need an index only if local
+  logs become materially large.
 
 ## Agent adapter contract
 
@@ -429,8 +530,10 @@ Current events:
 - `handoff.created`
 
 Handlers subscribe through `EventDispatcher.subscribe`. Non-critical failures are
-logged and isolated. Critical failures stop that workflow and are normalized as
-`event_handler_failed` rather than leaving a silently successful task.
+logged and isolated. Before terminal state exists, critical failures stop that
+workflow and are normalized as `event_handler_failed`. For a durable terminal
+outbox event, the task outcome is already authoritative: critical failure keeps
+delivery pending instead of rewriting the task.
 
 ### Add a Python event handler
 
@@ -460,7 +563,7 @@ Plugins are discovered from `scripts/plugins/*/manifest.json`. Required fields:
 Optional fields are `inputs`, `outputs`, and `permissions`. Permissions and
 idempotence are descriptive in v1; enforcement/ledgers are not yet implemented.
 The event is passed in `VIRTUOSO_EVENT_JSON` and project path in
-`VIRTUOSO_PROJECT_PATH`.
+`VIRTUOSO_PROJECT_PATH`; the JSON includes stable `event_id`.
 
 ### Add a script
 
@@ -514,8 +617,9 @@ parallelism.
 }
 ```
 
-Append uses a dedicated audit lock, one `os.write`, and `fsync`. The reader maps
-old records to an in-memory v0 representation and never rewrites them.
+Append uses a dedicated audit lock, event-ID deduplication, one `os.write`, and
+`fsync`. The reader maps old records to an in-memory v0 representation and never
+rewrites them.
 
 ## Gateways and configuration
 
@@ -544,6 +648,8 @@ Important environment variables:
 - `VIRTUOSO_MAX_RETRIES` defaults to `0` (no automatic retry).
 - `VIRTUOSO_RETRY_DELAY_SECONDS` defaults to `30`.
 - `VIRTUOSO_CANCEL_GRACE_SECONDS` defaults to `5`.
+- `VIRTUOSO_EVENT_OUTBOX_RETRY_SECONDS` defaults to `30` and controls event
+  delivery retry independently from task retry.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
