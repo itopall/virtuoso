@@ -3,6 +3,7 @@
 import logging
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,12 +19,15 @@ from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.outbox import OutboxStore
+from virtuoso.storage.outbox import OutboxRecord
+from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.task_store import (
     InvalidTaskTransition,
     TaskNotFoundError,
     TaskStore,
 )
 from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.storage.validation_store import ValidationStore
 from virtuoso.vcs.base import VCSAdapter
 
 from .events import (
@@ -40,6 +44,14 @@ from .events import (
     TASK_RETRIED,
     TASK_RETRY_SCHEDULED,
     TASK_STARTED,
+    REVIEW_ACCEPTED,
+    REVIEW_CREATED,
+    REVIEW_REJECTED,
+    REVIEW_REWORK_REQUESTED,
+    VALIDATION_FAILED,
+    VALIDATION_PASSED,
+    VALIDATION_STARTED,
+    WORKSPACE_SNAPSHOTTED,
     EventDispatcher,
 )
 from .models import (
@@ -47,14 +59,19 @@ from .models import (
     Event,
     ExecutionResult,
     RunState,
+    ReviewRecord,
+    ReviewStatus,
     TaskState,
     TaskStatus,
     WorkspaceState,
+    ValidationResult,
+    ValidationStatus,
 )
 from .orchestrator import OrchestrationOutcome, Orchestrator
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
+from .validation import ValidationPipeline
 
 
 ALL_EVENTS = (
@@ -71,6 +88,14 @@ ALL_EVENTS = (
     TASK_ORPHANED,
     TASK_RECOVERED,
     HANDOFF_CREATED,
+    VALIDATION_STARTED,
+    VALIDATION_PASSED,
+    VALIDATION_FAILED,
+    REVIEW_CREATED,
+    REVIEW_ACCEPTED,
+    REVIEW_REWORK_REQUESTED,
+    REVIEW_REJECTED,
+    WORKSPACE_SNAPSHOTTED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +129,8 @@ class TaskDetails:
     runs: List[RunState]
     active_run: Optional[RunState] = None
     workspaces: List[WorkspaceState] = field(default_factory=list)
+    validations: List[ValidationResult] = field(default_factory=list)
+    reviews: List[ReviewRecord] = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -111,6 +138,12 @@ class TaskDetails:
             self.workspaces,
             key=lambda item: (item.attempt, item.created_at),
             default=None,
+        )
+        latest_validation = max(
+            self.validations, key=lambda item: item.started_at, default=None
+        )
+        latest_review = max(
+            self.reviews, key=lambda item: item.created_at, default=None
         )
         payload.update(
             {
@@ -127,6 +160,15 @@ class TaskDetails:
                     latest_workspace.to_dict() if latest_workspace else None
                 ),
                 "workspaces": [item.to_dict() for item in self.workspaces],
+                "validation": latest_validation.to_dict() if latest_validation else None,
+                "validations": [item.to_dict() for item in self.validations],
+                "review": latest_review.to_dict() if latest_review else None,
+                "reviews": [item.to_dict() for item in self.reviews],
+                "publish_ready": bool(
+                    latest_review
+                    and latest_review.status == ReviewStatus.ACCEPTED
+                    and latest_review.snapshot_commit
+                ),
             }
         )
         return payload
@@ -152,6 +194,9 @@ class CoordinationService:
         event_outbox_retry_seconds: float = 30.0,
         workspace_mode: str = "shared",
         workspace_manager: Optional[TaskWorkspaceManager] = None,
+        validation_pipeline: Optional[ValidationPipeline] = None,
+        review_mode: str = "operator",
+        max_diff_bytes: int = 256 * 1024,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -176,6 +221,13 @@ class CoordinationService:
             raise ValueError("Worktree mode requires a workspace manager")
         self.workspace_mode = workspace_mode
         self.workspace_manager = workspace_manager
+        self.validation_pipeline = validation_pipeline
+        if review_mode != "operator":
+            raise ValueError("Only operator review mode is currently supported")
+        if max_diff_bytes <= 0:
+            raise ValueError("Diff limit must be positive")
+        self.review_mode = review_mode
+        self.max_diff_bytes = max_diff_bytes
         self.runtime = RuntimeStore(self.projects_root)
 
     def agent_definitions(self) -> List[AgentDefinition]:
@@ -243,7 +295,13 @@ class CoordinationService:
             tasks.project
         ).scan(task_id)
         self.record_storage_issues(workspace_issues)
-        return TaskDetails(record.state, runs, active, workspace_records)
+        validations, validation_issues = ValidationStore(tasks.project).scan(task_id)
+        reviews, review_issues = ReviewStore(tasks.project).scan(task_id)
+        self.record_storage_issues(validation_issues)
+        self.record_storage_issues(review_issues)
+        return TaskDetails(
+            record.state, runs, active, workspace_records, validations, reviews
+        )
 
     def list_workspaces(self, project_name: Optional[str] = None):
         projects = [project_name] if project_name else self.list_projects()
@@ -676,6 +734,7 @@ class CoordinationService:
             on_run_started=run_started,
             on_process_started=on_process_started,
         )
+        completed_workspace = None
         try:
             outcome = Orchestrator(
                 self.agent_registry,
@@ -713,6 +772,27 @@ class CoordinationService:
                         record_type="workspace_state",
                         error=str(error),
                     )
+        if (
+            outcome.success
+            and completed_workspace is not None
+            and completed_workspace.status.value == "completed"
+            and self.validation_pipeline is not None
+        ):
+            try:
+                self.validate_workspace(
+                    project.project_name, completed_workspace.workspace_id
+                )
+            except Exception as error:
+                LOGGER.exception(
+                    "Post-execution validation failed for %s",
+                    completed_workspace.workspace_id,
+                )
+                self.runtime.record_issue(
+                    project=project.project_name,
+                    path=completed_workspace.path,
+                    record_type="validation_state",
+                    error=str(error),
+                )
         completing_agent = outcome.completed_by or outcome.result.agent
         summary = (
             f"`{record.task_path}` görevi {completing_agent} tarafından tamamlandı."
@@ -750,6 +830,215 @@ class CoordinationService:
             finished_at=_utc_now(),
         )
         return OrchestrationOutcome(False, agent_key, None, result, [result])
+
+    def _workspace(self, project: ProjectStore, workspace_id: str) -> WorkspaceState:
+        records, issues = WorkspaceStore(project).scan()
+        self.record_storage_issues(issues)
+        matches = [item for item in records if item.workspace_id == workspace_id]
+        if len(matches) != 1:
+            raise ValueError(f"Workspace not found: {workspace_id}")
+        return matches[0]
+
+    def validate_workspace(self, project_name: str, workspace_id: str):
+        if self.validation_pipeline is None:
+            raise ValueError("Validation pipeline is unavailable")
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        workspace = self._workspace(project, workspace_id)
+        if workspace.status.value != "completed":
+            raise ValueError("Only completed workspaces can be validated")
+        dispatcher = self._dispatcher(project)
+        dispatcher.emit(
+            Event(
+                VALIDATION_STARTED,
+                _utc_now(),
+                project.project_name,
+                task_id=workspace.task_id,
+                payload={"workspace_id": workspace.workspace_id},
+            )
+        )
+        validation = self.validation_pipeline.run(project, workspace)
+        review = ReviewRecord(
+            schema_version=1,
+            review_id=f"review_{uuid.uuid4().hex}",
+            task_id=workspace.task_id,
+            workspace_id=workspace.workspace_id,
+            workspace_generation=workspace.attempt,
+            status=ReviewStatus.PENDING,
+            reviewer_type="operator",
+            reviewer="operator",
+            created_at=_utc_now(),
+            validation_summary=validation.summary,
+        )
+        ReviewStore(project).create(review)
+        WorkspaceStore(project).update(
+            workspace.task_id,
+            workspace.workspace_id,
+            validation_id=validation.validation_id,
+            review_id=review.review_id,
+        )
+        dispatcher.emit(
+            Event(
+                VALIDATION_PASSED
+                if validation.status == ValidationStatus.PASSED
+                else VALIDATION_FAILED,
+                _utc_now(),
+                project.project_name,
+                task_id=workspace.task_id,
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "validation_id": validation.validation_id,
+                    "status": validation.status.value,
+                    "summary": validation.summary,
+                },
+            )
+        )
+        dispatcher.emit(
+            Event(
+                REVIEW_CREATED,
+                _utc_now(),
+                project.project_name,
+                task_id=workspace.task_id,
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "review_id": review.review_id,
+                    "validation_id": validation.validation_id,
+                },
+            )
+        )
+        return validation, review
+
+    def inspect_workspace_diff(self, project_name: str, workspace_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        workspace = self._workspace(project, workspace_id)
+        if self.workspace_manager is None:
+            raise ValueError("Workspace manager is unavailable")
+        return self.workspace_manager.inspect_diff(
+            project, workspace, self.max_diff_bytes
+        )
+
+    def snapshot_workspace(self, project_name: str, workspace_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        workspace = self._workspace(project, workspace_id)
+        if self.workspace_manager is None:
+            raise ValueError("Workspace manager is unavailable")
+        validation, review = self._review_context(project, workspace)
+        if validation.status != ValidationStatus.PASSED:
+            raise InvalidReviewTransition("Validation has not passed")
+        current = self.workspace_manager.fingerprint_workspace(project, workspace)
+        if current != validation.workspace_fingerprint:
+            raise InvalidReviewTransition("validation_stale")
+        result = self.workspace_manager.snapshot_workspace(project, workspace)
+        ReviewStore(project).attach_snapshot(
+            workspace.task_id, review.review_id, result.commit
+        )
+        self._dispatcher(project).emit(
+            Event(
+                WORKSPACE_SNAPSHOTTED,
+                _utc_now(),
+                project.project_name,
+                task_id=workspace.task_id,
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "review_id": review.review_id,
+                    "snapshot_commit": result.commit,
+                    "created": result.created,
+                },
+            )
+        )
+        return result
+
+    def review_task(
+        self,
+        project_name: str,
+        task_id: str,
+        decision: str,
+        *,
+        reviewer: str = "operator",
+        reason: Optional[str] = None,
+    ) -> ReviewRecord:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        details = self.get_task(project_name, task_id)
+        if not details.workspaces:
+            raise InvalidReviewTransition("Task has no workspace to review")
+        workspace = max(details.workspaces, key=lambda item: (item.attempt, item.created_at))
+        validation, review = self._review_context(project, workspace)
+        normalized = decision.strip().lower()
+        mapping = {
+            "accepted": (ReviewStatus.ACCEPTED, REVIEW_ACCEPTED),
+            "rework_requested": (
+                ReviewStatus.REWORK_REQUESTED,
+                REVIEW_REWORK_REQUESTED,
+            ),
+            "rejected": (ReviewStatus.REJECTED, REVIEW_REJECTED),
+        }
+        if normalized not in mapping:
+            raise ValueError(f"Unknown review decision: {decision}")
+        status, event_name = mapping[normalized]
+        clean_reason = (reason or "").strip()
+        if len(clean_reason) > 2000:
+            raise ValueError("Review reason exceeds 2000 characters")
+        if status in {ReviewStatus.REWORK_REQUESTED, ReviewStatus.REJECTED} and not clean_reason:
+            raise ValueError("Review reason is required")
+        if status == ReviewStatus.ACCEPTED:
+            if validation.status != ValidationStatus.PASSED:
+                raise InvalidReviewTransition("Validation has not passed")
+            if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
+                raise InvalidReviewTransition("Snapshot commit is required before acceptance")
+            current = self.workspace_manager.fingerprint_workspace(project, workspace)
+            if current != validation.workspace_fingerprint:
+                raise InvalidReviewTransition("validation_stale")
+        event_id = review.event_id or f"event_{uuid.uuid4().hex}"
+        decided = ReviewRecord(
+            **{
+                **review.to_dict(),
+                "status": status,
+                "reviewer_type": "operator",
+                "reviewer": reviewer[:128] or "operator",
+                "started_at": review.started_at or _utc_now(),
+                "completed_at": _utc_now(),
+                "decision": normalized,
+                "reason": clean_reason or None,
+                "snapshot_commit": workspace.snapshot_commit,
+                "event_id": event_id,
+            }
+        )
+        decided = ReviewStore(project).decide(decided, status)
+        outbox = OutboxStore(project).create(
+            OutboxRecord(
+                schema_version=1,
+                event_id=event_id,
+                event_name=event_name,
+                scope="project",
+                project=project.project_name,
+                task_id=task_id,
+                run_id=review.review_id,
+                agent=reviewer[:128] or "operator",
+                created_at=decided.completed_at or _utc_now(),
+                payload={
+                    "review_id": review.review_id,
+                    "workspace_id": workspace.workspace_id,
+                    "decision": normalized,
+                    "reviewer": reviewer[:128] or "operator",
+                    "reason": clean_reason[:500] or None,
+                    "snapshot_commit": workspace.snapshot_commit,
+                },
+            )
+        )
+        EventOutboxReconciler(
+            TaskStore(project), self._dispatcher(project), retry_seconds=0
+        ).deliver(outbox.event_id)
+        if status == ReviewStatus.REWORK_REQUESTED:
+            TaskStore(project).requeue_for_review(task_id, clean_reason)
+        return decided
+
+    def _review_context(self, project: ProjectStore, workspace: WorkspaceState):
+        if not workspace.validation_id or not workspace.review_id:
+            raise InvalidReviewTransition("Workspace has not been validated/reviewed")
+        validation = ValidationStore(project).get(
+            workspace.task_id, workspace.validation_id
+        )
+        review = ReviewStore(project).get(workspace.task_id, workspace.review_id)
+        return validation, review
 
     def retry_task(self, project_name: str, task_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)

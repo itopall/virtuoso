@@ -1,0 +1,93 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from virtuoso.core.models import ValidationStatus
+from virtuoso.core.validation import (
+    ValidationConfigurationError,
+    ValidationPipeline,
+    ValidationProfile,
+)
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.validation_store import ValidationStore
+from virtuoso.vcs.worktree import GitWorktreeManager
+
+
+def git(cwd, *args):
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(result.stderr)
+    return result.stdout.strip()
+
+
+class ValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.projects = self.root / "projects"
+        self.project = ProjectStore.from_name(self.projects, "demo")
+        (self.project.project_path / ".gitignore").write_text(".ai/\n")
+        (self.project.project_path / "source.txt").write_text("base\n")
+        git(self.project.project_path, "init")
+        git(self.project.project_path, "config", "user.name", "Test")
+        git(self.project.project_path, "config", "user.email", "test@example.invalid")
+        git(self.project.project_path, "add", ".")
+        git(self.project.project_path, "commit", "-m", "base")
+        self.manager = GitWorktreeManager(
+            self.projects, self.projects / ".virtuoso" / "worktrees"
+        )
+        task = TaskStore(self.project).create_task("work", agent="fake")
+        self.workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        (self.manager.workspace_path(self.workspace) / "source.txt").write_text("changed\n")
+        self.workspace = self.manager.complete_workspace(
+            self.project, task.state.id, self.workspace.workspace_id
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def profile(self, checks):
+        path = self.root / "validation.json"
+        path.write_text(json.dumps({"profiles": {"default": {"checks": checks}}}))
+        return ValidationProfile.from_file(path)
+
+    def test_required_failure_optional_warning_and_durable_fingerprint(self):
+        profile = self.profile([
+            {"name": "required", "command": [sys.executable, "-c", "raise SystemExit(2)"], "timeout_seconds": 3, "required": True, "working_directory": "task_workspace"},
+            {"name": "optional", "command": [sys.executable, "-c", "raise SystemExit(3)"], "timeout_seconds": 3, "required": False, "working_directory": "task_workspace"},
+        ])
+
+        result = ValidationPipeline(profile, self.manager).run(self.project, self.workspace)
+
+        self.assertEqual(result.status, ValidationStatus.FAILED)
+        self.assertTrue(result.workspace_fingerprint.startswith("sha256:"))
+        self.assertEqual(len(result.checks), 2)
+        persisted = ValidationStore(self.project).get(
+            self.workspace.task_id, result.validation_id
+        )
+        self.assertEqual(persisted.status, ValidationStatus.FAILED)
+
+    def test_optional_failure_does_not_fail_pipeline_and_output_is_bounded(self):
+        profile = self.profile([
+            {"name": "warning", "command": [sys.executable, "-c", "import sys; print('x'*3000, file=sys.stderr); raise SystemExit(1)"], "timeout_seconds": 3, "required": False, "working_directory": "task_workspace"}
+        ])
+        result = ValidationPipeline(profile, self.manager).run(self.project, self.workspace)
+        self.assertEqual(result.status, ValidationStatus.PASSED)
+        self.assertLessEqual(len(result.checks[0].message), 1000)
+
+    def test_invalid_profile_rejects_shell_string_and_canonical_cwd(self):
+        for check in (
+            {"name": "bad", "command": "echo unsafe", "timeout_seconds": 1, "required": True, "working_directory": "task_workspace"},
+            {"name": "bad", "command": ["echo"], "timeout_seconds": 1, "required": True, "working_directory": "canonical_project"},
+        ):
+            with self.subTest(check=check):
+                with self.assertRaises(ValidationConfigurationError):
+                    self.profile([check])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from virtuoso.storage.project_store import ProjectStore
 
-from .models import WorkspaceState
+from .models import SnapshotResult, WorkspaceDiff, WorkspaceState
 
 
 class WorkspaceError(RuntimeError):
@@ -52,6 +52,24 @@ class TaskWorkspaceManager(ABC):
     def list_workspaces(
         self, project: ProjectStore, task_id: Optional[str] = None
     ) -> List[WorkspaceState]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def fingerprint_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def inspect_diff(
+        self, project: ProjectStore, workspace: WorkspaceState, max_bytes: int
+    ) -> WorkspaceDiff:
+        raise NotImplementedError
+
+    @abstractmethod
+    def snapshot_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> SnapshotResult:
         raise NotImplementedError
 
     def cleanup_workspace(

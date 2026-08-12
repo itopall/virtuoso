@@ -113,6 +113,12 @@ class EventOutboxReconciler:
         return True
 
     def _sync_delivered_link(self, record: OutboxRecord) -> None:
+        if record.event_name not in {
+            "task.completed",
+            "task.failed",
+            "task.cancelled",
+        }:
+            return
         try:
             self.task_store.mark_terminal_event_delivered(
                 record.task_id, record.run_id, record.event_id

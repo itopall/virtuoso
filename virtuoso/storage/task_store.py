@@ -746,6 +746,26 @@ class TaskStore:
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
+    def requeue_for_review(self, task_id: str, feedback: str) -> TaskRecord:
+        feedback = feedback.strip()
+        if not feedback:
+            raise ValueError("Rework feedback is required")
+        with self._task_lock(task_id, "review-rework"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.SUCCEEDED:
+                raise InvalidTaskTransition(
+                    f"Cannot request review rework from {state.status.value}"
+                )
+            state.status = TaskStatus.QUEUED
+            state.rework_count += 1
+            state.review_feedback = feedback[:2000]
+            state.updated_at = _utc_now()
+            state.completed_at = None
+            state.active_run_id = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
     def request_cancel(self, task_id: str) -> tuple[TaskRecord, bool]:
         with self._task_lock(task_id, "request-cancel"):
             record = self.get_task(task_id)

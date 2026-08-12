@@ -3,11 +3,19 @@
 import re
 import shutil
 import uuid
+import difflib
+import hashlib
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Sequence, Set, Tuple
 
-from virtuoso.core.models import WorkspaceState, WorkspaceStatus
+from virtuoso.core.models import (
+    SnapshotResult,
+    WorkspaceDiff,
+    WorkspaceState,
+    WorkspaceStatus,
+)
 from virtuoso.core.workspaces import TaskWorkspaceManager, WorkspaceError
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
@@ -282,6 +290,134 @@ class GitWorktreeManager(TaskWorkspaceManager):
 
     def workspace_path(self, workspace: WorkspaceState) -> Path:
         return self._resolve_workspace_path(workspace.path)
+
+    def fingerprint_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> str:
+        self.validate_workspace(project, workspace)
+        path = self.workspace_path(workspace)
+        listed = self._git(
+            path, ["ls-files", "-co", "--exclude-standard", "-z"]
+        )
+        if not listed.success:
+            raise WorkspaceError(
+                listed.stderr or "Cannot enumerate workspace files",
+                error_type="workspace_invalid",
+            )
+        digest = hashlib.sha256()
+        for raw in sorted(item for item in listed.stdout.split("\0") if item):
+            relative = Path(raw)
+            candidate = (path / relative).resolve(strict=False)
+            try:
+                candidate.relative_to(path)
+            except ValueError as error:
+                raise WorkspaceError(
+                    "Workspace file escapes root", error_type="workspace_invalid"
+                ) from error
+            digest.update(raw.encode("utf-8", errors="surrogateescape"))
+            digest.update(b"\0")
+            if not candidate.exists():
+                digest.update(b"<deleted>")
+                continue
+            if candidate.is_symlink():
+                digest.update(os.readlink(candidate).encode("utf-8", errors="replace"))
+                continue
+            if not candidate.is_file():
+                continue
+            with candidate.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+        return f"sha256:{digest.hexdigest()}"
+
+    def inspect_diff(
+        self, project: ProjectStore, workspace: WorkspaceState, max_bytes: int
+    ) -> WorkspaceDiff:
+        if max_bytes <= 0:
+            raise ValueError("Diff limit must be positive")
+        self.validate_workspace(project, workspace)
+        path = self.workspace_path(workspace)
+        tracked = self._git(
+            path,
+            ["diff", "--no-ext-diff", "--no-color", workspace.base_revision, "--"],
+            timeout_seconds=60,
+        )
+        if tracked.exit_code not in {0, None}:
+            raise WorkspaceError(
+                tracked.stderr or "Cannot inspect workspace diff",
+                error_type="workspace_invalid",
+            )
+        parts = [tracked.stdout]
+        untracked = self._git(path, ["ls-files", "--others", "--exclude-standard", "-z"])
+        if not untracked.success:
+            raise WorkspaceError(
+                untracked.stderr or "Cannot inspect untracked files",
+                error_type="workspace_invalid",
+            )
+        for raw in sorted(item for item in untracked.stdout.split("\0") if item):
+            candidate = (path / raw).resolve()
+            try:
+                candidate.relative_to(path)
+            except ValueError as error:
+                raise WorkspaceError("Diff path escapes workspace", error_type="workspace_invalid") from error
+            data = candidate.read_bytes()
+            if b"\0" in data:
+                parts.append(f"\nBinary file {raw} (untracked, {len(data)} bytes)\n")
+                continue
+            text = data.decode("utf-8", errors="replace").splitlines(keepends=True)
+            parts.append("".join(difflib.unified_diff([], text, fromfile="/dev/null", tofile=f"b/{raw}")))
+        encoded = "".join(parts).encode("utf-8", errors="replace")
+        truncated = len(encoded) > max_bytes
+        bounded = encoded[:max_bytes].decode("utf-8", errors="replace")
+        return WorkspaceDiff(
+            workspace.workspace_id,
+            bounded,
+            list(workspace.changed_files),
+            truncated,
+            len(encoded),
+        )
+
+    def snapshot_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> SnapshotResult:
+        if workspace.status != WorkspaceStatus.COMPLETED:
+            raise WorkspaceError(
+                "Workspace must be completed before snapshot",
+                error_type="workspace_invalid",
+            )
+        self.validate_workspace(project, workspace)
+        path = self.workspace_path(workspace)
+        _, common_dir = self._discover_repository(path)
+        with self._repository_lock(common_dir, workspace.workspace_id):
+            branch = self._git(path, ["branch", "--show-current"])
+            if not branch.success or branch.stdout.strip() != workspace.branch:
+                raise WorkspaceError("Workspace branch mismatch", error_type="workspace_invalid")
+            dirty = self._git(path, ["status", "--porcelain=v1", "--untracked-files=all"])
+            if not dirty.success:
+                raise WorkspaceError(dirty.stderr or "Cannot inspect snapshot", error_type="snapshot_failed")
+            head = self._git(path, ["rev-parse", "HEAD"])
+            if not dirty.stdout.strip():
+                if workspace.snapshot_commit and head.stdout.strip() == workspace.snapshot_commit:
+                    return SnapshotResult(workspace.snapshot_commit, False)
+                raise WorkspaceError("Workspace has no changes to snapshot", error_type="snapshot_no_changes")
+            staged = self._git(path, ["add", "-A", "--", "."])
+            if not staged.success:
+                raise WorkspaceError(staged.stderr or "Cannot stage snapshot", error_type="snapshot_failed")
+            committed = self._git(
+                path,
+                ["commit", "-m", f"virtuoso(task): snapshot {workspace.task_id} attempt {workspace.attempt}"],
+                timeout_seconds=60,
+            )
+            if not committed.success:
+                raise WorkspaceError(committed.stderr or "Snapshot commit failed", error_type="snapshot_failed")
+            resolved = self._git(path, ["rev-parse", "HEAD"])
+            commit = resolved.stdout.strip()
+            if not resolved.success or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+                raise WorkspaceError("Snapshot commit hash is invalid", error_type="snapshot_failed")
+            WorkspaceStore(project).update(
+                workspace.task_id, workspace.workspace_id, snapshot_commit=commit
+            )
+            return SnapshotResult(commit, True)
 
     def _discover_repository(self, path: Path) -> Tuple[Path, Path]:
         root = self._git(path, ["rev-parse", "--show-toplevel"])

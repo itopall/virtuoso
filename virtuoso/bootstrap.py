@@ -6,6 +6,7 @@ from .agents.registry import AgentRegistry
 from .configuration import Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
+from .core.validation import ValidationPipeline, ValidationProfile
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 from .vcs.worktree import GitWorktreeManager
@@ -28,6 +29,17 @@ def create_service(
         if settings.workspace_mode == "worktree"
         else None
     )
+    validation_pipeline = (
+        ValidationPipeline(
+            ValidationProfile.from_file(
+                settings.validation_config
+                or settings.repository_root / "config" / "validation.json"
+            ),
+            workspace_manager,
+        )
+        if workspace_manager is not None
+        else None
+    )
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
@@ -43,6 +55,9 @@ def create_service(
         event_outbox_retry_seconds=settings.event_outbox_retry_seconds,
         workspace_mode=settings.workspace_mode,
         workspace_manager=workspace_manager,
+        validation_pipeline=validation_pipeline,
+        review_mode=settings.review_mode,
+        max_diff_bytes=settings.max_diff_bytes,
     )
 
 

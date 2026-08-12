@@ -55,6 +55,9 @@ class Settings:
     max_parallel_tasks: int = 1
     workspace_mode: str = "shared"
     worktree_root: Optional[Path] = None
+    validation_config: Optional[Path] = None
+    review_mode: str = "operator"
+    max_diff_bytes: int = 256 * 1024
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -107,6 +110,10 @@ class Settings:
                 raise ConfigurationError(
                     "Worktree root must be inside projects root"
                 ) from error
+        if self.review_mode != "operator":
+            raise ConfigurationError("Review mode must be 'operator'")
+        if self.max_diff_bytes <= 0:
+            raise ConfigurationError("Maximum diff bytes must be positive")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -205,6 +212,14 @@ class Settings:
                     ),
                 )
             ).resolve(),
+            validation_config=Path(
+                values.get(
+                    "VIRTUOSO_VALIDATION_CONFIG",
+                    str(configured_repository / "config" / "validation.json"),
+                )
+            ).resolve(),
+            review_mode=values.get("VIRTUOSO_REVIEW_MODE", "operator").lower(),
+            max_diff_bytes=int(values.get("VIRTUOSO_MAX_DIFF_BYTES", str(256 * 1024))),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
         )

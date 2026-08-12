@@ -3,7 +3,7 @@
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 
 RETRYABLE_ERROR_TYPES = frozenset(
@@ -40,6 +40,22 @@ class WorkspaceStatus(str, Enum):
     INVALID = "invalid"
 
 
+class ValidationStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    ERROR = "error"
+
+
+class ReviewStatus(str, Enum):
+    PENDING = "pending"
+    IN_REVIEW = "in_review"
+    ACCEPTED = "accepted"
+    REWORK_REQUESTED = "rework_requested"
+    REJECTED = "rejected"
+
+
 @dataclass
 class TaskState:
     id: str
@@ -60,6 +76,8 @@ class TaskState:
     next_retry_at: Optional[str] = None
     last_failure_type: Optional[str] = None
     last_error_message: Optional[str] = None
+    rework_count: int = 0
+    review_feedback: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -138,6 +156,9 @@ class WorkspaceState:
     deletions: int = 0
     git_status: str = ""
     last_error: Optional[str] = None
+    validation_id: Optional[str] = None
+    review_id: Optional[str] = None
+    snapshot_commit: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -152,6 +173,100 @@ class WorkspaceState:
             values.get("status", WorkspaceStatus.CREATING)
         )
         return cls(**values)
+
+
+@dataclass
+class ValidationCheckResult:
+    name: str
+    status: str
+    exit_code: Optional[int]
+    duration_seconds: float
+    message: str = ""
+    required: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "ValidationCheckResult":
+        accepted = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in payload.items() if key in accepted})
+
+
+@dataclass
+class ValidationResult:
+    schema_version: int
+    validation_id: str
+    task_id: str
+    workspace_id: str
+    status: ValidationStatus
+    checks: List[ValidationCheckResult]
+    started_at: str
+    completed_at: Optional[str] = None
+    summary: str = ""
+    workspace_fingerprint: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "ValidationResult":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["status"] = ValidationStatus(values.get("status", "pending"))
+        values["checks"] = [
+            ValidationCheckResult.from_dict(item) for item in values.get("checks", [])
+        ]
+        return cls(**values)
+
+
+@dataclass
+class ReviewRecord:
+    schema_version: int
+    review_id: str
+    task_id: str
+    workspace_id: str
+    workspace_generation: int
+    status: ReviewStatus
+    reviewer_type: str
+    reviewer: str
+    created_at: str
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    decision: Optional[str] = None
+    reason: Optional[str] = None
+    snapshot_commit: Optional[str] = None
+    validation_summary: str = ""
+    event_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "ReviewRecord":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["status"] = ReviewStatus(values.get("status", "pending"))
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class WorkspaceDiff:
+    workspace_id: str
+    patch: str
+    changed_files: List[str]
+    truncated: bool
+    byte_count: int
+
+
+@dataclass(frozen=True)
+class SnapshotResult:
+    commit: str
+    created: bool
 
 
 @dataclass
