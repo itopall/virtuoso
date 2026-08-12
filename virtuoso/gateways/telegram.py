@@ -44,7 +44,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /status <task_id> - Task detayı\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /supervisor - Supervisor health\n"
-        "• /issues - Data validation issues\n"
+        "• /issues - Data ve event delivery issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
         "• Metin, resim veya doküman göndererek görev başlatın."
@@ -107,14 +107,14 @@ async def issues(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     records = service.list_issues()[:10]
     if not records:
-        await update.message.reply_text("Data issue yok.")
+        await update.message.reply_text("Data/event delivery issue yok.")
         return
     lines = [
         f"{item['project']} | {item['record_type']} | {item['path']} | "
         f"{item['error'][:120]}"
         for item in records
     ]
-    await update.message.reply_text("⚠️ Data issues:\n" + "\n".join(lines))
+    await update.message.reply_text("⚠️ Data/event delivery issues:\n" + "\n".join(lines))
 
 
 async def cancel_task(update: Update, context: ContextTypes.DEFAULT_TYPE):

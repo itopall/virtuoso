@@ -27,6 +27,7 @@ def create_app(
     @application.get("/", response_class=HTMLResponse)
     def dashboard():
         supervisor = coordination.get_supervisor_health()
+        outbox = coordination.get_outbox_health()
         issues = coordination.list_issues()
         projects = coordination.list_projects()
         options = "".join(
@@ -57,6 +58,11 @@ def create_app(
             f"{int(supervisor.get('queued_count') or 0)} · last error "
             f"{html.escape(str(supervisor.get('last_error') or '-')[:240])}"
         )
+        outbox_summary = (
+            f"Pending <strong>{int(outbox['pending_events'])}</strong> · failed "
+            f"<strong>{int(outbox['failed_deliveries'])}</strong> · oldest pending "
+            f"{html.escape(str(outbox.get('oldest_pending') or '-'))}"
+        )
         return f"""<!doctype html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Virtuoso Control Center</title>
@@ -77,6 +83,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
 </form></section></div>
 <section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p></section>
+<section class="card"><h2>Event Outbox</h2><p>{outbox_summary}</p></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
@@ -134,6 +141,16 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.get("/issues")
     def data_issues():
         return {"issues": coordination.list_issues()}
+
+    @application.get("/outbox")
+    def outbox_status(project: Optional[str] = None):
+        try:
+            return {
+                "health": coordination.get_outbox_health(project),
+                "events": coordination.list_outbox_events(project),
+            }
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/tasks/{project}/{task_id}")
     def task_detail(project: str, task_id: str):

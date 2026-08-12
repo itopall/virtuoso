@@ -99,6 +99,33 @@ class ScriptPluginTests(unittest.TestCase):
             self.assertTrue(results[0].success)
             self.assertTrue(results[0].value.success)
 
+    def test_plugin_environment_contains_stable_event_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin = root / "event-context"
+            write_manifest(
+                plugin,
+                entrypoint=[
+                    sys.executable,
+                    "-c",
+                    "import json,os;print(json.loads(os.environ['VIRTUOSO_EVENT_JSON'])['event_id'])",
+                ],
+            )
+            manifest = ScriptManifest.from_file(plugin / "manifest.json")
+            event = Event(
+                "task.completed",
+                "now",
+                "demo",
+                event_id="event_stable_for_plugin",
+            )
+
+            result = ScriptRunner().run(
+                manifest, event, project_path=root, repository_path=root
+            )
+
+            self.assertTrue(result.success)
+            self.assertEqual(result.stdout.strip(), event.event_id)
+
 
 if __name__ == "__main__":
     unittest.main()

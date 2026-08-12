@@ -17,6 +17,7 @@ from virtuoso.storage.locking import LockManager, LockTimeoutError
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
+from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskNotFoundError, TaskStore
 from virtuoso.vcs.base import VCSAdapter
 
@@ -217,11 +218,72 @@ class CoordinationService:
 
     def list_issues(self):
         self.list_tasks()
+        deliveries = self.list_outbox_events()
+        issues = self.runtime.read_issues()
+        issues.extend(
+            {
+                "schema_version": 1,
+                "issue_id": f"outbox:{item['event_id']}",
+                "key": f"{item['project']}:event_delivery:{item['event_id']}",
+                "project": item["project"],
+                "path": item["path"],
+                "record_type": "event_delivery",
+                "error": item["last_error"],
+                "first_seen_at": item["created_at"],
+                "last_seen_at": item["last_attempt_at"] or item["created_at"],
+            }
+            for item in deliveries
+            if item["delivery_status"] == "pending" and item["last_error"]
+        )
         return sorted(
-            self.runtime.read_issues(),
+            issues,
             key=lambda item: item.get("last_seen_at", ""),
             reverse=True,
         )
+
+    def list_outbox_events(self, project_name: Optional[str] = None):
+        projects = [project_name] if project_name else self.list_projects()
+        summaries = []
+        for name in projects:
+            project = ProjectStore.from_name(self.projects_root, name)
+            records, issues = OutboxStore(project).scan()
+            self.record_storage_issues(issues)
+            for record in records:
+                summaries.append(
+                    {
+                        "event_id": record.event_id,
+                        "event_name": record.event_name,
+                        "project": record.project,
+                        "task_id": record.task_id,
+                        "run_id": record.run_id,
+                        "delivery_status": record.delivery_status,
+                        "delivery_attempts": record.delivery_attempts,
+                        "created_at": record.created_at,
+                        "last_attempt_at": record.last_attempt_at,
+                        "delivered_at": record.delivered_at,
+                        "last_error": record.last_error,
+                        "path": (
+                            project.ai_dir
+                            / "outbox"
+                            / f"{record.event_id}.json"
+                        ).relative_to(self.projects_root).as_posix(),
+                    }
+                )
+        return sorted(
+            summaries, key=lambda item: item["created_at"], reverse=True
+        )
+
+    def get_outbox_health(self, project_name: Optional[str] = None):
+        records = self.list_outbox_events(project_name)
+        pending = [item for item in records if item["delivery_status"] == "pending"]
+        failed = [item for item in pending if item["last_error"]]
+        return {
+            "pending_events": len(pending),
+            "failed_deliveries": len(failed),
+            "oldest_pending": min(
+                (item["created_at"] for item in pending), default=None
+            ),
+        }
 
     def get_supervisor_health(self):
         health = self.runtime.read_health()

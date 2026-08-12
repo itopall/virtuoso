@@ -25,6 +25,7 @@ from virtuoso.gateways.telegram import (
 from virtuoso.gateways.web import create_app
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.lease import SupervisorLease
+from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskStore
 
 
@@ -65,6 +66,7 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/tasks", paths)
             self.assertIn("/supervisor", paths)
             self.assertIn("/issues", paths)
+            self.assertIn("/outbox", paths)
             self.assertIn("/tasks/{project}/{task_id}", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
@@ -227,9 +229,41 @@ class GatewayTests(unittest.TestCase):
             )
             issues = self.endpoint(app, "/issues")()["issues"]
             self.assertEqual(issues[0]["record_type"], "task_state")
+            outbox = self.endpoint(app, "/outbox")()
+            self.assertEqual(outbox["health"]["pending_events"], 0)
+
+            submission = service.submit_task("delivery", project_name="demo")
+            project = ProjectStore.from_name(service.projects_root, "demo")
+            store = TaskStore(project)
+            _, run = store.begin_run(submission.task_id, submission.agent)
+            _, finished, _ = store.finish_run(
+                submission.task_id,
+                run.state.run_id,
+                ExecutionResult(False, submission.agent, 2),
+                task_status=TaskStatus.FAILED,
+            )
+            delivery = OutboxStore(project)
+            delivery.begin_delivery(finished.state.terminal_event_id)
+            delivery.mark_failed(
+                finished.state.terminal_event_id,
+                "<script>delivery unavailable</script>",
+            )
+            outbox = self.endpoint(app, "/outbox")()
+            self.assertEqual(outbox["health"]["pending_events"], 1)
+            self.assertEqual(outbox["health"]["failed_deliveries"], 1)
+            self.assertNotIn("payload", outbox["events"][0])
+            issues = self.endpoint(app, "/issues")()["issues"]
+            self.assertTrue(
+                any(item["record_type"] == "event_delivery" for item in issues)
+            )
             dashboard = self.endpoint(app, "/")()
             self.assertNotIn("<script>unsafe</script>", dashboard)
             self.assertIn("&lt;script&gt;unsafe&lt;/script&gt;", dashboard)
+            self.assertNotIn("<script>delivery unavailable</script>", dashboard)
+            self.assertIn(
+                "&lt;script&gt;delivery unavailable&lt;/script&gt;", dashboard
+            )
+            self.assertIn("Event Outbox", dashboard)
             lease.release()
 
     def test_telegram_operator_commands_and_auth_without_network(self):
@@ -283,6 +317,12 @@ class GatewayTests(unittest.TestCase):
                 ExecutionResult(False, submission.agent, 2),
                 task_status=TaskStatus.FAILED,
             )
+            failed_run = store.get_run(submission.task_id, active)
+            outbox = OutboxStore(project)
+            outbox.begin_delivery(failed_run.state.terminal_event_id)
+            outbox.mark_failed(
+                failed_run.state.terminal_event_id, "audit unavailable"
+            )
             asyncio.run(telegram_retry(update, context))
             self.assertIn("queued", replies[-1])
 
@@ -296,6 +336,7 @@ class GatewayTests(unittest.TestCase):
             )
             asyncio.run(telegram_issues(update, context))
             self.assertIn("task_state", replies[-1])
+            self.assertIn("event_delivery", replies[-1])
 
             reply_count = len(replies)
             unauthorized = SimpleNamespace(
