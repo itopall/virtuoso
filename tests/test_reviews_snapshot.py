@@ -1,16 +1,25 @@
 import json
+import asyncio
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+from virtuoso.configuration import Settings
+from virtuoso.gateways.web import create_app
+from virtuoso.gateways.telegram import (
+    accept_review as telegram_accept,
+    review_task as telegram_review,
+    snapshot_task as telegram_snapshot,
+)
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.project_store import ProjectStore
@@ -87,6 +96,13 @@ class ReviewSnapshotTests(unittest.TestCase):
         self.assertTrue(outcome.success)
         return submission, self.service.get_task("demo", submission.task_id)
 
+    @staticmethod
+    def endpoint(app, path, method="GET"):
+        for route in app.routes:
+            if route.path == path and method in getattr(route, "methods", set()):
+                return route.endpoint
+        raise AssertionError(path)
+
     def test_accept_requires_snapshot_is_idempotent_and_main_is_immutable(self):
         submission, detail = self.execute()
         workspace = detail.workspaces[0]
@@ -98,11 +114,13 @@ class ReviewSnapshotTests(unittest.TestCase):
         first = self.service.snapshot_workspace("demo", workspace.workspace_id)
         second = self.service.snapshot_workspace("demo", workspace.workspace_id)
         accepted = self.service.review_task("demo", submission.task_id, "accepted")
+        accepted_again = self.service.review_task("demo", submission.task_id, "accepted")
 
         self.assertTrue(first.created)
         self.assertFalse(second.created)
         self.assertEqual(first.commit, second.commit)
         self.assertEqual(accepted.status, ReviewStatus.ACCEPTED)
+        self.assertEqual(accepted_again.event_id, accepted.event_id)
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.main_head)
         self.assertEqual(git(self.adapter.paths[0], "rev-parse", "HEAD"), first.commit)
         records, _ = OutboxStore(self.project).scan()
@@ -111,6 +129,54 @@ class ReviewSnapshotTests(unittest.TestCase):
         self.assertEqual(accepted_events[0].delivery_status, "delivered")
         audit = [item for item in read_audit_log(self.project.log_path) if item.get("event_id") == accepted.event_id]
         self.assertEqual(len(audit), 1)
+
+    def test_required_validation_failure_blocks_accept_but_allows_rework_and_reject(self):
+        failed_path = self.root / "failed-validation.json"
+        failed_path.write_text(json.dumps({"profiles": {"default": {"checks": [
+            {"name": "fail", "command": [sys.executable, "-c", "raise SystemExit(2)"], "timeout_seconds": 5, "required": True, "working_directory": "task_workspace"}
+        ]}}}))
+        self.service.validation_pipeline = ValidationPipeline(
+            ValidationProfile.from_file(failed_path), self.manager
+        )
+        first, detail = self.execute()
+        self.assertEqual(detail.validations[0].status.value, "failed")
+        with self.assertRaises(InvalidReviewTransition):
+            self.service.review_task("demo", first.task_id, "accepted")
+        rework = self.service.review_task(
+            "demo", first.task_id, "rework_requested", reason="Fix failing test"
+        )
+        self.assertEqual(rework.status, ReviewStatus.REWORK_REQUESTED)
+
+        second, detail = self.execute()
+        self.assertEqual(detail.validations[0].status.value, "failed")
+        rejected = self.service.review_task(
+            "demo", second.task_id, "rejected", reason="Validation failed"
+        )
+        self.assertEqual(rejected.status, ReviewStatus.REJECTED)
+
+    def test_two_same_repository_snapshots_are_serialized_and_main_stays_unchanged(self):
+        first, first_detail = self.execute()
+        second, second_detail = self.execute()
+        workspaces = [first_detail.workspaces[0], second_detail.workspaces[0]]
+        results, errors = [], []
+
+        def snapshot(workspace):
+            try:
+                results.append(
+                    self.service.snapshot_workspace("demo", workspace.workspace_id)
+                )
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=snapshot, args=(item,)) for item in workspaces]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(errors)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len({item.commit for item in results}), 2)
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.main_head)
 
     def test_validation_stale_blocks_snapshot_and_accept(self):
         submission, detail = self.execute()
@@ -177,6 +243,73 @@ class ReviewSnapshotTests(unittest.TestCase):
         issues = self.service.list_issues()
         self.assertTrue(any(item["record_type"] == "review_state" for item in issues))
         self.assertEqual(path.read_text(), original)
+
+    def test_web_diff_snapshot_accept_and_escaped_review_visibility(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        app = create_app(settings=settings, service=self.service)
+        diff = self.endpoint(
+            app, "/workspaces/{project}/{workspace_id}/diff"
+        )("demo", workspace.workspace_id)
+        self.assertNotIn("<script>", diff)
+        snap = self.endpoint(
+            app, "/workspaces/{project}/{workspace_id}/snapshot", "POST"
+        )("demo", workspace.workspace_id)
+        self.assertTrue(snap["created"])
+        accepted = self.endpoint(
+            app, "/tasks/{project}/{task_id}/accept", "POST"
+        )("demo", submission.task_id)
+        self.assertEqual(accepted["status"], "accepted")
+        payload = self.endpoint(app, "/tasks/{project}/{task_id}")(
+            "demo", submission.task_id
+        )
+        self.assertTrue(payload["publish_ready"])
+        dashboard = self.endpoint(app, "/")()
+        self.assertIn("accepted", dashboard)
+        self.assertIn(snap["commit"][:12], dashboard)
+
+    def test_telegram_review_snapshot_accept_authorized_without_network(self):
+        submission, _ = self.execute()
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+            telegram_token="123456:fake-token",
+            allowed_user_id=42,
+        )
+        replies = []
+
+        class Message:
+            async def reply_text(self, text):
+                replies.append(text)
+
+        application = SimpleNamespace(
+            bot_data={"settings": settings, "coordination": self.service}
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=42), message=Message()
+        )
+        context = SimpleNamespace(application=application, args=[submission.task_id])
+        asyncio.run(telegram_review(update, context))
+        self.assertIn("Review: pending", replies[-1])
+        asyncio.run(telegram_snapshot(update, context))
+        self.assertIn("Snapshot:", replies[-1])
+        asyncio.run(telegram_accept(update, context))
+        self.assertIn("accepted", replies[-1])
+
+        count = len(replies)
+        unauthorized = SimpleNamespace(
+            effective_user=SimpleNamespace(id=99), message=Message()
+        )
+        asyncio.run(telegram_review(unauthorized, context))
+        self.assertEqual(len(replies), count)
 
 
 if __name__ == "__main__":

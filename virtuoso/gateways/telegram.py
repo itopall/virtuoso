@@ -17,6 +17,8 @@ from telegram.ext import (
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
+from virtuoso.core.workspaces import WorkspaceError
+from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 
 
@@ -43,6 +45,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /tasks - Son task durumları\n"
         "• /status <task_id> - Task detayı\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
+        "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
+        "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
         "• /issues - Data ve event delivery issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
@@ -129,6 +133,90 @@ async def retry_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def resume_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _task_action(update, context, "resume")
+
+
+async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /review <task_id>")
+        return
+    try:
+        detail = service.find_task(context.args[0]).to_dict()
+    except TaskNotFoundError:
+        await update.message.reply_text("❌ Task bulunamadı.")
+        return
+    await update.message.reply_text(_format_task(detail))
+
+
+async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /snapshot <task_id>")
+        return
+    try:
+        detail = service.find_task(context.args[0])
+        payload = detail.to_dict()
+        workspace = payload.get("workspace") or {}
+        result = service.snapshot_workspace(
+            detail.state.project, workspace.get("workspace_id") or ""
+        )
+    except TaskNotFoundError:
+        await update.message.reply_text("❌ Task bulunamadı.")
+        return
+    except (ValueError, WorkspaceError, InvalidReviewTransition) as error:
+        await update.message.reply_text(f"⚠️ Snapshot uygulanamadı: {error}")
+        return
+    await update.message.reply_text(
+        f"✅ Snapshot: {result.commit[:12]} ({'created' if result.created else 'unchanged'})"
+    )
+
+
+async def accept_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _review_action(update, context, "accepted", reason_required=False)
+
+
+async def rework_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _review_action(update, context, "rework_requested", reason_required=True)
+
+
+async def reject_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _review_action(update, context, "rejected", reason_required=True)
+
+
+async def _review_action(update, context, decision: str, *, reason_required: bool):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    minimum = 2 if reason_required else 1
+    if len(context.args) < minimum:
+        await update.message.reply_text(
+            f"Kullanım: /{decision.split('_')[0]} <task_id>"
+            + (" <reason>" if reason_required else "")
+        )
+        return
+    try:
+        detail = service.find_task(context.args[0])
+        reason = " ".join(context.args[1:]) or None
+        review = service.review_task(
+            detail.state.project,
+            detail.state.id,
+            decision,
+            reviewer="telegram-operator",
+            reason=reason,
+        )
+    except TaskNotFoundError:
+        await update.message.reply_text("❌ Task bulunamadı.")
+        return
+    except (ValueError, InvalidReviewTransition) as error:
+        await update.message.reply_text(f"⚠️ Review uygulanamadı: {error}")
+        return
+    await update.message.reply_text(
+        f"✅ Review: {review.review_id} → {review.status.value}"
+    )
 
 
 async def _task_action(update, context, action: str):
@@ -240,6 +328,11 @@ def build_application(
     application.add_handler(CommandHandler("cancel", cancel_task))
     application.add_handler(CommandHandler("retry", retry_task))
     application.add_handler(CommandHandler("resume", resume_task))
+    application.add_handler(CommandHandler("review", review_task))
+    application.add_handler(CommandHandler("snapshot", snapshot_task))
+    application.add_handler(CommandHandler("accept", accept_review))
+    application.add_handler(CommandHandler("rework", rework_review))
+    application.add_handler(CommandHandler("reject", reject_review))
     application.add_handler(CommandHandler("supervisor", supervisor_status))
     application.add_handler(CommandHandler("issues", issues))
     application.add_handler(CommandHandler("project", set_project))
@@ -263,6 +356,8 @@ def main() -> None:
 def _format_task(task) -> str:
     workspace = task.get("workspace") or {}
     changed = workspace.get("changed_files") or []
+    validation = task.get("validation") or {}
+    review = task.get("review") or {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -278,5 +373,11 @@ def _format_task(task) -> str:
         f"Workspace status: {workspace.get('status') or '-'}\n"
         f"Changes: {len(changed)} files, +{workspace.get('insertions', 0)} "
         f"-{workspace.get('deletions', 0)}\n"
+        f"Validation: {validation.get('status') or '-'} · "
+        f"{validation.get('summary') or '-'}\n"
+        f"Review: {review.get('status') or 'not reviewed'}\n"
+        f"Review reason: {review.get('reason') or '-'}\n"
+        f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
+        f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Last error: {(task.get('last_error') or '-')[:500]}"
     )

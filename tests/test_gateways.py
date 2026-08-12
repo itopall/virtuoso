@@ -74,7 +74,12 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/issues", paths)
             self.assertIn("/outbox", paths)
             self.assertIn("/workspaces", paths)
+            self.assertIn("/workspaces/{project}/{workspace_id}/diff", paths)
+            self.assertIn("/workspaces/{project}/{workspace_id}/snapshot", paths)
             self.assertIn("/tasks/{project}/{task_id}", paths)
+            self.assertIn("/tasks/{project}/{task_id}/accept", paths)
+            self.assertIn("/tasks/{project}/{task_id}/rework", paths)
+            self.assertIn("/tasks/{project}/{task_id}/reject", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
                 ["claude-code", "antigravity", "codex"],

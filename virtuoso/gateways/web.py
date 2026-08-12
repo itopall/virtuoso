@@ -9,7 +9,9 @@ from fastapi.responses import HTMLResponse
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.models import TaskStatus
+from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
+from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 
 
@@ -45,7 +47,7 @@ def create_app(
         )
         task_rows = "".join(_task_row(item.to_dict()) for item in coordination.list_tasks())
         if not task_rows:
-            task_rows = '<tr><td colspan="11">Henüz görev yok</td></tr>'
+            task_rows = '<tr><td colspan="14">Henüz görev yok</td></tr>'
         issue_rows = "".join(_issue_row(item) for item in issues[:50])
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
@@ -96,7 +98,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <section class="card"><h2>Event Outbox</h2><p>{outbox_summary}</p></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
-<th>Attempts / Retries</th><th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
+<th>Attempts / Retries</th><th>Validation</th><th>Review</th><th>Snapshot</th>
+<th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
 </tr></thead><tbody>{task_rows}</tbody></table></section>
 <section class="card"><h2>Task Workspaces</h2><table><thead><tr>
 <th>Workspace</th><th>Task</th><th>Project</th><th>Status</th><th>Branch</th>
@@ -178,6 +181,32 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get(
+        "/workspaces/{project}/{workspace_id}/diff", response_class=HTMLResponse
+    )
+    def workspace_diff(project: str, workspace_id: str):
+        try:
+            diff = coordination.inspect_workspace_diff(project, workspace_id)
+        except (ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        suffix = "\n\n[DIFF TRUNCATED]" if diff.truncated else ""
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Workspace diff</title>"
+            "<style>body{background:#090d16;color:#f1f5f9;padding:24px}pre{white-space:pre-wrap}</style>"
+            f"</head><body><h1>{html.escape(workspace_id)}</h1>"
+            f"<p>{diff.byte_count} bytes</p><pre>{html.escape(diff.patch + suffix)}</pre></body></html>"
+        )
+
+    @application.post("/workspaces/{project}/{workspace_id}/snapshot")
+    def snapshot_workspace(project: str, workspace_id: str):
+        try:
+            result = coordination.snapshot_workspace(project, workspace_id)
+            return {"commit": result.commit, "created": result.created}
+        except InvalidReviewTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.get("/tasks/{project}/{task_id}")
     def task_detail(project: str, task_id: str):
         try:
@@ -198,6 +227,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.post("/tasks/{project}/{task_id}/resume")
     def resume_task(project: str, task_id: str):
         return _task_operation(coordination, "resume", project, task_id)
+
+    @application.post("/tasks/{project}/{task_id}/accept")
+    def accept_review(project: str, task_id: str):
+        return _review_operation(coordination, "accepted", project, task_id, None)
+
+    @application.post("/tasks/{project}/{task_id}/rework")
+    def rework_review(project: str, task_id: str, reason: str = Form(...)):
+        return _review_operation(
+            coordination, "rework_requested", project, task_id, reason
+        )
+
+    @application.post("/tasks/{project}/{task_id}/reject")
+    def reject_review(project: str, task_id: str, reason: str = Form(...)):
+        return _review_operation(coordination, "rejected", project, task_id, reason)
 
     return application
 
@@ -228,10 +271,26 @@ def _task_operation(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+def _review_operation(coordination, decision, project, task_id, reason):
+    try:
+        return coordination.review_task(
+            project, task_id, decision, reviewer="web-operator", reason=reason
+        ).to_dict()
+    except TaskNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Task not found") from error
+    except InvalidReviewTransition as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def _task_row(task):
     project = html.escape(task["project"])
     task_id = html.escape(task["id"])
     status = html.escape(task["status"])
+    validation = task.get("validation") or {}
+    review = task.get("review") or {}
+    workspace = task.get("workspace") or {}
     actions = []
     if task["status"] == TaskStatus.RUNNING.value:
         actions.append("cancel")
@@ -246,12 +305,33 @@ def _task_row(task):
         f'<button type="submit">{html.escape(action.title())}</button></form>'
         for action in actions
     )
+    if review.get("status") == "pending":
+        if validation.get("status") == "passed" and not workspace.get("snapshot_commit"):
+            buttons += (
+                f'<form method="post" action="/workspaces/{project}/'
+                f'{html.escape(str(workspace.get("workspace_id") or ""))}/snapshot">'
+                '<button type="submit">Snapshot</button></form>'
+            )
+        if validation.get("status") == "passed" and workspace.get("snapshot_commit"):
+            buttons += (
+                f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
+                '<button type="submit">Accept</button></form>'
+            )
+        for action in ("rework", "reject"):
+            buttons += (
+                f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
+                '<input name="reason" maxlength="2000" required placeholder="Reason">'
+                f'<button type="submit">{action.title()}</button></form>'
+            )
     return (
         f'<tr><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
         f"<td>{project}</td><td>{status}</td>"
         f"<td>{html.escape(str(task.get('selected_agent') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('current_agent') or '-'))}</td>"
         f"<td>{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}</td>"
+        f"<td>{html.escape(str(validation.get('status') or '-'))}</td>"
+        f"<td>{html.escape(str(review.get('status') or 'not reviewed'))}</td>"
+        f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code></td>"
         f"<td>{html.escape(str(task.get('active_pid') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('last_heartbeat') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('updated_at') or '-'))}</td>"
@@ -284,5 +364,6 @@ def _workspace_row(workspace):
         f"<td><code>{html.escape(str(workspace['branch']))}</code></td>"
         f"<td><code>{html.escape(str(workspace['base_revision'])[:12])}</code></td>"
         f"<td><code>{html.escape(str(workspace['path']))}</code></td>"
-        f"<td>{html.escape(change_summary)}</td></tr>"
+        f'<td>{html.escape(change_summary)} · <a href="/workspaces/'
+        f'{html.escape(str(workspace["project"]))}/{html.escape(str(workspace["workspace_id"]))}/diff">diff</a></td></tr>'
     )
