@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from virtuoso.core.models import ReviewRecord, ReviewStatus
 
@@ -76,7 +76,11 @@ class ReviewStore:
             return record
 
     def attach_snapshot(
-        self, task_id: str, review_id: str, commit: str
+        self,
+        task_id: str,
+        review_id: str,
+        commit: str,
+        snapshot_fingerprint: Optional[str] = None,
     ) -> ReviewRecord:
         with self._lock(review_id):
             current = self.get(task_id, review_id)
@@ -85,6 +89,26 @@ class ReviewStore:
                     return current
                 raise InvalidReviewTransition("Cannot change snapshot after decision")
             current.snapshot_commit = commit
+            if snapshot_fingerprint is not None:
+                current.snapshot_fingerprint = snapshot_fingerprint
+            atomic_write_json(self._path(task_id, review_id), current.to_dict())
+            return current
+
+    def attach_validation(
+        self,
+        task_id: str,
+        review_id: str,
+        validation_id: str,
+        validation_summary: str,
+    ) -> ReviewRecord:
+        with self._lock(review_id):
+            current = self.get(task_id, review_id)
+            if current.status not in {ReviewStatus.PENDING, ReviewStatus.IN_REVIEW}:
+                raise InvalidReviewTransition("Cannot revalidate a finalized review")
+            if current.snapshot_commit:
+                raise InvalidReviewTransition("Cannot revalidate after snapshot")
+            current.validation_id = validation_id
+            current.validation_summary = validation_summary
             atomic_write_json(self._path(task_id, review_id), current.to_dict())
             return current
 

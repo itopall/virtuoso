@@ -56,6 +56,18 @@ class ReviewStatus(str, Enum):
     REJECTED = "rejected"
 
 
+class PublishStatus(str, Enum):
+    PROPOSED = "proposed"
+    CHECKING = "checking"
+    READY = "ready"
+    CONFLICTED = "conflicted"
+    VALIDATION_FAILED = "validation_failed"
+    AUTHORIZED = "authorized"
+    PUBLISHED = "published"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 @dataclass
 class TaskState:
     id: str
@@ -205,6 +217,8 @@ class ValidationResult:
     completed_at: Optional[str] = None
     summary: str = ""
     workspace_fingerprint: Optional[str] = None
+    purpose: str = "task"
+    publish_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -240,6 +254,8 @@ class ReviewRecord:
     snapshot_commit: Optional[str] = None
     validation_summary: str = ""
     event_id: Optional[str] = None
+    validation_id: Optional[str] = None
+    snapshot_fingerprint: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -267,6 +283,72 @@ class WorkspaceDiff:
 class SnapshotResult:
     commit: str
     created: bool
+
+
+@dataclass
+class IntegrationWorkspaceState:
+    publish_id: str
+    path: str
+    target_branch: str
+    target_head: str
+    source_commit: str
+    created_at: str
+    status: str
+    conflicts: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "IntegrationWorkspaceState":
+        accepted = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in payload.items() if key in accepted})
+
+
+@dataclass
+class PublishRecord:
+    schema_version: int
+    publish_id: str
+    task_id: str
+    workspace_id: str
+    review_id: str
+    snapshot_commit: str
+    source_branch: str
+    target_branch: str
+    base_revision: str
+    status: PublishStatus
+    created_at: str
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    authorized_by: Optional[str] = None
+    authorization_at: Optional[str] = None
+    merge_commit: Optional[str] = None
+    preflight_result: Dict[str, Any] = field(default_factory=dict)
+    integration_validation_id: Optional[str] = None
+    failure_reason: Optional[str] = None
+    event_id: Optional[str] = None
+    expected_target_head: Optional[str] = None
+    target_head_before: Optional[str] = None
+    target_head_after: Optional[str] = None
+    published_at: Optional[str] = None
+    integration_workspace: Optional[IntegrationWorkspaceState] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "PublishRecord":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["status"] = PublishStatus(values.get("status", "proposed"))
+        integration = values.get("integration_workspace")
+        if isinstance(integration, dict):
+            values["integration_workspace"] = IntegrationWorkspaceState.from_dict(
+                integration
+            )
+        return cls(**values)
 
 
 @dataclass

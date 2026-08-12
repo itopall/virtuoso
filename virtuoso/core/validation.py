@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import Callable, List, Mapping, Optional
 
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.validation_store import ValidationStore
@@ -78,9 +78,9 @@ class ValidationProfile:
                 raise ValidationConfigurationError(f"Check {name} timeout must be positive")
             if not isinstance(required, bool):
                 raise ValidationConfigurationError(f"Check {name} required must be boolean")
-            if working != "task_workspace":
+            if working not in {"task_workspace", "integration_workspace"}:
                 raise ValidationConfigurationError(
-                    f"Check {name} must use task_workspace"
+                    f"Check {name} working directory is invalid"
                 )
             if not isinstance(environment, dict) or not all(
                 isinstance(key, str) and isinstance(value, str)
@@ -108,14 +108,58 @@ class ValidationPipeline:
     def run(self, project, workspace: WorkspaceState) -> ValidationResult:
         self.workspace_manager.validate_workspace(project, workspace)
         path = self.workspace_manager.workspace_path(workspace)
+        return self._run_at(
+            project,
+            task_id=workspace.task_id,
+            workspace_id=workspace.workspace_id,
+            path=path,
+            fingerprint=lambda: self.workspace_manager.fingerprint_workspace(
+                project, workspace
+            ),
+        )
+
+    def run_integration(
+        self,
+        project,
+        *,
+        task_id: str,
+        publish_id: str,
+        workspace_id: str,
+        path: Path,
+        fingerprint: Callable[[], str],
+    ) -> ValidationResult:
+        """Reuse the configured commands with an explicit integration cwd."""
+        return self._run_at(
+            project,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            path=Path(path).resolve(),
+            fingerprint=fingerprint,
+            purpose="integration",
+            publish_id=publish_id,
+        )
+
+    def _run_at(
+        self,
+        project,
+        *,
+        task_id: str,
+        workspace_id: str,
+        path: Path,
+        fingerprint: Callable[[], str],
+        purpose: str = "task",
+        publish_id: Optional[str] = None,
+    ) -> ValidationResult:
         record = ValidationResult(
             schema_version=1,
             validation_id=f"validation_{uuid.uuid4().hex}",
-            task_id=workspace.task_id,
-            workspace_id=workspace.workspace_id,
+            task_id=task_id,
+            workspace_id=workspace_id,
             status=ValidationStatus.RUNNING,
             checks=[],
             started_at=_utc_now(),
+            purpose=purpose,
+            publish_id=publish_id,
         )
         store = ValidationStore(project)
         store.create(record)
@@ -147,9 +191,7 @@ class ValidationPipeline:
                 required_failed = True
             if status == "error":
                 errors = True
-        record.workspace_fingerprint = self.workspace_manager.fingerprint_workspace(
-            project, workspace
-        )
+        record.workspace_fingerprint = fingerprint()
         record.completed_at = _utc_now()
         record.status = (
             ValidationStatus.ERROR if errors and required_failed else

@@ -4,7 +4,7 @@ import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 
 class ConfigurationError(ValueError):
@@ -58,6 +58,8 @@ class Settings:
     validation_config: Optional[Path] = None
     review_mode: str = "operator"
     max_diff_bytes: int = 256 * 1024
+    publish_targets: Tuple[str, ...] = ()
+    integration_root: Optional[Path] = None
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -114,6 +116,17 @@ class Settings:
             raise ConfigurationError("Review mode must be 'operator'")
         if self.max_diff_bytes <= 0:
             raise ConfigurationError("Maximum diff bytes must be positive")
+        if any(not item.strip() for item in self.publish_targets):
+            raise ConfigurationError("Publish targets must not be empty")
+        if self.integration_root is not None:
+            projects_root = Path(self.projects_root).resolve()
+            integration_root = Path(self.integration_root).resolve()
+            try:
+                integration_root.relative_to(projects_root)
+            except ValueError as error:
+                raise ConfigurationError(
+                    "Integration root must be inside projects root"
+                ) from error
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -220,6 +233,26 @@ class Settings:
             ).resolve(),
             review_mode=values.get("VIRTUOSO_REVIEW_MODE", "operator").lower(),
             max_diff_bytes=int(values.get("VIRTUOSO_MAX_DIFF_BYTES", str(256 * 1024))),
+            publish_targets=tuple(
+                item.strip()
+                for item in values.get("VIRTUOSO_PUBLISH_TARGETS", "").split(",")
+                if item.strip()
+            ),
+            integration_root=Path(
+                values.get(
+                    "VIRTUOSO_INTEGRATION_ROOT",
+                    str(
+                        Path(
+                            values.get(
+                                "VIRTUOSO_PROJECTS_ROOT",
+                                str(configured_repository / "projects"),
+                            )
+                        ).resolve()
+                        / ".virtuoso"
+                        / "integration"
+                    ),
+                )
+            ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
         )

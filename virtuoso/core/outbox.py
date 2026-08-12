@@ -7,6 +7,7 @@ from typing import List, Optional
 
 from virtuoso.storage.outbox import OutboxIssue, OutboxRecord, OutboxStore
 from virtuoso.storage.review_store import ReviewStore
+from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.task_store import TaskStore
 
 from .events import EventDispatchError, EventDispatcher
@@ -46,6 +47,9 @@ class EventOutboxReconciler:
         review_rebuilt, review_issues = self._reconcile_review_outboxes()
         rebuilt += review_rebuilt
         reconstruction_issues.extend(review_issues)
+        publish_rebuilt, publish_issues = self._reconcile_publish_outboxes()
+        rebuilt += publish_rebuilt
+        reconstruction_issues.extend(publish_issues)
         records, issues = self.outbox.scan()
         issues = reconstruction_issues + issues
         attempted = delivered = failed = 0
@@ -128,6 +132,60 @@ class EventOutboxReconciler:
                     )
                 )
                 rebuilt += 1
+        return rebuilt, issues
+
+    def _reconcile_publish_outboxes(self):
+        rebuilt = 0
+        records, issues = PublishStore(self.task_store.project).scan_all()
+        event_names = {
+            "published": "publish.completed",
+            "failed": "publish.failed",
+        }
+        for publish in records:
+            event_name = event_names.get(publish.status.value)
+            if not event_name or not publish.event_id:
+                continue
+            try:
+                self.outbox.get(publish.event_id)
+                continue
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as error:
+                issues.append(
+                    OutboxIssue(
+                        self.task_store.project.project_name,
+                        self.outbox.root / f"{publish.event_id}.json",
+                        "outbox_event",
+                        str(error),
+                    )
+                )
+                continue
+            self.outbox.create(
+                OutboxRecord(
+                    schema_version=1,
+                    event_id=publish.event_id,
+                    event_name=event_name,
+                    scope="project",
+                    project=self.task_store.project.project_name,
+                    task_id=publish.task_id,
+                    run_id=publish.publish_id,
+                    agent=publish.authorized_by or "operator",
+                    created_at=publish.completed_at or publish.created_at,
+                    payload={
+                        "publish_id": publish.publish_id,
+                        "review_id": publish.review_id,
+                        "source_commit": publish.snapshot_commit,
+                        "target_branch": publish.target_branch,
+                        "target_head_before": publish.target_head_before,
+                        "target_head_after": publish.target_head_after,
+                        "merge_commit": publish.merge_commit,
+                        "operator": publish.authorized_by,
+                        "result": publish.status.value,
+                        "reason": publish.failure_reason,
+                    },
+                )
+            )
+            rebuilt += 1
         return rebuilt, issues
 
     def deliver(self, event_id: str) -> bool:
