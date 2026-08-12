@@ -1003,6 +1003,9 @@ class CoordinationService:
             }
         )
         decided = ReviewStore(project).decide(decided, status)
+        event_id = decided.event_id
+        if not event_id:  # terminal records created by this version always have one
+            raise InvalidReviewTransition("Review terminal event identity is missing")
         outbox = OutboxStore(project).create(
             OutboxRecord(
                 schema_version=1,

@@ -178,6 +178,46 @@ class ReviewSnapshotTests(unittest.TestCase):
         self.assertEqual(len({item.commit for item in results}), 2)
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.main_head)
 
+    def test_missing_review_outbox_is_rebuilt_and_audit_remains_deduplicated(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        self.service.snapshot_workspace("demo", workspace.workspace_id)
+        review = self.service.review_task("demo", submission.task_id, "accepted")
+        path = self.project.ai_dir / "outbox" / f"{review.event_id}.json"
+        path.unlink()
+
+        summaries = self.service.reconcile_events("demo", force=True)
+
+        self.assertEqual(summaries[0][1].rebuilt, 1)
+        self.assertEqual(OutboxStore(self.project).get(review.event_id).delivery_status, "delivered")
+        audit = [item for item in read_audit_log(self.project.log_path) if item.get("event_id") == review.event_id]
+        self.assertEqual(len(audit), 1)
+
+    def test_concurrent_same_review_decision_has_one_authoritative_event(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        self.service.snapshot_workspace("demo", workspace.workspace_id)
+        reviews, errors = [], []
+
+        def accept():
+            try:
+                reviews.append(
+                    self.service.review_task("demo", submission.task_id, "accepted")
+                )
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=accept) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(errors)
+        self.assertEqual(len({item.event_id for item in reviews}), 1)
+        events, _ = OutboxStore(self.project).scan()
+        accepted = [item for item in events if item.event_name == "review.accepted"]
+        self.assertEqual(len(accepted), 1)
+
     def test_validation_stale_blocks_snapshot_and_accept(self):
         submission, detail = self.execute()
         workspace = detail.workspaces[0]

@@ -32,6 +32,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults.event_outbox_retry_seconds, 30)
         self.assertEqual(defaults.max_parallel_tasks, 1)
         self.assertEqual(defaults.workspace_mode, "shared")
+        self.assertEqual(defaults.review_mode, "operator")
+        self.assertEqual(defaults.max_diff_bytes, 256 * 1024)
+        self.assertEqual(
+            defaults.validation_config,
+            defaults.repository_root / "config" / "validation.json",
+        )
         self.assertEqual(
             defaults.worktree_root,
             defaults.projects_root / ".virtuoso" / "worktrees",
@@ -47,6 +53,8 @@ class ConfigurationTests(unittest.TestCase):
                 "VIRTUOSO_EVENT_OUTBOX_RETRY_SECONDS": "7",
                 "VIRTUOSO_MAX_PARALLEL_TASKS": "3",
                 "VIRTUOSO_WORKSPACE_MODE": "worktree",
+                "VIRTUOSO_MAX_DIFF_BYTES": "4096",
+                "VIRTUOSO_REVIEW_MODE": "operator",
             }
         )
         self.assertEqual(configured.orphan_policy, "retry")
@@ -57,6 +65,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configured.event_outbox_retry_seconds, 7)
         self.assertEqual(configured.max_parallel_tasks, 3)
         self.assertEqual(configured.workspace_mode, "worktree")
+        self.assertEqual(configured.max_diff_bytes, 4096)
 
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_ORPHAN_POLICY": "unsafe"})
@@ -75,6 +84,10 @@ class ConfigurationTests(unittest.TestCase):
             Settings.from_environment({"VIRTUOSO_MAX_PARALLEL_TASKS": "0"})
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_WORKSPACE_MODE": "unsafe"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({"VIRTUOSO_REVIEW_MODE": "agent"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({"VIRTUOSO_MAX_DIFF_BYTES": "0"})
 
 
 if __name__ == "__main__":

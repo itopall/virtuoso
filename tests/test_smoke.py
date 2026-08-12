@@ -1,4 +1,5 @@
 import os
+import json
 import socket
 import subprocess
 import sys
@@ -15,8 +16,15 @@ import uvicorn
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
-from virtuoso.core.models import Event, ExecutionResult, TaskStatus, WorkspaceStatus
+from virtuoso.core.models import (
+    Event,
+    ExecutionResult,
+    ReviewStatus,
+    TaskStatus,
+    WorkspaceStatus,
+)
 from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.gateways.telegram import build_application
 from virtuoso.gateways.web import create_app
@@ -85,6 +93,99 @@ class ParallelSmokeAdapter:
 
 
 class ApplicationSmokeTests(unittest.TestCase):
+    def review_smoke_service(self, repository: Path):
+        projects = repository / "projects"
+        project = ProjectStore.from_name(projects, "review-smoke")
+        (project.project_path / ".gitignore").write_text(".ai/\n")
+        (project.project_path / "source.txt").write_text("canonical\n")
+        for arguments in (
+            ("init",),
+            ("config", "user.name", "Virtuoso Smoke"),
+            ("config", "user.email", "virtuoso@example.invalid"),
+            ("add", ".gitignore", "source.txt"),
+            ("commit", "-m", "initial"),
+        ):
+            completed = subprocess.run(
+                ["git", *arguments], cwd=project.project_path,
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        main_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=project.project_path,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        selected = AgentDefinition(
+            key="parallel-smoke", adapter_path="tests.fakes:FakeAdapter",
+            display_name="Review Smoke", enabled=True, executable="fake",
+            timeout_seconds=2,
+        )
+        registry = AgentRegistry([selected], default_agent=selected.key)
+        adapter = ParallelSmokeAdapter()
+        adapter.release.set()
+        registry.register_instance(selected, adapter)
+        manager = GitWorktreeManager(projects, projects / ".virtuoso" / "worktrees")
+        config = repository / "validation.json"
+        config.write_text(json.dumps({"profiles": {"default": {"checks": [
+            {"name": "smoke", "command": [sys.executable, "-c", "print('pass')"],
+             "timeout_seconds": 5, "required": True,
+             "working_directory": "task_workspace"}
+        ]}}}))
+        service = CoordinationService(
+            repository_root=repository, projects_root=projects,
+            agent_registry=registry, workspace_mode="worktree",
+            workspace_manager=manager,
+            validation_pipeline=ValidationPipeline(
+                ValidationProfile.from_file(config), manager
+            ),
+            event_outbox_retry_seconds=0,
+        )
+        return service, project, manager, adapter, main_head
+
+    def test_review_accept_snapshot_smoke(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service, project, manager, adapter, main_head = self.review_smoke_service(
+                Path(directory)
+            )
+            submission = service.submit_task("review", project_name="review-smoke")
+            self.assertTrue(service.execute_task("review-smoke", submission.task_id).success)
+            detail = service.get_task("review-smoke", submission.task_id)
+            workspace = detail.workspaces[0]
+            self.assertEqual(detail.validations[0].status.value, "passed")
+            self.assertIn("smoke-", service.inspect_workspace_diff("review-smoke", workspace.workspace_id).patch)
+            snapshot = service.snapshot_workspace("review-smoke", workspace.workspace_id)
+            review = service.review_task("review-smoke", submission.task_id, "accepted")
+            self.assertEqual(review.status, ReviewStatus.ACCEPTED)
+            self.assertEqual(review.snapshot_commit, snapshot.commit)
+            canonical_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=project.project_path,
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(canonical_head, main_head)
+            events = [item for item in read_audit_log(project.log_path) if item.get("event") == "review.accepted"]
+            self.assertEqual(len(events), 1)
+
+    def test_review_rework_new_workspace_feedback_smoke(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service, project, manager, adapter, _ = self.review_smoke_service(Path(directory))
+            submission = service.submit_task("review", project_name="review-smoke")
+            self.assertTrue(service.execute_task("review-smoke", submission.task_id).success)
+            first = service.get_task("review-smoke", submission.task_id)
+            first_path = manager.workspace_path(first.workspaces[0])
+            service.review_task(
+                "review-smoke", submission.task_id, "rework_requested",
+                reason="Address review feedback",
+            )
+            self.assertTrue(service.execute_task("review-smoke", submission.task_id).success)
+            final = service.get_task("review-smoke", submission.task_id)
+            self.assertEqual(len(final.workspaces), 2)
+            self.assertEqual(len(final.reviews), 2)
+            self.assertTrue(first_path.exists())
+            self.assertEqual(final.state.review_feedback, "Address review feedback")
+            self.assertNotEqual(
+                manager.workspace_path(final.workspaces[0]),
+                manager.workspace_path(final.workspaces[1]),
+            )
+
     def test_parallel_worktree_execution_preserves_canonical_and_audit(self):
         with tempfile.TemporaryDirectory() as directory:
             repository = Path(directory)

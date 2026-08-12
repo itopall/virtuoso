@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from virtuoso.storage.outbox import OutboxIssue, OutboxRecord, OutboxStore
+from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 
 from .events import EventDispatchError, EventDispatcher
@@ -42,6 +43,9 @@ class EventOutboxReconciler:
         rebuilt, reconstruction_issues = (
             self.task_store.reconcile_terminal_outboxes()
         )
+        review_rebuilt, review_issues = self._reconcile_review_outboxes()
+        rebuilt += review_rebuilt
+        reconstruction_issues.extend(review_issues)
         records, issues = self.outbox.scan()
         issues = reconstruction_issues + issues
         attempted = delivered = failed = 0
@@ -68,6 +72,63 @@ class EventOutboxReconciler:
         return ReconciliationResult(
             rebuilt, attempted, delivered, failed, issues
         )
+
+    def _reconcile_review_outboxes(self):
+        rebuilt = 0
+        issues = []
+        tasks, _ = self.task_store.scan_tasks()
+        event_names = {
+            "accepted": "review.accepted",
+            "rework_requested": "review.rework_requested",
+            "rejected": "review.rejected",
+        }
+        for task in tasks:
+            reviews, review_issues = ReviewStore(self.task_store.project).scan(
+                task.state.id
+            )
+            issues.extend(review_issues)
+            for review in reviews:
+                event_name = event_names.get(review.status.value)
+                if not event_name or not review.event_id:
+                    continue
+                try:
+                    self.outbox.get(review.event_id)
+                    continue
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError) as error:
+                    issues.append(
+                        OutboxIssue(
+                            self.task_store.project.project_name,
+                            self.outbox.root / f"{review.event_id}.json",
+                            "outbox_event",
+                            str(error),
+                        )
+                    )
+                    continue
+                self.outbox.create(
+                    OutboxRecord(
+                        schema_version=1,
+                        event_id=review.event_id,
+                        event_name=event_name,
+                        scope="project",
+                        project=self.task_store.project.project_name,
+                        task_id=review.task_id,
+                        run_id=review.review_id,
+                        agent=review.reviewer,
+                        created_at=review.completed_at or review.created_at,
+                        payload={
+                            "review_id": review.review_id,
+                            "workspace_id": review.workspace_id,
+                            "decision": review.decision,
+                            "reviewer": review.reviewer,
+                            "reason": (review.reason or "")[:500] or None,
+                            "snapshot_commit": review.snapshot_commit,
+                        },
+                    )
+                )
+                rebuilt += 1
+        return rebuilt, issues
 
     def deliver(self, event_id: str) -> bool:
         try:
