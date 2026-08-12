@@ -12,14 +12,16 @@ Web / Telegram / legacy CLI ──► CoordinationService ──► durable Task
                                                               │
 Independent supervisor process ──► TaskSupervisor ────────────┘
                                          │
-                              ┌──────────┼──────────────┐
-                              ▼          ▼              ▼
-                         Orchestrator AgentRegistry EventOutboxReconciler
-                              │          │              │
-                              │          ▼              ▼
-                              │      AgentAdapter  EventDispatcher
-                              │          │        ├── AuditLogger
-                              └──────────┤        └── ScriptRunner
+                    ┌────────────────────┼────────────────────┐
+                    ▼                    ▼                    ▼
+             WorkspaceManager      Orchestrator      EventOutboxReconciler
+                    │                    │                    │
+                    ▼                    ▼                    ▼
+          GitWorktreeManager       AgentRegistry       EventDispatcher
+                                         │             ├── AuditLogger
+                                         ▼             └── ScriptRunner
+                                    AgentAdapter
+                                         │
                                          ▼
                                     ProcessRunner
 ```
@@ -37,6 +39,8 @@ argv, or specific script names.
 - `virtuoso/core/events.py`: synchronous local events and failure isolation.
 - `virtuoso/core/outbox.py`: bounded durable event reconciliation and delivery
   policy.
+- `virtuoso/core/workspaces.py`: vendor- and VCS-neutral execution workspace
+  boundary.
 
 ## `.ai` v0/v1 contract
 
@@ -65,7 +69,8 @@ V1 adds, without rewriting v0 files:
     ├── task.md
     ├── state.json
     ├── attempts/attempt_001.json
-    └── runs/run_<uuid>.json
+    ├── runs/run_<uuid>.json
+    └── workspaces/workspace_<uuid>.json
 ```
 
 `meta.json` contains `schema_version`, stable `project_id`, `created_at`, and
@@ -101,6 +106,145 @@ discoverable and can still be passed to the compatibility CLI.
 `requested_agent` preserves the operator's selected entry adapter while `agent`
 tracks the current/last adapter. This keeps an orchestrator fallback attempt
 separate from a later supervisor-level retry.
+
+## Workspace isolation
+
+Workspace behavior is selected by `VIRTUOSO_WORKSPACE_MODE`:
+
+- `shared` is the backward-compatible default. Agents run in the canonical
+  repository and one task per project may be selected in a polling pass.
+- `worktree` claims a task first, creates a durable isolated workspace, and
+  starts the agent only after validation succeeds. Agents never receive the
+  canonical repository as their execution CWD.
+
+`TaskWorkspaceManager` is the core boundary. `GitWorktreeManager` is the current
+infrastructure implementation; Git argv and common-directory details do not
+enter the orchestrator or agent adapters.
+
+## Git worktree model
+
+Worktrees live outside canonical projects under
+`<projects-root>/.virtuoso/worktrees/<project>/<task-id>/attempt-<n>-<suffix>`.
+The `.virtuoso` runtime tree is ignored by Git and is not project coordination
+state. Each workspace is validated against its canonical repository's Git
+common directory, expected branch, configured root, and real path.
+
+If `.ai` files are tracked by the repository, per-worktree sparse checkout
+excludes `/.ai/`. No independent coordination snapshot is materialized inside
+the workspace. Agents receive the canonical absolute task and `.ai` context
+paths in their prompt while their file-edit CWD remains the worktree.
+
+## Workspace lifecycle
+
+```text
+creating ──► ready ──► in_use ──► completed
+    └──────────┴────────┴────────► invalid
+```
+
+Metadata is atomically persisted at
+`.ai/tasks/<task-id>/workspaces/<workspace-id>.json`. A record contains schema
+version, task/attempt identity, projects-root-relative repository and path,
+branch, base revision, owner run/supervisor, timestamps, final status, bounded
+Git status, changed files, insertions/deletions, and a bounded error. Old tasks
+without workspace records remain readable.
+
+`completed` means agent execution ended and diff statistics were collected. It
+does not mean committed, reviewed, merged, or cleaned up. `invalid` records and
+malformed JSON are operator-visible issues; sources are never auto-repaired.
+
+## Branch naming
+
+Branches use internal identifiers only:
+
+```text
+virtuoso/task/<first-12-task-id>/attempt-<attempt>-<workspace-uuid-suffix>
+```
+
+Task titles never enter branch names or filesystem paths. Task/workspace IDs are
+validated before use. Branches are neither merged nor deleted automatically.
+
+## Base revision
+
+Workspace creation resolves and records the canonical repository's current
+`HEAD` commit, then runs the equivalent of:
+
+```text
+git worktree add -b <task-branch> <workspace-path> <base-revision>
+```
+
+No uncommitted canonical changes are copied. Every retry generation records its
+own base revision and branch.
+
+## Canonical repository policy
+
+Before creation, Git porcelain status is inspected for staged, unstaged, and
+untracked changes outside `.ai`. Any such user-code change blocks the task with
+`workspace_dirty_repository`; data is left untouched. A non-Git project blocks
+with `workspace_non_git_repository`. There is no silent fallback to shared mode.
+
+Task success never merges to the canonical branch and does not create a commit.
+Agent changes remain reviewable, possibly uncommitted, in the preserved task
+worktree.
+
+## Parallel execution
+
+The active supervisor uses a bounded `ThreadPoolExecutor` only when more than
+one candidate is selected. `VIRTUOSO_MAX_PARALLEL_TASKS` defaults to `1` and is
+the hard per-supervisor bound. Filesystem task state remains authoritative; the
+pool holds only transient active-task visibility.
+
+In `worktree` mode, same-project tasks may execute concurrently because each has
+a distinct CWD. In `shared` mode, same-project selection remains serialized even
+when the global bound is larger. Different projects may run concurrently in
+both modes.
+
+## Workspace locking
+
+Task claim is atomic under the task lock. Workspace record updates use a
+workspace lock. Git operations that mutate shared common metadata (`worktree
+add`, branch creation, sparse-checkout setup) use a short repository-scoped
+`<git-common-dir>/virtuoso-worktrees.lock`. No project-global lock is held while
+an agent edits a worktree.
+
+The practical ordering is task claim, short workspace/Git metadata operations,
+then agent execution. Plugins and outbox delivery never run under the Git
+metadata lock. Startup does not call `git worktree prune`.
+
+## Retry workspace semantics
+
+A supervisor/manual retry creates a new clean workspace generation for the new
+outer task attempt. The prior workspace, branch, run, and diff record are
+preserved for inspection. This avoids silently applying the same task again on
+top of uncertain prior mutations.
+
+## Fallback workspace semantics
+
+Adapter fallback inside one orchestration attempt reuses the same workspace.
+The fallback can inspect/continue the first adapter's edits, and every adapter
+still receives its own durable run record. This is intentional and means
+fallback is not a clean-room retry.
+
+## Cancel workspace semantics
+
+Cancellation targets the active run/process identified by task ID. Other pool
+workers are unaffected. After cancellation, the workspace is finalized for
+status/diff visibility and preserved; it is not deleted or reset.
+
+## Recovery
+
+Run records link `workspace_id`, path, branch, and base revision. Supervisor
+takeover validates the linked durable workspace before deciding recovery. A
+live matching process is never duplicated even if workspace validation reports
+an issue. A dead run with a missing/invalid workspace is blocked and surfaced;
+the supervisor does not recreate or delete a possibly valuable workspace.
+
+## Operator visibility
+
+Task detail includes the latest workspace and full workspace history. The Web
+dashboard and read-only `GET /workspaces` show project, task, branch, base/path,
+status, and change counts. Telegram `/status <task-id>` shows the latest
+workspace summary. Supervisor health exposes active task IDs and
+`active_task_count / max_parallel_tasks`.
 
 ## Independent supervisor process
 
@@ -557,13 +701,18 @@ Plugins are discovered from `scripts/plugins/*/manifest.json`. Required fields:
 - `events`
 - `timeout_seconds`
 - `failure_policy` (`continue` or `fail`)
-- `working_directory` (`plugin`, `project`, or `repository`)
+- `working_directory` (`plugin`, `project`, `canonical_project`,
+  `task_workspace`, or `repository`)
 - `idempotent`
 
 Optional fields are `inputs`, `outputs`, and `permissions`. Permissions and
 idempotence are descriptive in v1; enforcement/ledgers are not yet implemented.
-The event is passed in `VIRTUOSO_EVENT_JSON` and project path in
-`VIRTUOSO_PROJECT_PATH`; the JSON includes stable `event_id`.
+The event is passed in `VIRTUOSO_EVENT_JSON` and canonical project path in
+`VIRTUOSO_PROJECT_PATH`; the JSON includes stable `event_id` and terminal task
+events include workspace identity/branch/base/path when present. The legacy
+`project` value remains canonical-project CWD. New workspace-aware plugins must
+explicitly select `task_workspace`; containment and existence are validated and
+`VIRTUOSO_WORKSPACE_PATH` is set. `canonical_project` is the unambiguous alias.
 
 ### Add a script
 
@@ -578,8 +727,11 @@ is required.
 
 ## VCS contract
 
-`VCSAdapter` exposes `status`, `snapshot`/`commit`, and future workspace hooks.
-`GitAdapter` is the current implementation.
+`VCSAdapter` exposes coordination `status`, `snapshot`, and `commit` operations.
+`TaskWorkspaceManager` separately owns execution workspace lifecycle;
+`GitWorktreeManager` is its current Git implementation. Keeping these contracts
+separate prevents coordination commits from becoming implicit task-branch
+publishing.
 
 The safe minimum policy is coordination-only:
 
@@ -588,16 +740,19 @@ The safe minimum policy is coordination-only:
 - Agent-generated source changes are not automatically committed.
 - `git commit --only -- <paths>` prevents unrelated pre-staged work from entering
   a coordination commit.
-- Branch/worktree isolation is deliberately deferred.
+- Worktree branches and source changes are preserved but never committed,
+  merged, removed, pruned, or branch-deleted automatically.
 
 ## Locking
 
 `FileLock` uses atomic create and stores owner, PID, UTC timestamp, and a random
 token. Release verifies the token. Recovery requires both the stale age threshold
 and a dead PID; malformed old locks use file age and unchanged-content checking.
-`CoordinationService` holds a project lock across agent execution, so only one
-writer operates on a project at a time. Task locks exist for future finer-grained
-parallelism.
+In backward-compatible `shared` mode, `CoordinationService` holds a project lock
+across agent execution. In `worktree` mode, atomic task claim and short
+workspace/Git-common metadata locks replace that long project lock, allowing
+isolated same-project execution. Supervisor lease ownership is independent from
+the bounded task worker pool.
 
 ## Audit logging
 
@@ -650,6 +805,13 @@ Important environment variables:
 - `VIRTUOSO_CANCEL_GRACE_SECONDS` defaults to `5`.
 - `VIRTUOSO_EVENT_OUTBOX_RETRY_SECONDS` defaults to `30` and controls event
   delivery retry independently from task retry.
+- `VIRTUOSO_WORKSPACE_MODE` defaults to `shared`; set `worktree` to enable
+  isolated Git execution. A worktree creation failure blocks rather than
+  falling back.
+- `VIRTUOSO_WORKTREE_ROOT` defaults to
+  `<projects-root>/.virtuoso/worktrees` and must resolve inside projects root.
+- `VIRTUOSO_MAX_PARALLEL_TASKS` defaults to `1` and bounds concurrent supervisor
+  workers. Shared mode still forbids same-project parallel execution.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
@@ -668,7 +830,11 @@ invoke a real agent API.
 
 ## Deliberate limitations
 
-- No branch/worktree parallelism yet; project writes are serialized.
+- Worktree mode requires a clean canonical Git repository with a usable `HEAD`;
+  non-Git and dirty repositories are blocked without shared-mode fallback.
+- Workspace branches are preserved locally; there is no automatic commit,
+  review, merge, cleanup, prune, or branch deletion.
+- Same-attempt fallback shares prior agent mutations in its workspace.
 - The supervisor is a local independent process, not a distributed queue.
 - Restart-time termination of a surviving arbitrary PID is POSIX-only; Windows
   leaves the durable cancel request visible instead of claiming success.
