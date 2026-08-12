@@ -106,6 +106,37 @@ def create_app(
         )
         if not workspace_rows:
             workspace_rows = '<tr><td colspan="8">Workspace yok</td></tr>'
+        cleanup_rows = []
+        if coordination.cleanup_service is not None:
+            for name in projects:
+                if not coordination.can(principal, Capability.CLEANUP_READ, name):
+                    continue
+                candidates = coordination.discover_cleanup_candidates(
+                    name, principal=principal
+                )
+                plans, _ = coordination.list_cleanup_plans(
+                    name, principal=principal
+                )
+                permissions = frozenset(
+                    item.value for item in Capability
+                    if coordination.can(principal, item, name)
+                )
+                cleanup_rows.extend(
+                    _cleanup_candidate_row(item.to_dict()) for item in candidates
+                )
+                cleanup_rows.extend(
+                    _cleanup_plan_row(item.to_dict(), permissions) for item in plans
+                )
+                if _has(permissions, Capability.CLEANUP_PLAN):
+                    cleanup_rows.append(
+                        f'<tr><td>{html.escape(name)}</td><td>new plan</td>'
+                        '<td>eligible candidates only</td><td>-</td><td>-</td>'
+                        f'<td><form method="post" action="/cleanup/{html.escape(name)}/plans">'
+                        '<button type="submit">Create Cleanup Plan</button></form></td></tr>'
+                    )
+        cleanup_rows_html = "".join(cleanup_rows) or (
+            '<tr><td colspan="6">Cleanup unavailable or no visible records</td></tr>'
+        )
         supervisor_state = html.escape(str(supervisor.get("state", "offline")).upper())
         supervisor_summary = (
             f"<strong>{supervisor_state}</strong> · PID "
@@ -165,6 +196,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <th>Workspace</th><th>Task</th><th>Project</th><th>Status</th><th>Branch</th>
 <th>Base</th><th>Path</th><th>Changes</th>
 </tr></thead><tbody>{workspace_rows}</tbody></table></section>
+<section class="card"><h2>Retention / Cleanup</h2><p>Preserve-first; plans do not delete.</p>
+<table><thead><tr><th>Project</th><th>Resource/Plan</th><th>State/Reason</th>
+<th>Age</th><th>Estimated</th><th>Action</th></tr></thead>
+<tbody>{cleanup_rows_html}</tbody></table></section>
 <section class="card"><h2>Data Issues / Quarantine</h2><table><thead><tr>
 <th>Project</th><th>Path</th><th>Type</th><th>Error</th><th>Detected</th>
 </tr></thead><tbody>{issue_rows}</tbody></table></section></body></html>"""
@@ -420,6 +455,47 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/cleanup/{project}")
+    def cleanup_status(project: str):
+        try:
+            candidates = coordination.discover_cleanup_candidates(
+                project, principal=principal
+            )
+            plans, issues = coordination.list_cleanup_plans(
+                project, principal=principal
+            )
+            return {
+                "candidates": [item.to_dict() for item in candidates],
+                "plans": [item.to_dict() for item in plans],
+                "issues": [error for _, error in issues],
+            }
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/cleanup/{project}/plans")
+    def create_cleanup_plan(project: str):
+        try:
+            return coordination.create_cleanup_plan(
+                project, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/cleanup/{project}/plans/{plan_id}/execute")
+    def execute_cleanup_plan(project: str, plan_id: str):
+        try:
+            return coordination.execute_cleanup_plan(
+                project, plan_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     return application
 
 
@@ -629,12 +705,54 @@ def _workspace_row(workspace):
         f"<tr><td><code>{html.escape(str(workspace['workspace_id']))}</code></td>"
         f"<td><code>{html.escape(str(workspace['task_id']))}</code></td>"
         f"<td>{html.escape(str(workspace['project']))}</td>"
-        f"<td>{html.escape(str(workspace['status']))}</td>"
+        f"<td>{html.escape(str(workspace['status']))} / "
+        f"{html.escape(str(workspace.get('cleanup_status') or 'preserved'))}</td>"
         f"<td><code>{html.escape(str(workspace['branch']))}</code></td>"
         f"<td><code>{html.escape(str(workspace['base_revision'])[:12])}</code></td>"
         f"<td><code>{html.escape(str(workspace['path']))}</code></td>"
         f'<td>{html.escape(change_summary)} · <a href="/workspaces/'
         f'{html.escape(str(workspace["project"]))}/{html.escape(str(workspace["workspace_id"]))}/diff">diff</a></td></tr>'
+    )
+
+
+def _cleanup_candidate_row(candidate):
+    return (
+        f"<tr><td>{html.escape(str(candidate['project']))}</td>"
+        f"<td><code>{html.escape(str(candidate['resource_id']))}</code><br>"
+        f"{html.escape(str(candidate['action_type']))}</td>"
+        f"<td>{'eligible' if candidate.get('eligible') else 'preserved'} · "
+        f"{html.escape(str(candidate.get('reason') or '-'))}<br>"
+        f"<code>{html.escape(str(candidate.get('branch') or '-'))}</code></td>"
+        f"<td>{int(candidate.get('age_seconds') or 0)}s</td>"
+        f"<td>{int(candidate.get('estimated_reclaim_bytes') or 0)} bytes</td>"
+        "<td>dry-run candidate</td></tr>"
+    )
+
+
+def _cleanup_plan_row(plan, permissions):
+    action = ""
+    if (
+        plan.get("status") == "ready"
+        and plan.get("actions")
+        and _has(permissions, Capability.CLEANUP_EXECUTE)
+    ):
+        summary = (
+            f"Execute {len(plan['actions'])} cleanup actions reclaiming up to "
+            f"{int(plan.get('estimated_reclaim_bytes') or 0)} bytes?"
+        )
+        action = (
+            f'<form method="post" action="/cleanup/{html.escape(str(plan["project"]))}'
+            f'/plans/{html.escape(str(plan["plan_id"]))}/execute" '
+            f'onsubmit="return confirm(\'{html.escape(summary)}\')">'
+            '<button type="submit">Execute Cleanup Plan</button></form>'
+        )
+    return (
+        f"<tr><td>{html.escape(str(plan['project']))}</td>"
+        f"<td><code>{html.escape(str(plan['plan_id']))}</code></td>"
+        f"<td>{html.escape(str(plan['status']))} · {len(plan.get('actions') or [])} actions</td>"
+        "<td>-</td>"
+        f"<td>{int(plan.get('estimated_reclaim_bytes') or 0)} bytes</td>"
+        f"<td>{action or 'preserved / no action'}</td></tr>"
     )
 
 

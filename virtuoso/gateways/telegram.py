@@ -54,6 +54,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
         "• /publishstatus <task_id> - Read-only publish durumu\n"
+        "• /cleanupstatus [project] - Read-only retention durumu\n"
         "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
         "• /issues - Data ve event delivery issues\n"
@@ -237,6 +238,40 @@ async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Merge commit: {publish.get('merge_commit') or '-'}\n"
         f"Reason: {publish.get('failure_reason') or '-'}\n"
         "Publish authorization is available only through the Web/operator boundary."
+    )
+
+
+async def cleanup_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    project = (
+        context.args[0]
+        if context.args
+        else context.application.bot_data.get("current_project")
+    )
+    if not project:
+        await update.message.reply_text("Kullanım: /cleanupstatus <project>")
+        return
+    try:
+        candidates = service.discover_cleanup_candidates(
+            project, principal=_principal(update, service)
+        )
+        plans, _ = service.list_cleanup_plans(
+            project, principal=_principal(update, service)
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    except ValueError as error:
+        await update.message.reply_text(f"⚠️ Cleanup durumu okunamadı: {error}")
+        return
+    eligible = sum(item.eligible for item in candidates)
+    preserved = len(candidates) - eligible
+    latest = plans[-1].status.value if plans else "none"
+    await update.message.reply_text(
+        f"Cleanup {project}: eligible={eligible}, preserved={preserved}, "
+        f"latest plan={latest}. Mutation yalnız Web/operator boundary üzerinden."
     )
 
 
@@ -478,6 +513,7 @@ def build_application(
     application.add_handler(CommandHandler("resume", resume_task))
     application.add_handler(CommandHandler("review", review_task))
     application.add_handler(CommandHandler("publishstatus", publish_status))
+    application.add_handler(CommandHandler("cleanupstatus", cleanup_status))
     application.add_handler(CommandHandler("snapshot", snapshot_task))
     application.add_handler(CommandHandler("accept", accept_review))
     application.add_handler(CommandHandler("rework", rework_review))

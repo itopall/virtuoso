@@ -21,6 +21,7 @@ from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 from virtuoso.storage.project_store import ProjectBoundaryError, ProjectStore
 from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.vcs.base import CleanupInspection, CleanupRemoval
 
 
 SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -422,6 +423,141 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 workspace.task_id, workspace.workspace_id, snapshot_commit=commit
             )
             return SnapshotResult(commit, True)
+
+    def inspect_for_cleanup(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> CleanupInspection:
+        try:
+            path = self._resolve_workspace_path(workspace.path)
+            repository = self._resolve_project_path(workspace.repository)
+            repository_root, common_dir = self._discover_repository(repository)
+            if repository_root != project.project_path.resolve():
+                return CleanupInspection(False, path.exists(), False, reason="cleanup_ownership_invalid")
+            registered = self._registered_worktree(repository, path)
+            if not path.exists():
+                return CleanupInspection(
+                    registered is None,
+                    False,
+                    False,
+                    reason=(
+                        "cleanup_workspace_missing"
+                        if registered is None
+                        else "cleanup_worktree_registration_stale"
+                    ),
+                )
+            self.validate_workspace(project, workspace)
+            if registered != workspace.branch:
+                return CleanupInspection(False, True, False, reason="cleanup_ownership_invalid")
+            status = self._git(
+                path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+            )
+            head = self._git(path, ["rev-parse", "HEAD"])
+            if not status.success or not head.success:
+                return CleanupInspection(False, True, False, reason="cleanup_workspace_invalid")
+            clean = not status.stdout
+            digest = hashlib.sha256()
+            for value in (
+                workspace.workspace_id,
+                workspace.status.value,
+                workspace.path,
+                workspace.branch,
+                head.stdout.strip(),
+                status.stdout,
+                str(common_dir),
+            ):
+                digest.update(value.encode("utf-8", errors="replace"))
+                digest.update(b"\0")
+            return CleanupInspection(
+                True,
+                True,
+                clean,
+                fingerprint=f"sha256:{digest.hexdigest()}",
+                head=head.stdout.strip(),
+                branch=workspace.branch,
+                estimated_bytes=self._estimated_bytes(path),
+                reason=None if clean else "cleanup_workspace_dirty",
+            )
+        except (OSError, ValueError, WorkspaceError):
+            return CleanupInspection(False, False, False, reason="cleanup_workspace_invalid")
+
+    def remove_worktree(
+        self,
+        project: ProjectStore,
+        workspace: WorkspaceState,
+        expected_fingerprint: str,
+        plan_id: str,
+    ) -> CleanupRemoval:
+        repository = self._resolve_project_path(workspace.repository)
+        _, common_dir = self._discover_repository(repository)
+        try:
+            with self._repository_lock(common_dir, plan_id):
+                inspected = self.inspect_for_cleanup(project, workspace)
+                if not inspected.exists:
+                    return CleanupRemoval(
+                        inspected.valid, False, reason="cleanup_already_removed"
+                        if inspected.valid else inspected.reason
+                    )
+                if not inspected.valid:
+                    return CleanupRemoval(False, False, reason=inspected.reason)
+                if not inspected.clean:
+                    return CleanupRemoval(False, False, reason="cleanup_workspace_dirty")
+                if inspected.fingerprint != expected_fingerprint:
+                    return CleanupRemoval(False, False, reason="cleanup_plan_stale")
+                removed = self._git(
+                    repository,
+                    ["worktree", "remove", str(self.workspace_path(workspace))],
+                    timeout_seconds=60,
+                )
+                if not removed.success:
+                    return CleanupRemoval(False, False, reason="cleanup_worktree_remove_failed")
+                return CleanupRemoval(
+                    True, True, reclaimed_bytes=inspected.estimated_bytes
+                )
+        except LockTimeoutError:
+            return CleanupRemoval(False, False, reason="cleanup_lock_timeout")
+
+    def _registered_worktree(
+        self, repository: Path, expected_path: Path
+    ) -> Optional[str]:
+        result = self._git(repository, ["worktree", "list", "--porcelain"])
+        if not result.success:
+            raise WorkspaceError(
+                "Cannot inspect Git worktrees", error_type="workspace_invalid"
+            )
+        selected = None
+        branch = None
+        for line in [*result.stdout.splitlines(), ""]:
+            if line.startswith("worktree "):
+                selected = Path(line.removeprefix("worktree ")).resolve()
+                branch = None
+            elif line.startswith("branch refs/heads/"):
+                branch = line.removeprefix("branch refs/heads/")
+            elif not line:
+                if selected == expected_path:
+                    return branch or "(detached)"
+                selected = None
+                branch = None
+        return None
+
+    @staticmethod
+    def _estimated_bytes(root: Path, limit: int = 10000) -> int:
+        total = 0
+        seen = 0
+        for directory, names, files in os.walk(root, followlinks=False):
+            entries = [*names, *files]
+            for name in entries:
+                seen += 1
+                if seen > limit:
+                    return total
+                path = Path(directory) / name
+                try:
+                    if path.is_symlink():
+                        total += path.lstat().st_size
+                    elif path.is_file():
+                        total += path.stat().st_size
+                except OSError:
+                    continue
+        return total
 
     def _discover_repository(self, path: Path) -> Tuple[Path, Path]:
         root = self._git(path, ["rev-parse", "--show-toplevel"])

@@ -1,6 +1,7 @@
 """Git publish implementation with isolated preflight and serialized ref updates."""
 
 import hashlib
+import os
 import re
 import shutil
 import uuid
@@ -19,6 +20,8 @@ from .base import (
     PublishReconciliation,
     PublishTarget,
     PublishVCS,
+    CleanupInspection,
+    CleanupRemoval,
 )
 
 
@@ -373,6 +376,150 @@ class GitPublishManager(PublishVCS):
         if target == workspace.target_head:
             return PublishReconciliation("not_merged", target_head=target)
         return PublishReconciliation("uncertain", candidate if exact else None, target)
+
+    def inspect_integration_for_cleanup(
+        self, repository: Path, workspace: IntegrationWorkspaceState
+    ) -> CleanupInspection:
+        try:
+            repository = self._repository(repository)
+            raw = Path(workspace.path)
+            if raw.is_absolute():
+                return CleanupInspection(False, False, False, reason="cleanup_path_invalid")
+            path = (self.projects_root / raw).resolve()
+            path.relative_to(self.integration_root)
+            registered = self._registered_worktree(repository, path)
+            if not path.exists():
+                return CleanupInspection(
+                    registered is None,
+                    False,
+                    False,
+                    reason=(
+                        "cleanup_workspace_missing"
+                        if registered is None
+                        else "cleanup_worktree_registration_stale"
+                    ),
+                )
+            root, common = self._discover(path)
+            _, repository_common = self._discover(repository)
+            if root != path or common != repository_common or registered != "(detached)":
+                return CleanupInspection(False, True, False, reason="cleanup_ownership_invalid")
+            status = self._git(
+                path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+            )
+            head = self._git(path, ["rev-parse", "HEAD"])
+            if not status.success or not head.success:
+                return CleanupInspection(False, True, False, reason="cleanup_workspace_invalid")
+            clean = not status.stdout
+            digest = hashlib.sha256()
+            for value in (
+                workspace.publish_id,
+                workspace.status,
+                workspace.path,
+                workspace.target_head,
+                workspace.source_commit,
+                head.stdout.strip(),
+                status.stdout,
+                str(common),
+            ):
+                digest.update(value.encode("utf-8", errors="replace"))
+                digest.update(b"\0")
+            return CleanupInspection(
+                True,
+                True,
+                clean,
+                fingerprint=f"sha256:{digest.hexdigest()}",
+                head=head.stdout.strip(),
+                branch=None,
+                estimated_bytes=self._estimated_bytes(path),
+                reason=None if clean else "cleanup_workspace_dirty",
+            )
+        except (OSError, ValueError, ProjectBoundaryError):
+            return CleanupInspection(False, False, False, reason="cleanup_workspace_invalid")
+
+    def remove_integration_worktree(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        expected_fingerprint: str,
+        plan_id: str,
+    ) -> CleanupRemoval:
+        repository = self._repository(repository)
+        _, common = self._discover(repository)
+        try:
+            with self._repository_lock(common, plan_id):
+                inspected = self.inspect_integration_for_cleanup(repository, workspace)
+                if not inspected.exists:
+                    return CleanupRemoval(
+                        inspected.valid,
+                        False,
+                        reason=(
+                            "cleanup_already_removed"
+                            if inspected.valid
+                            else inspected.reason
+                        ),
+                    )
+                if not inspected.valid:
+                    return CleanupRemoval(False, False, reason=inspected.reason)
+                if not inspected.clean:
+                    return CleanupRemoval(False, False, reason="cleanup_workspace_dirty")
+                if inspected.fingerprint != expected_fingerprint:
+                    return CleanupRemoval(False, False, reason="cleanup_plan_stale")
+                path = self.integration_path(workspace)
+                removed = self._git(
+                    repository,
+                    ["worktree", "remove", str(path)],
+                    timeout_seconds=60,
+                )
+                if not removed.success:
+                    return CleanupRemoval(False, False, reason="cleanup_worktree_remove_failed")
+                return CleanupRemoval(
+                    True, True, reclaimed_bytes=inspected.estimated_bytes
+                )
+        except LockTimeoutError:
+            return CleanupRemoval(False, False, reason="cleanup_lock_timeout")
+
+    def _registered_worktree(
+        self, repository: Path, expected_path: Path
+    ) -> Optional[str]:
+        result = self._git(repository, ["worktree", "list", "--porcelain"])
+        if not result.success:
+            raise ValueError("cleanup_worktree_list_failed")
+        selected = None
+        branch = None
+        detached = False
+        for line in [*result.stdout.splitlines(), ""]:
+            if line.startswith("worktree "):
+                selected = Path(line.removeprefix("worktree ")).resolve()
+                branch = None
+                detached = False
+            elif line.startswith("branch refs/heads/"):
+                branch = line.removeprefix("branch refs/heads/")
+            elif line == "detached":
+                detached = True
+            elif not line:
+                if selected == expected_path:
+                    return "(detached)" if detached else branch
+                selected = None
+        return None
+
+    @staticmethod
+    def _estimated_bytes(root: Path, limit: int = 10000) -> int:
+        total = 0
+        seen = 0
+        for directory, names, files in os.walk(root, followlinks=False):
+            for name in [*names, *files]:
+                seen += 1
+                if seen > limit:
+                    return total
+                path = Path(directory) / name
+                try:
+                    if path.is_symlink():
+                        total += path.lstat().st_size
+                    elif path.is_file():
+                        total += path.stat().st_size
+                except OSError:
+                    continue
+        return total
 
     def _advance_target(
         self, repository: Path, branch: str, before: str, merge_commit: str

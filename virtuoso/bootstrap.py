@@ -12,6 +12,7 @@ from .storage.authorization_policy import (
     bootstrap_authorization_policy,
     load_authorization_policy,
 )
+from .storage.retention import load_retention_policy, preserve_all_retention_policy
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 from .vcs.worktree import GitWorktreeManager
@@ -63,6 +64,11 @@ def create_service(
             enable_local_review=not settings.allow_external_web,
         )
     )
+    retention_policy = (
+        load_retention_policy(settings.retention_config)
+        if settings.retention_config is not None
+        else preserve_all_retention_policy()
+    )
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
@@ -85,6 +91,7 @@ def create_service(
         integration_root=integration_root,
         allowed_publish_branches=settings.publish_targets,
         authorization=AuthorizationService(authorization_policy),
+        retention_policy=retention_policy,
     )
 
 

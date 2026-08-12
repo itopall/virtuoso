@@ -61,6 +61,7 @@ class Settings:
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
     authorization_config: Optional[Path] = None
+    retention_config: Optional[Path] = None
     web_principal: str = "operator:local"
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
@@ -147,6 +148,7 @@ class Settings:
         ).resolve()
         default_authorization = configured_repository / "config" / "authorization.json"
         configured_authorization = values.get("VIRTUOSO_AUTHORIZATION_CONFIG")
+        default_retention = configured_repository / "config" / "retention.json"
         return cls(
             repository_root=configured_repository,
             projects_root=Path(
@@ -271,6 +273,9 @@ class Settings:
             web_principal=values.get(
                 "VIRTUOSO_WEB_PRINCIPAL", "operator:local"
             ),
+            retention_config=Path(
+                values.get("VIRTUOSO_RETENTION_CONFIG", str(default_retention))
+            ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
         )

@@ -68,6 +68,27 @@ class PublishStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+class CleanupPlanStatus(str, Enum):
+    DRAFT = "draft"
+    READY = "ready"
+    AUTHORIZED = "authorized"
+    EXECUTED = "executed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class CleanupActionType(str, Enum):
+    REMOVE_TASK_WORKTREE = "remove_task_worktree"
+    REMOVE_INTEGRATION_WORKTREE = "remove_integration_worktree"
+    DELETE_TASK_BRANCH = "delete_task_branch"
+
+
+class CleanupActionStatus(str, Enum):
+    PENDING = "pending"
+    EXECUTED = "executed"
+    FAILED = "failed"
+
+
 @dataclass
 class TaskState:
     id: str
@@ -171,6 +192,9 @@ class WorkspaceState:
     validation_id: Optional[str] = None
     review_id: Optional[str] = None
     snapshot_commit: Optional[str] = None
+    cleanup_status: str = "preserved"
+    removed_at: Optional[str] = None
+    cleanup_plan_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -295,6 +319,9 @@ class IntegrationWorkspaceState:
     created_at: str
     status: str
     conflicts: List[str] = field(default_factory=list)
+    cleanup_status: str = "preserved"
+    removed_at: Optional[str] = None
+    cleanup_plan_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -349,6 +376,122 @@ class PublishRecord:
                 integration
             )
         return cls(**values)
+
+
+@dataclass(frozen=True)
+class RetentionRule:
+    eligible: bool
+    min_age_seconds: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RetentionPolicy:
+    schema_version: int
+    auto_cleanup: bool
+    categories: Dict[str, RetentionRule]
+    policy_id: str
+
+
+@dataclass(frozen=True)
+class CleanupCandidate:
+    candidate_id: str
+    project: str
+    action_type: CleanupActionType
+    resource_id: str
+    task_id: str
+    category: str
+    path: str
+    branch: Optional[str]
+    age_seconds: int
+    eligible: bool
+    reason: str
+    estimated_reclaim_bytes: int = 0
+    warnings: List[str] = field(default_factory=list)
+    expected: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["action_type"] = self.action_type.value
+        return payload
+
+
+@dataclass
+class CleanupAction:
+    action_id: str
+    action_type: CleanupActionType
+    resource_id: str
+    task_id: str
+    path: str
+    branch: Optional[str]
+    category: str
+    expected: Dict[str, Any]
+    estimated_reclaim_bytes: int = 0
+    status: CleanupActionStatus = CleanupActionStatus.PENDING
+    result_reason: Optional[str] = None
+    actual_reclaim_bytes: int = 0
+    completed_at: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["action_type"] = self.action_type.value
+        payload["status"] = self.status.value
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "CleanupAction":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["action_type"] = CleanupActionType(values["action_type"])
+        values["status"] = CleanupActionStatus(values.get("status", "pending"))
+        return cls(**values)
+
+
+@dataclass
+class CleanupPlan:
+    schema_version: int
+    plan_id: str
+    project: str
+    created_at: str
+    created_by: str
+    status: CleanupPlanStatus
+    actions: List[CleanupAction]
+    warnings: List[str] = field(default_factory=list)
+    estimated_reclaim_bytes: int = 0
+    authorized_by: Optional[str] = None
+    authorized_at: Optional[str] = None
+    executed_at: Optional[str] = None
+    actual_reclaim_bytes: int = 0
+    failure_reason: Optional[str] = None
+    event_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        payload["actions"] = [item.to_dict() for item in self.actions]
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "CleanupPlan":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["status"] = CleanupPlanStatus(values.get("status", "draft"))
+        values["actions"] = [
+            CleanupAction.from_dict(item) for item in values.get("actions", [])
+        ]
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class CleanupResult:
+    plan_id: str
+    status: CleanupPlanStatus
+    executed_actions: int
+    failed_action_id: Optional[str]
+    actual_reclaim_bytes: int
+    reason: Optional[str] = None
 
 
 @dataclass

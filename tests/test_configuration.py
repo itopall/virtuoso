@@ -40,6 +40,10 @@ class ConfigurationTests(unittest.TestCase):
             defaults.repository_root / "config" / "authorization.json",
         )
         self.assertEqual(
+            defaults.retention_config,
+            defaults.repository_root / "config" / "retention.json",
+        )
+        self.assertEqual(
             defaults.validation_config,
             defaults.repository_root / "config" / "validation.json",
         )

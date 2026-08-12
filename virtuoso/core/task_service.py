@@ -34,6 +34,10 @@ from virtuoso.vcs.base import PublishVCS
 
 from .events import (
     AUTHORIZATION_DENIED,
+    CLEANUP_AUTHORIZED,
+    CLEANUP_COMPLETED,
+    CLEANUP_FAILED,
+    CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
     TASK_COMPLETED,
@@ -93,6 +97,9 @@ from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
 from .validation import ValidationPipeline
 from .publish import PublishService
+from .cleanup import CleanupService
+from .models import RetentionPolicy
+from virtuoso.storage.retention import preserve_all_retention_policy
 
 
 ALL_EVENTS = (
@@ -126,6 +133,10 @@ ALL_EVENTS = (
     PUBLISH_COMPLETED,
     PUBLISH_FAILED,
     AUTHORIZATION_DENIED,
+    CLEANUP_PLAN_CREATED,
+    CLEANUP_AUTHORIZED,
+    CLEANUP_COMPLETED,
+    CLEANUP_FAILED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -241,6 +252,7 @@ class CoordinationService:
         integration_root: Optional[Path] = None,
         allowed_publish_branches: Iterable[str] = (),
         authorization: Optional[AuthorizationService] = None,
+        retention_policy: Optional[RetentionPolicy] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -289,6 +301,18 @@ class CoordinationService:
             if publish_vcs is not None
             and validation_pipeline is not None
             and workspace_manager is not None
+            else None
+        )
+        self.cleanup_service = (
+            CleanupService(
+                projects_root=self.projects_root,
+                policy=retention_policy or preserve_all_retention_policy(),
+                authorization=self.authorization,
+                workspace_manager=workspace_manager,
+                publish_vcs=publish_vcs,
+                dispatcher_factory=self._dispatcher,
+            )
+            if workspace_manager is not None and publish_vcs is not None
             else None
         )
 
@@ -1141,6 +1165,10 @@ class CoordinationService:
     def inspect_workspace_diff(self, project_name: str, workspace_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)
         workspace = self._workspace(project, workspace_id)
+        if workspace.cleanup_status == "removed":
+            raise WorkspaceError(
+                "workspace_removed", error_type="workspace_removed"
+            )
         if self.workspace_manager is None:
             raise ValueError("Workspace manager is unavailable")
         return self.workspace_manager.inspect_diff(
@@ -1365,6 +1393,39 @@ class CoordinationService:
     ):
         return self._publishing().reconcile(project_name, task_id)
 
+    def discover_cleanup_candidates(
+        self, project_name: str, *, principal: Principal
+    ):
+        return self._cleanup().discover_candidates(
+            project_name, principal=principal
+        )
+
+    def list_cleanup_plans(self, project_name: str, *, principal: Principal):
+        return self._cleanup().list_plans(project_name, principal=principal)
+
+    def create_cleanup_plan(
+        self,
+        project_name: str,
+        *,
+        principal: Principal,
+        candidate_ids: Optional[Iterable[str]] = None,
+    ):
+        return self._cleanup().create_plan(
+            project_name, principal=principal, candidate_ids=candidate_ids
+        )
+
+    def execute_cleanup_plan(
+        self, project_name: str, plan_id: str, *, principal: Principal
+    ):
+        return self._cleanup().execute_plan(
+            project_name, plan_id, principal=principal
+        )
+
+    def _cleanup(self) -> CleanupService:
+        if self.cleanup_service is None:
+            raise ValueError("Cleanup service is unavailable")
+        return self.cleanup_service
+
     def _publishing(self) -> PublishService:
         if self.publish_service is None:
             raise ValueError("Publish service is unavailable")
@@ -1493,6 +1554,8 @@ class CoordinationService:
             try:
                 if self.publish_service is not None:
                     self.publish_service.reconcile(name)
+                if self.cleanup_service is not None:
+                    self.cleanup_service.reconcile(name)
                 result = EventOutboxReconciler(
                     tasks,
                     self._dispatcher(project),

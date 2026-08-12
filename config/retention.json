@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "auto_cleanup": false,
+  "categories": {
+    "published_task_workspace": {"eligible": false, "min_age_seconds": 604800},
+    "rejected_task_workspace": {"eligible": false, "min_age_seconds": 1209600},
+    "rework_superseded_workspace": {"eligible": false, "min_age_seconds": 604800},
+    "failed_workspace": {"eligible": false, "min_age_seconds": 1209600},
+    "cancelled_workspace": {"eligible": false, "min_age_seconds": 1209600},
+    "conflicted_integration_workspace": {"eligible": false, "min_age_seconds": 2592000},
+    "published_integration_workspace": {"eligible": false, "min_age_seconds": 604800},
+    "validation_failed_integration_workspace": {"eligible": false, "min_age_seconds": 2592000},
+    "failed_integration_workspace": {"eligible": false, "min_age_seconds": 2592000}
+  }
+}

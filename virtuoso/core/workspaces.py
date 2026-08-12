@@ -6,6 +6,7 @@ from typing import List, Optional
 from virtuoso.storage.project_store import ProjectStore
 
 from .models import SnapshotResult, WorkspaceDiff, WorkspaceState
+from virtuoso.vcs.base import CleanupInspection, CleanupRemoval
 
 
 class WorkspaceError(RuntimeError):
@@ -72,7 +73,18 @@ class TaskWorkspaceManager(ABC):
     ) -> SnapshotResult:
         raise NotImplementedError
 
-    def cleanup_workspace(
-        self, project: ProjectStore, task_id: str, workspace_id: str
-    ) -> None:
-        """Preserve-first default: implementations do not remove workspaces."""
+    @abstractmethod
+    def inspect_for_cleanup(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> CleanupInspection:
+        raise NotImplementedError
+
+    @abstractmethod
+    def remove_worktree(
+        self,
+        project: ProjectStore,
+        workspace: WorkspaceState,
+        expected_fingerprint: str,
+        plan_id: str,
+    ) -> CleanupRemoval:
+        raise NotImplementedError

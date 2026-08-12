@@ -49,6 +49,26 @@ class PublishReconciliation:
     target_head: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class CleanupInspection:
+    valid: bool
+    exists: bool
+    clean: bool
+    fingerprint: Optional[str] = None
+    head: Optional[str] = None
+    branch: Optional[str] = None
+    estimated_bytes: int = 0
+    reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class CleanupRemoval:
+    success: bool
+    removed: bool
+    reclaimed_bytes: int = 0
+    reason: Optional[str] = None
+
+
 class PublishVCS(ABC):
     @abstractmethod
     def resolve_target(
@@ -108,6 +128,22 @@ class PublishVCS(ABC):
         workspace: IntegrationWorkspaceState,
         publish_id: str,
     ) -> PublishReconciliation:
+        raise NotImplementedError
+
+    @abstractmethod
+    def inspect_integration_for_cleanup(
+        self, repository: Path, workspace: IntegrationWorkspaceState
+    ) -> CleanupInspection:
+        raise NotImplementedError
+
+    @abstractmethod
+    def remove_integration_worktree(
+        self,
+        repository: Path,
+        workspace: IntegrationWorkspaceState,
+        expected_fingerprint: str,
+        plan_id: str,
+    ) -> CleanupRemoval:
         raise NotImplementedError
 
 

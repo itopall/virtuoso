@@ -9,6 +9,7 @@ from virtuoso.storage.outbox import OutboxIssue, OutboxRecord, OutboxStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.cleanup_store import CleanupStore
 
 from .events import EventDispatchError, EventDispatcher
 
@@ -50,6 +51,9 @@ class EventOutboxReconciler:
         publish_rebuilt, publish_issues = self._reconcile_publish_outboxes()
         rebuilt += publish_rebuilt
         reconstruction_issues.extend(publish_issues)
+        cleanup_rebuilt, cleanup_issues = self._reconcile_cleanup_outboxes()
+        rebuilt += cleanup_rebuilt
+        reconstruction_issues.extend(cleanup_issues)
         records, issues = self.outbox.scan()
         issues = reconstruction_issues + issues
         attempted = delivered = failed = 0
@@ -188,6 +192,63 @@ class EventOutboxReconciler:
                     },
                 )
             )
+            rebuilt += 1
+        return rebuilt, issues
+
+    def _reconcile_cleanup_outboxes(self):
+        rebuilt = 0
+        records, raw_issues = CleanupStore(self.task_store.project).scan()
+        issues = [
+            OutboxIssue(
+                self.task_store.project.project_name,
+                path,
+                "cleanup_plan",
+                error,
+            )
+            for path, error in raw_issues
+        ]
+        event_names = {"executed": "cleanup.completed", "failed": "cleanup.failed"}
+        for plan in records:
+            event_name = event_names.get(plan.status.value)
+            if not event_name or not plan.event_id:
+                continue
+            try:
+                self.outbox.get(plan.event_id)
+                continue
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as error:
+                issues.append(OutboxIssue(
+                    self.task_store.project.project_name,
+                    self.outbox.root / f"{plan.event_id}.json",
+                    "outbox_event",
+                    str(error),
+                ))
+                continue
+            self.outbox.create(OutboxRecord(
+                1,
+                plan.event_id,
+                event_name,
+                "project",
+                self.task_store.project.project_name,
+                plan.plan_id,
+                plan.plan_id,
+                plan.authorized_by,
+                plan.executed_at or plan.created_at,
+                {
+                    "plan_id": plan.plan_id,
+                    "project": plan.project,
+                    "action_count": len(plan.actions),
+                    "executed_action_count": sum(
+                        item.status.value == "executed" for item in plan.actions
+                    ),
+                    "estimated_reclaim_bytes": plan.estimated_reclaim_bytes,
+                    "actual_reclaim_bytes": plan.actual_reclaim_bytes,
+                    "result": plan.status.value,
+                    "reason": plan.failure_reason,
+                    "principal_id": plan.authorized_by,
+                },
+            ))
             rebuilt += 1
         return rebuilt, issues
 

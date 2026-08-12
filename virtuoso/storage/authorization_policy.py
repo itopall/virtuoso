@@ -153,6 +153,7 @@ def bootstrap_authorization_policy(
             Capability.PUBLISH_READ,
             Capability.SUPERVISOR_READ,
             Capability.ISSUES_READ,
+            Capability.CLEANUP_READ,
         }
     )
     operator = frozenset(

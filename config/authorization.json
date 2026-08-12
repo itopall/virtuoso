@@ -33,6 +33,11 @@
     "coding-agent": [
       "code.execute",
       "review.suggest"
+    ],
+    "maintainer": [
+      "cleanup.read",
+      "cleanup.plan",
+      "cleanup.execute"
     ]
   },
   "principals": {
@@ -40,7 +45,7 @@
       "principal_type": "operator",
       "source": "web",
       "display_name": "Local Operator",
-      "roles": ["viewer", "operator", "reviewer", "publisher"],
+      "roles": ["viewer", "operator", "reviewer", "publisher", "maintainer"],
       "projects": ["*"]
     },
     "agent:codex": {
