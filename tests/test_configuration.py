@@ -34,6 +34,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults.workspace_mode, "shared")
         self.assertEqual(defaults.review_mode, "operator")
         self.assertEqual(defaults.max_diff_bytes, 256 * 1024)
+        self.assertEqual(defaults.web_principal, "operator:local")
+        self.assertEqual(
+            defaults.authorization_config,
+            defaults.repository_root / "config" / "authorization.json",
+        )
         self.assertEqual(
             defaults.validation_config,
             defaults.repository_root / "config" / "validation.json",
@@ -55,6 +60,8 @@ class ConfigurationTests(unittest.TestCase):
                 "VIRTUOSO_WORKSPACE_MODE": "worktree",
                 "VIRTUOSO_MAX_DIFF_BYTES": "4096",
                 "VIRTUOSO_REVIEW_MODE": "operator",
+                "VIRTUOSO_WEB_PRINCIPAL": "operator:configured",
+                "VIRTUOSO_AUTHORIZATION_CONFIG": "/tmp/authorization.json",
             }
         )
         self.assertEqual(configured.orphan_policy, "retry")
@@ -66,6 +73,10 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configured.max_parallel_tasks, 3)
         self.assertEqual(configured.workspace_mode, "worktree")
         self.assertEqual(configured.max_diff_bytes, 4096)
+        self.assertEqual(configured.web_principal, "operator:configured")
+        self.assertEqual(
+            configured.authorization_config, Path("/tmp/authorization.json")
+        )
 
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_ORPHAN_POLICY": "unsafe"})
@@ -88,6 +99,8 @@ class ConfigurationTests(unittest.TestCase):
             Settings.from_environment({"VIRTUOSO_REVIEW_MODE": "agent"})
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_MAX_DIFF_BYTES": "0"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({"VIRTUOSO_WEB_PRINCIPAL": "invalid"})
 
 
 if __name__ == "__main__":

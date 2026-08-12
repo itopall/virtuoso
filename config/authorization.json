@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "roles": {
+    "viewer": [
+      "task.read",
+      "workspace.read",
+      "workspace.diff",
+      "validation.read",
+      "review.read",
+      "publish.read",
+      "supervisor.read",
+      "issues.read"
+    ],
+    "operator": [
+      "task.submit",
+      "task.cancel",
+      "task.retry",
+      "task.resume"
+    ],
+    "reviewer": [
+      "validation.run",
+      "workspace.snapshot",
+      "review.decide",
+      "review.rework",
+      "review.reject"
+    ],
+    "publisher": [
+      "publish.propose",
+      "publish.preflight",
+      "publish.execute",
+      "publish.cancel"
+    ],
+    "coding-agent": [
+      "code.execute",
+      "review.suggest"
+    ]
+  },
+  "principals": {
+    "operator:local": {
+      "principal_type": "operator",
+      "source": "web",
+      "display_name": "Local Operator",
+      "roles": ["viewer", "operator", "reviewer", "publisher"],
+      "projects": ["*"]
+    },
+    "agent:codex": {
+      "principal_type": "agent",
+      "source": "agent",
+      "display_name": "Codex Agent",
+      "roles": ["coding-agent"],
+      "projects": ["*"]
+    }
+  }
+}

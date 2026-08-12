@@ -7,6 +7,16 @@ import unittest
 from pathlib import Path
 
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.authorization import (
+    AuthorizationDenied,
+    AuthorizationService,
+    Capability,
+    Principal,
+    PrincipalGrant,
+    PrincipalSource,
+    PrincipalType,
+    StaticAuthorizationPolicy,
+)
 from virtuoso.core.models import ExecutionResult, PublishStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
@@ -80,6 +90,7 @@ class PublishBoundaryTests(unittest.TestCase):
             integration_root=self.projects / ".virtuoso" / "integration",
             event_outbox_retry_seconds=0,
         )
+        self.principal = Principal.local_operator()
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -102,16 +113,23 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertTrue(outcome.success)
         detail = self.service.get_task("demo", submission.task_id)
         workspace = detail.workspaces[-1]
-        snapshot = self.service.snapshot_workspace("demo", workspace.workspace_id)
-        review = self.service.review_task("demo", submission.task_id, "accepted")
+        snapshot = self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        review = self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.principal
+        )
         return submission, workspace, snapshot, review
 
     def proposal_ready(self, filename="feature.txt", content="feature\n"):
         submission, workspace, snapshot, review = self.accepted(filename, content)
-        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
         ready = self.service.run_publish_preflight(
-            "demo", submission.task_id, proposal.publish_id
+            "demo", submission.task_id, proposal.publish_id,
+            principal=self.principal,
         )
         return submission, workspace, snapshot, review, ready
 
@@ -120,25 +138,33 @@ class PublishBoundaryTests(unittest.TestCase):
         submission = self.service.submit_task("change", project_name="demo")
         self.service.execute_task("demo", submission.task_id)
         with self.assertRaisesRegex(InvalidPublishTransition, "not_accepted"):
-            self.service.create_publish_proposal("demo", submission.task_id)
+            self.service.create_publish_proposal(
+                "demo", submission.task_id, principal=self.principal
+            )
 
         workspace = self.service.get_task("demo", submission.task_id).workspaces[-1]
         self.service.review_task(
-            "demo", submission.task_id, "rejected", reason="not ready"
+            "demo", submission.task_id, "rejected",
+            principal=self.principal, reason="not ready"
         )
         with self.assertRaises(InvalidPublishTransition):
-            self.service.create_publish_proposal("demo", submission.task_id)
+            self.service.create_publish_proposal(
+                "demo", submission.task_id, principal=self.principal
+            )
         self.assertFalse((self.project.tasks_dir / submission.task_id / "publishes").exists())
 
     def test_target_policy_uses_current_branch_and_rejects_ref_expressions(self):
         submission, _, _, _ = self.accepted()
-        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
         self.assertEqual(proposal.target_branch, "trunk")
         for target in ("HEAD~1", "refs/heads/trunk", "origin/trunk", "../trunk"):
             with self.subTest(target=target):
                 with self.assertRaises(ValueError):
                     self.service.create_publish_proposal(
-                        "demo", submission.task_id, target
+                        "demo", submission.task_id, target,
+                        principal=self.principal,
                     )
 
     def test_web_publish_action_is_ready_only_confirmed_and_escaped(self):
@@ -177,10 +203,12 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(ready.snapshot_commit, snapshot.commit)
 
         published = self.service.publish(
-            "demo", submission.task_id, ready.publish_id, "alice"
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
         )
         again = self.service.publish(
-            "demo", submission.task_id, ready.publish_id, "alice"
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
         )
 
         self.assertEqual(published.status, PublishStatus.PUBLISHED)
@@ -198,11 +226,16 @@ class PublishBoundaryTests(unittest.TestCase):
 
     def test_dirty_target_blocks_without_changing_user_file(self):
         submission, _, _, _ = self.accepted()
-        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
         source = self.project.project_path / "file.txt"
         source.write_text("user work\n", encoding="utf-8")
 
-        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+        result = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id,
+            principal=self.principal,
+        )
 
         self.assertEqual(result.status, PublishStatus.FAILED)
         self.assertEqual(result.failure_reason, "publish_target_dirty")
@@ -215,9 +248,14 @@ class PublishBoundaryTests(unittest.TestCase):
         git(self.project.project_path, "add", "file.txt")
         git(self.project.project_path, "commit", "-m", "target divergence")
         target = git(self.project.project_path, "rev-parse", "HEAD")
-        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
 
-        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+        result = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id,
+            principal=self.principal,
+        )
 
         self.assertEqual(result.status, PublishStatus.CONFLICTED)
         self.assertIn("file.txt", result.integration_workspace.conflicts)
@@ -232,7 +270,10 @@ class PublishBoundaryTests(unittest.TestCase):
         git(self.project.project_path, "commit", "-m", "advance target")
         advanced = git(self.project.project_path, "rev-parse", "HEAD")
 
-        result = self.service.publish("demo", submission.task_id, ready.publish_id, "alice")
+        result = self.service.publish(
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
+        )
 
         self.assertEqual(result.status, PublishStatus.FAILED)
         self.assertEqual(result.failure_reason, "publish_target_stale")
@@ -245,9 +286,14 @@ class PublishBoundaryTests(unittest.TestCase):
             self.profile("fail", "raise SystemExit(3)"), self.worktrees
         )
         self.service.publish_service.validation_pipeline = failing
-        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
 
-        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+        result = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id,
+            principal=self.principal,
+        )
 
         self.assertEqual(result.status, PublishStatus.VALIDATION_FAILED)
         self.assertEqual(result.failure_reason, "integration_validation_failed")
@@ -257,7 +303,8 @@ class PublishBoundaryTests(unittest.TestCase):
     def test_crash_after_merge_is_reconciled_without_second_merge(self):
         submission, _, _, _, ready = self.proposal_ready()
         authorized = self.service.authorize_publish(
-            "demo", submission.task_id, ready.publish_id, "alice"
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
         )
         result = self.publisher.merge_snapshot(
             self.project.project_path,
@@ -270,7 +317,10 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(PublishStore(self.project).get(submission.task_id, ready.publish_id).status, PublishStatus.AUTHORIZED)
 
         reconciled = self.service.reconcile_publishes("demo", submission.task_id)[0]
-        again = self.service.publish("demo", submission.task_id, ready.publish_id, "alice")
+        again = self.service.publish(
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
+        )
 
         self.assertEqual(reconciled.status, PublishStatus.PUBLISHED)
         self.assertEqual(again.merge_commit, result.merge_commit)
@@ -280,7 +330,8 @@ class PublishBoundaryTests(unittest.TestCase):
     def test_crash_after_commit_before_target_update_resumes_on_operator_action(self):
         submission, _, _, _, ready = self.proposal_ready()
         authorized = self.service.authorize_publish(
-            "demo", submission.task_id, ready.publish_id, "alice"
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
         )
         integration = self.publisher.integration_path(
             authorized.integration_workspace
@@ -295,7 +346,8 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
 
         published = self.service.publish(
-            "demo", submission.task_id, ready.publish_id, "alice"
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
         )
 
         self.assertEqual(published.status, PublishStatus.PUBLISHED)
@@ -311,13 +363,16 @@ class PublishBoundaryTests(unittest.TestCase):
         second = self.proposal_ready("two.txt", "two\n")
         results = []
 
-        def publish(bundle, operator):
+        def publish(bundle):
             submission, _, _, _, ready = bundle
-            results.append(self.service.publish("demo", submission.task_id, ready.publish_id, operator))
+            results.append(self.service.publish(
+                "demo", submission.task_id, ready.publish_id,
+                principal=self.principal,
+            ))
 
         threads = [
-            threading.Thread(target=publish, args=(first, "alice")),
-            threading.Thread(target=publish, args=(second, "bob")),
+            threading.Thread(target=publish, args=(first,)),
+            threading.Thread(target=publish, args=(second,)),
         ]
         for thread in threads:
             thread.start()
@@ -342,7 +397,9 @@ class PublishBoundaryTests(unittest.TestCase):
         old_validation_id = before.validations[-1].validation_id
         self.service.validation_pipeline = ValidationPipeline(self.pass_profile, self.worktrees)
 
-        fresh = self.service.revalidate_workspace("demo", workspace.workspace_id)
+        fresh = self.service.revalidate_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
         after = self.service.get_task("demo", submission.task_id)
 
         self.assertNotEqual(fresh.validation_id, old_validation_id)
@@ -353,6 +410,82 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(
             ValidationStore(self.project).get(submission.task_id, old_validation_id).status.value,
             "failed",
+        )
+
+    def test_role_separation_smoke_reviewer_accepts_publisher_merges(self):
+        reviewer = Principal(
+            "operator:reviewer", PrincipalType.OPERATOR, "Reviewer",
+            PrincipalSource.CLI, True,
+        )
+        publisher = Principal(
+            "operator:publisher", PrincipalType.OPERATOR, "Publisher",
+            PrincipalSource.CLI, True,
+        )
+        authorization = AuthorizationService(StaticAuthorizationPolicy(
+            schema_version=1,
+            roles={
+                "reviewer": frozenset({
+                    Capability.WORKSPACE_SNAPSHOT,
+                    Capability.REVIEW_DECIDE,
+                }),
+                "publisher": frozenset({
+                    Capability.PUBLISH_PROPOSE,
+                    Capability.PUBLISH_PREFLIGHT,
+                    Capability.PUBLISH_EXECUTE,
+                }),
+            },
+            grants={
+                reviewer.principal_id: PrincipalGrant(
+                    reviewer, ("reviewer",), frozenset({"demo"})
+                ),
+                publisher.principal_id: PrincipalGrant(
+                    publisher, ("publisher",), frozenset({"demo"})
+                ),
+            },
+            policy_id="role-separation-smoke-v1",
+        ))
+        self.service.authorization = authorization
+        self.service.publish_service.authorization = authorization
+        self.principal = reviewer
+
+        submission, _, snapshot, review = self.accepted(
+            "separated.txt", "separated\n"
+        )
+        self.assertEqual(review.reviewer, reviewer.principal_id)
+        with self.assertRaises(AuthorizationDenied):
+            self.service.review_task(
+                "demo", submission.task_id, "accepted", principal=publisher
+            )
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=publisher
+        )
+        ready = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id,
+            principal=publisher,
+        )
+        self.assertEqual(ready.status, PublishStatus.READY)
+        with self.assertRaises(AuthorizationDenied):
+            self.service.publish(
+                "demo", submission.task_id, ready.publish_id,
+                principal=reviewer,
+            )
+        self.assertEqual(
+            git(self.project.project_path, "rev-parse", "HEAD"), self.initial
+        )
+
+        published = self.service.publish(
+            "demo", submission.task_id, ready.publish_id,
+            principal=publisher,
+        )
+        self.assertEqual(published.status, PublishStatus.PUBLISHED)
+        self.assertEqual(published.authorized_by, publisher.principal_id)
+        self.assertEqual(published.snapshot_commit, snapshot.commit)
+        events, _ = OutboxStore(self.project).scan()
+        completed = next(
+            item for item in events if item.event_name == "publish.completed"
+        )
+        self.assertEqual(
+            completed.payload["principal_id"], publisher.principal_id
         )
 
 

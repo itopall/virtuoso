@@ -33,6 +33,7 @@ from virtuoso.vcs.base import VCSAdapter
 from virtuoso.vcs.base import PublishVCS
 
 from .events import (
+    AUTHORIZATION_DENIED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
     TASK_COMPLETED,
@@ -63,6 +64,13 @@ from .events import (
     PUBLISH_READY,
     PUBLISH_VALIDATION_FAILED,
     EventDispatcher,
+)
+from .authorization import (
+    AuthorizationDenied,
+    AuthorizationService,
+    Capability,
+    Principal,
+    development_authorization,
 )
 from .models import (
     RETRYABLE_ERROR_TYPES,
@@ -117,6 +125,7 @@ ALL_EVENTS = (
     PUBLISH_AUTHORIZED,
     PUBLISH_COMPLETED,
     PUBLISH_FAILED,
+    AUTHORIZATION_DENIED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -231,6 +240,7 @@ class CoordinationService:
         publish_vcs: Optional[PublishVCS] = None,
         integration_root: Optional[Path] = None,
         allowed_publish_branches: Iterable[str] = (),
+        authorization: Optional[AuthorizationService] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -263,6 +273,7 @@ class CoordinationService:
         self.review_mode = review_mode
         self.max_diff_bytes = max_diff_bytes
         self.runtime = RuntimeStore(self.projects_root)
+        self.authorization = authorization or development_authorization()
         self.publish_service = (
             PublishService(
                 projects_root=self.projects_root,
@@ -273,12 +284,86 @@ class CoordinationService:
                 workspace_manager=workspace_manager,
                 allowed_publish_branches=allowed_publish_branches,
                 dispatcher_factory=self._dispatcher,
+                authorization=self.authorization,
             )
             if publish_vcs is not None
             and validation_pipeline is not None
             and workspace_manager is not None
             else None
         )
+
+    def can(
+        self,
+        principal: Principal,
+        capability: Capability,
+        project_name: Optional[str] = None,
+    ) -> bool:
+        return self.authorization.authorize(
+            principal, capability, project_name
+        ).allowed
+
+    def authorization_context(self, principal: Principal) -> dict:
+        return {
+            "principal": principal,
+            "roles": self.authorization.roles_for(principal),
+            "capabilities": frozenset(
+                item.value for item in self.authorization.capabilities_for(principal)
+            ),
+        }
+
+    def require_capability(
+        self,
+        principal: Principal,
+        capability: Capability,
+        project_name: Optional[str] = None,
+        *,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+    ):
+        try:
+            return self.authorization.require(principal, capability, project_name)
+        except AuthorizationDenied as error:
+            self._audit_authorization_denied(
+                principal,
+                error,
+                project_name,
+                resource_type=resource_type,
+                resource_id=resource_id,
+            )
+            raise
+
+    def _audit_authorization_denied(
+        self,
+        principal: Principal,
+        error: AuthorizationDenied,
+        project_name: Optional[str],
+        *,
+        resource_type: Optional[str],
+        resource_id: Optional[str],
+    ) -> None:
+        if not project_name or not (self.projects_root / project_name).is_dir():
+            return
+        try:
+            project = ProjectStore.from_name(self.projects_root, project_name)
+            self._dispatcher(project).emit(
+                Event(
+                    AUTHORIZATION_DENIED,
+                    _utc_now(),
+                    project.project_name,
+                    payload={
+                        "principal_id": principal.principal_id[:128],
+                        "principal_type": principal.principal_type.value,
+                        "principal_source": principal.source.value,
+                        "capability": error.decision.capability.value,
+                        "project": project.project_name,
+                        "resource_type": (resource_type or "project")[:64],
+                        "resource_id": (resource_id or project.project_name)[:128],
+                        "reason": error.decision.reason[:128],
+                    },
+                )
+            )
+        except (OSError, ValueError):
+            LOGGER.exception("Authorization denial audit failed")
 
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
@@ -528,6 +613,7 @@ class CoordinationService:
         self,
         description: str,
         *,
+        principal: Optional[Principal] = None,
         agent: Optional[str] = None,
         project_name: Optional[str] = None,
         source: str = "CLI",
@@ -541,6 +627,14 @@ class CoordinationService:
         if asset_content is not None and len(asset_content) > self.max_upload_bytes:
             raise ValueError(f"Upload exceeds {self.max_upload_bytes} byte limit")
         selected_project = project_name or generate_project_slug(description)
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_SUBMIT,
+                selected_project,
+                resource_type="project",
+                resource_id=selected_project,
+            )
         project_path = self.projects_root / selected_project
         project_existed = project_path.exists()
         project = ProjectStore.from_name(self.projects_root, selected_project)
@@ -590,7 +684,17 @@ class CoordinationService:
                     project.project_name,
                     task_id=task_id,
                     agent=agent_key,
-                    payload={"source": source, "asset": asset_reference},
+                    payload={
+                        "source": source,
+                        "asset": asset_reference,
+                        **(
+                            self._principal_payload(
+                                principal, Capability.TASK_SUBMIT
+                            )
+                            if principal is not None
+                            else {}
+                        ),
+                    },
                 )
             )
         return TaskSubmission(
@@ -922,8 +1026,8 @@ class CoordinationService:
             workspace_id=workspace.workspace_id,
             workspace_generation=workspace.attempt,
             status=ReviewStatus.PENDING,
-            reviewer_type="operator",
-            reviewer="operator",
+            reviewer_type="service",
+            reviewer="service:validation",
             created_at=_utc_now(),
             validation_summary=validation.summary,
             validation_id=validation.validation_id,
@@ -966,8 +1070,21 @@ class CoordinationService:
         )
         return validation, review
 
-    def revalidate_workspace(self, project_name: str, workspace_id: str):
+    def revalidate_workspace(
+        self,
+        project_name: str,
+        workspace_id: str,
+        *,
+        principal: Principal,
+    ):
         """Create a new validation record while preserving the pending review."""
+        self.require_capability(
+            principal,
+            Capability.VALIDATION_RUN,
+            project_name,
+            resource_type="workspace",
+            resource_id=workspace_id,
+        )
         if self.validation_pipeline is None:
             raise ValueError("Validation pipeline is unavailable")
         project = ProjectStore.from_name(self.projects_root, project_name)
@@ -985,7 +1102,11 @@ class CoordinationService:
             _utc_now(),
             project.project_name,
             task_id=workspace.task_id,
-            payload={"workspace_id": workspace.workspace_id, "manual": True},
+            payload={
+                "workspace_id": workspace.workspace_id,
+                "manual": True,
+                **self._principal_payload(principal, Capability.VALIDATION_RUN),
+            },
         ))
         validation = self.validation_pipeline.run(project, workspace)
         ReviewStore(project).attach_validation(
@@ -1012,6 +1133,7 @@ class CoordinationService:
                 "status": validation.status.value,
                 "summary": validation.summary,
                 "manual": True,
+                **self._principal_payload(principal, Capability.VALIDATION_RUN),
             },
         ))
         return validation
@@ -1025,7 +1147,20 @@ class CoordinationService:
             project, workspace, self.max_diff_bytes
         )
 
-    def snapshot_workspace(self, project_name: str, workspace_id: str):
+    def snapshot_workspace(
+        self,
+        project_name: str,
+        workspace_id: str,
+        *,
+        principal: Principal,
+    ):
+        self.require_capability(
+            principal,
+            Capability.WORKSPACE_SNAPSHOT,
+            project_name,
+            resource_type="workspace",
+            resource_id=workspace_id,
+        )
         project = ProjectStore.from_name(self.projects_root, project_name)
         workspace = self._workspace(project, workspace_id)
         if self.workspace_manager is None:
@@ -1054,6 +1189,9 @@ class CoordinationService:
                     "review_id": review.review_id,
                     "snapshot_commit": result.commit,
                     "created": result.created,
+                    **self._principal_payload(
+                        principal, Capability.WORKSPACE_SNAPSHOT
+                    ),
                 },
             )
         )
@@ -1065,15 +1203,10 @@ class CoordinationService:
         task_id: str,
         decision: str,
         *,
-        reviewer: str = "operator",
+        principal: Principal,
         reason: Optional[str] = None,
     ) -> ReviewRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
-        details = self.get_task(project_name, task_id)
-        if not details.workspaces:
-            raise InvalidReviewTransition("Task has no workspace to review")
-        workspace = max(details.workspaces, key=lambda item: (item.attempt, item.created_at))
-        validation, review = self._review_context(project, workspace)
         normalized = decision.strip().lower()
         mapping = {
             "accepted": (ReviewStatus.ACCEPTED, REVIEW_ACCEPTED),
@@ -1086,6 +1219,26 @@ class CoordinationService:
         if normalized not in mapping:
             raise ValueError(f"Unknown review decision: {decision}")
         status, event_name = mapping[normalized]
+        capability = {
+            ReviewStatus.ACCEPTED: Capability.REVIEW_DECIDE,
+            ReviewStatus.REWORK_REQUESTED: Capability.REVIEW_REWORK,
+            ReviewStatus.REJECTED: Capability.REVIEW_REJECT,
+        }[status]
+        self.require_capability(
+            principal,
+            capability,
+            project_name,
+            resource_type="task_review",
+            resource_id=task_id,
+        )
+        details = self.get_task(project_name, task_id)
+        if not details.workspaces:
+            raise InvalidReviewTransition("Task has no workspace to review")
+        workspace = max(
+            details.workspaces,
+            key=lambda item: (item.attempt, item.created_at),
+        )
+        validation, review = self._review_context(project, workspace)
         clean_reason = (reason or "").strip()
         if len(clean_reason) > 2000:
             raise ValueError("Review reason exceeds 2000 characters")
@@ -1104,8 +1257,8 @@ class CoordinationService:
             **{
                 **review.to_dict(),
                 "status": status,
-                "reviewer_type": "operator",
-                "reviewer": reviewer[:128] or "operator",
+                "reviewer_type": principal.principal_type.value,
+                "reviewer": principal.principal_id,
                 "started_at": review.started_at or _utc_now(),
                 "completed_at": _utc_now(),
                 "decision": normalized,
@@ -1127,15 +1280,16 @@ class CoordinationService:
                 project=project.project_name,
                 task_id=task_id,
                 run_id=review.review_id,
-                agent=reviewer[:128] or "operator",
+                agent=principal.principal_id,
                 created_at=decided.completed_at or _utc_now(),
                 payload={
                     "review_id": review.review_id,
                     "workspace_id": workspace.workspace_id,
                     "decision": normalized,
-                    "reviewer": reviewer[:128] or "operator",
+                    "reviewer": principal.principal_id,
                     "reason": clean_reason[:500] or None,
                     "snapshot_commit": workspace.snapshot_commit,
+                    **self._principal_payload(principal, capability),
                 },
             )
         )
@@ -1151,25 +1305,35 @@ class CoordinationService:
         project_name: str,
         task_id: str,
         target_branch: Optional[str] = None,
+        *,
+        principal: Principal,
     ):
         return self._publishing().create_publish_proposal(
-            project_name, task_id, target_branch
+            project_name, task_id, target_branch, principal=principal
         )
 
     def run_publish_preflight(
-        self, project_name: str, task_id: str, publish_id: str
+        self,
+        project_name: str,
+        task_id: str,
+        publish_id: str,
+        *,
+        principal: Principal,
     ):
-        return self._publishing().run_preflight(project_name, task_id, publish_id)
+        return self._publishing().run_preflight(
+            project_name, task_id, publish_id, principal=principal
+        )
 
     def authorize_publish(
         self,
         project_name: str,
         task_id: str,
         publish_id: str,
-        operator: str,
+        *,
+        principal: Principal,
     ):
         return self._publishing().authorize_publish(
-            project_name, task_id, publish_id, operator
+            project_name, task_id, publish_id, principal=principal
         )
 
     def publish(
@@ -1177,10 +1341,11 @@ class CoordinationService:
         project_name: str,
         task_id: str,
         publish_id: str,
-        operator: str,
+        *,
+        principal: Principal,
     ):
         return self._publishing().publish(
-            project_name, task_id, publish_id, operator
+            project_name, task_id, publish_id, principal=principal
         )
 
     def cancel_publish(
@@ -1188,10 +1353,11 @@ class CoordinationService:
         project_name: str,
         task_id: str,
         publish_id: str,
-        operator: str,
+        *,
+        principal: Principal,
     ):
         return self._publishing().cancel(
-            project_name, task_id, publish_id, operator
+            project_name, task_id, publish_id, principal=principal
         )
 
     def reconcile_publishes(
@@ -1213,7 +1379,18 @@ class CoordinationService:
         review = ReviewStore(project).get(workspace.task_id, workspace.review_id)
         return validation, review
 
-    def retry_task(self, project_name: str, task_id: str):
+    def retry_task(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Optional[Principal] = None,
+    ):
+        if principal is not None:
+            self.require_capability(
+                principal, Capability.TASK_RETRY, project_name,
+                resource_type="task", resource_id=task_id,
+            )
         project = ProjectStore.from_name(self.projects_root, project_name)
         record = TaskStore(project).manual_retry(task_id)
         self._dispatcher(project).emit(
@@ -1223,12 +1400,31 @@ class CoordinationService:
                 project.project_name,
                 task_id=task_id,
                 agent=record.state.requested_agent or record.state.agent,
-                payload={"retry_count": record.state.retry_count, "manual": True},
+                payload={
+                    "retry_count": record.state.retry_count,
+                    "manual": True,
+                    **(
+                        self._principal_payload(principal, Capability.TASK_RETRY)
+                        if principal is not None
+                        else {}
+                    ),
+                },
             )
         )
         return record
 
-    def cancel_task(self, project_name: str, task_id: str):
+    def cancel_task(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Optional[Principal] = None,
+    ):
+        if principal is not None:
+            self.require_capability(
+                principal, Capability.TASK_CANCEL, project_name,
+                resource_type="task", resource_id=task_id,
+            )
         project = ProjectStore.from_name(self.projects_root, project_name)
         record, changed = TaskStore(project).request_cancel(task_id)
         if changed:
@@ -1239,7 +1435,16 @@ class CoordinationService:
                     project.project_name,
                     task_id=task_id,
                     agent=record.state.agent,
-                    payload={"run_id": record.state.active_run_id},
+                    payload={
+                        "run_id": record.state.active_run_id,
+                        **(
+                            self._principal_payload(
+                                principal, Capability.TASK_CANCEL
+                            )
+                            if principal is not None
+                            else {}
+                        ),
+                    },
                 )
             )
         return record
@@ -1306,7 +1511,18 @@ class CoordinationService:
                 )
         return summaries
 
-    def resume_task(self, project_name: str, task_id: str):
+    def resume_task(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Optional[Principal] = None,
+    ):
+        if principal is not None:
+            self.require_capability(
+                principal, Capability.TASK_RESUME, project_name,
+                resource_type="task", resource_id=task_id,
+            )
         project = ProjectStore.from_name(self.projects_root, project_name)
         record = TaskStore(project).resume(task_id)
         self._dispatcher(project).emit(
@@ -1316,7 +1532,14 @@ class CoordinationService:
                 project.project_name,
                 task_id=task_id,
                 agent=record.state.requested_agent or record.state.agent,
-                payload={"attempt": record.state.attempt},
+                payload={
+                    "attempt": record.state.attempt,
+                    **(
+                        self._principal_payload(principal, Capability.TASK_RESUME)
+                        if principal is not None
+                        else {}
+                    ),
+                },
             )
         )
         return record
@@ -1408,6 +1631,17 @@ class CoordinationService:
             )
         )
         return record
+
+    @staticmethod
+    def _principal_payload(
+        principal: Principal, capability: Capability
+    ) -> dict:
+        return {
+            "principal_id": principal.principal_id,
+            "principal_type": principal.principal_type.value,
+            "principal_source": principal.source.value,
+            "capability": capability.value,
+        }
 
     def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
         dispatcher = EventDispatcher()

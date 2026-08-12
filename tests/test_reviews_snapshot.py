@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.authorization import AuthorizationService, Principal
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
@@ -28,6 +29,7 @@ from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.validation_store import ValidationStore
 from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.vcs.worktree import GitWorktreeManager
 
 
@@ -87,6 +89,7 @@ class ReviewSnapshotTests(unittest.TestCase):
             event_outbox_retry_seconds=0,
             max_diff_bytes=600,
         )
+        self.principal = Principal.local_operator()
 
     def tearDown(self):
         self.temp.cleanup()
@@ -110,12 +113,23 @@ class ReviewSnapshotTests(unittest.TestCase):
         review = detail.reviews[0]
         self.assertEqual(review.status, ReviewStatus.PENDING)
         with self.assertRaises(InvalidReviewTransition):
-            self.service.review_task("demo", submission.task_id, "accepted")
+            self.service.review_task(
+                "demo", submission.task_id, "accepted",
+                principal=self.principal,
+            )
 
-        first = self.service.snapshot_workspace("demo", workspace.workspace_id)
-        second = self.service.snapshot_workspace("demo", workspace.workspace_id)
-        accepted = self.service.review_task("demo", submission.task_id, "accepted")
-        accepted_again = self.service.review_task("demo", submission.task_id, "accepted")
+        first = self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        second = self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        accepted = self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.principal
+        )
+        accepted_again = self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.principal
+        )
 
         self.assertTrue(first.created)
         self.assertFalse(second.created)
@@ -142,16 +156,20 @@ class ReviewSnapshotTests(unittest.TestCase):
         first, detail = self.execute()
         self.assertEqual(detail.validations[0].status.value, "failed")
         with self.assertRaises(InvalidReviewTransition):
-            self.service.review_task("demo", first.task_id, "accepted")
+            self.service.review_task(
+                "demo", first.task_id, "accepted", principal=self.principal
+            )
         rework = self.service.review_task(
-            "demo", first.task_id, "rework_requested", reason="Fix failing test"
+            "demo", first.task_id, "rework_requested",
+            principal=self.principal, reason="Fix failing test"
         )
         self.assertEqual(rework.status, ReviewStatus.REWORK_REQUESTED)
 
         second, detail = self.execute()
         self.assertEqual(detail.validations[0].status.value, "failed")
         rejected = self.service.review_task(
-            "demo", second.task_id, "rejected", reason="Validation failed"
+            "demo", second.task_id, "rejected",
+            principal=self.principal, reason="Validation failed"
         )
         self.assertEqual(rejected.status, ReviewStatus.REJECTED)
 
@@ -164,7 +182,10 @@ class ReviewSnapshotTests(unittest.TestCase):
         def snapshot(workspace):
             try:
                 results.append(
-                    self.service.snapshot_workspace("demo", workspace.workspace_id)
+                    self.service.snapshot_workspace(
+                        "demo", workspace.workspace_id,
+                        principal=self.principal,
+                    )
                 )
             except Exception as error:
                 errors.append(error)
@@ -182,8 +203,12 @@ class ReviewSnapshotTests(unittest.TestCase):
     def test_missing_review_outbox_is_rebuilt_and_audit_remains_deduplicated(self):
         submission, detail = self.execute()
         workspace = detail.workspaces[0]
-        self.service.snapshot_workspace("demo", workspace.workspace_id)
-        review = self.service.review_task("demo", submission.task_id, "accepted")
+        self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        review = self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.principal
+        )
         path = self.project.ai_dir / "outbox" / f"{review.event_id}.json"
         path.unlink()
 
@@ -197,13 +222,18 @@ class ReviewSnapshotTests(unittest.TestCase):
     def test_concurrent_same_review_decision_has_one_authoritative_event(self):
         submission, detail = self.execute()
         workspace = detail.workspaces[0]
-        self.service.snapshot_workspace("demo", workspace.workspace_id)
+        self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
         reviews, errors = [], []
 
         def accept():
             try:
                 reviews.append(
-                    self.service.review_task("demo", submission.task_id, "accepted")
+                    self.service.review_task(
+                        "demo", submission.task_id, "accepted",
+                        principal=self.principal,
+                    )
                 )
             except Exception as error:
                 errors.append(error)
@@ -225,9 +255,14 @@ class ReviewSnapshotTests(unittest.TestCase):
         path = self.manager.workspace_path(workspace)
         (path / "after-validation.txt").write_text("stale\n")
         with self.assertRaisesRegex(InvalidReviewTransition, "validation_stale"):
-            self.service.snapshot_workspace("demo", workspace.workspace_id)
+            self.service.snapshot_workspace(
+                "demo", workspace.workspace_id, principal=self.principal
+            )
         with self.assertRaises(InvalidReviewTransition):
-            self.service.review_task("demo", submission.task_id, "accepted")
+            self.service.review_task(
+                "demo", submission.task_id, "accepted",
+                principal=self.principal,
+            )
 
     def test_file_mode_change_makes_validation_stale(self):
         submission, detail = self.execute()
@@ -238,13 +273,16 @@ class ReviewSnapshotTests(unittest.TestCase):
         )
         source.chmod(source.stat().st_mode | stat.S_IXUSR)
         with self.assertRaisesRegex(InvalidReviewTransition, "validation_stale"):
-            self.service.snapshot_workspace("demo", workspace.workspace_id)
+            self.service.snapshot_workspace(
+                "demo", workspace.workspace_id, principal=self.principal
+            )
 
     def test_rework_creates_new_workspace_and_preserves_history_feedback(self):
         submission, first = self.execute()
         first_workspace = first.workspaces[0]
         decided = self.service.review_task(
-            "demo", submission.task_id, "rework_requested", reason="Add coverage"
+            "demo", submission.task_id, "rework_requested",
+            principal=self.principal, reason="Add coverage"
         )
         self.assertEqual(decided.status, ReviewStatus.REWORK_REQUESTED)
         state = TaskStore(self.project).get_task(submission.task_id).state
@@ -265,7 +303,8 @@ class ReviewSnapshotTests(unittest.TestCase):
         submission, detail = self.execute()
         workspace = detail.workspaces[0]
         rejected = self.service.review_task(
-            "demo", submission.task_id, "rejected", reason="Wrong behavior"
+            "demo", submission.task_id, "rejected",
+            principal=self.principal, reason="Wrong behavior"
         )
         self.assertEqual(rejected.status, ReviewStatus.REJECTED)
         self.assertEqual(TaskStore(self.project).get_task(submission.task_id).state.status, TaskStatus.SUCCEEDED)
@@ -329,6 +368,11 @@ class ReviewSnapshotTests(unittest.TestCase):
 
     def test_telegram_review_snapshot_accept_authorized_without_network(self):
         submission, _ = self.execute()
+        self.service.authorization = AuthorizationService(
+            bootstrap_authorization_policy(
+                web_principal_id="operator:local", telegram_user_id=42
+            )
+        )
         settings = Settings(
             repository_root=self.root,
             projects_root=self.projects,

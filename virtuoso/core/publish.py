@@ -4,7 +4,7 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, Union
 
 from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.outbox import OutboxRecord, OutboxStore
@@ -17,6 +17,7 @@ from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.vcs.base import PublishVCS
 
 from .events import (
+    AUTHORIZATION_DENIED,
     PUBLISH_AUTHORIZED,
     PUBLISH_COMPLETED,
     PUBLISH_CONFLICTED,
@@ -27,6 +28,13 @@ from .events import (
     PUBLISH_VALIDATION_FAILED,
     EventDispatcher,
 )
+from .authorization import (
+    AuthorizationDenied,
+    AuthorizationService,
+    Capability,
+    Principal,
+)
+from .models import Event
 from .models import PublishRecord, PublishStatus, ReviewStatus, ValidationStatus
 from .outbox import EventOutboxReconciler
 from .validation import ValidationPipeline
@@ -34,6 +42,7 @@ from .workspaces import TaskWorkspaceManager
 
 
 PUBLISH_EVENTS = (
+    AUTHORIZATION_DENIED,
     PUBLISH_PROPOSED,
     PUBLISH_PREFLIGHT_PASSED,
     PUBLISH_CONFLICTED,
@@ -60,6 +69,7 @@ class PublishService:
         workspace_manager: TaskWorkspaceManager,
         allowed_publish_branches: Iterable[str] = (),
         dispatcher_factory: Optional[Callable[[ProjectStore], EventDispatcher]] = None,
+        authorization: AuthorizationService,
     ) -> None:
         self.projects_root = Path(projects_root).resolve()
         self.integration_root = Path(integration_root).resolve()
@@ -68,14 +78,24 @@ class PublishService:
         self.workspace_manager = workspace_manager
         self.allowed_publish_branches = tuple(allowed_publish_branches)
         self.dispatcher_factory = dispatcher_factory
+        self.authorization = authorization
 
     def create_publish_proposal(
         self,
         project_name: str,
         task_id: str,
         target_branch: Optional[str] = None,
+        *,
+        principal: Principal,
     ) -> PublishRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
+        self._require(
+            project,
+            principal,
+            Capability.PUBLISH_PROPOSE,
+            resource_type="task",
+            resource_id=task_id,
+        )
         TaskStore(project).get_task(task_id)
         reviews, review_issues = ReviewStore(project).scan(task_id)
         if review_issues:
@@ -124,10 +144,10 @@ class PublishService:
             preflight_result={"proposed_target_head": target.head},
         )
         PublishStore(project).create(record)
-        self._event(project, record, PUBLISH_PROPOSED, "operator", {
+        self._event(project, record, PUBLISH_PROPOSED, principal, {
             "result": "proposed",
             "target_head_before": target.head,
-        })
+        }, capability=Capability.PUBLISH_PROPOSE)
         return record
 
     def get(self, project_name: str, task_id: str, publish_id: str) -> PublishRecord:
@@ -139,9 +159,21 @@ class PublishService:
         return PublishStore(project).scan(task_id)
 
     def run_preflight(
-        self, project_name: str, task_id: str, publish_id: str
+        self,
+        project_name: str,
+        task_id: str,
+        publish_id: str,
+        *,
+        principal: Principal,
     ) -> PublishRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
+        self._require(
+            project,
+            principal,
+            Capability.PUBLISH_PREFLIGHT,
+            resource_type="publish",
+            resource_id=publish_id,
+        )
         store = PublishStore(project)
         with store.operation_lock(publish_id):
             record = store.get(task_id, publish_id)
@@ -175,9 +207,9 @@ class PublishService:
                     failure_reason="publish_source_invalid",
                     event_id=f"event_{uuid.uuid4().hex}",
                 ))
-                self._event(project, failed, PUBLISH_FAILED, "operator", {
+                self._event(project, failed, PUBLISH_FAILED, principal, {
                     "result": "failed", "reason": failed.failure_reason
-                }, event_id=failed.event_id)
+                }, event_id=failed.event_id, capability=Capability.PUBLISH_PREFLIGHT)
                 return failed
             preparation = self.vcs.prepare_integration_workspace(
                 project.project_path,
@@ -202,9 +234,9 @@ class PublishService:
                     integration_workspace=preparation.workspace,
                     event_id=f"event_{uuid.uuid4().hex}",
                 ))
-                self._event(project, failed, PUBLISH_FAILED, "operator", {
+                self._event(project, failed, PUBLISH_FAILED, principal, {
                     "result": "failed", "reason": failed.failure_reason
-                }, event_id=failed.event_id)
+                }, event_id=failed.event_id, capability=Capability.PUBLISH_PREFLIGHT)
                 return failed
             if preparation.workspace and preparation.workspace.conflicts:
                 conflicted = store.update(replace(
@@ -215,11 +247,11 @@ class PublishService:
                     preflight_result=summary,
                     integration_workspace=preparation.workspace,
                 ))
-                self._event(project, conflicted, PUBLISH_CONFLICTED, "operator", {
+                self._event(project, conflicted, PUBLISH_CONFLICTED, principal, {
                     "result": "conflicted",
                     "reason": "publish_conflicted",
                     "conflicted_files": preparation.workspace.conflicts,
-                })
+                }, capability=Capability.PUBLISH_PREFLIGHT)
                 return conflicted
             if preparation.workspace is None or not preparation.fingerprint:
                 raise InvalidPublishTransition("Integration preparation is incomplete")
@@ -229,9 +261,9 @@ class PublishService:
                 preflight_result=summary,
                 integration_workspace=preparation.workspace,
             ))
-            self._event(project, record, PUBLISH_PREFLIGHT_PASSED, "operator", {
+            self._event(project, record, PUBLISH_PREFLIGHT_PASSED, principal, {
                 "result": "passed", "target_head_before": target.head
-            })
+            }, capability=Capability.PUBLISH_PREFLIGHT)
             validation = self.validation_pipeline.run_integration(
                 project,
                 task_id=record.task_id,
@@ -257,11 +289,11 @@ class PublishService:
                         preparation.workspace, status="validation_failed"
                     ),
                 ))
-                self._event(project, failed, PUBLISH_VALIDATION_FAILED, "operator", {
+                self._event(project, failed, PUBLISH_VALIDATION_FAILED, principal, {
                     "result": "validation_failed",
                     "reason": reason,
                     "integration_validation_id": validation.validation_id,
-                })
+                }, capability=Capability.PUBLISH_PREFLIGHT)
                 return failed
             ready = store.update(replace(
                 record,
@@ -273,11 +305,11 @@ class PublishService:
                     preparation.workspace, status="validated"
                 ),
             ))
-            self._event(project, ready, PUBLISH_READY, "operator", {
+            self._event(project, ready, PUBLISH_READY, principal, {
                 "result": "ready",
                 "integration_validation_id": validation.validation_id,
                 "target_head_before": target.head,
-            })
+            }, capability=Capability.PUBLISH_PREFLIGHT)
             return ready
 
     def authorize_publish(
@@ -285,26 +317,40 @@ class PublishService:
         project_name: str,
         task_id: str,
         publish_id: str,
-        operator: str,
+        *,
+        principal: Principal,
     ) -> PublishRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
+        self._require(
+            project,
+            principal,
+            Capability.PUBLISH_EXECUTE,
+            resource_type="publish",
+            resource_id=publish_id,
+        )
         store = PublishStore(project)
         with store.operation_lock(publish_id):
             record = store.get(task_id, publish_id)
-            return self._authorize(project, store, record, operator)
+            return self._authorize(project, store, record, principal)
 
     def publish(
         self,
         project_name: str,
         task_id: str,
         publish_id: str,
-        operator: str,
+        *,
+        principal: Principal,
     ) -> PublishRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
+        self._require(
+            project,
+            principal,
+            Capability.PUBLISH_EXECUTE,
+            resource_type="publish",
+            resource_id=publish_id,
+        )
         store = PublishStore(project)
-        clean_operator = operator.strip()[:128]
-        if not clean_operator:
-            raise ValueError("Publish operator is required")
+        clean_operator = principal.principal_id
         with store.operation_lock(publish_id):
             record = store.get(task_id, publish_id)
             if record.status == PublishStatus.PUBLISHED:
@@ -317,7 +363,7 @@ class PublishService:
                     return reconciled
                 record = reconciled
             elif record.status == PublishStatus.READY:
-                record = self._authorize(project, store, record, clean_operator)
+                record = self._authorize(project, store, record, principal)
             else:
                 raise InvalidPublishTransition("Publish must be ready or authorized")
             workspace = record.integration_workspace
@@ -341,11 +387,11 @@ class PublishService:
                     target_head_before=result.target_head_before,
                     event_id=f"event_{uuid.uuid4().hex}",
                 ))
-                self._event(project, failed, PUBLISH_FAILED, clean_operator, {
+                self._event(project, failed, PUBLISH_FAILED, principal, {
                     "result": "failed", "reason": failed.failure_reason,
                     "target_head_before": result.target_head_before,
                     "merge_commit": result.merge_commit,
-                }, event_id=failed.event_id)
+                }, event_id=failed.event_id, capability=Capability.PUBLISH_EXECUTE)
                 return failed
             return self._complete(
                 project,
@@ -354,7 +400,7 @@ class PublishService:
                 result.merge_commit,
                 result.target_head_before,
                 result.target_head_after,
-                clean_operator,
+                principal,
             )
 
     def reconcile(
@@ -373,9 +419,21 @@ class PublishService:
         return results
 
     def cancel(
-        self, project_name: str, task_id: str, publish_id: str, operator: str
+        self,
+        project_name: str,
+        task_id: str,
+        publish_id: str,
+        *,
+        principal: Principal,
     ) -> PublishRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
+        self._require(
+            project,
+            principal,
+            Capability.PUBLISH_CANCEL,
+            resource_type="publish",
+            resource_id=publish_id,
+        )
         store = PublishStore(project)
         with store.operation_lock(publish_id):
             record = store.get(task_id, publish_id)
@@ -385,15 +443,17 @@ class PublishService:
                 record,
                 status=PublishStatus.CANCELLED,
                 completed_at=_utc_now(),
-                failure_reason=f"cancelled_by:{operator.strip()[:128] or 'operator'}",
+                failure_reason=f"cancelled_by:{principal.principal_id}",
             ))
 
     def _authorize(
-        self, project: ProjectStore, store: PublishStore, record: PublishRecord, operator: str
+        self,
+        project: ProjectStore,
+        store: PublishStore,
+        record: PublishRecord,
+        principal: Principal,
     ) -> PublishRecord:
-        clean_operator = operator.strip()[:128]
-        if not clean_operator:
-            raise ValueError("Publish operator is required")
+        clean_operator = principal.principal_id
         if record.status == PublishStatus.AUTHORIZED:
             return record
         if record.status != PublishStatus.READY:
@@ -405,10 +465,10 @@ class PublishService:
             authorization_at=_utc_now(),
             completed_at=None,
         ))
-        self._event(project, authorized, PUBLISH_AUTHORIZED, clean_operator, {
+        self._event(project, authorized, PUBLISH_AUTHORIZED, principal, {
             "result": "authorized",
             "target_head_before": authorized.expected_target_head,
-        })
+        }, capability=Capability.PUBLISH_EXECUTE)
         return authorized
 
     def _reconcile_record(
@@ -457,7 +517,7 @@ class PublishService:
         merge_commit: Optional[str],
         target_before: Optional[str],
         target_after: Optional[str],
-        operator: str,
+        operator: Union[Principal, str],
     ) -> PublishRecord:
         if record.status == PublishStatus.PUBLISHED:
             return record
@@ -486,7 +546,7 @@ class PublishService:
             "target_head_before": target_before,
             "target_head_after": target_after,
             "merge_commit": merge_commit,
-        }, event_id=event_id)
+        }, event_id=event_id, capability=Capability.PUBLISH_EXECUTE)
         return published
 
     def _event(
@@ -494,11 +554,22 @@ class PublishService:
         project: ProjectStore,
         record: PublishRecord,
         event_name: str,
-        operator: str,
+        operator: Union[Principal, str],
         extra: dict,
         *,
         event_id: Optional[str] = None,
+        capability: Optional[Capability] = None,
     ) -> None:
+        if isinstance(operator, Principal):
+            principal_id = operator.principal_id
+            identity = {
+                "principal_id": operator.principal_id,
+                "principal_type": operator.principal_type.value,
+                "principal_source": operator.source.value,
+            }
+        else:
+            principal_id = operator.strip()[:128] or "service:reconciler"
+            identity = {"principal_id": principal_id}
         selected_event_id = event_id or f"event_{uuid.uuid4().hex}"
         payload = {
             "publish_id": record.publish_id,
@@ -506,7 +577,9 @@ class PublishService:
             "review_id": record.review_id,
             "source_commit": record.snapshot_commit,
             "target_branch": record.target_branch,
-            "operator": operator[:128],
+            "operator": principal_id,
+            **identity,
+            **({"capability": capability.value} if capability else {}),
             **extra,
         }
         outbox = OutboxStore(project).create(OutboxRecord(
@@ -517,13 +590,46 @@ class PublishService:
             project=project.project_name,
             task_id=record.task_id,
             run_id=record.publish_id,
-            agent=operator[:128],
+            agent=principal_id,
             created_at=_utc_now(),
             payload=payload,
         ))
         EventOutboxReconciler(
             TaskStore(project), self._dispatcher(project), retry_seconds=0
         ).deliver(outbox.event_id)
+
+    def _require(
+        self,
+        project: ProjectStore,
+        principal: Principal,
+        capability: Capability,
+        *,
+        resource_type: str,
+        resource_id: str,
+    ) -> None:
+        try:
+            self.authorization.require(
+                principal, capability, project.project_name
+            )
+        except AuthorizationDenied as error:
+            self._dispatcher(project).emit(
+                Event(
+                    AUTHORIZATION_DENIED,
+                    _utc_now(),
+                    project.project_name,
+                    payload={
+                        "principal_id": principal.principal_id[:128],
+                        "principal_type": principal.principal_type.value,
+                        "principal_source": principal.source.value,
+                        "capability": capability.value,
+                        "project": project.project_name,
+                        "resource_type": resource_type[:64],
+                        "resource_id": resource_id[:128],
+                        "reason": error.decision.reason[:128],
+                    },
+                )
+            )
+            raise
 
     def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
         if self.dispatcher_factory is not None:

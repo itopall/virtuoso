@@ -10,6 +10,7 @@ from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
+from virtuoso.core.authorization import AuthorizationService
 from virtuoso.core.models import (
     ExecutionResult,
     TaskStatus,
@@ -33,6 +34,7 @@ from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 
 
 class GatewayTests(unittest.TestCase):
@@ -46,11 +48,17 @@ class GatewayTests(unittest.TestCase):
         values.update(overrides)
         return Settings(**values)
 
-    def service(self, root: Path):
+    def service(self, root: Path, telegram_user_id: int = 0):
         return CoordinationService(
             repository_root=root,
             projects_root=root / "projects",
             agent_registry=AgentRegistry.from_file(default_agent_config_path()),
+            authorization=AuthorizationService(
+                bootstrap_authorization_policy(
+                    web_principal_id="operator:local",
+                    telegram_user_id=telegram_user_id,
+                )
+            ),
         )
 
     @staticmethod
@@ -312,7 +320,7 @@ class GatewayTests(unittest.TestCase):
                 telegram_token="123456:fake-token-for-construction-only",
                 allowed_user_id=42,
             )
-            service = self.service(root)
+            service = self.service(root, telegram_user_id=42)
             submission = service.submit_task("work", project_name="demo")
             project = ProjectStore.from_name(service.projects_root, "demo")
             store = TaskStore(project)

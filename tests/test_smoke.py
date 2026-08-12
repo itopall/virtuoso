@@ -15,6 +15,7 @@ import uvicorn
 
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.authorization import Principal
 from virtuoso.configuration import Settings
 from virtuoso.core.models import (
     Event,
@@ -152,8 +153,14 @@ class ApplicationSmokeTests(unittest.TestCase):
             workspace = detail.workspaces[0]
             self.assertEqual(detail.validations[0].status.value, "passed")
             self.assertIn("smoke-", service.inspect_workspace_diff("review-smoke", workspace.workspace_id).patch)
-            snapshot = service.snapshot_workspace("review-smoke", workspace.workspace_id)
-            review = service.review_task("review-smoke", submission.task_id, "accepted")
+            principal = Principal.local_operator()
+            snapshot = service.snapshot_workspace(
+                "review-smoke", workspace.workspace_id, principal=principal
+            )
+            review = service.review_task(
+                "review-smoke", submission.task_id, "accepted",
+                principal=principal,
+            )
             self.assertEqual(review.status, ReviewStatus.ACCEPTED)
             self.assertEqual(review.snapshot_commit, snapshot.commit)
             canonical_head = subprocess.run(
@@ -173,6 +180,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             first_path = manager.workspace_path(first.workspaces[0])
             service.review_task(
                 "review-smoke", submission.task_id, "rework_requested",
+                principal=Principal.local_operator(),
                 reason="Address review feedback",
             )
             self.assertTrue(service.execute_task("review-smoke", submission.task_id).success)

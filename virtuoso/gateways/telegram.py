@@ -16,10 +16,17 @@ from telegram.ext import (
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
+from virtuoso.core.authorization import (
+    ANONYMOUS_PRINCIPAL,
+    AuthorizationDenied,
+    Capability,
+    Principal,
+)
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
+from virtuoso.gateways.identity import TelegramPrincipalResolver
 
 
 def _authorized(update: Update, settings: Settings) -> bool:
@@ -64,6 +71,11 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         task_id = context.args[0]
         try:
             detail = service.find_task(task_id).to_dict()
+            principal = _principal(update, service)
+            _require(service, principal, Capability.TASK_READ, detail["project"], "task", task_id)
+        except AuthorizationDenied:
+            await _deny(update)
+            return
         except TaskNotFoundError:
             await update.message.reply_text("❌ Task bulunamadı.")
             return
@@ -73,6 +85,12 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not project:
         await update.message.reply_text("⚠️ Aktif proje seçili değil; otomatik mod açık.")
         return
+    try:
+        principal = _principal(update, service)
+        _require(service, principal, Capability.TASK_READ, project, "project", project)
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     text = service.read_context(project)
     await update.message.reply_text(f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}")
 
@@ -81,7 +99,19 @@ async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
         return
-    items = service.list_tasks()[:10]
+    try:
+        principal = _principal(update, service)
+        _require(
+            service, principal, Capability.TASK_READ,
+            None, "task_collection", "recent",
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    items = [
+        item for item in service.list_tasks()
+        if service.can(principal, Capability.TASK_READ, item.state.project)
+    ][:10]
     if not items:
         await update.message.reply_text("Henüz task yok.")
         return
@@ -95,6 +125,14 @@ async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
+        return
+    try:
+        _require(
+            service, _principal(update, service), Capability.SUPERVISOR_READ,
+            None, "supervisor", "health",
+        )
+    except AuthorizationDenied:
+        await _deny(update)
         return
     health = service.get_supervisor_health()
     await update.message.reply_text(
@@ -111,6 +149,14 @@ async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def issues(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
+        return
+    try:
+        _require(
+            service, _principal(update, service), Capability.ISSUES_READ,
+            None, "issues", "all",
+        )
+    except AuthorizationDenied:
+        await _deny(update)
         return
     records = service.list_issues()[:10]
     if not records:
@@ -145,6 +191,13 @@ async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         detail = service.find_task(context.args[0]).to_dict()
+        _require(
+            service, _principal(update, service), Capability.REVIEW_READ,
+            detail["project"], "task", context.args[0],
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except TaskNotFoundError:
         await update.message.reply_text("❌ Task bulunamadı.")
         return
@@ -160,6 +213,13 @@ async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         detail = service.find_task(context.args[0]).to_dict()
+        _require(
+            service, _principal(update, service), Capability.PUBLISH_READ,
+            detail["project"], "task", context.args[0],
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except TaskNotFoundError:
         await update.message.reply_text("❌ Task bulunamadı.")
         return
@@ -192,8 +252,13 @@ async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload = detail.to_dict()
         workspace = payload.get("workspace") or {}
         result = service.snapshot_workspace(
-            detail.state.project, workspace.get("workspace_id") or ""
+            detail.state.project,
+            workspace.get("workspace_id") or "",
+            principal=_principal(update, service),
         )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except TaskNotFoundError:
         await update.message.reply_text("❌ Task bulunamadı.")
         return
@@ -235,9 +300,12 @@ async def _review_action(update, context, decision: str, *, reason_required: boo
             detail.state.project,
             detail.state.id,
             decision,
-            reviewer="telegram-operator",
+            principal=_principal(update, service),
             reason=reason,
         )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except TaskNotFoundError:
         await update.message.reply_text("❌ Task bulunamadı.")
         return
@@ -263,7 +331,14 @@ async def _task_action(update, context, action: str):
             "retry": service.retry_task,
             "resume": service.resume_task,
         }[action]
-        record = operation(detail.state.project, detail.state.id)
+        record = operation(
+            detail.state.project,
+            detail.state.id,
+            principal=_principal(update, service),
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except TaskNotFoundError:
         await update.message.reply_text("❌ Task bulunamadı.")
         return
@@ -289,7 +364,15 @@ async def set_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✨ Proje modu otomatik olarak ayarlandı.")
         return
     project = generate_project_slug(requested)
-    service.ensure_project(project)
+    try:
+        _require(
+            service, _principal(update, service), Capability.TASK_SUBMIT,
+            project, "project", project,
+        )
+        service.ensure_project(project)
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     context.application.bot_data["current_project"] = project
     await update.message.reply_text(f"🎯 Aktif proje: `{project}`")
 
@@ -321,12 +404,16 @@ async def handle_media_and_task(
     try:
         submission = service.submit_task(
             caption,
+            principal=_principal(update, service),
             agent=service.agent_registry.default_agent,
             project_name=project,
             source="Telegram Remote Gateway",
             asset_name=asset_name,
             asset_content=asset_content,
         )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
     except (KeyError, ValueError) as error:
         await update.message.reply_text(f"❌ Görev reddedildi: {error}")
         return
@@ -335,6 +422,37 @@ async def handle_media_and_task(
         f"📥 Görev alındı: `{submission.task_id}`\n"
         f"⏳ {submission.agent} için queued."
     )
+
+
+def _principal(update: Update, service: CoordinationService) -> Principal:
+    if update.effective_user is None:
+        service.authorization.require(ANONYMOUS_PRINCIPAL, Capability.TASK_READ)
+        raise RuntimeError("Unreachable anonymous authorization state")
+    return TelegramPrincipalResolver(service.authorization).resolve(
+        update.effective_user.id
+    )
+
+
+def _require(
+    service: CoordinationService,
+    principal: Principal,
+    capability: Capability,
+    project: Optional[str],
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    service.require_capability(
+        principal,
+        capability,
+        project,
+        resource_type=resource_type,
+        resource_id=resource_id,
+    )
+
+
+async def _deny(update: Update) -> None:
+    if update.message is not None:
+        await update.message.reply_text("Bu işlem için yetkiniz yok.")
 
 
 def build_application(

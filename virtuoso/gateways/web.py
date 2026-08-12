@@ -4,16 +4,18 @@ import html
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
+from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
+from virtuoso.gateways.identity import ConfiguredWebPrincipalResolver
 
 
 def create_app(
@@ -26,14 +28,48 @@ def create_app(
     application = FastAPI(title="Virtuoso Control Center")
     application.state.settings = selected_settings
     application.state.coordination = coordination
+    principal = ConfiguredWebPrincipalResolver(
+        coordination.authorization, selected_settings.web_principal
+    ).resolve()
+    application.state.principal = principal
+
+    @application.exception_handler(AuthorizationDenied)
+    async def authorization_denied_handler(_, __):
+        return JSONResponse(
+            status_code=403, content={"detail": "Bu işlem için yetkiniz yok."}
+        )
 
     @application.get("/", response_class=HTMLResponse)
     def dashboard():
-        supervisor = coordination.get_supervisor_health()
-        outbox = coordination.get_outbox_health()
-        issues = coordination.list_issues()
-        workspaces = coordination.list_workspaces()
-        projects = coordination.list_projects()
+        _require(
+            coordination, principal, Capability.TASK_READ,
+            resource_type="dashboard", resource_id="dashboard",
+        )
+        supervisor = (
+            coordination.get_supervisor_health()
+            if coordination.can(principal, Capability.SUPERVISOR_READ)
+            else {"state": "not authorized"}
+        )
+        outbox = (
+            coordination.get_outbox_health()
+            if coordination.can(principal, Capability.SUPERVISOR_READ)
+            else {"pending_events": 0, "failed_deliveries": 0}
+        )
+        issues = (
+            coordination.list_issues()
+            if coordination.can(principal, Capability.ISSUES_READ)
+            else []
+        )
+        workspaces = [
+            item for item in coordination.list_workspaces()
+            if coordination.can(
+                principal, Capability.WORKSPACE_READ, item.project
+            )
+        ]
+        projects = [
+            name for name in coordination.list_projects()
+            if coordination.can(principal, Capability.TASK_READ, name)
+        ]
         options = "".join(
             f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
             for name in projects
@@ -46,7 +82,20 @@ def create_app(
             f"{html.escape(agent.display_name)}</option>"
             for agent in coordination.agent_definitions()
         )
-        task_rows = "".join(_task_row(item.to_dict()) for item in coordination.list_tasks())
+        visible_tasks = [
+            item for item in coordination.list_tasks()
+            if coordination.can(principal, Capability.TASK_READ, item.state.project)
+        ]
+        task_rows = "".join(
+            _task_row(
+                item.to_dict(),
+                frozenset(
+                    capability.value for capability in Capability
+                    if coordination.can(principal, capability, item.state.project)
+                ),
+            )
+            for item in visible_tasks
+        )
         if not task_rows:
             task_rows = '<tr><td colspan="14">Henüz görev yok</td></tr>'
         issue_rows = "".join(_issue_row(item) for item in issues[:50])
@@ -76,6 +125,21 @@ def create_app(
             f"<strong>{int(outbox['failed_deliveries'])}</strong> · oldest pending "
             f"{html.escape(str(outbox.get('oldest_pending') or '-'))}"
         )
+        identity = coordination.authorization_context(principal)
+        identity_summary = (
+            f"Acting principal: <strong>{html.escape(principal.display_name)}</strong> "
+            f"(<code>{html.escape(principal.principal_id)}</code>) · Roles: "
+            f"{html.escape(', '.join(identity['roles']) or '-')}"
+        )
+        submit_form = ""
+        if coordination.can(principal, Capability.TASK_SUBMIT):
+            submit_form = f"""
+<form action="/upload" method="post" enctype="multipart/form-data">
+<label>Var Olan Proje</label><select name="selected_project"><option value="">Otomatik yeni proje</option>{options}</select>
+<label>Görev Açıklaması</label><textarea name="description" required></textarea>
+<label>Agent</label><select name="agent">{agent_options}</select>
+<label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
+</form>"""
         return f"""<!doctype html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Virtuoso Control Center</title>
@@ -86,15 +150,10 @@ textarea,select,input,button{{width:100%;padding:10px;margin:6px 0 16px;box-sizi
 button{{background:#38bdf8;border:0;border-radius:8px;font-weight:700}} li{{margin:8px 0}}
 table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;border-bottom:1px solid #334155;text-align:left}}
 .actions form{{display:inline}} .actions button{{width:auto;margin:2px;padding:5px 8px}} code{{word-break:break-all}}
-</style></head><body><h1>🎼 Virtuoso Multi-Project Engine</h1>
+</style></head><body><h1>🎼 Virtuoso Multi-Project Engine</h1><p>{identity_summary}</p>
 <div class="grid"><section class="card"><h2>Aktif Projeler</h2><ul>{project_items}</ul></section>
 <section class="card"><h2>Görev / Proje Tetikleyici</h2>
-<form action="/upload" method="post" enctype="multipart/form-data">
-<label>Var Olan Proje</label><select name="selected_project"><option value="">Otomatik yeni proje</option>{options}</select>
-<label>Görev Açıklaması</label><textarea name="description" required></textarea>
-<label>Agent</label><select name="agent">{agent_options}</select>
-<label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
-</form></section></div>
+{submit_form}</section></div>
 <section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p><p>{parallel_summary}</p></section>
 <section class="card"><h2>Event Outbox</h2><p>{outbox_summary}</p></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
@@ -130,12 +189,15 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         try:
             submission = coordination.submit_task(
                 description,
+                principal=principal,
                 agent=agent,
                 project_name=project,
                 source="Web Gateway",
                 asset_name=asset_name,
                 asset_content=asset_content,
             )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except (KeyError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return {
@@ -148,37 +210,73 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.get("/tasks")
     def list_tasks(project: Optional[str] = None):
         try:
-            return {"tasks": [item.to_dict() for item in coordination.list_tasks(project)]}
+            items = coordination.list_tasks(project)
+            visible = [
+                item.to_dict() for item in items
+                if coordination.can(principal, Capability.TASK_READ, item.state.project)
+            ]
+            if project:
+                _require(
+                    coordination, principal, Capability.TASK_READ, project,
+                    resource_type="project", resource_id=project,
+                )
+            return {"tasks": visible}
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/supervisor")
     def supervisor_status():
+        _require(
+            coordination, principal, Capability.SUPERVISOR_READ,
+            resource_type="supervisor", resource_id="health",
+        )
         return coordination.get_supervisor_health()
 
     @application.get("/issues")
     def data_issues():
+        _require(
+            coordination, principal, Capability.ISSUES_READ,
+            resource_type="issues", resource_id="all",
+        )
         return {"issues": coordination.list_issues()}
 
     @application.get("/outbox")
     def outbox_status(project: Optional[str] = None):
         try:
+            _require(
+                coordination, principal, Capability.SUPERVISOR_READ, project,
+                resource_type="outbox", resource_id=project or "all",
+            )
             return {
                 "health": coordination.get_outbox_health(project),
                 "events": coordination.list_outbox_events(project),
             }
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/workspaces")
     def workspace_status(project: Optional[str] = None):
         try:
+            if project:
+                _require(
+                    coordination, principal, Capability.WORKSPACE_READ, project,
+                    resource_type="project", resource_id=project,
+                )
             return {
                 "workspaces": [
                     item.to_dict()
                     for item in coordination.list_workspaces(project)
+                    if coordination.can(
+                        principal, Capability.WORKSPACE_READ, item.project
+                    )
                 ]
             }
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -187,7 +285,13 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     )
     def workspace_diff(project: str, workspace_id: str):
         try:
+            _require(
+                coordination, principal, Capability.WORKSPACE_DIFF, project,
+                resource_type="workspace", resource_id=workspace_id,
+            )
             diff = coordination.inspect_workspace_diff(project, workspace_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except (ValueError, WorkspaceError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         suffix = "\n\n[DIFF TRUNCATED]" if diff.truncated else ""
@@ -201,8 +305,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.post("/workspaces/{project}/{workspace_id}/snapshot")
     def snapshot_workspace(project: str, workspace_id: str):
         try:
-            result = coordination.snapshot_workspace(project, workspace_id)
+            result = coordination.snapshot_workspace(
+                project, workspace_id, principal=principal
+            )
             return {"commit": result.commit, "created": result.created}
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except InvalidReviewTransition as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (ValueError, WorkspaceError) as error:
@@ -211,7 +319,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.post("/workspaces/{project}/{workspace_id}/revalidate")
     def revalidate_workspace(project: str, workspace_id: str):
         try:
-            return coordination.revalidate_workspace(project, workspace_id).to_dict()
+            return coordination.revalidate_workspace(
+                project, workspace_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except InvalidReviewTransition as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (ValueError, WorkspaceError) as error:
@@ -220,7 +332,13 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.get("/tasks/{project}/{task_id}")
     def task_detail(project: str, task_id: str):
         try:
+            _require(
+                coordination, principal, Capability.TASK_READ, project,
+                resource_type="task", resource_id=task_id,
+            )
             return coordination.get_task(project, task_id).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except TaskNotFoundError as error:
             raise HTTPException(status_code=404, detail="Task not found") from error
         except ValueError as error:
@@ -228,29 +346,33 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 
     @application.post("/tasks/{project}/{task_id}/cancel")
     def cancel_task(project: str, task_id: str):
-        return _task_operation(coordination, "cancel", project, task_id)
+        return _task_operation(coordination, principal, "cancel", project, task_id)
 
     @application.post("/tasks/{project}/{task_id}/retry")
     def retry_task(project: str, task_id: str):
-        return _task_operation(coordination, "retry", project, task_id)
+        return _task_operation(coordination, principal, "retry", project, task_id)
 
     @application.post("/tasks/{project}/{task_id}/resume")
     def resume_task(project: str, task_id: str):
-        return _task_operation(coordination, "resume", project, task_id)
+        return _task_operation(coordination, principal, "resume", project, task_id)
 
     @application.post("/tasks/{project}/{task_id}/accept")
     def accept_review(project: str, task_id: str):
-        return _review_operation(coordination, "accepted", project, task_id, None)
+        return _review_operation(
+            coordination, principal, "accepted", project, task_id, None
+        )
 
     @application.post("/tasks/{project}/{task_id}/rework")
     def rework_review(project: str, task_id: str, reason: str = Form(...)):
         return _review_operation(
-            coordination, "rework_requested", project, task_id, reason
+            coordination, principal, "rework_requested", project, task_id, reason
         )
 
     @application.post("/tasks/{project}/{task_id}/reject")
     def reject_review(project: str, task_id: str, reason: str = Form(...)):
-        return _review_operation(coordination, "rejected", project, task_id, reason)
+        return _review_operation(
+            coordination, principal, "rejected", project, task_id, reason
+        )
 
     @application.post("/tasks/{project}/{task_id}/publishes")
     def create_publish_proposal(
@@ -261,8 +383,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         try:
             selected = target_branch.strip() if target_branch else None
             return coordination.create_publish_proposal(
-                project, task_id, selected
+                project, task_id, selected, principal=principal
             ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except InvalidPublishTransition as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
@@ -274,8 +398,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     def run_publish_preflight(project: str, task_id: str, publish_id: str):
         try:
             return coordination.run_publish_preflight(
-                project, task_id, publish_id
+                project, task_id, publish_id, principal=principal
             ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except InvalidPublishTransition as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
@@ -285,8 +411,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     def publish(project: str, task_id: str, publish_id: str):
         try:
             return coordination.publish(
-                project, task_id, publish_id, "web-operator"
+                project, task_id, publish_id, principal=principal
             ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
         except InvalidPublishTransition as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
@@ -303,7 +431,11 @@ def get_active_projects():
 
 
 def _task_operation(
-    coordination: CoordinationService, action: str, project: str, task_id: str
+    coordination: CoordinationService,
+    principal: Principal,
+    action: str,
+    project: str,
+    task_id: str,
 ):
     operations = {
         "cancel": coordination.cancel_task,
@@ -311,8 +443,10 @@ def _task_operation(
         "resume": coordination.resume_task,
     }
     try:
-        record = operations[action](project, task_id)
+        record = operations[action](project, task_id, principal=principal)
         return record.state.to_dict()
+    except AuthorizationDenied as error:
+        raise _forbidden(error) from error
     except TaskNotFoundError as error:
         raise HTTPException(status_code=404, detail="Task not found") from error
     except InvalidTaskTransition as error:
@@ -321,11 +455,13 @@ def _task_operation(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def _review_operation(coordination, decision, project, task_id, reason):
+def _review_operation(coordination, principal, decision, project, task_id, reason):
     try:
         return coordination.review_task(
-            project, task_id, decision, reviewer="web-operator", reason=reason
+            project, task_id, decision, principal=principal, reason=reason
         ).to_dict()
+    except AuthorizationDenied as error:
+        raise _forbidden(error) from error
     except TaskNotFoundError as error:
         raise HTTPException(status_code=404, detail="Task not found") from error
     except InvalidReviewTransition as error:
@@ -334,7 +470,7 @@ def _review_operation(coordination, decision, project, task_id, reason):
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def _task_row(task):
+def _task_row(task, permissions=None):
     project = html.escape(task["project"])
     task_id = html.escape(task["id"])
     status = html.escape(task["status"])
@@ -350,13 +486,25 @@ def _task_row(task):
         f"-{int(preflight.get('deletions') or 0)}"
     )
     actions = []
-    if task["status"] == TaskStatus.RUNNING.value:
+    if (
+        task["status"] == TaskStatus.RUNNING.value
+        and _has(permissions, Capability.TASK_CANCEL)
+    ):
         actions.append("cancel")
-    elif task["status"] == TaskStatus.FAILED.value:
+    elif (
+        task["status"] == TaskStatus.FAILED.value
+        and _has(permissions, Capability.TASK_RETRY)
+    ):
         actions.append("retry")
     elif task["status"] == TaskStatus.BLOCKED.value:
-        actions.extend(("retry", "resume"))
-    elif task["status"] == TaskStatus.CANCELLED.value:
+        if _has(permissions, Capability.TASK_RETRY):
+            actions.append("retry")
+        if _has(permissions, Capability.TASK_RESUME):
+            actions.append("resume")
+    elif (
+        task["status"] == TaskStatus.CANCELLED.value
+        and _has(permissions, Capability.TASK_RESUME)
+    ):
         actions.append("resume")
     buttons = "".join(
         f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
@@ -364,30 +512,51 @@ def _task_row(task):
         for action in actions
     )
     if review.get("status") == "pending":
-        if not workspace.get("snapshot_commit"):
+        if (
+            not workspace.get("snapshot_commit")
+            and _has(permissions, Capability.VALIDATION_RUN)
+        ):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/revalidate">'
                 '<button type="submit">Revalidate</button></form>'
             )
-        if validation.get("status") == "passed" and not workspace.get("snapshot_commit"):
+        if (
+            validation.get("status") == "passed"
+            and not workspace.get("snapshot_commit")
+            and _has(permissions, Capability.WORKSPACE_SNAPSHOT)
+        ):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/snapshot">'
                 '<button type="submit">Snapshot</button></form>'
             )
-        if validation.get("status") == "passed" and workspace.get("snapshot_commit"):
+        if (
+            validation.get("status") == "passed"
+            and workspace.get("snapshot_commit")
+            and _has(permissions, Capability.REVIEW_DECIDE)
+        ):
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
                 '<button type="submit">Accept</button></form>'
             )
-        for action in ("rework", "reject"):
+        decisions = (
+            ("rework", Capability.REVIEW_REWORK),
+            ("reject", Capability.REVIEW_REJECT),
+        )
+        for action, capability in decisions:
+            if not _has(permissions, capability):
+                continue
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
                 '<input name="reason" maxlength="2000" required placeholder="Reason">'
                 f'<button type="submit">{action.title()}</button></form>'
             )
-    if review.get("status") == "accepted" and not publish:
+    if (
+        review.get("status") == "accepted"
+        and not publish
+        and _has(permissions, Capability.PUBLISH_PROPOSE)
+    ):
         buttons += (
             f'<form method="post" action="/tasks/{project}/{task_id}/publishes">'
             '<input name="target_branch" maxlength="200" '
@@ -398,13 +567,16 @@ def _task_row(task):
     publish_id = html.escape(str(publish.get("publish_id") or ""))
     if publish_status in {
         "proposed", "conflicted", "validation_failed", "failed"
-    }:
+    } and _has(permissions, Capability.PUBLISH_PREFLIGHT):
         buttons += (
             f'<form method="post" action="/publishes/{project}/{task_id}/'
             f'{publish_id}/preflight">'
             '<button type="submit">Run/Re-run Preflight</button></form>'
         )
-    if publish_status == "ready":
+    if (
+        publish_status == "ready"
+        and _has(permissions, Capability.PUBLISH_EXECUTE)
+    ):
         buttons += (
             f'<form method="post" action="/publishes/{project}/{task_id}/'
             f'{publish_id}/publish" '
@@ -463,4 +635,30 @@ def _workspace_row(workspace):
         f"<td><code>{html.escape(str(workspace['path']))}</code></td>"
         f'<td>{html.escape(change_summary)} · <a href="/workspaces/'
         f'{html.escape(str(workspace["project"]))}/{html.escape(str(workspace["workspace_id"]))}/diff">diff</a></td></tr>'
+    )
+
+
+def _has(permissions, capability: Capability) -> bool:
+    return permissions is None or capability.value in permissions
+
+
+def _forbidden(_: AuthorizationDenied) -> HTTPException:
+    return HTTPException(status_code=403, detail="Bu işlem için yetkiniz yok.")
+
+
+def _require(
+    coordination: CoordinationService,
+    principal: Principal,
+    capability: Capability,
+    project: Optional[str] = None,
+    *,
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    coordination.require_capability(
+        principal,
+        capability,
+        project,
+        resource_type=resource_type,
+        resource_id=resource_id,
     )

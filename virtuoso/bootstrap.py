@@ -7,6 +7,11 @@ from .configuration import Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
 from .core.validation import ValidationPipeline, ValidationProfile
+from .core.authorization import AuthorizationService
+from .storage.authorization_policy import (
+    bootstrap_authorization_policy,
+    load_authorization_policy,
+)
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 from .vcs.worktree import GitWorktreeManager
@@ -49,6 +54,15 @@ def create_service(
         if workspace_manager is not None
         else None
     )
+    authorization_policy = (
+        load_authorization_policy(settings.authorization_config)
+        if settings.authorization_config is not None
+        else bootstrap_authorization_policy(
+            web_principal_id=settings.web_principal,
+            telegram_user_id=settings.allowed_user_id,
+            enable_local_review=not settings.allow_external_web,
+        )
+    )
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
@@ -70,6 +84,7 @@ def create_service(
         publish_vcs=publish_vcs,
         integration_root=integration_root,
         allowed_publish_branches=settings.publish_targets,
+        authorization=AuthorizationService(authorization_policy),
     )
 
 

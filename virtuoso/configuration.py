@@ -60,6 +60,8 @@ class Settings:
     max_diff_bytes: int = 256 * 1024
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
+    authorization_config: Optional[Path] = None
+    web_principal: str = "operator:local"
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -127,6 +129,8 @@ class Settings:
                 raise ConfigurationError(
                     "Integration root must be inside projects root"
                 ) from error
+        if not self.web_principal or ":" not in self.web_principal:
+            raise ConfigurationError("Web principal id is invalid")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -141,6 +145,8 @@ class Settings:
         configured_repository = Path(
             values.get("VIRTUOSO_REPOSITORY_ROOT", str(repository))
         ).resolve()
+        default_authorization = configured_repository / "config" / "authorization.json"
+        configured_authorization = values.get("VIRTUOSO_AUTHORIZATION_CONFIG")
         return cls(
             repository_root=configured_repository,
             projects_root=Path(
@@ -253,6 +259,18 @@ class Settings:
                     ),
                 )
             ).resolve(),
+            authorization_config=(
+                Path(configured_authorization).resolve()
+                if configured_authorization
+                else (
+                    default_authorization.resolve()
+                    if default_authorization.is_file()
+                    else None
+                )
+            ),
+            web_principal=values.get(
+                "VIRTUOSO_WEB_PRINCIPAL", "operator:local"
+            ),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
         )
