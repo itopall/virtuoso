@@ -50,6 +50,10 @@ class GitWorktreeManagerTests(unittest.TestCase):
         )
         git(self.project.project_path, "add", ".gitignore", "file.txt")
         git(self.project.project_path, "commit", "-m", "initial")
+        # Coordination state may be versioned, but it must not be checked out as
+        # an independent source of truth inside task worktrees.
+        git(self.project.project_path, "add", "-f", ".ai/CONTEXT.md")
+        git(self.project.project_path, "commit", "-m", "track coordination context")
         self.base = git(self.project.project_path, "rev-parse", "HEAD")
         self.worktree_root = self.projects / ".virtuoso" / "worktrees"
         self.manager = GitWorktreeManager(self.projects, self.worktree_root)
@@ -81,6 +85,9 @@ class GitWorktreeManagerTests(unittest.TestCase):
             (self.project.project_path / "file.txt").read_text(encoding="utf-8"),
             "original\n",
         )
+        self.assertTrue((self.project.project_path / ".ai" / "CONTEXT.md").exists())
+        self.assertFalse((path / ".ai").exists())
+        self.assertEqual(git(path, "status", "--porcelain"), "")
         persisted = WorkspaceStore(self.project).get(
             task.state.id, workspace.workspace_id
         )
@@ -148,6 +155,12 @@ class GitWorktreeManagerTests(unittest.TestCase):
                 self.project, replace(workspace, path=relative_link)
             )
 
+    def test_create_rejects_user_controlled_task_path_components(self):
+        with self.assertRaises(WorkspaceError) as captured:
+            self.manager.create_workspace(self.project, "../escape", 1)
+
+        self.assertEqual(captured.exception.error_type, "workspace_invalid")
+
     def test_completion_collects_status_and_numstat_without_cleanup(self):
         task = self.task()
         workspace = self.manager.create_workspace(self.project, task.state.id, 1)
@@ -192,6 +205,21 @@ class GitWorktreeManagerTests(unittest.TestCase):
         self.assertEqual(len(results), 4)
         self.assertEqual(len({item.path for item in results}), 4)
         self.assertEqual(len({item.branch for item in results}), 4)
+
+    def test_corrupt_workspace_record_is_visible_and_never_rewritten(self):
+        task = self.task()
+        root = self.project.tasks_dir / task.state.id / "workspaces"
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / ("workspace_" + "a" * 32 + ".json")
+        original = "{broken workspace"
+        path.write_text(original, encoding="utf-8")
+
+        records, issues = WorkspaceStore(self.project).scan(task.state.id)
+
+        self.assertEqual(records, [])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].record_type, "workspace_state")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":

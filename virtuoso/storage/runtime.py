@@ -44,6 +44,10 @@ class RuntimeStore:
                 "lease_expires_at": None,
                 "active_task_id": None,
                 "active_run_id": None,
+                "active_task_ids": [],
+                "active_run_ids": [],
+                "active_task_count": 0,
+                "max_parallel_tasks": 1,
                 "last_error": None,
             }
 

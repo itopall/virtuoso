@@ -137,9 +137,29 @@ class GitWorktreeManager(TaskWorkspaceManager):
                     ],
                     timeout_seconds=60,
                 )
+                if created.success:
+                    sparse = self._git(
+                        destination,
+                        [
+                            "sparse-checkout",
+                            "set",
+                            "--no-cone",
+                            "/*",
+                            "!/.ai/",
+                        ],
+                        timeout_seconds=60,
+                    )
+                else:
+                    sparse = None
             if not created.success:
                 raise WorkspaceError(
                     created.stderr or "git worktree add failed",
+                    error_type="workspace_create_failed",
+                )
+            if sparse is None or not sparse.success:
+                raise WorkspaceError(
+                    (sparse.stderr if sparse is not None else "")
+                    or "Cannot exclude canonical .ai state from task worktree",
                     error_type="workspace_create_failed",
                 )
             state = store.update(

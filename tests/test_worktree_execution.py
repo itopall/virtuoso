@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fakes import ScriptAdapter
@@ -12,6 +13,7 @@ from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
+from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
@@ -390,6 +392,115 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertEqual(second_workspaces[0].status, WorkspaceStatus.COMPLETED)
         self.assertTrue(self.manager.workspace_path(first_workspaces[0]).exists())
         self.assertTrue(self.manager.workspace_path(second_workspaces[0]).exists())
+
+    def test_missing_active_workspace_blocks_without_recreation_or_deletion(self):
+        adapter = ParallelWritingAdapter(expected=1)
+        service = self.service(adapter)
+        submission = service.submit_task("recover", project_name="demo")
+        tasks = TaskStore(self.project)
+        claimed = tasks.claim_for_workspace(submission.task_id, "worker")
+        workspace = self.manager.create_workspace(
+            self.project, submission.task_id, claimed.state.attempt + 1
+        )
+        original_path = self.manager.workspace_path(workspace)
+        _, run = tasks.begin_run(
+            submission.task_id,
+            "worker",
+            workspace_id=workspace.workspace_id,
+            workspace_path=workspace.path,
+            workspace_branch=workspace.branch,
+            workspace_base_revision=workspace.base_revision,
+        )
+        self.manager.mark_in_use(
+            self.project, submission.task_id, workspace.workspace_id, run.state.run_id
+        )
+        WorkspaceStore(self.project).update(
+            submission.task_id,
+            workspace.workspace_id,
+            path=".virtuoso/worktrees/demo/missing",
+        )
+        tasks.update_run(submission.task_id, run.state.run_id, pid=99999999)
+
+        TaskSupervisor(service, orphan_after_seconds=3600).run_once()
+
+        self.assertEqual(
+            tasks.get_task(submission.task_id).state.status, TaskStatus.BLOCKED
+        )
+        self.assertEqual(adapter.calls, 0)
+        self.assertTrue(original_path.exists())
+        issues = service.list_issues()
+        self.assertTrue(
+            any(item["record_type"] == "workspace_state" for item in issues)
+        )
+
+    def test_standby_takeover_preserves_workspace_and_does_not_duplicate_run(self):
+        adapter = ParallelWritingAdapter(expected=1, delay=0.05)
+        service = self.service(adapter)
+        active_task = service.submit_task("active", project_name="demo")
+        queued_task = service.submit_task("queued", project_name="demo")
+        tasks = TaskStore(self.project)
+        claimed = tasks.claim_for_workspace(active_task.task_id, "worker")
+        workspace = self.manager.create_workspace(
+            self.project, active_task.task_id, claimed.state.attempt + 1,
+            owner_supervisor_id="crashed",
+        )
+        workspace_path = self.manager.workspace_path(workspace)
+        _, run = tasks.begin_run(
+            active_task.task_id,
+            "worker",
+            owner_supervisor_id="crashed",
+            workspace_id=workspace.workspace_id,
+            workspace_path=workspace.path,
+            workspace_branch=workspace.branch,
+            workspace_base_revision=workspace.base_revision,
+        )
+        self.manager.mark_in_use(
+            self.project, active_task.task_id, workspace.workspace_id, run.state.run_id
+        )
+        tasks.update_run(
+            active_task.task_id,
+            run.state.run_id,
+            pid=99999999,
+            heartbeat_at=(
+                datetime.now(timezone.utc) - timedelta(minutes=10)
+            ).isoformat(),
+        )
+        crashed = SupervisorLease(
+            service.runtime.lease_path,
+            owner_id="crashed",
+            timeout_seconds=0.05,
+        )
+        crashed.try_acquire()
+        standby = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.3,
+            standby_poll_seconds=0.01,
+            orphan_after_seconds=0.05,
+            max_parallel_tasks=2,
+        )
+        standby.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (
+                tasks.get_task(active_task.task_id).state.status == TaskStatus.BLOCKED
+                and tasks.get_task(queued_task.task_id).state.status
+                == TaskStatus.SUCCEEDED
+            ):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("standby did not recover and continue queued work")
+        self.assertTrue(standby.stop())
+
+        self.assertEqual(adapter.calls, 1)
+        self.assertEqual(len(list(tasks.iter_runs(active_task.task_id))), 1)
+        self.assertTrue(workspace_path.exists())
+        preserved = WorkspaceStore(self.project).get(
+            active_task.task_id, workspace.workspace_id
+        )
+        self.assertEqual(preserved.status, WorkspaceStatus.IN_USE)
 
 
 if __name__ == "__main__":

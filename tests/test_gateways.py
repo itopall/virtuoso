@@ -10,7 +10,12 @@ from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
-from virtuoso.core.models import ExecutionResult, TaskStatus
+from virtuoso.core.models import (
+    ExecutionResult,
+    TaskStatus,
+    WorkspaceState,
+    WorkspaceStatus,
+)
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways.telegram import (
     build_application,
@@ -27,6 +32,7 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.workspace_store import WorkspaceStore
 
 
 class GatewayTests(unittest.TestCase):
@@ -67,6 +73,7 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/supervisor", paths)
             self.assertIn("/issues", paths)
             self.assertIn("/outbox", paths)
+            self.assertIn("/workspaces", paths)
             self.assertIn("/tasks/{project}/{task_id}", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
@@ -248,10 +255,34 @@ class GatewayTests(unittest.TestCase):
                 finished.state.terminal_event_id,
                 "<script>delivery unavailable</script>",
             )
+            WorkspaceStore(project).create(
+                WorkspaceState(
+                    schema_version=1,
+                    workspace_id="workspace_" + "a" * 32,
+                    project="demo",
+                    task_id=submission.task_id,
+                    attempt=1,
+                    repository="demo",
+                    path=".virtuoso/worktrees/demo/task",
+                    branch="virtuoso/task/<unsafe>",
+                    base_revision="1" * 40,
+                    created_at="2026-08-12T00:00:00+00:00",
+                    status=WorkspaceStatus.COMPLETED,
+                    changed_files=["file.py"],
+                    insertions=2,
+                    deletions=1,
+                )
+            )
             outbox = self.endpoint(app, "/outbox")()
             self.assertEqual(outbox["health"]["pending_events"], 1)
             self.assertEqual(outbox["health"]["failed_deliveries"], 1)
             self.assertNotIn("payload", outbox["events"][0])
+            workspaces = self.endpoint(app, "/workspaces")()["workspaces"]
+            self.assertEqual(workspaces[0]["task_id"], submission.task_id)
+            detail = self.endpoint(app, "/tasks/{project}/{task_id}")(
+                "demo", submission.task_id
+            )
+            self.assertEqual(detail["workspace"]["insertions"], 2)
             issues = self.endpoint(app, "/issues")()["issues"]
             self.assertTrue(
                 any(item["record_type"] == "event_delivery" for item in issues)
@@ -264,6 +295,8 @@ class GatewayTests(unittest.TestCase):
                 "&lt;script&gt;delivery unavailable&lt;/script&gt;", dashboard
             )
             self.assertIn("Event Outbox", dashboard)
+            self.assertIn("Task Workspaces", dashboard)
+            self.assertNotIn("virtuoso/task/<unsafe>", dashboard)
             lease.release()
 
     def test_telegram_operator_commands_and_auth_without_network(self):
@@ -279,6 +312,21 @@ class GatewayTests(unittest.TestCase):
             project = ProjectStore.from_name(service.projects_root, "demo")
             store = TaskStore(project)
             store.begin_run(submission.task_id, submission.agent)
+            WorkspaceStore(project).create(
+                WorkspaceState(
+                    schema_version=1,
+                    workspace_id="workspace_" + "b" * 32,
+                    project="demo",
+                    task_id=submission.task_id,
+                    attempt=1,
+                    repository="demo",
+                    path=".virtuoso/worktrees/demo/task",
+                    branch="virtuoso/task/demo",
+                    base_revision="2" * 40,
+                    created_at="2026-08-12T00:00:00+00:00",
+                    status=WorkspaceStatus.IN_USE,
+                )
+            )
             replies = []
 
             class Message:
@@ -302,6 +350,7 @@ class GatewayTests(unittest.TestCase):
             context.args = [submission.task_id]
             asyncio.run(telegram_status(update, context))
             self.assertIn("Status: running", replies[-1])
+            self.assertIn("Branch: virtuoso/task/demo", replies[-1])
             asyncio.run(telegram_cancel(update, context))
             self.assertIn("cancel_requested", replies[-1])
 

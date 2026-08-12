@@ -97,6 +97,8 @@ async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"PID: {health.get('pid') or '-'}\n"
         f"Heartbeat: {health.get('heartbeat_at') or '-'}\n"
         f"Active task: {health.get('active_task_id') or '-'}\n"
+        f"Active tasks: {health.get('active_task_count', 0)} / "
+        f"{health.get('max_parallel_tasks', 1)}\n"
         f"Queued: {health.get('queued_count', 0)}"
     )
 
@@ -259,6 +261,8 @@ def main() -> None:
 
 
 def _format_task(task) -> str:
+    workspace = task.get("workspace") or {}
+    changed = workspace.get("changed_files") or []
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -269,5 +273,10 @@ def _format_task(task) -> str:
         f"{task.get('retry_count', 0)}\n"
         f"PID: {task.get('active_pid') or '-'}\n"
         f"Heartbeat: {task.get('last_heartbeat') or '-'}\n"
+        f"Workspace: {workspace.get('workspace_id') or '-'}\n"
+        f"Branch: {workspace.get('branch') or '-'}\n"
+        f"Workspace status: {workspace.get('status') or '-'}\n"
+        f"Changes: {len(changed)} files, +{workspace.get('insertions', 0)} "
+        f"-{workspace.get('deletions', 0)}\n"
         f"Last error: {(task.get('last_error') or '-')[:500]}"
     )

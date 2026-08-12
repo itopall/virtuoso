@@ -499,11 +499,20 @@ class TaskSupervisor:
             except (FileNotFoundError, ValueError):
                 run = None
 
-        if run and self._run_process_match(run.state) in {
+        process_match = self._run_process_match(run.state) if run else ProcessMatch.DEAD
+        workspace_valid = (
+            self.coordination.validate_run_workspace(project, run.state)
+            if run
+            else True
+        )
+        if run and process_match in {
             ProcessMatch.SAME,
             ProcessMatch.UNKNOWN,
         }:
             return False
+        if not workspace_valid:
+            self.coordination.recover_orphan(project.project_name, task_id)
+            return True
         if self._project_lock_has_live_owner(project):
             return False
 

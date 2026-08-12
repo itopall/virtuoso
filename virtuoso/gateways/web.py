@@ -29,6 +29,7 @@ def create_app(
         supervisor = coordination.get_supervisor_health()
         outbox = coordination.get_outbox_health()
         issues = coordination.list_issues()
+        workspaces = coordination.list_workspaces()
         projects = coordination.list_projects()
         options = "".join(
             f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
@@ -48,6 +49,11 @@ def create_app(
         issue_rows = "".join(_issue_row(item) for item in issues[:50])
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
+        workspace_rows = "".join(
+            _workspace_row(item.to_dict()) for item in workspaces[:50]
+        )
+        if not workspace_rows:
+            workspace_rows = '<tr><td colspan="8">Workspace yok</td></tr>'
         supervisor_state = html.escape(str(supervisor.get("state", "offline")).upper())
         supervisor_summary = (
             f"<strong>{supervisor_state}</strong> · PID "
@@ -57,6 +63,10 @@ def create_app(
             f"{html.escape(str(supervisor.get('lease_expires_at') or '-'))} · queued "
             f"{int(supervisor.get('queued_count') or 0)} · last error "
             f"{html.escape(str(supervisor.get('last_error') or '-')[:240])}"
+        )
+        parallel_summary = (
+            f"Active tasks {int(supervisor.get('active_task_count') or 0)} / "
+            f"{int(supervisor.get('max_parallel_tasks') or 1)}"
         )
         outbox_summary = (
             f"Pending <strong>{int(outbox['pending_events'])}</strong> · failed "
@@ -82,12 +92,16 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <label>Agent</label><select name="agent">{agent_options}</select>
 <label>Dosya</label><input type="file" name="file"><button type="submit">Görevi Orkestre Et</button>
 </form></section></div>
-<section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p></section>
+<section class="card"><h2>Supervisor</h2><p>{supervisor_summary}</p><p>{parallel_summary}</p></section>
 <section class="card"><h2>Event Outbox</h2><p>{outbox_summary}</p></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
 </tr></thead><tbody>{task_rows}</tbody></table></section>
+<section class="card"><h2>Task Workspaces</h2><table><thead><tr>
+<th>Workspace</th><th>Task</th><th>Project</th><th>Status</th><th>Branch</th>
+<th>Base</th><th>Path</th><th>Changes</th>
+</tr></thead><tbody>{workspace_rows}</tbody></table></section>
 <section class="card"><h2>Data Issues / Quarantine</h2><table><thead><tr>
 <th>Project</th><th>Path</th><th>Type</th><th>Error</th><th>Detected</th>
 </tr></thead><tbody>{issue_rows}</tbody></table></section></body></html>"""
@@ -148,6 +162,18 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             return {
                 "health": coordination.get_outbox_health(project),
                 "events": coordination.list_outbox_events(project),
+            }
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/workspaces")
+    def workspace_status(project: Optional[str] = None):
+        try:
+            return {
+                "workspaces": [
+                    item.to_dict()
+                    for item in coordination.list_workspaces(project)
+                ]
             }
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
@@ -241,4 +267,22 @@ def _issue_row(issue):
         f"<td>{html.escape(str(issue.get('record_type') or '-'))}</td>"
         f"<td>{html.escape(str(issue.get('error') or '-')[:240])}</td>"
         f"<td>{html.escape(str(issue.get('first_seen_at') or '-'))}</td></tr>"
+    )
+
+
+def _workspace_row(workspace):
+    changed = workspace.get("changed_files") or []
+    change_summary = (
+        f"{len(changed)} files · +{int(workspace.get('insertions') or 0)} "
+        f"-{int(workspace.get('deletions') or 0)}"
+    )
+    return (
+        f"<tr><td><code>{html.escape(str(workspace['workspace_id']))}</code></td>"
+        f"<td><code>{html.escape(str(workspace['task_id']))}</code></td>"
+        f"<td>{html.escape(str(workspace['project']))}</td>"
+        f"<td>{html.escape(str(workspace['status']))}</td>"
+        f"<td><code>{html.escape(str(workspace['branch']))}</code></td>"
+        f"<td><code>{html.escape(str(workspace['base_revision'])[:12])}</code></td>"
+        f"<td><code>{html.escape(str(workspace['path']))}</code></td>"
+        f"<td>{html.escape(change_summary)}</td></tr>"
     )

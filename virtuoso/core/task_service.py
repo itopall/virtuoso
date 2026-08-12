@@ -3,7 +3,7 @@
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
@@ -23,6 +23,7 @@ from virtuoso.storage.task_store import (
     TaskNotFoundError,
     TaskStore,
 )
+from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.vcs.base import VCSAdapter
 
 from .events import (
@@ -102,9 +103,15 @@ class TaskDetails:
     state: TaskState
     runs: List[RunState]
     active_run: Optional[RunState] = None
+    workspaces: List[WorkspaceState] = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
+        latest_workspace = max(
+            self.workspaces,
+            key=lambda item: (item.attempt, item.created_at),
+            default=None,
+        )
         payload.update(
             {
                 "selected_agent": self.state.requested_agent or self.state.agent,
@@ -116,6 +123,10 @@ class TaskDetails:
                     self.active_run.heartbeat_at if self.active_run else None
                 ),
                 "runs": [run.to_dict() for run in self.runs],
+                "workspace": (
+                    latest_workspace.to_dict() if latest_workspace else None
+                ),
+                "workspaces": [item.to_dict() for item in self.workspaces],
             }
         )
         return payload
@@ -228,7 +239,59 @@ class CoordinationService:
             ),
             None,
         )
-        return TaskDetails(record.state, runs, active)
+        workspace_records, workspace_issues = WorkspaceStore(
+            tasks.project
+        ).scan(task_id)
+        self.record_storage_issues(workspace_issues)
+        return TaskDetails(record.state, runs, active, workspace_records)
+
+    def list_workspaces(self, project_name: Optional[str] = None):
+        projects = [project_name] if project_name else self.list_projects()
+        records = []
+        for name in projects:
+            project = ProjectStore.from_name(self.projects_root, name)
+            selected, issues = WorkspaceStore(project).scan()
+            self.record_storage_issues(issues)
+            records.extend(selected)
+        return sorted(
+            records,
+            key=lambda item: (item.created_at, item.workspace_id),
+            reverse=True,
+        )
+
+    def validate_run_workspace(
+        self, project: ProjectStore, run: RunState
+    ) -> bool:
+        if self.workspace_mode != "worktree" or not run.workspace_id:
+            return True
+        records, issues = WorkspaceStore(project).scan(run.task_id)
+        self.record_storage_issues(issues)
+        workspace = next(
+            (item for item in records if item.workspace_id == run.workspace_id),
+            None,
+        )
+        if workspace is None:
+            self.runtime.record_issue(
+                project=project.project_name,
+                path=f"{project.project_name}/.ai/tasks/{run.task_id}/workspaces",
+                record_type="workspace_state",
+                error=f"Workspace record missing for active run {run.run_id}",
+            )
+            return False
+        manager = self.workspace_manager
+        if manager is None:
+            return False
+        try:
+            manager.validate_workspace(project, workspace)
+        except WorkspaceError as error:
+            self.runtime.record_issue(
+                project=project.project_name,
+                path=workspace.path,
+                record_type="workspace_state",
+                error=str(error),
+            )
+            return False
+        return True
 
     def list_issues(self):
         self.list_tasks()
@@ -627,9 +690,19 @@ class CoordinationService:
         finally:
             if workspace is not None and manager is not None:
                 try:
-                    manager.complete_workspace(
+                    completed_workspace = manager.complete_workspace(
                         project, record.state.id, workspace.workspace_id
                     )
+                    if completed_workspace.status.value == "invalid":
+                        self.runtime.record_issue(
+                            project=project.project_name,
+                            path=completed_workspace.path,
+                            record_type="workspace_state",
+                            error=(
+                                completed_workspace.last_error
+                                or "Workspace diff collection failed"
+                            ),
+                        )
                 except WorkspaceError as error:
                     LOGGER.exception(
                         "Workspace finalization failed for %s", workspace.workspace_id
