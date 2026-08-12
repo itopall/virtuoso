@@ -70,6 +70,7 @@ V1 adds, without rewriting v0 files:
     ├── state.json
     ├── attempts/attempt_001.json
     ├── runs/run_<uuid>.json
+    ├── routing/routing_<uuid>.json
     └── workspaces/workspace_<uuid>.json
 ```
 
@@ -1269,6 +1270,118 @@ Task detail therefore reports a removed workspace intentionally rather than
 treating its missing path as corruption. The diff endpoint returns controlled
 `workspace_removed`; commit-based historical diff is future work.
 
+## Agent capabilities
+
+Agent task capabilities are a closed `AgentTaskCapability` registry. The initial
+taxonomy covers code generation/modification/refactoring/debugging, test
+writing/fixing, architecture analysis, documentation, advisory review, and
+shell execution. `config/agents.json` declares a non-empty, duplicate-free set
+and a bounded `priority` for each adapter; unknown names fail startup. A legacy
+config with no capability field receives only the conservative `code.modify`
+default.
+
+These values describe what an adapter can do. They are a separate type and
+policy from operator authorization capabilities. In particular,
+`review.suggest` never grants `review.decide`, and no agent capability grants
+`publish.execute` or `cleanup.execute`.
+
+## Task requirements
+
+Task state stores `requested_agent`, `routing_mode`, explicit required and
+preferred capabilities, exclusions, the latest `selected_agent`, and the
+current `routing_decision_id`. Requirements come only from task metadata,
+gateway fields, CLI flags, or the conservative `code.modify` default. Virtuoso
+does not inspect prompt prose or infer requirements from keywords.
+
+## Automatic routing
+
+`agent=auto` is a routing mode, not a configured adapter. After a supervisor
+atomically claims a queued task, `AgentRouter` evaluates the current registry
+before any execution worktree is created. A candidate must be enabled,
+available, not excluded, and contain every required capability. If none qualify,
+the task becomes `blocked` with `no_eligible_agent`; no workspace or agent
+process starts.
+
+## Explicit routing
+
+An explicit agent remains authoritative. It must exist, be enabled, and be
+available. Capability mismatch is recorded as an explicit operator override
+rather than silently changing the agent. This preserves established CLI and
+gateway behavior while exposing the mismatch in the immutable decision.
+
+## Eligibility
+
+Eligibility combines static registry configuration with the adapter's existing
+executable/version probe. Disabled, unavailable, excluded, or required-
+capability-mismatched automatic candidates cannot receive work. Reasons use
+bounded normalized labels and do not contain task prompts, credentials, or
+configuration dumps.
+
+## Deterministic scoring
+
+Required capability match is mandatory rather than scored. Among eligible
+automatic candidates, the score is:
+
+```text
+(matched preferred capability count × 1000) + configured priority
+```
+
+Priority is an integer from 0 through 100, so one preferred match always wins
+over priority. Equal scores use ascending stable agent key. There is no
+randomness, learned quality score, live pricing, or network lookup.
+
+## Availability
+
+Availability is checked at routing time using `BaseAgentAdapter.detect()`.
+Executable absence and unsupported version probes are normalized without
+starting task execution. The Web Agents panel exposes enabled/available state,
+the bounded version line, capabilities, and priority. Explicit unavailable
+selection fails safely instead of choosing another agent.
+
+## Routing persistence
+
+Every selected or failed decision is append-created under
+`.ai/tasks/<task-id>/routing/routing_<uuid>.json`. Records include mode,
+requirements, exclusions, candidate eligibility/scores, bounded reasons,
+selected agent, attempt, timestamp, and a stable event ID. Task state only links
+the latest decision; immutable history is never overwritten. `routing.selected`
+and `routing.failed` go to local audit handlers. They are not terminal task
+events and therefore do not enter the terminal outbox.
+
+## Retry/rework routing
+
+An automatic task is re-evaluated on every newly claimed outer attempt, so a
+retry or review rework can choose a different currently available eligible
+agent. Earlier routing, run, workspace, validation, and review records remain.
+An explicit task retains its requested agent and records a new explicit
+decision on the next attempt.
+
+## Router vs fallback
+
+Routing selects the first adapter before workspace creation. Orchestrator
+fallback remains an intra-attempt response to normalized execution failure and
+uses the same workspace generation. A configured fallback is skipped unless it
+also declares all task-required capabilities and is currently available.
+Fallback does not create a routing decision or overwrite the original routing
+history; run attempts still record the adapter that actually executed.
+
+## Authorization capabilities vs agent capabilities
+
+Operator authorization answers whether a principal may submit, review,
+publish, or clean a project resource. Agent task capability routing answers
+whether an adapter is eligible for a kind of coding work. They use distinct
+enums, registries, services, and configuration. Agent principals remain denied
+review decisions, publish execution, and cleanup execution even if an adapter
+declares advisory `review.suggest`.
+
+## Future task requirement resolver
+
+`RoutingRequest` is the stable input boundary for a future
+`TaskRequirementResolver`. The current resolver is explicit metadata plus a
+generic default. A later planner or advisory classifier can produce the same
+typed request, but no AI task analyzer, decomposition, DAG, voting, or learned
+router exists in this release.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -1317,6 +1430,8 @@ Important environment variables:
 - `VIRTUOSO_RETENTION_CONFIG` defaults to repository-local
   `config/retention.json`. The loader refuses automatic cleanup and unknown or
   incomplete categories.
+- `VIRTUOSO_TELEGRAM_DEFAULT_AGENT` may select a registry key or `auto`; when
+  absent, Telegram preserves the configured registry default.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
