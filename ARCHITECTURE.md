@@ -1153,6 +1153,122 @@ The resolver and policy ports can accept future session/provider identities
 without changing review/publish logic. OAuth, JWT, passwords, SSO, LDAP,
 database users, and provider integrations are deliberately outside this release.
 
+## Retention model
+
+Retention answers when a durable artifact may become a cleanup candidate; it
+does not delete. Strict schema-v1 `config/retention.json` contains explicit
+categories with `eligible` and `min_age_seconds`. `auto_cleanup` must be false.
+The shipped policy sets every category to `eligible=false`, so the default is
+indefinite preservation even though conservative example ages are documented.
+There is no timer, scheduler, background collector, or cleanup-after-publish
+hook.
+
+## Cleanup candidate model
+
+`CleanupService` scans task workspaces and publish integration workspaces without
+holding a repository lock or mutating Git. A typed candidate reports resource
+type, category, path, branch, age, eligibility reason, warnings, bounded size
+estimate, and a freshness snapshot. Active tasks/runs/publishes, nonterminal or
+removed workspaces, missing provenance, corrupt histories, invalid ownership,
+missing paths, dirty worktrees, and too-young or disabled categories are
+preserved. Uncertainty is never eligibility.
+
+Published task candidates additionally require the accepted review, exact
+snapshot, publish record, and merge commit to remain durable. Rejected and old
+rework generations require their own policy thresholds. Conflicted integration
+workspaces have a distinct conservative category and are preserved by the
+shipped policy.
+
+## Cleanup plan
+
+An operator with `cleanup.plan` creates an append-preserving project-local plan
+under `.ai/cleanup/plans/cleanup_<uuid>.json`. The plan freezes action type,
+resource, path, expected branch/HEAD/status, VCS fingerprint, metadata
+fingerprint, policy ID, estimated bytes, creator, and warnings. Planning selects
+only currently eligible candidates and performs no filesystem or Git mutation.
+Branch deletion is never added to default plans.
+
+The compact lifecycle is `ready → authorized → executed|failed`, with typed
+support for `draft` and `cancelled`. Action identity and expected state are
+immutable. Multi-action execution stops at the first failure; prior physical
+removals are recorded honestly because destructive work cannot be rolled back.
+
+## Dry-run
+
+Candidate discovery and plan creation are the dry-run boundary. Web displays
+what would be removed, what remains preserved, normalized reasons, ages,
+branches, warnings, and best-effort estimated reclaim bytes. Size traversal is
+bounded to 10,000 entries, does not follow symlinks, and never leaves the owned
+runtime root.
+
+## Cleanup authorization
+
+`cleanup.read`, `cleanup.plan`, and `cleanup.execute` are separate capabilities.
+`cleanup.delete_branch` is reserved for a future higher-risk branch operation.
+Cleanup planning and execution are forbidden to agent principals in both config
+validation and runtime policy. `CleanupService` enforces authorization itself,
+so crafted Web requests or direct service calls cannot bypass the boundary.
+Plans retain `created_by`; execution durably records `authorized_by` before any
+removal.
+
+## Workspace removal
+
+Task and integration removal use VCS ports implemented by their existing Git
+managers. Each operation resolves the metadata path inside its configured root,
+verifies repository root and common directory, checks exact `git worktree list
+--porcelain` ownership, expected attached task branch or detached integration
+state, clean status, HEAD, and the plan fingerprint. Only then, under the shared
+repository `virtuoso-worktrees.lock`, it runs exact `git worktree remove <path>`.
+No `--force`, prune, reset, clean, stash, or recursive filesystem deletion is
+used.
+
+## Branch preservation
+
+Removing a task worktree leaves its `virtuoso/task/...` branch intact. Branch
+names and snapshot commits remain in durable workspace/review/publish history.
+Although a distinct capability and action type reserve a future contract,
+branch deletion is deliberately not implemented in this release. Remote refs
+are never changed.
+
+## Dirty-workspace safety
+
+Any tracked, staged, unstaged, or untracked change after planning makes the
+worktree dirty and blocks cleanup as `cleanup_workspace_dirty` or stale plan.
+Virtuoso never tries to classify, stash, commit, reset, or discard those edits.
+The operator-created file remains byte-for-byte present.
+
+## Cleanup freshness
+
+Before the first removal, every pending plan action is rediscovered and compared
+against its immutable path, status, task/publish state, branch, HEAD, VCS
+fingerprint, metadata fingerprint, and retention policy ID. Any mismatch fails
+the whole plan as `cleanup_plan_stale` before new destructive work begins.
+Same-repository Git mutations serialize briefly; candidate scans and different
+repositories do not share a global lock.
+
+## Cleanup crash recovery
+
+An `authorized` plan never causes automatic next-action deletion on restart.
+Read-only reconciliation may mark one pending action executed only when the
+exact planned path is absent and Git no longer registers that exact worktree.
+If all actions are thereby proven complete, it finalizes the plan; otherwise it
+leaves remaining actions authorized for a new explicit operator execution.
+Ambiguous ownership or stale registrations remain visible and preserved.
+
+Repeated execution of an `executed` or `failed` plan returns the durable result
+without another removal. Terminal `cleanup.completed` and `cleanup.failed`
+events use stable outbox IDs and audit deduplication; event reconstruction never
+starts cleanup.
+
+## Durable history after physical cleanup
+
+Physical removal never deletes workspace, validation, review, publish, snapshot,
+branch, or cleanup-plan records. Workspace and integration metadata gain
+backward-compatible `cleanup_status`, `removed_at`, and `cleanup_plan_id` fields.
+Task detail therefore reports a removed workspace intentionally rather than
+treating its missing path as corruption. The diff endpoint returns controlled
+`workspace_removed`; commit-based historical diff is future work.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -1198,6 +1314,9 @@ Important environment variables:
   otherwise a restricted compatibility policy is generated.
 - `VIRTUOSO_WEB_PRINCIPAL` defaults to `operator:local` and is resolved only on
   the server.
+- `VIRTUOSO_RETENTION_CONFIG` defaults to repository-local
+  `config/retention.json`. The loader refuses automatic cleanup and unknown or
+  incomplete categories.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
