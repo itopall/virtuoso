@@ -227,7 +227,11 @@ f0b92cc feat: add durable publish proposal lifecycle
 bb1a69f test: verify publish safety and crash recovery
 c58a7fc docs: define publish merge boundary
 84edaeb fix: resume proven merge commit after publish crash
+98626aa docs: add publish merge implementation report
+297cc27 fix: distinguish accepted review from publish readiness
 ```
+
+The final report-only normalization commit follows this self-referential list.
 
 ## 29. Backward compatibility
 
