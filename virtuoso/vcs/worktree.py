@@ -307,7 +307,8 @@ class GitWorktreeManager(TaskWorkspaceManager):
         digest = hashlib.sha256()
         for raw in sorted(item for item in listed.stdout.split("\0") if item):
             relative = Path(raw)
-            candidate = (path / relative).resolve(strict=False)
+            unresolved = path / relative
+            candidate = unresolved.resolve(strict=False)
             try:
                 candidate.relative_to(path)
             except ValueError as error:
@@ -316,11 +317,14 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 ) from error
             digest.update(raw.encode("utf-8", errors="surrogateescape"))
             digest.update(b"\0")
-            if not candidate.exists():
+            if not unresolved.exists() and not unresolved.is_symlink():
                 digest.update(b"<deleted>")
                 continue
-            if candidate.is_symlink():
-                digest.update(os.readlink(candidate).encode("utf-8", errors="replace"))
+            stat = unresolved.lstat()
+            digest.update(f"mode:{stat.st_mode:o}".encode("ascii"))
+            digest.update(b"\0")
+            if unresolved.is_symlink():
+                digest.update(os.readlink(unresolved).encode("utf-8", errors="replace"))
                 continue
             if not candidate.is_file():
                 continue

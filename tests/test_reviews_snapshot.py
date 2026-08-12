@@ -2,6 +2,7 @@ import json
 import asyncio
 import subprocess
 import sys
+import stat
 import tempfile
 import threading
 import unittest
@@ -227,6 +228,17 @@ class ReviewSnapshotTests(unittest.TestCase):
             self.service.snapshot_workspace("demo", workspace.workspace_id)
         with self.assertRaises(InvalidReviewTransition):
             self.service.review_task("demo", submission.task_id, "accepted")
+
+    def test_file_mode_change_makes_validation_stale(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        source = (
+            self.manager.workspace_path(workspace)
+            / f"attempt-{workspace.attempt}.txt"
+        )
+        source.chmod(source.stat().st_mode | stat.S_IXUSR)
+        with self.assertRaisesRegex(InvalidReviewTransition, "validation_stale"):
+            self.service.snapshot_workspace("demo", workspace.workspace_id)
 
     def test_rework_creates_new_workspace_and_preserves_history_feedback(self):
         submission, first = self.execute()

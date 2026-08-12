@@ -64,7 +64,7 @@ decision and operator action outside this phase.
 ## Validation freshness
 
 The validator stores a deterministic hash of sorted tracked/untracked paths and
-their current bytes, deletion markers, or symlink targets. Snapshot and accept
+their current bytes, file modes, deletion markers, or symlink targets. Snapshot and accept
 recompute it. A mismatch yields `validation_stale`, leaves review pending, and
 does not snapshot or accept. This prevents accepting edits made after checks.
 

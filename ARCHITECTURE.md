@@ -351,9 +351,9 @@ commit with `created=false`, so it does not create duplicate commits.
 ## Workspace fingerprint
 
 Validation freshness is a deterministic SHA-256 over sorted tracked and
-untracked workspace paths plus their current file bytes, deletion markers, or
-symlink targets. It includes uncommitted and untracked content while excluding
-Git-ignored runtime data. The stored form is `sha256:<hex>`.
+untracked workspace paths plus their current file bytes, file modes, deletion
+markers, or symlink targets. It includes uncommitted and untracked content while
+excluding Git-ignored runtime data. The stored form is `sha256:<hex>`.
 
 ## Stale validation
 
