@@ -15,7 +15,7 @@ import uvicorn
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
-from virtuoso.core.models import Event, ExecutionResult, TaskStatus
+from virtuoso.core.models import Event, ExecutionResult, TaskStatus, WorkspaceStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.gateways.telegram import build_application
@@ -27,6 +27,8 @@ from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.vcs.worktree import GitWorktreeManager
 
 
 def fake_registry(*results):
@@ -56,7 +58,122 @@ class GatewayIndependentAdapter:
         return ExecutionResult(True, "independent", 0, stdout="completed")
 
 
+class ParallelSmokeAdapter:
+    def __init__(self):
+        self.paths = []
+        self.active = 0
+        self.max_active = 0
+        self.lock = threading.Lock()
+        self.release = threading.Event()
+
+    def execute(
+        self, task_path, project_path, *, control=None, execution_path=None
+    ):
+        workspace = Path(execution_path).resolve()
+        task_id = Path(task_path).parent.name
+        with self.lock:
+            self.paths.append(workspace)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            if self.active >= 2:
+                self.release.set()
+        self.release.wait(timeout=5)
+        (workspace / f"smoke-{task_id}.txt").write_text("isolated", encoding="utf-8")
+        with self.lock:
+            self.active -= 1
+        return ExecutionResult(True, "parallel-smoke", 0, stdout="completed")
+
+
 class ApplicationSmokeTests(unittest.TestCase):
+    def test_parallel_worktree_execution_preserves_canonical_and_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            projects = repository / "projects"
+            project = ProjectStore.from_name(projects, "parallel-smoke")
+            (project.project_path / ".gitignore").write_text(
+                ".ai/\n", encoding="utf-8"
+            )
+            canonical = project.project_path / "source.txt"
+            canonical.write_text("canonical\n", encoding="utf-8")
+            for arguments in (
+                ("init",),
+                ("config", "user.name", "Virtuoso Smoke"),
+                ("config", "user.email", "virtuoso@example.invalid"),
+                ("add", ".gitignore", "source.txt"),
+                ("commit", "-m", "initial"),
+            ):
+                completed = subprocess.run(
+                    ["git", *arguments],
+                    cwd=project.project_path,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+
+            selected = AgentDefinition(
+                key="parallel-smoke",
+                adapter_path="tests.fakes:FakeAdapter",
+                display_name="Parallel Smoke",
+                enabled=True,
+                executable="fake",
+                timeout_seconds=2,
+            )
+            registry = AgentRegistry([selected], default_agent=selected.key)
+            adapter = ParallelSmokeAdapter()
+            registry.register_instance(selected, adapter)
+            manager = GitWorktreeManager(
+                projects, projects / ".virtuoso" / "worktrees"
+            )
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=projects,
+                agent_registry=registry,
+                workspace_mode="worktree",
+                workspace_manager=manager,
+                event_outbox_retry_seconds=0,
+            )
+            submissions = [
+                service.submit_task(name, project_name="parallel-smoke")
+                for name in ("first", "second")
+            ]
+
+            processed = TaskSupervisor(service, max_parallel_tasks=2).run_once()
+
+            self.assertEqual(processed, 2)
+            self.assertEqual(adapter.max_active, 2)
+            self.assertEqual(len(set(adapter.paths)), 2)
+            self.assertEqual(canonical.read_text(encoding="utf-8"), "canonical\n")
+            self.assertFalse(list(project.project_path.glob("smoke-*.txt")))
+            tasks = TaskStore(project)
+            self.assertTrue(
+                all(
+                    tasks.get_task(item.task_id).state.status == TaskStatus.SUCCEEDED
+                    for item in submissions
+                )
+            )
+            workspaces, issues = WorkspaceStore(project).scan()
+            self.assertFalse(issues)
+            self.assertEqual(len(workspaces), 2)
+            self.assertTrue(
+                all(item.status == WorkspaceStatus.COMPLETED for item in workspaces)
+            )
+            self.assertTrue(all(manager.workspace_path(item).exists() for item in workspaces))
+            outbox, outbox_issues = OutboxStore(project).scan()
+            self.assertFalse(outbox_issues)
+            terminal = [item for item in outbox if item.event_name == "task.completed"]
+            self.assertEqual(len(terminal), 2)
+            self.assertTrue(all(item.delivery_status == "delivered" for item in terminal))
+            audit_ids = [
+                item.get("event_id")
+                for item in read_audit_log(project.log_path)
+                if item.get("event") == "task.completed"
+            ]
+            self.assertEqual(len(audit_ids), 2)
+            self.assertEqual(len(set(audit_ids)), 2)
+
     def test_independent_supervisor_module_entrypoint(self):
         repository = Path(__file__).resolve().parents[1]
         completed = subprocess.run(
