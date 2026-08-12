@@ -244,8 +244,8 @@ class EventOutboxTests(unittest.TestCase):
         self.assertEqual(len(self.terminal_audit(record.event_id)), 1)
 
     def test_corrupt_outbox_record_is_visible_and_not_rewritten(self):
-        self.project.outbox_dir.mkdir(parents=True)
-        source = self.project.outbox_dir / "event_broken.json"
+        _, run = self.finalize_success()
+        source = self.project.outbox_dir / f"{run.state.terminal_event_id}.json"
         original = "{broken\n"
         source.write_text(original, encoding="utf-8")
 
@@ -253,8 +253,10 @@ class EventOutboxTests(unittest.TestCase):
             self.tasks, self.dispatcher(), retry_seconds=0
         ).reconcile(force=True)
 
-        self.assertEqual(len(result.issues), 1)
-        self.assertEqual(result.issues[0].record_type, "outbox_event")
+        self.assertTrue(result.issues)
+        self.assertTrue(
+            all(item.record_type == "outbox_event" for item in result.issues)
+        )
         self.assertEqual(source.read_text(encoding="utf-8"), original)
 
     def test_partial_task_run_finalization_is_visible_not_reconstructed(self):

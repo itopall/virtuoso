@@ -507,6 +507,16 @@ class TaskStore:
                     self.ensure_terminal_outbox(task.state.id, state.run_id)
                     rebuilt += 1
                     continue
+                except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                    issues.append(
+                        OutboxIssue(
+                            self.project.project_name,
+                            outbox.root / f"{state.terminal_event_id}.json",
+                            "outbox_event",
+                            str(error) or error.__class__.__name__,
+                        )
+                    )
+                    continue
                 if (
                     existing.delivery_status == "delivered"
                     and not state.terminal_event_emitted
