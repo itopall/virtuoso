@@ -122,12 +122,14 @@ class DurableRunTracker:
         result: ExecutionResult,
         *,
         task_status: Optional[TaskStatus],
+        before_finalize: Optional[Callable[[TaskStatus], None]] = None,
     ) -> Optional[TaskStatus]:
         _, _, resolved = task_store.finish_run(
             task_id,
             tracked.run_id,
             result,
             task_status=task_status,
+            before_finalize=before_finalize,
         )
         return resolved
 

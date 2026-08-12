@@ -179,38 +179,42 @@ class Orchestrator:
                         "run_id": tracked.run_id if tracked else None,
                     },
                 )
-                try:
-                    self.events.emit_critical(completed_event)
-                except EventDispatchError as error:
-                    result = ExecutionResult(
-                        success=False,
-                        agent=agent_key,
-                        exit_code=result.exit_code,
-                        stdout=result.stdout,
-                        stderr=str(error),
-                        error_type="event_handler_failed",
-                        started_at=result.started_at,
-                        finished_at=_utc_now(),
-                        duration_seconds=result.duration_seconds,
-                    )
-                    attempts[-1] = result
-                    return self._finish_failure(
-                        project,
-                        task_id,
-                        requested_agent,
-                        result,
-                        attempts,
-                        task_store,
-                        tracked,
-                    )
                 if task_store and tracked:
-                    resolved = self.run_tracker.finish_attempt(
-                        task_store,
-                        task_id,
-                        tracked,
-                        result,
-                        task_status=TaskStatus.SUCCEEDED,
-                    )
+                    try:
+                        resolved = self.run_tracker.finish_attempt(
+                            task_store,
+                            task_id,
+                            tracked,
+                            result,
+                            task_status=TaskStatus.SUCCEEDED,
+                            before_finalize=lambda outcome: (
+                                self.events.emit_critical(completed_event)
+                                if outcome == TaskStatus.SUCCEEDED
+                                else None
+                            ),
+                        )
+                    except EventDispatchError as error:
+                        result = ExecutionResult(
+                            success=False,
+                            agent=agent_key,
+                            exit_code=result.exit_code,
+                            stdout=result.stdout,
+                            stderr=str(error),
+                            error_type="event_handler_failed",
+                            started_at=result.started_at,
+                            finished_at=_utc_now(),
+                            duration_seconds=result.duration_seconds,
+                        )
+                        attempts[-1] = result
+                        return self._finish_failure(
+                            project,
+                            task_id,
+                            requested_agent,
+                            result,
+                            attempts,
+                            task_store,
+                            tracked,
+                        )
                     if resolved == TaskStatus.CANCELLED:
                         cancelled = ExecutionResult(
                             success=False,
@@ -234,7 +238,36 @@ class Orchestrator:
                             tracked=tracked,
                         )
                 elif task_store:
+                    try:
+                        self.events.emit_critical(completed_event)
+                    except EventDispatchError as error:
+                        result = self._event_handler_failure(result, error)
+                        attempts[-1] = result
+                        return self._finish_failure(
+                            project,
+                            task_id,
+                            requested_agent,
+                            result,
+                            attempts,
+                            task_store,
+                            tracked,
+                        )
                     task_store.mark_succeeded(task_id, result=result.stdout[-4000:])
+                else:
+                    try:
+                        self.events.emit_critical(completed_event)
+                    except EventDispatchError as error:
+                        result = self._event_handler_failure(result, error)
+                        attempts[-1] = result
+                        return self._finish_failure(
+                            project,
+                            task_id,
+                            requested_agent,
+                            result,
+                            attempts,
+                            task_store,
+                            tracked,
+                        )
                 self._publish_terminal(
                     completed_event,
                     task_store=task_store,
@@ -413,3 +446,19 @@ class Orchestrator:
                 # cannot rewrite it; noncritical audit/visibility must still run.
                 pass
         self.events.emit_noncritical(event)
+
+    @staticmethod
+    def _event_handler_failure(
+        result: ExecutionResult, error: EventDispatchError
+    ) -> ExecutionResult:
+        return ExecutionResult(
+            success=False,
+            agent=result.agent,
+            exit_code=result.exit_code,
+            stdout=result.stdout,
+            stderr=str(error),
+            error_type="event_handler_failed",
+            started_at=result.started_at,
+            finished_at=_utc_now(),
+            duration_seconds=result.duration_seconds,
+        )

@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from virtuoso.core.models import (
     ExecutionResult,
@@ -360,6 +360,7 @@ class TaskStore:
         execution: ExecutionResult,
         *,
         task_status: Optional[TaskStatus],
+        before_finalize: Optional[Callable[[TaskStatus], None]] = None,
     ) -> tuple[TaskRecord, RunRecord, Optional[TaskStatus]]:
         with self._task_lock(task_id, f"finish-run:{run_id}"):
             task = self.get_task(task_id)
@@ -381,6 +382,8 @@ class TaskStore:
                     TaskStatus.SUCCEEDED if execution.success else TaskStatus.FAILED
                 )
             effective_outcome = resolved_status or requested_outcome
+            if before_finalize is not None:
+                before_finalize(effective_outcome)
             run.state.requested_outcome = requested_outcome.value
             run.state.effective_outcome = effective_outcome.value
             run.state.finalization_reason = (

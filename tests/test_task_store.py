@@ -1,4 +1,6 @@
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -147,6 +149,53 @@ class TaskStoreTests(unittest.TestCase):
             self.assertEqual(
                 finished[1].state.finalization_reason, "cancel_request_won"
             )
+
+    def test_success_precondition_and_cancel_are_serialized_by_task_lock(self):
+        task = self.tasks.create_task("work", agent="fake")
+        _, run = self.tasks.begin_run(task.state.id, "fake")
+        hook_started = threading.Event()
+        hook_release = threading.Event()
+        result = []
+        cancel_error = []
+
+        def completion_precondition(outcome):
+            self.assertEqual(outcome, TaskStatus.SUCCEEDED)
+            hook_started.set()
+            hook_release.wait(timeout=2)
+
+        def finalize():
+            result.append(
+                self.tasks.finish_run(
+                    task.state.id,
+                    run.state.run_id,
+                    ExecutionResult(True, "fake", 0),
+                    task_status=TaskStatus.SUCCEEDED,
+                    before_finalize=completion_precondition,
+                )
+            )
+
+        def cancel():
+            try:
+                self.tasks.request_cancel(task.state.id)
+            except InvalidTaskTransition as error:
+                cancel_error.append(error)
+
+        finalizer = threading.Thread(target=finalize)
+        finalizer.start()
+        self.assertTrue(hook_started.wait(timeout=2))
+        canceller = threading.Thread(target=cancel)
+        canceller.start()
+        time.sleep(0.05)
+        self.assertTrue(canceller.is_alive())
+        hook_release.set()
+        finalizer.join(timeout=2)
+        canceller.join(timeout=2)
+
+        self.assertEqual(result[0][2], TaskStatus.SUCCEEDED)
+        self.assertEqual(len(cancel_error), 1)
+        self.assertEqual(
+            self.tasks.get_task(task.state.id).state.status, TaskStatus.SUCCEEDED
+        )
 
 
 if __name__ == "__main__":
