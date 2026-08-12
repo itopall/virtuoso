@@ -63,7 +63,13 @@ class ScriptManifest:
             raise ManifestError(f"Manifest timeout_seconds must be positive: {path}")
         if payload["failure_policy"] not in {"continue", "fail"}:
             raise ManifestError(f"Manifest failure_policy must be continue or fail: {path}")
-        if payload["working_directory"] not in {"plugin", "project", "repository"}:
+        if payload["working_directory"] not in {
+            "plugin",
+            "project",
+            "canonical_project",
+            "task_workspace",
+            "repository",
+        }:
             raise ManifestError(f"Manifest working_directory is invalid: {path}")
         if not isinstance(payload["idempotent"], bool):
             raise ManifestError(f"Manifest idempotent must be boolean: {path}")

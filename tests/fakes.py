@@ -20,7 +20,12 @@ class FakeAdapter(BaseAgentAdapter):
         return [executable, prompt]
 
     def execute(
-        self, task_path: Path, project_path: Path, *, control=None
+        self,
+        task_path: Path,
+        project_path: Path,
+        *,
+        control=None,
+        execution_path=None,
     ) -> ExecutionResult:
         result = self.results.pop(0)
         result.agent = self.key

@@ -18,7 +18,11 @@ from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.outbox import OutboxStore
-from virtuoso.storage.task_store import TaskNotFoundError, TaskStore
+from virtuoso.storage.task_store import (
+    InvalidTaskTransition,
+    TaskNotFoundError,
+    TaskStore,
+)
 from virtuoso.vcs.base import VCSAdapter
 
 from .events import (
@@ -44,10 +48,12 @@ from .models import (
     RunState,
     TaskState,
     TaskStatus,
+    WorkspaceState,
 )
 from .orchestrator import OrchestrationOutcome, Orchestrator
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
+from .workspaces import TaskWorkspaceManager, WorkspaceError
 
 
 ALL_EVENTS = (
@@ -133,6 +139,8 @@ class CoordinationService:
         retry_delay_seconds: float = 30.0,
         orphan_policy: str = "blocked",
         event_outbox_retry_seconds: float = 30.0,
+        workspace_mode: str = "shared",
+        workspace_manager: Optional[TaskWorkspaceManager] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -151,6 +159,12 @@ class CoordinationService:
         self.retry_delay_seconds = retry_delay_seconds
         self.orphan_policy = orphan_policy
         self.event_outbox_retry_seconds = event_outbox_retry_seconds
+        if workspace_mode not in {"shared", "worktree"}:
+            raise ValueError(f"Unsupported workspace mode: {workspace_mode}")
+        if workspace_mode == "worktree" and workspace_manager is None:
+            raise ValueError("Worktree mode requires a workspace manager")
+        self.workspace_mode = workspace_mode
+        self.workspace_manager = workspace_manager
         self.runtime = RuntimeStore(self.projects_root)
 
     def agent_definitions(self) -> List[AgentDefinition]:
@@ -423,6 +437,17 @@ class CoordinationService:
         record = tasks.get_task(task_id)
         agent_key = agent or record.state.agent or self.agent_registry.default_agent
         dispatcher = self._dispatcher(project)
+        if self.workspace_mode == "worktree":
+            return self._execute_worktree_task(
+                project,
+                tasks,
+                record,
+                agent_key,
+                dispatcher,
+                supervisor_id=supervisor_id,
+                on_run_started=on_run_started,
+                on_process_started=on_process_started,
+            )
         lock_manager = LockManager(project.ai_dir)
         try:
             with lock_manager.project_lock(
@@ -447,35 +472,16 @@ class CoordinationService:
                     return OrchestrationOutcome(
                         False, agent_key, None, result, [result]
                     )
-                outcome = Orchestrator(
-                    self.agent_registry,
-                    event_dispatcher=dispatcher,
-                    run_tracker=DurableRunTracker(
-                        heartbeat_seconds=self.heartbeat_seconds,
-                        cancel_grace_seconds=self.cancel_grace_seconds,
-                        supervisor_id=supervisor_id,
-                        on_run_started=on_run_started,
-                        on_process_started=on_process_started,
-                    ),
-                ).execute_task(tasks, task_id, agent_key)
-                completing_agent = outcome.completed_by or outcome.result.agent
-                summary = (
-                    f"`{record.task_path}` görevi {completing_agent} tarafından tamamlandı."
-                    if outcome.success
-                    else f"`{record.task_path}` görevi başarısız: {outcome.result.error_type}."
+                return self._run_claimed_task(
+                    project,
+                    tasks,
+                    record,
+                    agent_key,
+                    dispatcher,
+                    supervisor_id=supervisor_id,
+                    on_run_started=on_run_started,
+                    on_process_started=on_process_started,
                 )
-                project.update_handoff(completing_agent, summary)
-                dispatcher.emit(
-                    Event(
-                        HANDOFF_CREATED,
-                        _utc_now(),
-                        project.project_name,
-                        task_id=task_id,
-                        agent=completing_agent,
-                        payload={"success": outcome.success},
-                    )
-                )
-                return outcome
         except LockTimeoutError as error:
             current = tasks.get_task(task_id)
             if current.state.status == TaskStatus.QUEUED:
@@ -500,6 +506,177 @@ class CoordinationService:
                 )
             )
             return OrchestrationOutcome(False, agent_key, None, result, [result])
+
+    def _execute_worktree_task(
+        self,
+        project: ProjectStore,
+        tasks: TaskStore,
+        record,
+        agent_key: str,
+        dispatcher: EventDispatcher,
+        *,
+        supervisor_id: Optional[str],
+        on_run_started: Optional[Callable[[str], None]],
+        on_process_started: Optional[Callable[[str, int], None]],
+    ) -> OrchestrationOutcome:
+        try:
+            claimed = tasks.claim_for_workspace(record.state.id, agent_key)
+        except InvalidTaskTransition:
+            return self._not_runnable_outcome(
+                tasks, record.state.id, agent_key
+            )
+        manager = self.workspace_manager
+        if manager is None:  # validated at construction; defensive boundary
+            raise RuntimeError("Workspace manager is unavailable")
+        try:
+            workspace = manager.create_workspace(
+                project,
+                record.state.id,
+                claimed.state.attempt + 1,
+                owner_supervisor_id=supervisor_id,
+            )
+        except WorkspaceError as error:
+            tasks.block_workspace_failure(
+                record.state.id, str(error), error.error_type
+            )
+            result = ExecutionResult(
+                False,
+                agent_key,
+                None,
+                stderr=str(error),
+                error_type=error.error_type,
+                started_at=_utc_now(),
+                finished_at=_utc_now(),
+            )
+            dispatcher.emit(
+                Event(
+                    TASK_FAILED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=record.state.id,
+                    agent=agent_key,
+                    payload={
+                        "status": "blocked",
+                        "error_type": error.error_type,
+                    },
+                )
+            )
+            return OrchestrationOutcome(False, agent_key, None, result, [result])
+        return self._run_claimed_task(
+            project,
+            tasks,
+            record,
+            agent_key,
+            dispatcher,
+            supervisor_id=supervisor_id,
+            on_run_started=on_run_started,
+            on_process_started=on_process_started,
+            workspace=workspace,
+        )
+
+    def _run_claimed_task(
+        self,
+        project: ProjectStore,
+        tasks: TaskStore,
+        record,
+        agent_key: str,
+        dispatcher: EventDispatcher,
+        *,
+        supervisor_id: Optional[str],
+        on_run_started: Optional[Callable[[str], None]],
+        on_process_started: Optional[Callable[[str, int], None]],
+        workspace: Optional[WorkspaceState] = None,
+    ) -> OrchestrationOutcome:
+        manager = self.workspace_manager
+
+        def run_started(run_id: str) -> None:
+            if workspace is not None and manager is not None:
+                manager.mark_in_use(
+                    project, record.state.id, workspace.workspace_id, run_id
+                )
+            if on_run_started:
+                on_run_started(run_id)
+
+        execution_path = (
+            manager.workspace_path(workspace)
+            if workspace is not None and manager is not None
+            else None
+        )
+        tracker = DurableRunTracker(
+            heartbeat_seconds=self.heartbeat_seconds,
+            cancel_grace_seconds=self.cancel_grace_seconds,
+            supervisor_id=supervisor_id,
+            workspace_id=workspace.workspace_id if workspace else None,
+            workspace_path=workspace.path if workspace else None,
+            workspace_branch=workspace.branch if workspace else None,
+            workspace_base_revision=workspace.base_revision if workspace else None,
+            on_run_started=run_started,
+            on_process_started=on_process_started,
+        )
+        try:
+            outcome = Orchestrator(
+                self.agent_registry,
+                event_dispatcher=dispatcher,
+                run_tracker=tracker,
+            ).execute_task(
+                tasks,
+                record.state.id,
+                agent_key,
+                execution_path=execution_path,
+            )
+        finally:
+            if workspace is not None and manager is not None:
+                try:
+                    manager.complete_workspace(
+                        project, record.state.id, workspace.workspace_id
+                    )
+                except WorkspaceError as error:
+                    LOGGER.exception(
+                        "Workspace finalization failed for %s", workspace.workspace_id
+                    )
+                    self.runtime.record_issue(
+                        project=project.project_name,
+                        path=workspace.path,
+                        record_type="workspace_state",
+                        error=str(error),
+                    )
+        completing_agent = outcome.completed_by or outcome.result.agent
+        summary = (
+            f"`{record.task_path}` görevi {completing_agent} tarafından tamamlandı."
+            if outcome.success
+            else f"`{record.task_path}` görevi başarısız: {outcome.result.error_type}."
+        )
+        project.update_handoff(completing_agent, summary)
+        dispatcher.emit(
+            Event(
+                HANDOFF_CREATED,
+                _utc_now(),
+                project.project_name,
+                task_id=record.state.id,
+                agent=completing_agent,
+                payload={
+                    "success": outcome.success,
+                    "workspace_id": workspace.workspace_id if workspace else None,
+                },
+            )
+        )
+        return outcome
+
+    @staticmethod
+    def _not_runnable_outcome(
+        tasks: TaskStore, task_id: str, agent_key: str
+    ) -> OrchestrationOutcome:
+        current = tasks.get_task(task_id)
+        result = ExecutionResult(
+            False,
+            agent_key,
+            None,
+            stderr=f"Task is not runnable: {current.state.status.value}",
+            error_type="task_not_runnable",
+            started_at=_utc_now(),
+            finished_at=_utc_now(),
+        )
+        return OrchestrationOutcome(False, agent_key, None, result, [result])
 
     def retry_task(self, project_name: str, task_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)

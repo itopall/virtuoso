@@ -67,8 +67,10 @@ class BaseAgentAdapter(ABC):
         project_path: Path,
         *,
         control: Optional[ProcessControl] = None,
+        execution_path: Optional[Path] = None,
     ) -> ExecutionResult:
         project = Path(project_path).resolve()
+        execution = Path(execution_path).resolve() if execution_path else project
         provided_task = Path(task_path)
         task = (
             provided_task.resolve()
@@ -93,6 +95,14 @@ class BaseAgentAdapter(ABC):
                 stderr=f"Task file does not exist: {task}",
                 error_type="invalid_task_path",
             )
+        if not execution.is_dir():
+            return ExecutionResult(
+                success=False,
+                agent=self.key,
+                exit_code=None,
+                stderr=f"Execution workspace does not exist: {execution}",
+                error_type="workspace_invalid",
+            )
 
         capability = self.detect()
         if (
@@ -107,12 +117,15 @@ class BaseAgentAdapter(ABC):
                 stderr=capability.reason or "Agent unavailable",
                 error_type="unavailable" if not capability.available else "unsupported",
             )
-        prompt = self.build_prompt(relative_task)
-        argv = self.build_command(capability.executable, prompt, project)
+        prompt = self.build_prompt(
+            relative_task,
+            coordination_project=project if execution != project else None,
+        )
+        argv = self.build_command(capability.executable, prompt, execution)
         result = self.process_runner.run(
             argv,
             actor=self.key,
-            cwd=project,
+            cwd=execution,
             timeout_seconds=self.timeout_seconds,
             control=control,
         )
@@ -122,8 +135,24 @@ class BaseAgentAdapter(ABC):
             result.error_type = "quota"
         return result
 
-    def build_prompt(self, relative_task: Path) -> str:
+    def build_prompt(
+        self,
+        relative_task: Path,
+        *,
+        coordination_project: Optional[Path] = None,
+    ) -> str:
         task_reference = relative_task.as_posix()
+        if coordination_project is not None:
+            canonical = coordination_project.resolve()
+            return (
+                f"Work on the task described in {canonical / relative_task}. "
+                f"Read coordination context from {canonical / '.ai' / 'CONTEXT.md'}, "
+                f"{canonical / '.ai' / 'conventions.md'}, and "
+                f"{canonical / '.ai' / 'handoff.md'} when they exist. "
+                "The current working directory is an isolated task workspace; "
+                "change source files only in this workspace. The canonical .ai "
+                "directory remains authoritative and must not be copied or rewritten."
+            )
         return (
             "Work on the task described in "
             f"{task_reference}. Before changing code, read .ai/CONTEXT.md, "

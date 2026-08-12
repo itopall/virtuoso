@@ -46,7 +46,12 @@ class Orchestrator:
         self.run_tracker = run_tracker
 
     def execute_task(
-        self, task_store: TaskStore, task_id: str, agent_key: str
+        self,
+        task_store: TaskStore,
+        task_id: str,
+        agent_key: str,
+        *,
+        execution_path: Optional[Path] = None,
     ) -> OrchestrationOutcome:
         record = task_store.get_task(task_id)
         return self._execute(
@@ -55,6 +60,7 @@ class Orchestrator:
             task_id=task_id,
             requested_agent=agent_key,
             task_store=task_store,
+            execution_path=execution_path,
         )
 
     def execute_path(
@@ -66,6 +72,7 @@ class Orchestrator:
             task_id=Path(task_path).stem,
             requested_agent=agent_key,
             task_store=None,
+            execution_path=None,
         )
 
     def _execute(
@@ -76,6 +83,7 @@ class Orchestrator:
         task_id: str,
         requested_agent: str,
         task_store: Optional[TaskStore],
+        execution_path: Optional[Path],
     ) -> OrchestrationOutcome:
         pending = [requested_agent]
         visited = set()
@@ -139,10 +147,13 @@ class Orchestrator:
                     task_store,
                     tracked,
                 )
+            execution_options = {
+                "control": tracked.control if tracked else None,
+            }
+            if execution_path is not None:
+                execution_options["execution_path"] = execution_path
             result = adapter.execute(
-                task_path,
-                project.project_path,
-                control=tracked.control if tracked else None,
+                task_path, project.project_path, **execution_options
             )
             attempts.append(result)
             if task_store:

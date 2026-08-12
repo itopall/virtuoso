@@ -7,6 +7,7 @@ import signal
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
@@ -53,12 +54,20 @@ class DurableRunTracker:
         heartbeat_seconds: float = 30.0,
         cancel_grace_seconds: float = 5.0,
         supervisor_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        workspace_branch: Optional[str] = None,
+        workspace_base_revision: Optional[str] = None,
         on_run_started: Optional[Callable[[str], None]] = None,
         on_process_started: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         self.heartbeat_seconds = heartbeat_seconds
         self.cancel_grace_seconds = cancel_grace_seconds
         self.supervisor_id = supervisor_id
+        self.workspace_id = workspace_id
+        self.workspace_path = workspace_path
+        self.workspace_branch = workspace_branch
+        self.workspace_base_revision = workspace_base_revision
         self.on_run_started = on_run_started
         self.on_process_started = on_process_started
         owner_identity = get_process_identity(os.getpid())
@@ -75,6 +84,10 @@ class DurableRunTracker:
             owner_pid=os.getpid(),
             owner_supervisor_id=self.supervisor_id,
             owner_process_start_identity=self.owner_process_start_identity,
+            workspace_id=self.workspace_id,
+            workspace_path=self.workspace_path,
+            workspace_branch=self.workspace_branch,
+            workspace_base_revision=self.workspace_base_revision,
         )
         run_id = run.state.run_id
         if self.on_run_started:
@@ -150,6 +163,7 @@ class TaskSupervisor:
         lease_timeout_seconds: float = 30.0,
         standby_poll_seconds: float = 2.0,
         drain_seconds: float = 30.0,
+        max_parallel_tasks: int = 1,
         owner_id: Optional[str] = None,
     ) -> None:
         self.coordination = coordination
@@ -160,6 +174,9 @@ class TaskSupervisor:
         self.lease_timeout_seconds = lease_timeout_seconds
         self.standby_poll_seconds = standby_poll_seconds
         self.drain_seconds = drain_seconds
+        if max_parallel_tasks <= 0:
+            raise ValueError("Maximum parallel tasks must be positive")
+        self.max_parallel_tasks = max_parallel_tasks
         self.owner_id = owner_id or f"supervisor_{uuid.uuid4().hex}"
         self.runtime = RuntimeStore(coordination.projects_root)
         self.lease = SupervisorLease(
@@ -176,6 +193,8 @@ class TaskSupervisor:
         self.state = "stopped"
         self.active_task_id: Optional[str] = None
         self.active_run_id: Optional[str] = None
+        self._active_lock = threading.Lock()
+        self._active_runs: dict[str, Optional[str]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -217,8 +236,9 @@ class TaskSupervisor:
         return stopped
 
     def run_once(self) -> int:
-        executed = 0
         self.coordination.reconcile_events(limit=50)
+        candidates = []
+        selected_projects = set()
         for project_path in self._project_paths():
             project = ProjectStore.from_name(
                 self.coordination.projects_root, project_path.name
@@ -247,33 +267,74 @@ class TaskSupervisor:
             ]
             for record in queued:
                 if self._stop_event.is_set():
-                    return executed
+                    break
                 current = tasks.get_task(record.state.id)
                 if current.state.status != TaskStatus.QUEUED:
                     continue
-                self.active_task_id = current.state.id
-                self._write_health()
+                if (
+                    self.coordination.workspace_mode == "shared"
+                    and project.project_name in selected_projects
+                ):
+                    continue
+                candidates.append((project.project_name, current))
+                selected_projects.add(project.project_name)
+                if len(candidates) >= self.max_parallel_tasks:
+                    break
+            if len(candidates) >= self.max_parallel_tasks or self._stop_event.is_set():
+                break
+        if not candidates:
+            return 0
+        if len(candidates) == 1:
+            project_name, record = candidates[0]
+            self._execute_candidate(project_name, record)
+            return 1
+        executed = 0
+        with ThreadPoolExecutor(
+            max_workers=self.max_parallel_tasks,
+            thread_name_prefix="virtuoso-task",
+        ) as pool:
+            futures = {
+                pool.submit(self._execute_candidate, project_name, record): (
+                    project_name,
+                    record.state.id,
+                )
+                for project_name, record in candidates
+            }
+            for future in as_completed(futures):
+                project_name, task_id = futures[future]
                 try:
-                    outcome = self.coordination.execute_task(
-                        project.project_name,
-                        current.state.id,
-                        current.state.requested_agent or current.state.agent,
-                        supervisor_id=self.owner_id,
-                        on_run_started=self._on_run_started,
-                        on_process_started=self._on_process_started,
+                    future.result()
+                except Exception:
+                    LOGGER.exception(
+                        "Parallel task worker failed for %s/%s",
+                        project_name,
+                        task_id,
                     )
-                    if not outcome.success:
-                        self.coordination.schedule_automatic_retry(
-                            project.project_name,
-                            current.state.id,
-                            outcome.result.error_type,
-                        )
-                    executed += 1
-                finally:
-                    self.active_task_id = None
-                    self.active_run_id = None
-                    self._write_health()
+                executed += 1
         return executed
+
+    def _execute_candidate(self, project_name: str, record) -> None:
+        task_id = record.state.id
+        self._activate_task(task_id)
+        try:
+            outcome = self.coordination.execute_task(
+                project_name,
+                task_id,
+                record.state.requested_agent or record.state.agent,
+                supervisor_id=self.owner_id,
+                on_run_started=lambda run_id: self._on_run_started(
+                    task_id, run_id
+                ),
+                on_process_started=lambda run_id, pid: self._on_process_started(
+                    task_id, run_id, pid
+                ),
+            )
+            if not outcome.success:
+                self.coordination.schedule_automatic_retry(
+                    project_name, task_id, outcome.result.error_type
+                )
+        finally:
+            self._deactivate_task(task_id)
 
     def _run_loop(self) -> None:
         self.runtime.append_event("supervisor.started", owner_id=self.owner_id)
@@ -371,6 +432,15 @@ class TaskSupervisor:
         lease = self.lease.inspect()
         if lease is not None and lease.owner_id != self.owner_id:
             return
+        with self._active_lock:
+            active_task_ids = sorted(self._active_runs)
+            active_run_ids = sorted(
+                run_id for run_id in self._active_runs.values() if run_id
+            )
+            active_task_id = active_task_ids[0] if active_task_ids else None
+            active_run_id = active_run_ids[0] if active_run_ids else None
+            self.active_task_id = active_task_id
+            self.active_run_id = active_run_id
         self.runtime.write_health(
             {
                 "state": self.state,
@@ -379,8 +449,12 @@ class TaskSupervisor:
                 "started_at": lease.started_at if lease else None,
                 "heartbeat_at": lease.heartbeat_at if lease else _utc_now(),
                 "lease_expires_at": lease.lease_expires_at if lease else None,
-                "active_task_id": self.active_task_id,
-                "active_run_id": self.active_run_id,
+                "active_task_id": active_task_id,
+                "active_run_id": active_run_id,
+                "active_task_ids": active_task_ids,
+                "active_run_ids": active_run_ids,
+                "active_task_count": len(active_task_ids),
+                "max_parallel_tasks": self.max_parallel_tasks,
                 "last_error": str(self.last_error) if self.last_error else None,
             }
         )
@@ -392,12 +466,26 @@ class TaskSupervisor:
             if path.is_dir() and not path.name.startswith(".")
         )
 
-    def _on_run_started(self, run_id: str) -> None:
-        self.active_run_id = run_id
+    def _activate_task(self, task_id: str) -> None:
+        with self._active_lock:
+            self._active_runs[task_id] = None
         self._write_health()
 
-    def _on_process_started(self, run_id: str, pid: int) -> None:
-        if self.active_run_id == run_id:
+    def _deactivate_task(self, task_id: str) -> None:
+        with self._active_lock:
+            self._active_runs.pop(task_id, None)
+        self._write_health()
+
+    def _on_run_started(self, task_id: str, run_id: str) -> None:
+        with self._active_lock:
+            if task_id in self._active_runs:
+                self._active_runs[task_id] = run_id
+        self._write_health()
+
+    def _on_process_started(self, task_id: str, run_id: str, pid: int) -> None:
+        with self._active_lock:
+            matches = self._active_runs.get(task_id) == run_id
+        if matches:
             self._write_health()
 
     def _recover_if_orphaned(

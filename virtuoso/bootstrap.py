@@ -8,6 +8,7 @@ from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
 from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
+from .vcs.worktree import GitWorktreeManager
 
 
 def create_service(
@@ -19,6 +20,14 @@ def create_service(
             selected_vcs = GitAdapter.discover(settings.repository_root)
         except ValueError:
             selected_vcs = None
+    worktree_root = settings.worktree_root or (
+        settings.projects_root / ".virtuoso" / "worktrees"
+    )
+    workspace_manager = (
+        GitWorktreeManager(settings.projects_root, worktree_root)
+        if settings.workspace_mode == "worktree"
+        else None
+    )
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
@@ -32,6 +41,8 @@ def create_service(
         retry_delay_seconds=settings.retry_delay_seconds,
         orphan_policy=settings.orphan_policy,
         event_outbox_retry_seconds=settings.event_outbox_retry_seconds,
+        workspace_mode=settings.workspace_mode,
+        workspace_manager=workspace_manager,
     )
 
 
@@ -47,4 +58,5 @@ def create_supervisor(
         lease_timeout_seconds=settings.supervisor_lease_timeout_seconds,
         standby_poll_seconds=settings.supervisor_standby_poll_seconds,
         drain_seconds=settings.supervisor_drain_seconds,
+        max_parallel_tasks=settings.max_parallel_tasks,
     )

@@ -52,6 +52,9 @@ class Settings:
     retry_delay_seconds: float = 30.0
     cancel_grace_seconds: float = 5.0
     event_outbox_retry_seconds: float = 30.0
+    max_parallel_tasks: int = 1
+    workspace_mode: str = "shared"
+    worktree_root: Optional[Path] = None
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
 
@@ -91,6 +94,19 @@ class Settings:
             raise ConfigurationError("Cancel grace period must not be negative")
         if self.event_outbox_retry_seconds <= 0:
             raise ConfigurationError("Event outbox retry interval must be positive")
+        if self.max_parallel_tasks <= 0:
+            raise ConfigurationError("Maximum parallel tasks must be positive")
+        if self.workspace_mode not in {"shared", "worktree"}:
+            raise ConfigurationError("Workspace mode must be 'shared' or 'worktree'")
+        if self.worktree_root is not None:
+            projects_root = Path(self.projects_root).resolve()
+            worktree_root = Path(self.worktree_root).resolve()
+            try:
+                worktree_root.relative_to(projects_root)
+            except ValueError as error:
+                raise ConfigurationError(
+                    "Worktree root must be inside projects root"
+                ) from error
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -168,6 +184,27 @@ class Settings:
             event_outbox_retry_seconds=float(
                 values.get("VIRTUOSO_EVENT_OUTBOX_RETRY_SECONDS", "30")
             ),
+            max_parallel_tasks=int(
+                values.get("VIRTUOSO_MAX_PARALLEL_TASKS", "1")
+            ),
+            workspace_mode=values.get(
+                "VIRTUOSO_WORKSPACE_MODE", "shared"
+            ).lower(),
+            worktree_root=Path(
+                values.get(
+                    "VIRTUOSO_WORKTREE_ROOT",
+                    str(
+                        Path(
+                            values.get(
+                                "VIRTUOSO_PROJECTS_ROOT",
+                                str(configured_repository / "projects"),
+                            )
+                        ).resolve()
+                        / ".virtuoso"
+                        / "worktrees"
+                    ),
+                )
+            ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
         )

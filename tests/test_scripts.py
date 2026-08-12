@@ -126,6 +126,53 @@ class ScriptPluginTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertEqual(result.stdout.strip(), event.event_id)
 
+    def test_task_workspace_working_directory_is_explicit_and_contained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            projects = Path(directory) / "projects"
+            canonical = projects / "demo"
+            workspace = projects / ".virtuoso" / "worktrees" / "demo" / "task"
+            canonical.mkdir(parents=True)
+            workspace.mkdir(parents=True)
+            plugin = Path(directory) / "plugins" / "workspace"
+            write_manifest(
+                plugin,
+                working_directory="task_workspace",
+                entrypoint=[sys.executable, "-c", "import os;print(os.getcwd())"],
+            )
+            manifest = ScriptManifest.from_file(plugin / "manifest.json")
+            runner = ScriptRunner()
+            event = Event(
+                "task.completed",
+                "now",
+                "demo",
+                payload={
+                    "workspace_path": workspace.relative_to(projects).as_posix()
+                },
+            )
+
+            result = runner.run(
+                manifest,
+                event,
+                project_path=canonical,
+                repository_path=Path(directory),
+            )
+            escaped = runner.run(
+                manifest,
+                Event(
+                    "task.completed",
+                    "now",
+                    "demo",
+                    payload={"workspace_path": "../../outside"},
+                ),
+                project_path=canonical,
+                repository_path=Path(directory),
+            )
+
+            self.assertTrue(result.success)
+            self.assertEqual(Path(result.stdout.strip()), workspace.resolve())
+            self.assertFalse(escaped.success)
+            self.assertEqual(escaped.error_type, "workspace_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

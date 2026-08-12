@@ -258,6 +258,46 @@ class TaskStore:
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
+    def claim_for_workspace(self, task_id: str, agent: str) -> TaskRecord:
+        """Atomically reserve a queued task before external workspace creation."""
+        with self._task_lock(task_id, f"workspace-claim:{agent}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.QUEUED:
+                raise InvalidTaskTransition(
+                    f"Cannot claim workspace from {state.status.value}"
+                )
+            now = _utc_now()
+            state.status = TaskStatus.RUNNING
+            state.agent = agent
+            state.started_at = state.started_at or now
+            state.updated_at = now
+            state.completed_at = None
+            state.active_run_id = None
+            state.error = None
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def block_workspace_failure(
+        self, task_id: str, message: str, error_type: str
+    ) -> TaskRecord:
+        with self._task_lock(task_id, "workspace-failed"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RUNNING or state.active_run_id is not None:
+                raise InvalidTaskTransition(
+                    f"Cannot block workspace failure from {state.status.value}"
+                )
+            now = _utc_now()
+            state.status = TaskStatus.BLOCKED
+            state.updated_at = now
+            state.completed_at = now
+            state.last_failure_type = error_type
+            state.last_error_message = message[:1000]
+            state.error = state.last_error_message
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
     def begin_run(
         self,
         task_id: str,
@@ -267,6 +307,10 @@ class TaskStore:
         owner_pid: Optional[int] = None,
         owner_supervisor_id: Optional[str] = None,
         owner_process_start_identity: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        workspace_branch: Optional[str] = None,
+        workspace_base_revision: Optional[str] = None,
     ) -> tuple[TaskRecord, RunRecord]:
         identifier = run_id or self.generate_run_id()
         if not RUN_ID_PATTERN.fullmatch(identifier):
@@ -289,6 +333,10 @@ class TaskStore:
                 owner_pid=owner_pid if owner_pid is not None else os.getpid(),
                 owner_supervisor_id=owner_supervisor_id,
                 owner_process_start_identity=owner_process_start_identity,
+                workspace_id=workspace_id,
+                workspace_path=workspace_path,
+                workspace_branch=workspace_branch,
+                workspace_base_revision=workspace_base_revision,
                 started_at=now,
                 heartbeat_at=now,
             )
@@ -570,6 +618,10 @@ class TaskStore:
                 "status": run.effective_outcome,
                 "error_type": run.error_type,
                 "reason": run.finalization_reason,
+                "workspace_id": run.workspace_id,
+                "workspace_path": run.workspace_path,
+                "branch": run.workspace_branch,
+                "base_revision": run.workspace_base_revision,
             },
             delivery_status="delivered" if delivered else "pending",
             delivery_attempts=0,

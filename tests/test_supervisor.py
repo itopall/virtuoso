@@ -38,7 +38,9 @@ class BlockingSuccessAdapter:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def execute(self, task_path, project_path, *, control=None):
+    def execute(
+        self, task_path, project_path, *, control=None, execution_path=None
+    ):
         self.started.set()
         self.release.wait(timeout=3)
         return ExecutionResult(True, "blocking", 0, stdout="finished")
@@ -50,10 +52,17 @@ class CountingBlockingAdapter(BlockingSuccessAdapter):
         self.calls = 0
         self._lock = threading.Lock()
 
-    def execute(self, task_path, project_path, *, control=None):
+    def execute(
+        self, task_path, project_path, *, control=None, execution_path=None
+    ):
         with self._lock:
             self.calls += 1
-        return super().execute(task_path, project_path, control=control)
+        return super().execute(
+            task_path,
+            project_path,
+            control=control,
+            execution_path=execution_path,
+        )
 
 
 class TaskSupervisorTests(unittest.TestCase):

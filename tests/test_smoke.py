@@ -48,7 +48,9 @@ class GatewayIndependentAdapter:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def execute(self, task_path, project_path, *, control=None):
+    def execute(
+        self, task_path, project_path, *, control=None, execution_path=None
+    ):
         self.started.set()
         self.release.wait(timeout=3)
         return ExecutionResult(True, "independent", 0, stdout="completed")

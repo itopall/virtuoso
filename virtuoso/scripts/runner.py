@@ -22,11 +22,44 @@ class ScriptRunner:
         project_path: Path,
         repository_path: Path,
     ) -> ExecutionResult:
+        canonical_project = Path(project_path).resolve()
         working_directories = {
             "plugin": manifest.plugin_dir,
-            "project": Path(project_path).resolve(),
+            # Backward-compatible: project continues to mean canonical project.
+            "project": canonical_project,
+            "canonical_project": canonical_project,
             "repository": Path(repository_path).resolve(),
         }
+        if manifest.working_directory == "task_workspace":
+            raw_workspace = event.payload.get("workspace_path")
+            if not isinstance(raw_workspace, str) or not raw_workspace:
+                return ExecutionResult(
+                    False,
+                    f"script:{manifest.name}",
+                    None,
+                    stderr="Event does not contain a task workspace path",
+                    error_type="workspace_invalid",
+                )
+            candidate = (canonical_project.parent / raw_workspace).resolve()
+            try:
+                candidate.relative_to(canonical_project.parent.resolve())
+            except ValueError:
+                return ExecutionResult(
+                    False,
+                    f"script:{manifest.name}",
+                    None,
+                    stderr="Task workspace path escapes projects root",
+                    error_type="workspace_invalid",
+                )
+            if not candidate.is_dir():
+                return ExecutionResult(
+                    False,
+                    f"script:{manifest.name}",
+                    None,
+                    stderr="Task workspace path is unavailable",
+                    error_type="workspace_invalid",
+                )
+            working_directories["task_workspace"] = candidate
         cwd = working_directories[manifest.working_directory]
         entrypoint = list(manifest.entrypoint)
         executable = Path(entrypoint[0])
@@ -45,7 +78,10 @@ class ScriptRunner:
         environment["VIRTUOSO_EVENT_JSON"] = json.dumps(
             event.to_dict(), ensure_ascii=False
         )
-        environment["VIRTUOSO_PROJECT_PATH"] = str(Path(project_path).resolve())
+        environment["VIRTUOSO_PROJECT_PATH"] = str(canonical_project)
+        environment["VIRTUOSO_WORKSPACE_PATH"] = str(
+            working_directories.get("task_workspace", "")
+        )
 
         return self.process_runner.run(
             entrypoint,
