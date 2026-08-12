@@ -24,6 +24,8 @@ from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.lease import SupervisorLease
+from virtuoso.storage.audit import read_audit_log
+from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.task_store import TaskStore
 
 
@@ -274,6 +276,48 @@ class ApplicationSmokeTests(unittest.TestCase):
                 tasks.get_task(orphan.task_id).state.status,
                 TaskStatus.BLOCKED,
             )
+
+    def test_terminal_outbox_is_reconciled_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(),
+                event_outbox_retry_seconds=0,
+            )
+            submission = service.submit_task("work", project_name="outbox-smoke")
+            project = ProjectStore.from_name(
+                service.projects_root, submission.project
+            )
+            tasks = TaskStore(project)
+            _, run = tasks.begin_run(submission.task_id, submission.agent)
+            _, finished, _ = tasks.finish_run(
+                submission.task_id,
+                run.state.run_id,
+                ExecutionResult(True, "fake", 0),
+                task_status=TaskStatus.SUCCEEDED,
+            )
+            event_id = finished.state.terminal_event_id
+            outbox = OutboxStore(project)
+            self.assertEqual(outbox.get(event_id).delivery_status, "pending")
+            self.assertFalse(
+                any(
+                    item.get("event_id") == event_id
+                    for item in read_audit_log(project.log_path)
+                )
+            )
+
+            TaskSupervisor(service).run_once()
+            TaskSupervisor(service).run_once()
+
+            self.assertEqual(outbox.get(event_id).delivery_status, "delivered")
+            terminal = [
+                item
+                for item in read_audit_log(project.log_path)
+                if item.get("event_id") == event_id
+            ]
+            self.assertEqual(len(terminal), 1)
 
     def test_gateway_shutdown_does_not_own_active_execution(self):
         with tempfile.TemporaryDirectory() as directory:
