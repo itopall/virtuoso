@@ -321,7 +321,8 @@ class ReviewSnapshotTests(unittest.TestCase):
         payload = self.endpoint(app, "/tasks/{project}/{task_id}")(
             "demo", submission.task_id
         )
-        self.assertTrue(payload["publish_ready"])
+        self.assertTrue(payload["publish_proposal_available"])
+        self.assertFalse(payload["publish_ready"])
         dashboard = self.endpoint(app, "/")()
         self.assertIn("accepted", dashboard)
         self.assertIn(snap["commit"][:12], dashboard)

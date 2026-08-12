@@ -197,11 +197,8 @@ class TaskDetails:
                     and latest_review.snapshot_commit
                 ),
                 "publish_ready": bool(
-                    latest_publish.status == PublishStatus.READY
-                    if latest_publish
-                    else latest_review
-                    and latest_review.status == ReviewStatus.ACCEPTED
-                    and latest_review.snapshot_commit
+                    latest_publish
+                    and latest_publish.status == PublishStatus.READY
                 ),
             }
         )
