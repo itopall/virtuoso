@@ -1,0 +1,331 @@
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.models import ExecutionResult, PublishStatus
+from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+from virtuoso.gateways.web import _task_row
+from virtuoso.storage.audit import read_audit_log
+from virtuoso.storage.outbox import OutboxStore
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.publish_store import InvalidPublishTransition, PublishStore
+from virtuoso.storage.validation_store import ValidationStore
+from virtuoso.vcs.publish import GitPublishManager
+from virtuoso.vcs.worktree import GitWorktreeManager
+
+
+def git(cwd: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        ["git", *arguments], cwd=cwd, capture_output=True, text=True, check=False
+    )
+    if result.returncode:
+        raise AssertionError(result.stderr or result.stdout)
+    return result.stdout.strip()
+
+
+class QueueWriter:
+    def __init__(self):
+        self.changes = []
+
+    def queue(self, filename, content):
+        self.changes.append((filename, content))
+
+    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+        filename, content = self.changes.pop(0)
+        (Path(execution_path) / filename).write_text(content, encoding="utf-8")
+        return ExecutionResult(True, "writer", 0, stdout="done")
+
+
+class PublishBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.projects = self.root / "projects"
+        self.project = ProjectStore.from_name(self.projects, "demo")
+        (self.project.project_path / ".gitignore").write_text(".ai/\n", encoding="utf-8")
+        (self.project.project_path / "file.txt").write_text("original\n", encoding="utf-8")
+        git(self.project.project_path, "init", "-b", "trunk")
+        git(self.project.project_path, "config", "user.name", "Virtuoso Test")
+        git(self.project.project_path, "config", "user.email", "test@example.invalid")
+        git(self.project.project_path, "add", ".gitignore", "file.txt")
+        git(self.project.project_path, "commit", "-m", "initial")
+        self.initial = git(self.project.project_path, "rev-parse", "HEAD")
+        self.worktrees = GitWorktreeManager(
+            self.projects, self.projects / ".virtuoso" / "worktrees"
+        )
+        self.publisher = GitPublishManager(
+            self.projects, self.projects / ".virtuoso" / "integration"
+        )
+        self.pass_profile = self.profile("pass", "print('ok')")
+        definition = AgentDefinition(
+            "writer", "tests.fakes:FakeAdapter", "Writer", True, "fake", 5
+        )
+        registry = AgentRegistry([definition], default_agent="writer")
+        self.writer = QueueWriter()
+        registry.register_instance(definition, self.writer)
+        self.service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=registry,
+            workspace_mode="worktree",
+            workspace_manager=self.worktrees,
+            validation_pipeline=ValidationPipeline(self.pass_profile, self.worktrees),
+            publish_vcs=self.publisher,
+            integration_root=self.projects / ".virtuoso" / "integration",
+            event_outbox_retry_seconds=0,
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def profile(self, name, script):
+        path = self.root / f"validation-{name}.json"
+        path.write_text(json.dumps({"profiles": {"default": {"checks": [{
+            "name": name,
+            "command": [sys.executable, "-c", script],
+            "timeout_seconds": 5,
+            "required": True,
+            "working_directory": "task_workspace",
+        }]}}}), encoding="utf-8")
+        return ValidationProfile.from_file(path)
+
+    def accepted(self, filename="feature.txt", content="feature\n"):
+        self.writer.queue(filename, content)
+        submission = self.service.submit_task("change", project_name="demo")
+        outcome = self.service.execute_task("demo", submission.task_id)
+        self.assertTrue(outcome.success)
+        detail = self.service.get_task("demo", submission.task_id)
+        workspace = detail.workspaces[-1]
+        snapshot = self.service.snapshot_workspace("demo", workspace.workspace_id)
+        review = self.service.review_task("demo", submission.task_id, "accepted")
+        return submission, workspace, snapshot, review
+
+    def proposal_ready(self, filename="feature.txt", content="feature\n"):
+        submission, workspace, snapshot, review = self.accepted(filename, content)
+        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
+        ready = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id
+        )
+        return submission, workspace, snapshot, review, ready
+
+    def test_proposal_requires_accepted_snapshot_and_is_durable(self):
+        self.writer.queue("new.txt", "new\n")
+        submission = self.service.submit_task("change", project_name="demo")
+        self.service.execute_task("demo", submission.task_id)
+        with self.assertRaisesRegex(InvalidPublishTransition, "not_accepted"):
+            self.service.create_publish_proposal("demo", submission.task_id)
+
+        workspace = self.service.get_task("demo", submission.task_id).workspaces[-1]
+        self.service.review_task(
+            "demo", submission.task_id, "rejected", reason="not ready"
+        )
+        with self.assertRaises(InvalidPublishTransition):
+            self.service.create_publish_proposal("demo", submission.task_id)
+        self.assertFalse((self.project.tasks_dir / submission.task_id / "publishes").exists())
+
+    def test_target_policy_uses_current_branch_and_rejects_ref_expressions(self):
+        submission, _, _, _ = self.accepted()
+        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        self.assertEqual(proposal.target_branch, "trunk")
+        for target in ("HEAD~1", "refs/heads/trunk", "origin/trunk", "../trunk"):
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    self.service.create_publish_proposal(
+                        "demo", submission.task_id, target
+                    )
+
+    def test_web_publish_action_is_ready_only_confirmed_and_escaped(self):
+        base = {
+            "id": "task_1",
+            "project": "demo",
+            "status": "succeeded",
+            "selected_agent": "writer",
+            "current_agent": "writer",
+            "attempt_count": 1,
+            "retry_count": 0,
+            "workspace": {"workspace_id": "workspace_1", "snapshot_commit": "a" * 40},
+            "validation": {"status": "passed"},
+            "review": {"status": "accepted"},
+            "publish": {
+                "publish_id": "publish_1",
+                "status": "ready",
+                "target_branch": "<script>alert(1)</script>",
+                "preflight_result": {"changed_files": ["file.txt"]},
+            },
+        }
+        rendered = _task_row(base)
+        self.assertIn("/publish", rendered)
+        self.assertIn("confirm(", rendered)
+        self.assertIn("&lt;script&gt;", rendered)
+        self.assertNotIn("<script>alert", rendered)
+        base["publish"]["status"] = "proposed"
+        self.assertNotIn(">Publish</button>", _task_row(base))
+
+    def test_clean_preflight_does_not_publish_and_explicit_publish_is_idempotent(self):
+        submission, _, snapshot, review, ready = self.proposal_ready()
+        self.assertEqual(ready.status, PublishStatus.READY)
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
+        self.assertEqual((self.project.project_path / "file.txt").read_text(), "original\n")
+        self.assertEqual(ready.review_id, review.review_id)
+        self.assertEqual(ready.snapshot_commit, snapshot.commit)
+
+        published = self.service.publish(
+            "demo", submission.task_id, ready.publish_id, "alice"
+        )
+        again = self.service.publish(
+            "demo", submission.task_id, ready.publish_id, "alice"
+        )
+
+        self.assertEqual(published.status, PublishStatus.PUBLISHED)
+        self.assertEqual(again.merge_commit, published.merge_commit)
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), published.merge_commit)
+        parents = git(self.project.project_path, "show", "-s", "--format=%P", published.merge_commit).split()
+        self.assertEqual(parents, [self.initial, snapshot.commit])
+        self.assertTrue((self.project.project_path / "feature.txt").exists())
+        events, _ = OutboxStore(self.project).scan()
+        completed = [item for item in events if item.event_name == "publish.completed"]
+        self.assertEqual(len(completed), 1)
+        self.service.reconcile_events("demo", force=True)
+        audit = [item for item in read_audit_log(self.project.log_path) if item.get("event_id") == published.event_id]
+        self.assertEqual(len(audit), 1)
+
+    def test_dirty_target_blocks_without_changing_user_file(self):
+        submission, _, _, _ = self.accepted()
+        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+        source = self.project.project_path / "file.txt"
+        source.write_text("user work\n", encoding="utf-8")
+
+        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+
+        self.assertEqual(result.status, PublishStatus.FAILED)
+        self.assertEqual(result.failure_reason, "publish_target_dirty")
+        self.assertEqual(source.read_text(), "user work\n")
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
+
+    def test_conflict_is_visible_and_integration_workspace_is_preserved(self):
+        submission, _, _, _ = self.accepted("file.txt", "task version\n")
+        (self.project.project_path / "file.txt").write_text("target version\n")
+        git(self.project.project_path, "add", "file.txt")
+        git(self.project.project_path, "commit", "-m", "target divergence")
+        target = git(self.project.project_path, "rev-parse", "HEAD")
+        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+
+        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+
+        self.assertEqual(result.status, PublishStatus.CONFLICTED)
+        self.assertIn("file.txt", result.integration_workspace.conflicts)
+        self.assertTrue(self.publisher.integration_path(result.integration_workspace).exists())
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), target)
+        self.assertEqual((self.project.project_path / "file.txt").read_text(), "target version\n")
+
+    def test_stale_target_rejects_authorized_merge(self):
+        submission, _, _, _, ready = self.proposal_ready()
+        (self.project.project_path / "other.txt").write_text("advance\n")
+        git(self.project.project_path, "add", "other.txt")
+        git(self.project.project_path, "commit", "-m", "advance target")
+        advanced = git(self.project.project_path, "rev-parse", "HEAD")
+
+        result = self.service.publish("demo", submission.task_id, ready.publish_id, "alice")
+
+        self.assertEqual(result.status, PublishStatus.FAILED)
+        self.assertEqual(result.failure_reason, "publish_target_stale")
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), advanced)
+        self.assertFalse((self.project.project_path / "feature.txt").exists())
+
+    def test_integration_validation_failure_preserves_main_and_workspace(self):
+        submission, _, _, _ = self.accepted()
+        failing = ValidationPipeline(
+            self.profile("fail", "raise SystemExit(3)"), self.worktrees
+        )
+        self.service.publish_service.validation_pipeline = failing
+        proposal = self.service.create_publish_proposal("demo", submission.task_id)
+
+        result = self.service.run_publish_preflight("demo", submission.task_id, proposal.publish_id)
+
+        self.assertEqual(result.status, PublishStatus.VALIDATION_FAILED)
+        self.assertEqual(result.failure_reason, "integration_validation_failed")
+        self.assertTrue(self.publisher.integration_path(result.integration_workspace).exists())
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
+
+    def test_crash_after_merge_is_reconciled_without_second_merge(self):
+        submission, _, _, _, ready = self.proposal_ready()
+        authorized = self.service.authorize_publish(
+            "demo", submission.task_id, ready.publish_id, "alice"
+        )
+        result = self.publisher.merge_snapshot(
+            self.project.project_path,
+            authorized.integration_workspace,
+            authorized.preflight_result["integration_fingerprint"],
+            authorized.publish_id,
+            "alice",
+        )
+        self.assertTrue(result.success)
+        self.assertEqual(PublishStore(self.project).get(submission.task_id, ready.publish_id).status, PublishStatus.AUTHORIZED)
+
+        reconciled = self.service.reconcile_publishes("demo", submission.task_id)[0]
+        again = self.service.publish("demo", submission.task_id, ready.publish_id, "alice")
+
+        self.assertEqual(reconciled.status, PublishStatus.PUBLISHED)
+        self.assertEqual(again.merge_commit, result.merge_commit)
+        commits = git(self.project.project_path, "log", "--format=%H", "--merges").splitlines()
+        self.assertEqual(commits.count(result.merge_commit), 1)
+
+    def test_two_ready_publishes_serialize_and_second_becomes_stale(self):
+        first = self.proposal_ready("one.txt", "one\n")
+        second = self.proposal_ready("two.txt", "two\n")
+        results = []
+
+        def publish(bundle, operator):
+            submission, _, _, _, ready = bundle
+            results.append(self.service.publish("demo", submission.task_id, ready.publish_id, operator))
+
+        threads = [
+            threading.Thread(target=publish, args=(first, "alice")),
+            threading.Thread(target=publish, args=(second, "bob")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+
+        self.assertEqual(sorted(item.status.value for item in results), ["failed", "published"])
+        failed = next(item for item in results if item.status == PublishStatus.FAILED)
+        self.assertEqual(failed.failure_reason, "publish_target_stale")
+
+    def test_manual_revalidation_preserves_history_and_review(self):
+        failing = ValidationPipeline(
+            self.profile("task-fail", "raise SystemExit(2)"), self.worktrees
+        )
+        self.service.validation_pipeline = failing
+        self.writer.queue("fix.txt", "fix\n")
+        submission = self.service.submit_task("change", project_name="demo")
+        self.service.execute_task("demo", submission.task_id)
+        before = self.service.get_task("demo", submission.task_id)
+        workspace = before.workspaces[-1]
+        review_id = before.reviews[-1].review_id
+        old_validation_id = before.validations[-1].validation_id
+        self.service.validation_pipeline = ValidationPipeline(self.pass_profile, self.worktrees)
+
+        fresh = self.service.revalidate_workspace("demo", workspace.workspace_id)
+        after = self.service.get_task("demo", submission.task_id)
+
+        self.assertNotEqual(fresh.validation_id, old_validation_id)
+        self.assertEqual(len(after.validations), 2)
+        self.assertEqual(len(after.reviews), 1)
+        self.assertEqual(after.reviews[-1].review_id, review_id)
+        self.assertEqual(after.reviews[-1].validation_id, fresh.validation_id)
+        self.assertEqual(
+            ValidationStore(self.project).get(submission.task_id, old_validation_id).status.value,
+            "failed",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
