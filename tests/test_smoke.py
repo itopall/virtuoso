@@ -23,6 +23,7 @@ from virtuoso.gateways.web import create_app
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.task_store import TaskStore
 
 
@@ -38,6 +39,17 @@ def fake_registry(*results):
     registry = AgentRegistry([definition], default_agent="fake")
     registry.register_instance(definition, FakeAdapter("fake", list(results)))
     return registry
+
+
+class GatewayIndependentAdapter:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def execute(self, task_path, project_path, *, control=None):
+        self.started.set()
+        self.release.wait(timeout=3)
+        return ExecutionResult(True, "independent", 0, stdout="completed")
 
 
 class ApplicationSmokeTests(unittest.TestCase):
@@ -262,6 +274,103 @@ class ApplicationSmokeTests(unittest.TestCase):
                 tasks.get_task(orphan.task_id).state.status,
                 TaskStatus.BLOCKED,
             )
+
+    def test_gateway_shutdown_does_not_own_active_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            definition = AgentDefinition(
+                key="independent",
+                adapter_path="tests.fakes:FakeAdapter",
+                display_name="Independent",
+                enabled=True,
+                executable="fake",
+                timeout_seconds=3,
+            )
+            registry = AgentRegistry([definition], default_agent="independent")
+            adapter = GatewayIndependentAdapter()
+            registry.register_instance(definition, adapter)
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=registry,
+            )
+            settings = Settings(
+                repository_root=repository,
+                projects_root=service.projects_root,
+                agent_config=Path(__file__).resolve().parents[1]
+                / "config"
+                / "agents.json",
+                plugin_root=repository / "plugins",
+            )
+            web = create_app(settings=settings, service=service)
+            submission = service.submit_task("work", project_name="independence")
+            supervisor = TaskSupervisor(
+                service,
+                poll_interval_seconds=0.01,
+                lease_heartbeat_seconds=0.02,
+                lease_timeout_seconds=0.3,
+            )
+            supervisor.start()
+            self.assertTrue(adapter.started.wait(timeout=2))
+
+            async def close_gateway():
+                async with web.router.lifespan_context(web):
+                    pass
+
+            import asyncio
+
+            asyncio.run(close_gateway())
+            self.assertTrue(supervisor.is_running)
+            adapter.release.set()
+            project = ProjectStore.from_name(service.projects_root, "independence")
+            tasks = TaskStore(project)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                if tasks.get_task(submission.task_id).state.status == TaskStatus.SUCCEEDED:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("Supervisor did not finish after Web gateway shutdown")
+            self.assertTrue(supervisor.stop())
+
+    def test_standby_takeover_executes_after_expired_owner_lease(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            service = CoordinationService(
+                repository_root=repository,
+                projects_root=repository / "projects",
+                agent_registry=fake_registry(
+                    ExecutionResult(True, "fake", 0, stdout="takeover")
+                ),
+            )
+            submission = service.submit_task("work", project_name="takeover")
+            crashed = SupervisorLease(
+                service.runtime.lease_path,
+                owner_id="crashed-smoke-owner",
+                timeout_seconds=0.05,
+            )
+            crashed.try_acquire()
+            standby = TaskSupervisor(
+                service,
+                poll_interval_seconds=0.01,
+                lease_heartbeat_seconds=0.02,
+                lease_timeout_seconds=0.3,
+                standby_poll_seconds=0.01,
+            )
+            standby.start()
+            deadline = time.monotonic() + 2
+            project = ProjectStore.from_name(service.projects_root, "takeover")
+            tasks = TaskStore(project)
+            while time.monotonic() < deadline:
+                if tasks.get_task(submission.task_id).state.status == TaskStatus.SUCCEEDED:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("Standby did not take over expired lease")
+            self.assertTrue(standby.stop())
+            events = [item["event"] for item in standby.runtime.read_events()]
+            self.assertIn("supervisor.standby", events)
+            self.assertIn("supervisor.takeover", events)
 
 
 if __name__ == "__main__":

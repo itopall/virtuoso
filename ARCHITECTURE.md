@@ -7,24 +7,19 @@ reusable behavior behind small standard-library interfaces.
 ## Dependency direction
 
 ```text
-Web / Telegram / legacy CLI
-              │
-              ▼
-     CoordinationService
-              │
-              ▼
-        TaskSupervisor
-              │
-   ┌──────────┼───────────┐
-   ▼          ▼           ▼
-TaskStore  AgentRegistry  EventDispatcher
-   │          │           │
-   ▼          ▼           ├── AuditLogger
-filesystem  AgentAdapter  ├── ScriptRegistry / ScriptRunner
-              │           └── VCSAdapter
-              ▼                      │
-         ProcessRunner               ▼
-                               GitAdapter
+Web / Telegram / legacy CLI ──► CoordinationService ──► durable TaskStore
+                                                              ▲
+                                                              │
+Independent supervisor process ──► TaskSupervisor ────────────┘
+                                         │
+                              ┌──────────┼───────────┐
+                              ▼          ▼           ▼
+                         Orchestrator AgentRegistry EventDispatcher
+                              │          │           ├── AuditLogger
+                              │          ▼           ├── ScriptRunner
+                              │      AgentAdapter     └── VCSAdapter
+                              │          │
+                              └──────────► ProcessRunner
 ```
 
 Core does not import FastAPI, the Telegram SDK, Git command details, vendor CLI
@@ -102,15 +97,14 @@ discoverable and can still be passed to the compatibility CLI.
 tracks the current/last adapter. This keeps an orchestrator fallback attempt
 separate from a later supervisor-level retry.
 
-## Supervisor
+## Independent supervisor process
 
-`TaskSupervisor` is a single-owner, in-process background worker. The Web
-lifespan or Telegram main process may own it, but a projects-root lock prevents
-two processes from polling the same root. It discovers durable tasks from the
-filesystem, promotes due retries, recovers incomplete state, and calls
-`CoordinationService.execute_task()`. The service still constructs the
-vendor-neutral `Orchestrator`; the supervisor never knows Claude, Codex,
-Antigravity, or vendor argv.
+`python -m virtuoso.supervisor` is the explicit worker entrypoint. It loads the
+same `Settings` and `CoordinationService` as the gateways, acquires or observes
+projects-root ownership, performs recovery, and polls durable tasks. Web and
+Telegram never start or stop it. Gateway shutdown therefore cannot terminate an
+active agent execution. A gateway may submit while no supervisor is available;
+the task remains visibly `queued` until an owner becomes active.
 
 ```text
 Gateway submit
@@ -119,7 +113,7 @@ Gateway submit
 durable queued task
      │
      ▼
-TaskSupervisor ──► project lock ──► task claim + run record
+independent TaskSupervisor ──► project lock ──► task claim + run record
      │                                  │
      │                                  ▼
      └──────────────────────────► Orchestrator
@@ -133,6 +127,77 @@ TaskSupervisor ──► project lock ──► task claim + run record
 
 HTTP/Telegram submission returns after `queued` persistence. Agent execution is
 not tied to the request lifetime.
+
+## Supervisor lease
+
+`<projects-root>/.virtuoso/supervisor.lease` replaces the old existence-only
+global lock. It is atomically acquired under a short-lived guard lock, renewed
+periodically, released only by matching token, and considered stale after
+`lease_expires_at`. Its schema contains `owner_id`, PID, Linux process-start
+token, hostname, start/heartbeat/expiry timestamps, token, and schema version.
+Lease heartbeat defaults to 5 seconds and lease timeout to 30 seconds; config
+validation requires heartbeat to be shorter than timeout.
+
+## Standby takeover
+
+A second supervisor is a normal standby, not a fatal startup error. While the
+lease is healthy it does not scan or claim tasks. It polls the lease, and after
+expiry attempts atomic takeover. The lease guard makes simultaneous takeover a
+single-winner operation. A winner emits `supervisor.takeover`, performs the
+normal recovery scan, and becomes active; losers remain standby.
+
+## Supervisor lifecycle
+
+```text
+starting ──► standby ──► active ──► draining ──► stopped
+                 ▲          │             │
+                 └──────────┤             └──► degraded (drain timeout)
+                            └──► degraded ──► standby (lease lost)
+```
+
+`SIGINT` and `SIGTERM` only set shutdown intent in the signal handler. The
+worker then stops claiming, enters `draining`, waits within the configured
+bound, releases its token-verified lease, writes `stopped`, and exits 0. Startup
+or configuration errors are non-zero; standby is a healthy long-running state.
+
+## Process identity
+
+Linux identity is PID plus `/proc/<pid>/stat` start-time field. A live PID with
+a different start token is treated as reused/stale, not as the recorded child.
+Older run records without tokens remain readable and use a conservative
+PID-liveness fallback with an explicit warning. On platforms where the standard
+library cannot establish start identity, capability is marked unsupported; the
+system does not claim false certainty.
+
+Run records include `owner_supervisor_id`, owner process-start identity, child
+PID, and child process-start identity. This separates supervisor ownership from
+the agent child execution.
+
+## Drain and shutdown
+
+Shutdown intent is set before runtime/audit I/O, so no new task can be claimed
+after drain starts. The active execution may finish for
+`supervisor_drain_seconds` (default 30). The supervisor does not force-kill a
+child merely because drain expired: it reports degraded/non-zero and leaves
+durable run state plus the expiring lease for conservative restart recovery.
+Normal operator cancellation remains the explicit terminate/kill mechanism.
+
+## Global runtime state
+
+Projects-root operational state is separate from every project `.ai` contract:
+
+```text
+<projects-root>/.virtuoso/
+├── supervisor.lease
+├── supervisor.json
+├── audit.jsonl
+└── issues.json
+```
+
+These files are runtime/control data and ignored by Git. `supervisor.json`
+exposes state, owner, PID, heartbeat, lease expiry, active task/run, and last
+error. `audit.jsonl` holds global supervisor lifecycle events; they are never
+written into an arbitrary project log.
 
 ## Durable execution records
 
@@ -148,11 +213,20 @@ Attempt JSON history is retained unchanged. A run record has this schema:
   "status": "running",
   "pid": 12345,
   "owner_pid": 12300,
+  "process_start_identity": "9012345",
+  "owner_supervisor_id": "supervisor_abcd",
+  "owner_process_start_identity": "9012000",
   "started_at": "2026-08-12T10:00:00+00:00",
   "heartbeat_at": "2026-08-12T10:00:30+00:00",
   "finished_at": null,
   "exit_code": null,
-  "error_type": null
+  "error_type": null,
+  "requested_outcome": null,
+  "effective_outcome": null,
+  "finalization_reason": null,
+  "finalized_at": null,
+  "terminal_event_id": null,
+  "terminal_event_emitted": false
 }
 ```
 
@@ -168,17 +242,24 @@ updates `heartbeat_at` every `VIRTUOSO_HEARTBEAT_SECONDS` (default 30 seconds).
 The heartbeat write is atomic. Version detection remains adapter-owned; a run is
 `starting` until the actual vendor command PID exists.
 
+Agent run heartbeat and supervisor lease heartbeat are independent contracts.
+The former describes a child execution in project state; the latter proves the
+projects-root supervisor owner is renewing its lease.
+
 ## Orphan detection
 
 Startup and every supervisor poll inspect `running` tasks conservatively:
 
 1. Resolve `active_run_id`; missing new fields remain readable.
-2. If the recorded child PID is alive, do nothing even when heartbeat is old.
-3. If the project lock has a live owner PID, do nothing because the owner may be
+2. Compare the current process PID/start token to the recorded child identity.
+3. A matching child stays running; a mismatched token means PID reuse/stale
+   ownership. Missing old tokens use conservative PID liveness.
+4. If the project lock has a live owner PID, do nothing because the owner may be
    persisting the process result.
-4. Require the run heartbeat (or safe task/file timestamp fallback) to exceed
+5. Require the run heartbeat (or safe task/file timestamp fallback) to exceed
    `orphan_after_seconds`.
-5. Only dead/missing child + no live project owner + stale heartbeat is orphaned.
+6. Only dead/mismatched/missing child + no live project owner + stale heartbeat
+   is orphaned.
 
 This ordering deliberately prefers a stranded visible task over duplicate agent
 execution.
@@ -234,12 +315,11 @@ separate Retry operation. Unsupported transitions raise
 
 ## Supervisor locking
 
-`<projects-root>/.virtuoso-supervisor.lock` stores owner, PID, timestamp, and a
-random token using `FileLock`. A live owner prevents duplicate supervisors; a
-dead stale owner can be recovered. The lock order is:
+The renewable lease is projects-root scoped. Short filesystem locks serialize
+lease replacement and task/project/audit writes. The lock order is:
 
 ```text
-supervisor lock → project lock → task lock → audit lock
+lease guard → project lock → task lock → project/global audit or issue lock
 ```
 
 The project lock is retained across agent execution to preserve the existing
@@ -254,10 +334,32 @@ worker receives `task_not_runnable` and does not launch a duplicate adapter.
 `retry_task`, and `resume_task`. Gateways contain no transition policy.
 
 Web exposes a task table, `GET /tasks`, `GET /tasks/{project}/{task_id}`, and
-state-aware POST Cancel/Retry/Resume endpoints. Operator strings are HTML
-escaped and arbitrary stdout/stderr is not rendered as HTML. Telegram keeps
-`ALLOWED_USER_ID` authorization and adds `/tasks`, `/status <task_id>`,
-`/cancel`, `/retry`, and `/resume`.
+state-aware POST Cancel/Retry/Resume endpoints. `GET /supervisor` is read-only;
+the dashboard shows ACTIVE/OFFLINE/DEGRADED health, lease heartbeat/expiry,
+active task, queued count, and last error. Operator strings are HTML escaped and
+arbitrary stdout/stderr is not rendered as HTML. Telegram keeps
+`ALLOWED_USER_ID` authorization and exposes `/tasks`, `/status <task_id>`,
+`/cancel`, `/retry`, `/resume`, `/supervisor`, and `/issues`.
+
+## Quarantine
+
+`TaskStore.scan_tasks()` and `scan_runs()` return valid records and explicit
+`StorageIssue` values. Malformed task/run JSON is never executed, retried,
+repaired, deleted, moved, or overwritten. The source remains authoritative for
+operator repair. Issues are indexed atomically in
+`<projects-root>/.virtuoso/issues.json` with project, safe relative path, record
+type, parse error, first seen, and last seen timestamps. Web and Telegram expose
+the index without rendering raw file contents.
+
+## Terminal finalization
+
+Each run persists one requested/effective outcome, finalization reason/time, and
+stable terminal event ID under the task lock. If cancellation was durable before
+completion finalization, effective outcome is `cancelled`; once finalized, a
+later contradictory request cannot rewrite it. `claim_terminal_event()` is an
+atomic at-most-once claim, so repeated finalization cannot append contradictory
+`task.completed`, `task.failed`, and `task.cancelled` events for the same run.
+`task.cancel_requested` remains a separate non-terminal audit event.
 
 ## Agent adapter contract
 
@@ -364,7 +466,9 @@ The event is passed in `VIRTUOSO_EVENT_JSON` and project path in
 
 Copy `scripts/plugins/example_plugin/`, choose a unique `name`, update its JSON
 manifest, and place the executable files beside it. Restart the gateway so the
-registry rediscovers manifests. No core or orchestrator change is required.
+registry rediscovers manifests. For execution, restart the independent
+supervisor so its registry rediscovers manifests. No core or orchestrator change
+is required.
 
 `ScriptRunner` uses argv, captures output, and enforces timeout. It never enables
 `shell=True`.
@@ -399,6 +503,7 @@ parallelism.
 ```json
 {
   "schema_version": 1,
+  "event_id": "event_...",
   "timestamp": "...",
   "event": "task.completed",
   "project": "demo",
@@ -429,6 +534,10 @@ Important environment variables:
   override their repository defaults.
 - `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
 - `VIRTUOSO_SUPERVISOR_POLL_SECONDS` defaults to `1`.
+- `VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS` defaults to `5`.
+- `VIRTUOSO_SUPERVISOR_LEASE_TIMEOUT_SECONDS` defaults to `30`.
+- `VIRTUOSO_SUPERVISOR_STANDBY_POLL_SECONDS` defaults to `2`.
+- `VIRTUOSO_SUPERVISOR_DRAIN_SECONDS` defaults to `30`.
 - `VIRTUOSO_HEARTBEAT_SECONDS` defaults to `30`.
 - `VIRTUOSO_ORPHAN_AFTER_SECONDS` defaults to `120`.
 - `VIRTUOSO_ORPHAN_POLICY` defaults to `blocked`; `retry` is explicit opt-in.
@@ -454,7 +563,7 @@ invoke a real agent API.
 ## Deliberate limitations
 
 - No branch/worktree parallelism yet; project writes are serialized.
-- The supervisor is local/in-process and not a distributed queue.
+- The supervisor is a local independent process, not a distributed queue.
 - Restart-time termination of a surviving arbitrary PID is POSIX-only; Windows
   leaves the durable cancel request visible instead of claiming success.
 - No remote orchestrator, broker, database, Redis, Celery, or Kubernetes.
