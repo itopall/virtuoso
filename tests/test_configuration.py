@@ -35,6 +35,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults.review_mode, "operator")
         self.assertEqual(defaults.max_diff_bytes, 256 * 1024)
         self.assertEqual(defaults.web_principal, "operator:local")
+        self.assertIsNone(defaults.telegram_default_agent)
         self.assertEqual(
             defaults.authorization_config,
             defaults.repository_root / "config" / "authorization.json",
@@ -66,6 +67,7 @@ class ConfigurationTests(unittest.TestCase):
                 "VIRTUOSO_REVIEW_MODE": "operator",
                 "VIRTUOSO_WEB_PRINCIPAL": "operator:configured",
                 "VIRTUOSO_AUTHORIZATION_CONFIG": "/tmp/authorization.json",
+                "VIRTUOSO_TELEGRAM_DEFAULT_AGENT": "auto",
             }
         )
         self.assertEqual(configured.orphan_policy, "retry")
@@ -78,6 +80,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configured.workspace_mode, "worktree")
         self.assertEqual(configured.max_diff_bytes, 4096)
         self.assertEqual(configured.web_principal, "operator:configured")
+        self.assertEqual(configured.telegram_default_agent, "auto")
         self.assertEqual(
             configured.authorization_config, Path("/tmp/authorization.json")
         )

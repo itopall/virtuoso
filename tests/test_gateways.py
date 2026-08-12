@@ -150,13 +150,21 @@ class GatewayTests(unittest.TestCase):
                 self.endpoint(app, "/upload", "POST")(
                     selected_project=None,
                     description="queued web work",
-                    agent=service.agent_registry.default_agent,
+                    agent="auto",
+                    required_capabilities="code.modify",
+                    preferred_capabilities="documentation.write",
+                    excluded_agents="antigravity",
                     file=None,
                 )
             )
             self.assertEqual(response["status"], "queued")
             detail = service.get_task(response["project"], response["task_id"])
             self.assertEqual(detail.state.status, TaskStatus.QUEUED)
+            self.assertEqual(detail.state.requested_agent, "auto")
+            self.assertEqual(detail.state.required_capabilities, ["code.modify"])
+            self.assertEqual(
+                detail.state.preferred_capabilities, ["documentation.write"]
+            )
 
             async def lifespan_check():
                 async with app.router.lifespan_context(app):
@@ -202,6 +210,9 @@ class GatewayTests(unittest.TestCase):
             submission = service.submit_task("work", project_name="demo")
             service.execute_task("demo", submission.task_id)
             dashboard = self.endpoint(app, "/")()
+            self.assertIn('value="auto"', dashboard)
+            self.assertIn("code.modify", dashboard)
+            self.assertIn("Agents", dashboard)
             self.assertNotIn("<script>alert(1)</script>", dashboard)
             self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", dashboard)
 
