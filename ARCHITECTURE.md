@@ -1050,6 +1050,109 @@ This boundary owns local canonical integration only. Remote selection,
 credentials, protected-branch rules, force safety, and hosted-review semantics
 are separate concerns; no push or GitHub PR integration is attempted.
 
+## Principal model
+
+Virtuoso normalizes actors as immutable typed `Principal` values. A principal
+contains a stable ID, `operator`/`service`/`agent`/`system` type, display name,
+gateway source, authentication state, and bounded non-secret attributes. New
+review records store the principal ID in `reviewer`; publish authorization stores
+it in `authorized_by`. Legacy values such as `web-operator` remain readable and
+are never bulk-rewritten. Source describes where identity was resolved, not what
+it may do.
+
+## Authentication vs authorization
+
+Authentication establishes who sent a request. Authorization decides whether
+that principal may perform one capability in one scope. Telegram's
+`ALLOWED_USER_ID` remains the authenticated-sender boundary; the resulting
+`telegram:<numeric-id>` principal must separately have the command capability.
+The local Web resolver selects its configured principal server-side, so query or
+form data cannot select an identity.
+
+## Capability registry
+
+Known capabilities are a central enum covering task, workspace, validation,
+review, publish, issue, supervisor, code-execution, and advisory-review actions.
+Configuration rejects unknown names such as `publish.excute`. Sensitive
+capabilities include `workspace.snapshot`, `review.decide`, and
+`publish.execute`; publish execution is absent from the safe bootstrap policy
+and must be explicitly configured.
+
+## Role mapping
+
+Roles are convenience sets of explicit capabilities. There is no inheritance or
+policy DSL. The example config defines `viewer`, `operator`, `reviewer`,
+`publisher`, and `coding-agent`; principals may combine roles for local
+single-user use. Empty roles, unknown roles/capabilities, duplicates, and agent
+grants containing operator decision capabilities fail closed at startup.
+
+## Project scope
+
+Each principal applies either to explicit validated project names or the sole
+wildcard `*`. Authorization evaluates capability and project together. Global
+resources such as supervisor health have no project scope. A principal may thus
+review Project A without authority in Project B.
+
+## Authorization service
+
+`AuthorizationService` returns typed decisions and `require` raises controlled
+`AuthorizationDenied`. Gateways use it for visibility and friendly denials;
+high-risk application methods require a `Principal` and enforce it themselves.
+Direct `CoordinationService` or `PublishService` calls cannot bypass review or
+publish permission.
+
+Denied mutations emit bounded `authorization.denied` audit events with principal
+ID/type/source, capability, project, resource identity, and normalized reason.
+Headers, cookies, tokens, bodies, and policy contents are not logged. Successful
+reads do not create audit noise; mutation domain events carry principal identity
+and capability.
+
+## Gateway principal resolution
+
+`ConfiguredWebPrincipalResolver` resolves `VIRTUOSO_WEB_PRINCIPAL` without
+request input. `TelegramPrincipalResolver` maps an allowed sender to
+`telegram:<id>`. Resolver interfaces isolate future session or external-provider
+authentication from core policy; none is implemented here.
+
+## Review vs publish permissions
+
+`review.decide`, `review.rework`, and `review.reject` are separate from
+`publish.propose`, `publish.preflight`, and `publish.execute`. A reviewer can
+accept the immutable snapshot without permission to change the target. A
+publisher can merge a ready proposal without permission to accept its review.
+Local policy may grant both roles to one human; no mandatory two-person rule is
+imposed.
+
+## Agent authorization boundary
+
+Agents may receive `code.execute` and `review.suggest`. Runtime policy rejects
+`review.decide`, `review.rework`, `review.reject`, `publish.execute`, and
+`publish.cancel` for `principal_type=agent`, even under a programmatically
+misconfigured policy. An agent cannot accept or publish its own code; future
+reviewer agents remain advisory.
+
+## Audit identity
+
+Review, snapshot, manual validation, task mutation, and publish payloads record
+principal ID/type/source and capability. Historical identity is stored with the
+decision and cannot change when policy changes. Reconciliation uses durable
+authorizer identity but never gains permission to begin a merge.
+
+## Local Web trust limitation
+
+This is not multi-user Web authentication. On loopback, the configured Web
+principal is a trusted local operator. Without an authorization file, bootstrap
+permits local task/review work but omits publish capabilities. With external Web
+binding and no explicit policy, it additionally disables review decisions.
+External exposure requires a future real authentication layer; capability checks
+alone do not authenticate remote users.
+
+## Future external identity providers
+
+The resolver and policy ports can accept future session/provider identities
+without changing review/publish logic. OAuth, JWT, passwords, SSO, LDAP,
+database users, and provider integrations are deliberately outside this release.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -1090,6 +1193,11 @@ Important environment variables:
   the safe default is the canonical attached branch only.
 - `VIRTUOSO_INTEGRATION_ROOT` defaults to
   `<projects-root>/.virtuoso/integration` and must remain inside projects root.
+- `VIRTUOSO_AUTHORIZATION_CONFIG` selects strict schema-v1 authorization JSON.
+  Repository-local `config/authorization.json` is loaded by default when present;
+  otherwise a restricted compatibility policy is generated.
+- `VIRTUOSO_WEB_PRINCIPAL` defaults to `operator:local` and is resolved only on
+  the server.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
