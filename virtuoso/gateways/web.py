@@ -12,6 +12,7 @@ from virtuoso.core.models import TaskStatus
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
+from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 
 
@@ -207,6 +208,15 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (ValueError, WorkspaceError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.post("/workspaces/{project}/{workspace_id}/revalidate")
+    def revalidate_workspace(project: str, workspace_id: str):
+        try:
+            return coordination.revalidate_workspace(project, workspace_id).to_dict()
+        except InvalidReviewTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.get("/tasks/{project}/{task_id}")
     def task_detail(project: str, task_id: str):
         try:
@@ -241,6 +251,46 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.post("/tasks/{project}/{task_id}/reject")
     def reject_review(project: str, task_id: str, reason: str = Form(...)):
         return _review_operation(coordination, "rejected", project, task_id, reason)
+
+    @application.post("/tasks/{project}/{task_id}/publishes")
+    def create_publish_proposal(
+        project: str,
+        task_id: str,
+        target_branch: Optional[str] = Form(None),
+    ):
+        try:
+            selected = target_branch.strip() if target_branch else None
+            return coordination.create_publish_proposal(
+                project, task_id, selected
+            ).to_dict()
+        except InvalidPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/publishes/{project}/{task_id}/{publish_id}/preflight"
+    )
+    def run_publish_preflight(project: str, task_id: str, publish_id: str):
+        try:
+            return coordination.run_publish_preflight(
+                project, task_id, publish_id
+            ).to_dict()
+        except InvalidPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/publishes/{project}/{task_id}/{publish_id}/publish")
+    def publish(project: str, task_id: str, publish_id: str):
+        try:
+            return coordination.publish(
+                project, task_id, publish_id, "web-operator"
+            ).to_dict()
+        except InvalidPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     return application
 
@@ -291,6 +341,14 @@ def _task_row(task):
     validation = task.get("validation") or {}
     review = task.get("review") or {}
     workspace = task.get("workspace") or {}
+    publish = task.get("publish") or {}
+    preflight = publish.get("preflight_result") or {}
+    conflicts = preflight.get("conflicted_files") or []
+    publish_summary = (
+        f"{len(preflight.get('changed_files') or [])} files · "
+        f"+{int(preflight.get('insertions') or 0)} "
+        f"-{int(preflight.get('deletions') or 0)}"
+    )
     actions = []
     if task["status"] == TaskStatus.RUNNING.value:
         actions.append("cancel")
@@ -306,6 +364,12 @@ def _task_row(task):
         for action in actions
     )
     if review.get("status") == "pending":
+        if not workspace.get("snapshot_commit"):
+            buttons += (
+                f'<form method="post" action="/workspaces/{project}/'
+                f'{html.escape(str(workspace.get("workspace_id") or ""))}/revalidate">'
+                '<button type="submit">Revalidate</button></form>'
+            )
         if validation.get("status") == "passed" and not workspace.get("snapshot_commit"):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
@@ -323,6 +387,30 @@ def _task_row(task):
                 '<input name="reason" maxlength="2000" required placeholder="Reason">'
                 f'<button type="submit">{action.title()}</button></form>'
             )
+    if review.get("status") == "accepted" and not publish:
+        buttons += (
+            f'<form method="post" action="/tasks/{project}/{task_id}/publishes">'
+            '<input name="target_branch" maxlength="200" '
+            'placeholder="Default target branch">'
+            '<button type="submit">Create Publish Proposal</button></form>'
+        )
+    publish_status = publish.get("status")
+    publish_id = html.escape(str(publish.get("publish_id") or ""))
+    if publish_status in {
+        "proposed", "conflicted", "validation_failed", "failed"
+    }:
+        buttons += (
+            f'<form method="post" action="/publishes/{project}/{task_id}/'
+            f'{publish_id}/preflight">'
+            '<button type="submit">Run/Re-run Preflight</button></form>'
+        )
+    if publish_status == "ready":
+        buttons += (
+            f'<form method="post" action="/publishes/{project}/{task_id}/'
+            f'{publish_id}/publish" '
+            'onsubmit="return confirm(\'Publish this exact snapshot to the target branch?\')">'
+            '<button type="submit">Publish</button></form>'
+        )
     return (
         f'<tr><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
         f"<td>{project}</td><td>{status}</td>"
@@ -330,7 +418,16 @@ def _task_row(task):
         f"<td>{html.escape(str(task.get('current_agent') or '-'))}</td>"
         f"<td>{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}</td>"
         f"<td>{html.escape(str(validation.get('status') or '-'))}</td>"
-        f"<td>{html.escape(str(review.get('status') or 'not reviewed'))}</td>"
+        f"<td>{html.escape(str(review.get('status') or 'not reviewed'))} · publish "
+        f"{html.escape(str(publish.get('status') or 'not proposed'))}"
+        f"<br><code>{html.escape(str(publish.get('target_branch') or '-'))}</code> "
+        f"expected <code>{html.escape(str(publish.get('expected_target_head') or '-')[:12])}</code> "
+        f"merge <code>{html.escape(str(publish.get('merge_commit') or '-')[:12])}</code>"
+        f"<br>integration validation "
+        f"<code>{html.escape(str(publish.get('integration_validation_id') or '-'))}</code>"
+        f"<br>{html.escape(publish_summary)}"
+        f"<br>{html.escape(', '.join(str(item) for item in conflicts)[:500])} "
+        f"{html.escape(str(publish.get('failure_reason') or ''))}</td>"
         f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code></td>"
         f"<td>{html.escape(str(task.get('active_pid') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('last_heartbeat') or '-'))}</td>"

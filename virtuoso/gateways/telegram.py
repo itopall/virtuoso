@@ -46,6 +46,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /status <task_id> - Task detayı\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
+        "• /publishstatus <task_id> - Read-only publish durumu\n"
         "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
         "• /issues - Data ve event delivery issues\n"
@@ -148,6 +149,35 @@ async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Task bulunamadı.")
         return
     await update.message.reply_text(_format_task(detail))
+
+
+async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /publishstatus <task_id>")
+        return
+    try:
+        detail = service.find_task(context.args[0]).to_dict()
+    except TaskNotFoundError:
+        await update.message.reply_text("❌ Task bulunamadı.")
+        return
+    publish = detail.get("publish") or {}
+    preflight = publish.get("preflight_result") or {}
+    conflicts = preflight.get("conflicted_files") or []
+    await update.message.reply_text(
+        f"Publish: {publish.get('status') or 'not proposed'}\n"
+        f"ID: {publish.get('publish_id') or '-'}\n"
+        f"Target: {publish.get('target_branch') or '-'}\n"
+        f"Snapshot: {publish.get('snapshot_commit') or '-'}\n"
+        f"Expected target: {publish.get('expected_target_head') or '-'}\n"
+        f"Integration validation: {publish.get('integration_validation_id') or '-'}\n"
+        f"Conflicts: {', '.join(str(item) for item in conflicts)[:500] or '-'}\n"
+        f"Merge commit: {publish.get('merge_commit') or '-'}\n"
+        f"Reason: {publish.get('failure_reason') or '-'}\n"
+        "Publish authorization is available only through the Web/operator boundary."
+    )
 
 
 async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -329,6 +359,7 @@ def build_application(
     application.add_handler(CommandHandler("retry", retry_task))
     application.add_handler(CommandHandler("resume", resume_task))
     application.add_handler(CommandHandler("review", review_task))
+    application.add_handler(CommandHandler("publishstatus", publish_status))
     application.add_handler(CommandHandler("snapshot", snapshot_task))
     application.add_handler(CommandHandler("accept", accept_review))
     application.add_handler(CommandHandler("rework", rework_review))
@@ -358,6 +389,7 @@ def _format_task(task) -> str:
     changed = workspace.get("changed_files") or []
     validation = task.get("validation") or {}
     review = task.get("review") or {}
+    publish = task.get("publish") or {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -379,5 +411,7 @@ def _format_task(task) -> str:
         f"Review reason: {review.get('reason') or '-'}\n"
         f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
+        f"Publish: {publish.get('status') or 'not proposed'} → "
+        f"{publish.get('target_branch') or '-'}\n"
         f"Last error: {(task.get('last_error') or '-')[:500]}"
     )
