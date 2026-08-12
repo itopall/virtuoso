@@ -1,0 +1,198 @@
+import subprocess
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from virtuoso.core.models import WorkspaceStatus
+from virtuoso.core.workspaces import WorkspaceError
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.workspace_store import WorkspaceStore
+from virtuoso.vcs.worktree import GitWorktreeManager
+
+
+def git(cwd: Path, *arguments: str) -> str:
+    completed = subprocess.run(
+        ["git", *arguments],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(completed.stderr or completed.stdout)
+    return completed.stdout.strip()
+
+
+class GitWorktreeManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.projects = self.root / "projects"
+        self.project = ProjectStore.from_name(self.projects, "demo")
+        (self.project.project_path / ".gitignore").write_text(
+            ".ai/\n", encoding="utf-8"
+        )
+        (self.project.project_path / "file.txt").write_text(
+            "original\n", encoding="utf-8"
+        )
+        git(self.project.project_path, "init")
+        git(self.project.project_path, "config", "user.name", "Virtuoso Test")
+        git(
+            self.project.project_path,
+            "config",
+            "user.email",
+            "virtuoso@example.invalid",
+        )
+        git(self.project.project_path, "add", ".gitignore", "file.txt")
+        git(self.project.project_path, "commit", "-m", "initial")
+        self.base = git(self.project.project_path, "rev-parse", "HEAD")
+        self.worktree_root = self.projects / ".virtuoso" / "worktrees"
+        self.manager = GitWorktreeManager(self.projects, self.worktree_root)
+        self.tasks = TaskStore(self.project)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def task(self, description="work"):
+        return self.tasks.create_task(description, agent="fake")
+
+    def test_create_workspace_records_branch_base_and_preserves_canonical(self):
+        task = self.task()
+
+        workspace = self.manager.create_workspace(
+            self.project, task.state.id, 1, owner_supervisor_id="owner"
+        )
+
+        path = self.manager.workspace_path(workspace)
+        self.assertEqual(workspace.status, WorkspaceStatus.READY)
+        self.assertEqual(workspace.base_revision, self.base)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(git(path, "branch", "--show-current"), workspace.branch)
+        self.assertIn(
+            workspace.branch,
+            git(self.project.project_path, "branch", "--list", workspace.branch),
+        )
+        self.assertEqual(
+            (self.project.project_path / "file.txt").read_text(encoding="utf-8"),
+            "original\n",
+        )
+        persisted = WorkspaceStore(self.project).get(
+            task.state.id, workspace.workspace_id
+        )
+        self.assertEqual(persisted.owner_supervisor_id, "owner")
+
+    def test_two_worktrees_are_isolated_from_each_other_and_canonical(self):
+        first = self.manager.create_workspace(self.project, self.task("a").state.id, 1)
+        second = self.manager.create_workspace(self.project, self.task("b").state.id, 1)
+        first_path = self.manager.workspace_path(first)
+        second_path = self.manager.workspace_path(second)
+
+        (first_path / "file.txt").write_text("A\n", encoding="utf-8")
+        (second_path / "file.txt").write_text("B\n", encoding="utf-8")
+
+        self.assertEqual((first_path / "file.txt").read_text(), "A\n")
+        self.assertEqual((second_path / "file.txt").read_text(), "B\n")
+        self.assertEqual(
+            (self.project.project_path / "file.txt").read_text(), "original\n"
+        )
+
+    def test_dirty_user_code_blocks_without_losing_changes(self):
+        task = self.task()
+        source = self.project.project_path / "file.txt"
+        source.write_text("user change\n", encoding="utf-8")
+
+        with self.assertRaises(WorkspaceError) as captured:
+            self.manager.create_workspace(self.project, task.state.id, 1)
+
+        self.assertEqual(captured.exception.error_type, "workspace_dirty_repository")
+        self.assertEqual(source.read_text(encoding="utf-8"), "user change\n")
+        records, issues = WorkspaceStore(self.project).scan(task.state.id)
+        self.assertFalse(issues)
+        self.assertEqual(records[0].status, WorkspaceStatus.INVALID)
+
+    def test_non_git_project_is_controlled_and_agent_workspace_is_not_created(self):
+        other = ProjectStore.from_name(self.projects, "plain")
+        task = TaskStore(other).create_task("work", agent="fake")
+
+        with self.assertRaises(WorkspaceError) as captured:
+            self.manager.create_workspace(other, task.state.id, 1)
+
+        self.assertEqual(
+            captured.exception.error_type, "workspace_non_git_repository"
+        )
+        records, _ = WorkspaceStore(other).scan(task.state.id)
+        self.assertEqual(records[0].status, WorkspaceStatus.INVALID)
+
+    def test_validation_rejects_absolute_and_symlink_escape_metadata(self):
+        workspace = self.manager.create_workspace(
+            self.project, self.task().state.id, 1
+        )
+        with self.assertRaises(WorkspaceError):
+            self.manager.validate_workspace(
+                self.project, replace(workspace, path=str(self.root / "absolute"))
+            )
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        link = self.worktree_root / "escape"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside, target_is_directory=True)
+        relative_link = link.relative_to(self.projects).as_posix()
+        with self.assertRaises(WorkspaceError):
+            self.manager.validate_workspace(
+                self.project, replace(workspace, path=relative_link)
+            )
+
+    def test_completion_collects_status_and_numstat_without_cleanup(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        (path / "file.txt").write_text("changed\nsecond\n", encoding="utf-8")
+        (path / "new.txt").write_text("new\n", encoding="utf-8")
+
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+
+        self.assertEqual(completed.status, WorkspaceStatus.COMPLETED)
+        self.assertIn("file.txt", completed.changed_files)
+        self.assertIn("new.txt", completed.changed_files)
+        self.assertGreaterEqual(completed.insertions, 2)
+        self.assertGreaterEqual(completed.deletions, 1)
+        self.assertTrue(path.exists())
+        self.assertTrue(git(self.project.project_path, "branch", "--list", workspace.branch))
+
+    def test_concurrent_worktree_adds_are_serialized_and_distinct(self):
+        task_ids = [self.task(str(index)).state.id for index in range(4)]
+        results = []
+        errors = []
+        guard = threading.Lock()
+
+        def create(task_id):
+            try:
+                state = self.manager.create_workspace(self.project, task_id, 1)
+                with guard:
+                    results.append(state)
+            except Exception as error:
+                with guard:
+                    errors.append(error)
+
+        threads = [threading.Thread(target=create, args=(item,)) for item in task_ids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertFalse(errors)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(len({item.path for item in results}), 4)
+        self.assertEqual(len({item.branch for item in results}), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

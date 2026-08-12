@@ -32,6 +32,14 @@ class RunStatus(str, Enum):
     ORPHANED = "orphaned"
 
 
+class WorkspaceStatus(str, Enum):
+    CREATING = "creating"
+    READY = "ready"
+    IN_USE = "in_use"
+    COMPLETED = "completed"
+    INVALID = "invalid"
+
+
 @dataclass
 class TaskState:
     id: str
@@ -91,6 +99,10 @@ class RunState:
     terminal_event_name: Optional[str] = None
     terminal_event_critical_completed: bool = False
     terminal_event_emitted: bool = False
+    workspace_id: Optional[str] = None
+    workspace_path: Optional[str] = None
+    workspace_branch: Optional[str] = None
+    workspace_base_revision: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -102,6 +114,43 @@ class RunState:
         accepted = {item.name for item in fields(cls)}
         values = {key: value for key, value in payload.items() if key in accepted}
         values["status"] = RunStatus(values.get("status", RunStatus.STARTING))
+        return cls(**values)
+
+
+@dataclass
+class WorkspaceState:
+    schema_version: int
+    workspace_id: str
+    project: str
+    task_id: str
+    attempt: int
+    repository: str
+    path: str
+    branch: str
+    base_revision: str
+    created_at: str
+    status: WorkspaceStatus = WorkspaceStatus.CREATING
+    owner_run_id: Optional[str] = None
+    owner_supervisor_id: Optional[str] = None
+    completed_at: Optional[str] = None
+    changed_files: list[str] = field(default_factory=list)
+    insertions: int = 0
+    deletions: int = 0
+    git_status: str = ""
+    last_error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "WorkspaceState":
+        accepted = {item.name for item in fields(cls)}
+        values = {key: value for key, value in payload.items() if key in accepted}
+        values["status"] = WorkspaceStatus(
+            values.get("status", WorkspaceStatus.CREATING)
+        )
         return cls(**values)
 
 

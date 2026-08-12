@@ -1,0 +1,391 @@
+"""Preserve-first Git worktree implementation for task workspaces."""
+
+import re
+import shutil
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Sequence, Set, Tuple
+
+from virtuoso.core.models import WorkspaceState, WorkspaceStatus
+from virtuoso.core.workspaces import TaskWorkspaceManager, WorkspaceError
+from virtuoso.process import ProcessRunner
+from virtuoso.storage.locking import FileLock, LockTimeoutError
+from virtuoso.storage.project_store import ProjectBoundaryError, ProjectStore
+from virtuoso.storage.workspace_store import WorkspaceStore
+
+
+SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class GitWorktreeManager(TaskWorkspaceManager):
+    def __init__(
+        self,
+        projects_root: Path,
+        worktree_root: Path,
+        *,
+        process_runner: Optional[ProcessRunner] = None,
+    ) -> None:
+        self.projects_root = Path(projects_root).resolve()
+        self.worktree_root = Path(worktree_root).resolve()
+        try:
+            self.worktree_root.relative_to(self.projects_root)
+        except ValueError as error:
+            raise ProjectBoundaryError(
+                "Worktree root must be inside the configured projects root"
+            ) from error
+        self.process_runner = process_runner or ProcessRunner()
+        self.executable = shutil.which("git") or "git"
+
+    def create_workspace(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        attempt: int,
+        *,
+        owner_supervisor_id: Optional[str] = None,
+    ) -> WorkspaceState:
+        if not SAFE_TASK_ID.fullmatch(task_id) or attempt <= 0:
+            raise WorkspaceError(
+                "Invalid task workspace identity", error_type="workspace_invalid"
+            )
+        project.tasks_dir.joinpath(task_id, "state.json").resolve().relative_to(
+            project.tasks_dir.resolve()
+        )
+        workspace_id = f"workspace_{uuid.uuid4().hex}"
+        short_task = task_id.removeprefix("task_")[:12]
+        branch = (
+            f"virtuoso/task/{short_task}/attempt-{attempt}-{workspace_id[-8:]}"
+        )
+        destination = self._destination(
+            project.project_name, task_id, attempt, workspace_id
+        )
+        repository = self._relative(project.project_path)
+        path = self._relative(destination)
+        state = WorkspaceState(
+            schema_version=1,
+            workspace_id=workspace_id,
+            project=project.project_name,
+            task_id=task_id,
+            attempt=attempt,
+            repository=repository,
+            path=path,
+            branch=branch,
+            base_revision="",
+            created_at=_utc_now(),
+            owner_supervisor_id=owner_supervisor_id,
+        )
+        store = WorkspaceStore(project)
+        store.create(state)
+        try:
+            repository_root, common_dir = self._discover_repository(
+                project.project_path
+            )
+            if repository_root != project.project_path.resolve():
+                raise WorkspaceError(
+                    "Project path must be the Git repository root",
+                    error_type="workspace_invalid",
+                )
+            dirty = self._git(
+                project.project_path,
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--",
+                    ".",
+                    ":(exclude).ai",
+                    ":(exclude).ai/**",
+                ],
+            )
+            if not dirty.success:
+                raise WorkspaceError(
+                    dirty.stderr or "Cannot inspect canonical repository",
+                    error_type="workspace_create_failed",
+                )
+            if dirty.stdout.strip():
+                raise WorkspaceError(
+                    "Canonical repository has user-code changes outside .ai",
+                    error_type="workspace_dirty_repository",
+                )
+            revision = self._git(project.project_path, ["rev-parse", "HEAD"])
+            if not revision.success or not revision.stdout.strip():
+                raise WorkspaceError(
+                    revision.stderr or "Repository has no usable HEAD",
+                    error_type="workspace_create_failed",
+                )
+            state = store.update(
+                task_id,
+                workspace_id,
+                base_revision=revision.stdout.strip(),
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with self._repository_lock(common_dir, workspace_id):
+                created = self._git(
+                    project.project_path,
+                    [
+                        "worktree",
+                        "add",
+                        "-b",
+                        branch,
+                        str(destination),
+                        state.base_revision,
+                    ],
+                    timeout_seconds=60,
+                )
+            if not created.success:
+                raise WorkspaceError(
+                    created.stderr or "git worktree add failed",
+                    error_type="workspace_create_failed",
+                )
+            state = store.update(
+                task_id, workspace_id, status=WorkspaceStatus.READY
+            )
+            return self.validate_workspace(project, state)
+        except WorkspaceError as error:
+            store.update(
+                task_id,
+                workspace_id,
+                status=WorkspaceStatus.INVALID,
+                last_error=str(error)[:1000],
+            )
+            raise
+        except (OSError, ValueError, LockTimeoutError) as error:
+            store.update(
+                task_id,
+                workspace_id,
+                status=WorkspaceStatus.INVALID,
+                last_error=str(error)[:1000],
+            )
+            raise WorkspaceError(
+                str(error), error_type="workspace_create_failed"
+            ) from error
+
+    def validate_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> WorkspaceState:
+        if workspace.project != project.project_name:
+            raise WorkspaceError(
+                "Workspace project identity mismatch",
+                error_type="workspace_invalid",
+            )
+        path = self._resolve_workspace_path(workspace.path)
+        repository = self._resolve_project_path(workspace.repository)
+        if repository != project.project_path.resolve() or not path.is_dir():
+            raise WorkspaceError(
+                "Workspace repository/path is unavailable",
+                error_type="workspace_invalid",
+            )
+        repository_root, common_dir = self._discover_repository(repository)
+        workspace_root, workspace_common = self._discover_repository(path)
+        if repository_root != repository or workspace_root != path:
+            raise WorkspaceError(
+                "Workspace is not a Git worktree root",
+                error_type="workspace_invalid",
+            )
+        if common_dir != workspace_common:
+            raise WorkspaceError(
+                "Workspace Git common directory mismatch",
+                error_type="workspace_invalid",
+            )
+        branch = self._git(path, ["branch", "--show-current"])
+        if not branch.success or branch.stdout.strip() != workspace.branch:
+            raise WorkspaceError(
+                "Workspace branch mismatch", error_type="workspace_invalid"
+            )
+        return workspace
+
+    def mark_in_use(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        workspace_id: str,
+        run_id: str,
+    ) -> WorkspaceState:
+        state = WorkspaceStore(project).get(task_id, workspace_id)
+        self.validate_workspace(project, state)
+        return WorkspaceStore(project).update(
+            task_id,
+            workspace_id,
+            status=WorkspaceStatus.IN_USE,
+            owner_run_id=run_id,
+        )
+
+    def complete_workspace(
+        self, project: ProjectStore, task_id: str, workspace_id: str
+    ) -> WorkspaceState:
+        store = WorkspaceStore(project)
+        state = store.get(task_id, workspace_id)
+        path = self._resolve_workspace_path(state.path)
+        self.validate_workspace(project, state)
+        status = self._git(
+            path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )
+        names = self._git(
+            path, ["diff", "--name-only", state.base_revision, "--"]
+        )
+        numstat = self._git(
+            path, ["diff", "--numstat", state.base_revision, "--"]
+        )
+        if not status.success or not names.success or not numstat.success:
+            error = status.stderr or names.stderr or numstat.stderr or "git diff failed"
+            return store.update(
+                task_id,
+                workspace_id,
+                status=WorkspaceStatus.INVALID,
+                last_error=error[:1000],
+            )
+        changed = set(line for line in names.stdout.splitlines() if line)
+        changed.update(self._status_paths(status.stdout))
+        insertions, deletions = self._numstat(numstat.stdout)
+        return store.update(
+            task_id,
+            workspace_id,
+            status=WorkspaceStatus.COMPLETED,
+            completed_at=_utc_now(),
+            changed_files=sorted(changed),
+            insertions=insertions,
+            deletions=deletions,
+            git_status=status.stdout[:4000],
+            last_error=None,
+        )
+
+    def list_workspaces(
+        self, project: ProjectStore, task_id: Optional[str] = None
+    ) -> List[WorkspaceState]:
+        records, _ = WorkspaceStore(project).scan(task_id)
+        return records
+
+    def workspace_path(self, workspace: WorkspaceState) -> Path:
+        return self._resolve_workspace_path(workspace.path)
+
+    def _discover_repository(self, path: Path) -> Tuple[Path, Path]:
+        root = self._git(path, ["rev-parse", "--show-toplevel"])
+        common = self._git(path, ["rev-parse", "--git-common-dir"])
+        if not root.success or not common.success:
+            raise WorkspaceError(
+                root.stderr or common.stderr or "Project is not a Git repository",
+                error_type="workspace_non_git_repository",
+            )
+        root_path = Path(root.stdout.strip()).resolve()
+        raw_common = Path(common.stdout.strip())
+        common_path = (
+            raw_common.resolve()
+            if raw_common.is_absolute()
+            else (Path(path).resolve() / raw_common).resolve()
+        )
+        return root_path, common_path
+
+    def _git(
+        self,
+        cwd: Path,
+        arguments: Sequence[str],
+        *,
+        timeout_seconds: float = 30,
+    ):
+        return self.process_runner.run(
+            [self.executable, *arguments],
+            actor="git-worktree",
+            cwd=Path(cwd).resolve(),
+            timeout_seconds=timeout_seconds,
+        )
+
+    def _destination(
+        self,
+        project: str,
+        task_id: str,
+        attempt: int,
+        workspace_id: str,
+    ) -> Path:
+        destination = (
+            self.worktree_root
+            / project
+            / task_id
+            / f"attempt-{attempt}-{workspace_id[-8:]}"
+        ).resolve()
+        try:
+            destination.relative_to(self.worktree_root)
+        except ValueError as error:
+            raise ProjectBoundaryError("Worktree destination escapes root") from error
+        return destination
+
+    def _relative(self, path: Path) -> str:
+        resolved = Path(path).resolve()
+        try:
+            return resolved.relative_to(self.projects_root).as_posix()
+        except ValueError as error:
+            raise ProjectBoundaryError("Workspace path escapes projects root") from error
+
+    def _resolve_project_path(self, value: str) -> Path:
+        raw = Path(value)
+        if raw.is_absolute():
+            raise WorkspaceError(
+                "Absolute workspace metadata path is invalid",
+                error_type="workspace_invalid",
+            )
+        resolved = (self.projects_root / raw).resolve()
+        try:
+            resolved.relative_to(self.projects_root)
+        except ValueError as error:
+            raise WorkspaceError(
+                "Workspace metadata path escapes projects root",
+                error_type="workspace_invalid",
+            ) from error
+        return resolved
+
+    def _resolve_workspace_path(self, value: str) -> Path:
+        resolved = self._resolve_project_path(value)
+        try:
+            resolved.relative_to(self.worktree_root)
+        except ValueError as error:
+            raise WorkspaceError(
+                "Workspace path escapes configured worktree root",
+                error_type="workspace_invalid",
+            ) from error
+        return resolved
+
+    @staticmethod
+    def _status_paths(output: str) -> Set[str]:
+        paths: Set[str] = set()
+        records = output.split("\0")
+        index = 0
+        while index < len(records):
+            record = records[index]
+            index += 1
+            if not record:
+                continue
+            status = record[:2]
+            path = record[3:] if len(record) > 3 else ""
+            if path:
+                paths.add(path)
+            if "R" in status or "C" in status:
+                if index < len(records) and records[index]:
+                    paths.add(records[index])
+                index += 1
+        return paths
+
+    @staticmethod
+    def _numstat(output: str) -> Tuple[int, int]:
+        insertions = deletions = 0
+        for line in output.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            if parts[0].isdigit():
+                insertions += int(parts[0])
+            if parts[1].isdigit():
+                deletions += int(parts[1])
+        return insertions, deletions
+
+    @staticmethod
+    def _repository_lock(common_dir: Path, workspace_id: str) -> FileLock:
+        return FileLock(
+            common_dir / "virtuoso-worktrees.lock",
+            owner=f"worktree:{workspace_id}",
+            timeout_seconds=30,
+            stale_after_seconds=300,
+        )

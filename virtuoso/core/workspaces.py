@@ -1,0 +1,60 @@
+"""Vendor-neutral task workspace boundary."""
+
+from abc import ABC, abstractmethod
+from typing import List, Optional
+
+from virtuoso.storage.project_store import ProjectStore
+
+from .models import WorkspaceState
+
+
+class WorkspaceError(RuntimeError):
+    def __init__(self, message: str, *, error_type: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+class TaskWorkspaceManager(ABC):
+    @abstractmethod
+    def create_workspace(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        attempt: int,
+        *,
+        owner_supervisor_id: Optional[str] = None,
+    ) -> WorkspaceState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def validate_workspace(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> WorkspaceState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_in_use(
+        self,
+        project: ProjectStore,
+        task_id: str,
+        workspace_id: str,
+        run_id: str,
+    ) -> WorkspaceState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def complete_workspace(
+        self, project: ProjectStore, task_id: str, workspace_id: str
+    ) -> WorkspaceState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_workspaces(
+        self, project: ProjectStore, task_id: Optional[str] = None
+    ) -> List[WorkspaceState]:
+        raise NotImplementedError
+
+    def cleanup_workspace(
+        self, project: ProjectStore, task_id: str, workspace_id: str
+    ) -> None:
+        """Preserve-first default: implementations do not remove workspaces."""
