@@ -931,6 +931,125 @@ Append uses a dedicated audit lock, event-ID deduplication, one `os.write`, and
 `fsync`. The reader maps old records to an in-memory v0 representation and never
 rewrites them.
 
+## Publish boundary
+
+Review acceptance, publish authorization, and merge completion are three
+different facts. An accepted review proves that one immutable snapshot was
+approved; it never starts preflight or changes a target branch. `PublishService`
+is the application boundary between review state and repository publication.
+Core code calls the typed `PublishVCS` port and never constructs Git argv.
+
+The traceable chain is:
+
+```text
+Task → Workspace → Validation → Snapshot → Review → Publish
+```
+
+## Publish proposal
+
+An operator creates a proposal explicitly. Its source is always the accepted
+review's exact `snapshot_commit`, never the task worktree's current `HEAD` or
+working tree. Creation verifies the accepted review, linked passed validation,
+snapshot fingerprint, source branch ancestry, and target policy. It persists at
+`.ai/tasks/<task-id>/publishes/publish_<uuid>.json`; previous proposals are never
+overwritten and missing directories are created lazily.
+
+The compact lifecycle is `proposed → checking → ready → authorized → published`,
+with visible `conflicted`, `validation_failed`, `failed`, and `cancelled` exits.
+Only a fresh re-preflight can return a retryable blocked proposal to `ready`.
+
+## Target branch policy
+
+The default target is the canonical repository's attached current branch; no
+`main` or `master` name is hard-coded. `VIRTUOSO_PUBLISH_TARGETS` is an optional
+comma-separated exact allowlist. Without it, only that current canonical branch
+is allowed. Git `check-ref-format`, a conservative character policy, local-head
+resolution, and explicit rejection of `refs/*` and `origin/*` prevent revision
+expression/ref injection.
+
+## Conflict preflight
+
+Preflight is non-destructive to the target. It checks repository validity,
+source and target existence, canonical cleanliness, target/source ancestry, and
+diff summary. Git creates a detached integration worktree at the observed target
+head and runs a no-commit, no-fast-forward merge there. Conflict file names are
+stored, but conflict content and raw Git output are not. Conflicts become
+`conflicted`; no resolution is attempted.
+
+## Integration workspace
+
+Publish integration worktrees live under
+`<projects-root>/.virtuoso/integration/<project>/<publish-id>/`. They are distinct
+from task execution worktrees and start at the exact target head. Metadata keeps
+the path, target, source, creation time, status, and bounded conflict names.
+Conflict, validation-failure, and successful worktrees are preserve-first; this
+release has no prune, cleanup, or retention operation.
+
+## Integration validation
+
+The existing `ValidationPipeline`, profiles, `ProcessRunner`, bounded summaries,
+and `ValidationStore` are reused with the integration worktree as explicit cwd.
+Integration validation creates a new history record with `purpose=integration`
+and the publish ID. A fingerprint before and after validation detects unexpected
+tracked or non-ignored mutations. Only a clean merge plus passed, unchanged
+integration validation produces `ready`.
+
+## Target freshness
+
+Preflight stores `expected_target_head`. The repository-scoped shared
+`virtuoso-worktrees.lock` serializes publication with snapshot and
+worktree metadata operations, then Git rereads both target head
+and canonical cleanliness. Any advance becomes `publish_target_stale`; Virtuoso
+does not rebase, retry, or silently rerun preflight. Two proposals ready against
+the same head therefore cannot both publish.
+
+## Publish authorization
+
+Authorization is an explicit operator operation and is durably recorded with
+operator and timestamp before Git target mutation. Reviewer or coding-agent
+identity cannot authorize. Web exposes the final POST only for `ready` records
+and requires a browser confirmation. Telegram exposes read-only publish status;
+it has no publish mutation command.
+
+## Merge strategy
+
+The only strategy is an explicit two-parent, no-fast-forward merge commit. Even
+when the target could fast-forward to the snapshot, the merge commit preserves
+review/snapshot provenance and provides a stable future revert reference. The
+commit is created in the already validated integration worktree. If the target
+is checked out in the canonical worktree, a final `--ff-only` move to that exact
+merge commit updates its files safely; otherwise a compare-and-swap local ref
+update uses the expected old head. Dirty canonical state blocks both paths. No
+force, reset, stash, clean, automatic conflict resolution, or remote push exists.
+
+## Publish crash recovery
+
+`authorized` is intentionally restart-stable and never auto-merges. Read-only
+reconciliation examines the integration `HEAD`, commit subject, exact parent
+order (`target-before`, `snapshot`), and current target head. Only an exact proof
+marks a crash-after-merge record `published`; an unchanged target leaves it
+`authorized`, while ambiguity becomes the visible
+`publish_reconciliation_uncertain` failure. A repeated publish call first runs
+the same proof, so it cannot create a second merge commit.
+
+Terminal `publish.completed` and `publish.failed` events use stable IDs in the
+durable outbox. Missing terminal outbox records can be reconstructed from publish
+history, and audit JSONL deduplicates by event ID. Audit payloads contain IDs,
+heads, operator, result, reason, and merge commit—not patches or raw logs.
+
+## Why review acceptance does not publish
+
+Acceptance answers whether the snapshot is wanted. Publication additionally
+depends on the current target, a conflict-free combined tree, integration tests,
+target freshness, and permission to mutate a shared repository. Conflating these
+decisions would turn review into an implicit merge capability.
+
+## Why publish does not push remote
+
+This boundary owns local canonical integration only. Remote selection,
+credentials, protected-branch rules, force safety, and hosted-review semantics
+are separate concerns; no push or GitHub PR integration is attempted.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -967,6 +1086,10 @@ Important environment variables:
   `<projects-root>/.virtuoso/worktrees` and must resolve inside projects root.
 - `VIRTUOSO_MAX_PARALLEL_TASKS` defaults to `1` and bounds concurrent supervisor
   workers. Shared mode still forbids same-project parallel execution.
+- `VIRTUOSO_PUBLISH_TARGETS` optionally lists exact allowed local target branches;
+  the safe default is the canonical attached branch only.
+- `VIRTUOSO_INTEGRATION_ROOT` defaults to
+  `<projects-root>/.virtuoso/integration` and must remain inside projects root.
 - `TELEGRAM_BOT_TOKEN` and `ALLOWED_USER_ID` are required only to start Telegram.
 
 Secrets are read from the process environment and are not written to config or
@@ -987,8 +1110,10 @@ invoke a real agent API.
 
 - Worktree mode requires a clean canonical Git repository with a usable `HEAD`;
   non-Git and dirty repositories are blocked without shared-mode fallback.
-- Workspace branches are preserved locally; there is no automatic commit,
-  review, merge, cleanup, prune, or branch deletion.
+- Workspace and integration branches/worktrees are preserved locally; there is
+  no automatic review, publish, conflict resolution, cleanup, prune, or branch
+  deletion.
+- Publishing never pushes a remote and automatic rollback/revert is not exposed.
 - Same-attempt fallback shares prior agent mutations in its workspace.
 - The supervisor is a local independent process, not a distributed queue.
 - Restart-time termination of a surviving arbitrary PID is POSIX-only; Windows
