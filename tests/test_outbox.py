@@ -131,6 +131,24 @@ class EventOutboxTests(unittest.TestCase):
         self.assertEqual(self.outbox.get(event_id).delivery_status, "delivered")
         self.assertEqual(len(self.terminal_audit(event_id)), 1)
 
+    def test_older_run_without_event_name_reconstructs_from_outcome(self):
+        task, run = self.finalize_success()
+        event_id = run.state.terminal_event_id
+        (self.project.outbox_dir / f"{event_id}.json").unlink()
+        state = self.tasks.get_run(task.state.id, run.state.run_id).state
+        state.terminal_event_name = None
+        run.state_path.write_text(
+            json.dumps(state.to_dict()), encoding="utf-8"
+        )
+
+        result = EventOutboxReconciler(
+            self.tasks, self.dispatcher(), retry_seconds=0
+        ).reconcile(force=True)
+
+        self.assertEqual(result.rebuilt, 1)
+        rebuilt = self.outbox.get(event_id)
+        self.assertEqual(rebuilt.event_name, "task.completed")
+
     def test_audit_append_then_crash_before_delivered_flag_is_deduplicated(self):
         _, run = self.finalize_success()
         reconciler = EventOutboxReconciler(
