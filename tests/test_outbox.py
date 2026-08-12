@@ -239,6 +239,34 @@ class EventOutboxTests(unittest.TestCase):
         self.assertEqual(result.issues[0].record_type, "outbox_event")
         self.assertEqual(source.read_text(encoding="utf-8"), original)
 
+    def test_partial_task_run_finalization_is_visible_not_reconstructed(self):
+        task = self.tasks.create_task("work", agent="fake")
+        _, run = self.tasks.begin_run(task.state.id, "fake")
+        state = self.tasks.get_run(task.state.id, run.state.run_id).state
+        state.effective_outcome = TaskStatus.SUCCEEDED.value
+        state.terminal_event_id = "event_partial_finalization"
+        state.terminal_event_name = "task.completed"
+        run.state_path.write_text(
+            json.dumps(state.to_dict()), encoding="utf-8"
+        )
+        original_task = self.tasks.get_task(task.state.id).state_path.read_text(
+            encoding="utf-8"
+        )
+
+        result = EventOutboxReconciler(
+            self.tasks, self.dispatcher(), retry_seconds=0
+        ).reconcile(force=True)
+
+        self.assertEqual(result.rebuilt, 0)
+        self.assertEqual(result.issues[0].record_type, "outbox_link")
+        self.assertFalse(
+            (self.project.outbox_dir / "event_partial_finalization.json").exists()
+        )
+        self.assertEqual(
+            self.tasks.get_task(task.state.id).state_path.read_text(encoding="utf-8"),
+            original_task,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

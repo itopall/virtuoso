@@ -39,8 +39,11 @@ class EventOutboxReconciler:
     def reconcile(
         self, *, limit: int = 50, force: bool = False
     ) -> ReconciliationResult:
-        rebuilt = self.task_store.reconcile_terminal_outboxes()
+        rebuilt, reconstruction_issues = (
+            self.task_store.reconcile_terminal_outboxes()
+        )
         records, issues = self.outbox.scan()
+        issues = reconstruction_issues + issues
         attempted = delivered = failed = 0
         for record in records:
             if attempted >= max(0, limit):

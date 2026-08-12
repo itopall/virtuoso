@@ -27,7 +27,7 @@ from .filesystem import (
 )
 from .project_store import ProjectBoundaryError, ProjectStore
 from .locking import LockManager
-from .outbox import OutboxRecord, OutboxStore
+from .outbox import OutboxIssue, OutboxRecord, OutboxStore
 
 
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -479,15 +479,27 @@ class TaskStore:
             run = self.get_run(task_id, run_id)
             return self._ensure_terminal_outbox_unlocked(task.state, run.state)
 
-    def reconcile_terminal_outboxes(self) -> int:
+    def reconcile_terminal_outboxes(self) -> tuple[int, List[OutboxIssue]]:
         rebuilt = 0
+        issues: List[OutboxIssue] = []
         records, _ = self.scan_tasks()
         outbox = OutboxStore(self.project)
         for task in records:
             runs, _ = self.scan_runs(task.state.id)
             for run in runs:
                 state = run.state
-                if not state.terminal_event_id or not state.terminal_event_name:
+                if not state.terminal_event_id or not state.effective_outcome:
+                    continue
+                if task.state.active_run_id == state.run_id:
+                    issues.append(
+                        OutboxIssue(
+                            self.project.project_name,
+                            run.state_path,
+                            "outbox_link",
+                            "Terminal run is still active in task state; "
+                            "outbox was not reconstructed",
+                        )
+                    )
                     continue
                 try:
                     existing = outbox.get(state.terminal_event_id)
@@ -502,7 +514,7 @@ class TaskStore:
                     self.mark_terminal_event_delivered(
                         task.state.id, state.run_id, state.terminal_event_id
                     )
-        return rebuilt
+        return rebuilt, issues
 
     def mark_terminal_event_delivered(
         self, task_id: str, run_id: str, event_id: str
@@ -521,13 +533,21 @@ class TaskStore:
     def _ensure_terminal_outbox_unlocked(
         self, task: TaskState, run: RunState
     ) -> Optional[OutboxRecord]:
-        if not run.terminal_event_id or not run.terminal_event_name:
+        if not run.terminal_event_id or not run.effective_outcome:
+            return None
+        event_name = run.terminal_event_name or {
+            TaskStatus.SUCCEEDED.value: "task.completed",
+            TaskStatus.FAILED.value: "task.failed",
+            TaskStatus.BLOCKED.value: "task.failed",
+            TaskStatus.CANCELLED.value: "task.cancelled",
+        }.get(run.effective_outcome)
+        if not event_name:
             return None
         delivered = bool(run.terminal_event_emitted)
         record = OutboxRecord(
             schema_version=1,
             event_id=run.terminal_event_id,
-            event_name=run.terminal_event_name,
+            event_name=event_name,
             scope="project",
             project=task.project,
             task_id=task.id,
