@@ -1837,6 +1837,114 @@ Individual publish remains a separate explicit operator boundary; a future
 plan-level integration proposal must preserve the same freshness, validation,
 conflict, and authorization rules.
 
+## Plan-level integration
+
+A review-complete approved DAG is eligible for an explicit plan integration,
+but completion creates no integration or publish automatically. The application
+service verifies the latest non-superseded plan version, completed execution,
+exact node-task links, terminal-success task state, human accepted review, and
+workspace snapshot identity before freezing any source.
+
+## Accepted DAG snapshot set
+
+`PlanIntegrationRecord` immutably stores a topologically ordered mapping from
+node ID to task, workspace, review, snapshot commit, and snapshot parent/base
+revision. It also keeps each node's bounded changed-file/insert/delete summary.
+Later plan versions or policy changes cannot alter this source set; they create
+new integration history and supersede older records without deleting them.
+
+## Plan composition
+
+Plan composition starts an isolated detached worktree at the validated target
+HEAD. For every node in deterministic topological order, Git applies only that
+snapshot commit's single-parent delta with `cherry-pick --no-commit`. This
+provenance-aware rule deliberately does not replay the snapshot's composed-base
+ancestry, so accepted dependency changes embedded in downstream history are not
+duplicated. Independent nodes use stable internal node-ID order. A single local
+synthetic integration commit represents the final DAG state and has target HEAD
+as its sole parent. Canonical files and refs remain unchanged.
+
+## Plan integration validation
+
+The existing `ValidationPipeline` runs in the committed plan integration
+workspace with `purpose=plan_integration`. Its fingerprint binds workspace HEAD
+and cleanliness before and after checks. Required check failure or workspace
+mutation produces `validation_failed`, and no plan publish proposal can be
+created. Projects may select a named profile through strict schema-v1
+`.ai/plan-validation.json`; absence reuses the configured default profile,
+including its safe no-check behavior.
+
+## Plan publish proposal
+
+A ready integration commit becomes an immutable `PlanPublishRecord` only by an
+explicit operator action. The record names goal, approved version, integration,
+source commit, target branch, expected target HEAD, isolated preflight workspace,
+authorization identity, merge provenance, and terminal event. Task-level
+`PublishRecord` semantics remain unchanged; both flows share the same target,
+worktree, locking, merge, and graph-proof infrastructure without pretending a
+plan is one task snapshot.
+
+## Plan target freshness
+
+The target branch uses the existing strict local branch validation and allowlist;
+main/master are not hard-coded. Integration freezes its base target HEAD,
+proposal checks it, preflight checks it again, and actual merge performs an
+atomic final check under the repository lock. Any advance yields
+`plan_publish_target_stale`; there is no automatic rebase, integration replay,
+or retry.
+
+## Plan publish authorization
+
+`plan.publish.propose`, `plan.publish.preflight`, and `plan.publish.execute` are
+separate project-scoped capabilities enforced by the service. Agent principals
+are hard-denied all three. Integration readiness and clean preflight do not
+authorize mutation. Only an explicit operator Publish action persists
+authorization and may enter the ref-update boundary. Telegram remains read-only.
+
+## Plan merge provenance
+
+The publish integration worktree performs a deterministic `--no-ff` merge of
+the synthetic plan integration commit. The resulting commit has exactly two
+parents: target-before and the plan integration commit. Target advancement is
+serialized with task publishing through the repository worktree lock. This
+preserves the complete Goal → Version → Node → Review/Snapshot → Integration →
+Validation → Publish → Merge chain.
+
+## Plan publish crash recovery
+
+If a crash occurs after authorization but before merge, restart never begins a
+merge automatically. If the exact merge commit exists and target already points
+to it, reconciliation verifies the publish ID and exact two-parent graph and
+finalizes the record. If the commit exists before target movement, another
+explicit Publish action may atomically advance the still-fresh target. Changed
+or ambiguous graphs fail visibly; repeated publish produces one merge.
+
+## Plan retention
+
+Retention adds preserve-first categories for completed/blocked composed task
+bases, plan integration workspaces, and plan integration conflicts. Plan
+composition and publish worktrees enter ordinary read-only candidate discovery,
+strict ownership/fingerprint checks, immutable cleanup plans, explicit cleanup
+authorization, and exact Git worktree removal. Shipped policy keeps every new
+category ineligible, and no scheduler or automatic cleanup was added.
+
+## Plan cancellation and supersession
+
+An operator may cancel an approved/active/blocked plan only when no node is
+running, cancel-requested, or retry-waiting. Remaining queued/waiting nodes are
+durably blocked with `plan_cancelled`, cancellation identity/time are recorded,
+and scheduler reconciliation no longer releases them. Completed/superseded plans
+cannot be cancelled. A later approved version can supersede only a settled
+completed/blocked/cancelled version; history and old integrations remain.
+
+## Why plan completion does not publish
+
+Plan completion proves human review coverage of every approved node, not that
+their exact combined state passes integration checks against a fresh target and
+not that an operator authorized target mutation. Integration, validation,
+proposal, preflight, and Publish remain distinct POST-only actions. Successful
+local merge performs no remote push.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
