@@ -2607,3 +2607,143 @@ and reviewer/human outcome correlation are observations. Feeding them back into
 routing would create an unreviewed learned policy and silently change agent
 selection. Existing capability, role, preference, availability, priority, and
 deterministic tie-break rules remain the only routing inputs.
+
+## Remote delivery boundary
+
+Remote delivery begins only from an immutable, durable `published` task or plan
+publish record. `RemoteDeliveryRecord` copies its exact merge commit, local
+target head, publish identity, and task/workspace/review or
+goal/version/integration provenance. A later local branch advance cannot change
+that source. Local publish, delivery proposal, preflight, push authorization,
+push, PR proposal, PR creation, remote review, and remote merge are separate
+boundaries.
+
+## Local publish vs remote delivery
+
+Local publish changes only a configured local target ref and remains complete
+without a network. It never invokes a remote provider. Remote delivery is a
+separately disabled-by-default feature with distinct capabilities and records.
+Unpublished snapshots, worktrees, review-pending changes, and publish-ready but
+not published records cannot become remote delivery subjects.
+
+## Remote delivery subject
+
+`RemoteDeliverySubject` supports the closed types `task_publish` and
+`plan_publish`. Task provenance includes task, workspace, accepted snapshot,
+human review, and integration validation IDs. Plan provenance includes goal,
+immutable approved version, integration, and integration source commit. The
+recorded source commit is the only object eligible for transport.
+
+## Remote preflight
+
+Preflight is read-only. Generic Git inspection uses `git cat-file`, configured
+remote discovery, and `git ls-remote --heads`; it does not fetch or update local
+remote-tracking refs. It validates the local commit, allowlisted remote, strict
+source/target refs, credential usability as a normalized state, remote target
+existence, dedicated-branch collision, expected heads, and locally provable
+target divergence. Offline, auth, permission, rate-limit, and provider failures
+are bounded normalized reasons.
+
+## Remote branch policy
+
+Delivery branches use deterministic `virtuoso/task/<id>` or
+`virtuoso/plan/<id>` names. Overrides pass strict Git-ref validation and must
+remain under `virtuoso/`. `HEAD`, `refs/...`, traversal, control characters,
+spaces, lock suffixes, and injection-shaped refs are rejected. The target
+branch is never the push destination; direct protected-target push is absent.
+
+## Remote freshness
+
+Preflight records exact expected remote delivery-branch and target heads.
+Immediately before push and PR creation, both are read again. An unexpected
+change yields `remote_state_stale`; Virtuoso does not force, rebase, merge, or
+resolve divergence. An already-present delivery branch is idempotent only when
+its head is the exact recorded source commit and the preflight target is still
+fresh.
+
+## Push authorization
+
+`remote.delivery.propose`, `remote.delivery.preflight`, and
+`remote.delivery.push` are distinct capabilities. Mutations additionally
+require a human operator principal and enabled configuration. Push records the
+principal and timestamp, writes an exact journal intent, rechecks freshness,
+then passes an argv list to the Git provider. Agents, planners, reviewers, and
+service principals cannot cross this boundary.
+
+## Remote crash recovery
+
+The journal intent names delivery, remote, branch, exact source commit, and
+expected previous/target heads before the external side effect. Reconciliation
+never repeats an external mutation: it inspects the remote and finalizes only
+when the exact commit or unique branch-pair PR proves success. Missing intent,
+different heads, or multiple PRs become explicit uncertainty issues. Durable
+terminal events/outbox entries are rebuilt from stable event IDs when missing.
+
+## Pull request boundary
+
+`PullRequestRecord` is separate from delivery and is eligible only after a
+delivery is durably `pushed`. It binds the provider repository identity,
+dedicated source branch, explicit target branch, exact source commit, bounded
+redacted title/body, preflight target head, authorization, remote number, safe
+URL, checks summary, and observed external state. Delivery completion never
+creates a PR proposal or PR.
+
+## PR creation authorization
+
+PR proposal/preflight and PR create use separate capabilities and actions.
+Before create, the provider queries the exact repository/source/target tuple.
+One existing PR is reconciled, zero permits one explicit create, and multiple
+records are quarantined as ambiguous. A second create action returns the same
+durable PR identity.
+
+## PR status observation
+
+Status refresh is explicit and read-only. Structured provider fields map to
+`open`, `closed`, `merged`, or `unknown`, and checks to `pending`, `success`,
+`failure`, or `unknown`. GitHub review/approval remains external evidence and
+does not become a Virtuoso `ReviewRecord`. An externally merged PR is recorded
+as observed state, not as a Virtuoso-authorized merge.
+
+## Remote merge prohibition
+
+The provider port deliberately exposes no merge, approve-review, enable
+auto-merge, branch-delete, CI rerun, or repository-administration method.
+Neither the service nor Web/Telegram gateways have such an action. Remote
+branches are retained after close/merge.
+
+## Credential handling
+
+Virtuoso creates no credential store and never discovers secret values.
+Transport relies on externally configured Git credential helpers or SSH agents;
+the optional GitHub provider relies on existing `gh` authentication. URLs are
+redacted before persistence, audit, or display, provider stderr becomes only a
+normalized reason, and PR text passes through `ContextRedactor`.
+
+## GitHub provider
+
+Generic Git transport and GitHub collaboration are separate ports. The optional
+`gh` implementation verifies the executable, version/help contracts,
+noninteractive auth status, and machine-readable JSON fields before use. It
+ignores human-formatted create output and resolves the created identity through
+an exact structured query. Common HTTPS and SSH remotes map to the same strict
+host/owner/repository identity; unproven custom remotes retain generic push but
+cannot create GitHub PRs. In the Phase 21 development environment `gh` was not
+installed, so the real provider correctly reports unavailable; tests use a
+contract-faithful fake for PR side effects.
+
+## Offline behavior
+
+Remote features ship disabled. Network or provider failure changes only the
+remote record/preflight result and never blocks local task, review, plan,
+publish, observability, or replay pages. There is no background retry loop;
+preflight, push, create, refresh, and forward reconciliation are explicit
+operator actions.
+
+## Observability integration
+
+Task and goal timelines derive proposal, preflight, authorization, push, PR
+creation, and observed-state items from durable records. Decision trace includes
+local publish → delivery → PR links. Replay export adds only local publish,
+delivery, and PR record IDs to its durable references and performs no network
+request. Remote measurements do not influence routing, review, planning, or
+publish authority.
