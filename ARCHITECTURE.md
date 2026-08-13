@@ -1500,13 +1500,119 @@ enums, registries, services, and configuration. Agent principals remain denied
 review decisions, publish execution, and cleanup execution even if an adapter
 declares advisory `review.suggest`.
 
-## Future LLM requirement resolver
+## Advisory requirement analyzer
 
-The resolver port can later compose metadata, project policy, planner, or LLM
-implementations while keeping router input stable. This release deliberately
-activates only deterministic metadata/policy/default resolution. There is no
-keyword table, regex prompt classifier, model call, embedding, decomposition,
-DAG, voting, or learned router.
+`TaskRequirementAnalyzer` is an optional advisory port that may inspect bounded
+task text. It is invoked only by an explicit operator action and never by task
+submission, claim, retry, or rework. Analysis creates no workspace, launches no
+coding adapter, edits no repository file, and calls neither resolver nor router.
+
+## Suggestion vs resolution
+
+`RequirementSuggestion` is untrusted advice. `ResolvedTaskRequirements` remains
+the authoritative output of deterministic system/project/task composition.
+Only an accepted or modified operator decision copies typed capability values
+into pre-claim task metadata. `AgentRouter` continues to receive only a resolved
+typed projection and never sees task prose, analyzer identity, prompt, or
+confidence.
+
+## Structured analyzer output
+
+Analyzer stdout must be one strict schema-v1 JSON object containing known
+required/preferred agent capabilities, a closed task kind, confidence from 0
+through 1, and a concise reason of at most 2000 characters. Unknown fields or
+capabilities, duplicates, required/preferred overlap, invalid kind/confidence,
+oversized or empty reason, invalid JSON, and output over 16 KiB are rejected.
+Confidence is display metadata, never a routing score or acceptance threshold.
+
+## Analyzer adapters
+
+Analyzer configuration is separate from `agents.json`. The shipped
+`config/analyzers.json` has no default and no enabled analyzer. A configured CLI
+adapter uses the shared `ProcessRunner`, an argv list, one explicit `{prompt}`
+placeholder, and a bounded timeout; it never uses a shell. Virtuoso ships no
+hard-coded Codex, Claude, or Gemini analyzer argv, so no unverified vendor CLI
+contract is assumed. Multiple configured analyzers are selectable, but no
+voting or automatic combination occurs.
+
+The prompt contains only bounded task text, project name, known capabilities,
+the four routing-policy summary lists, and the JSON output contract. It excludes
+authorization policy, environment values, tokens, Git credentials, repository
+contents/history, and requests only a concise reason—not hidden reasoning.
+
+## Suggestion lifecycle
+
+Original records are append-created as `generated` or `failed` under
+`.ai/tasks/<task-id>/suggestions/suggestion_<uuid>.json`. Operator decisions are
+separate immutable records under `suggestions/decisions/decision_<uuid>.json`.
+Effective views expose `accepted`, `modified`, `rejected`, or `superseded`
+without overwriting analyzer output. Multiple analysis actions append history;
+there is no automatic retry.
+
+## Source fingerprint/freshness
+
+Each suggestion hashes normalized task Markdown, requested agent, explicit
+required/preferred capabilities, and exclusions. Acceptance rechecks this
+SHA-256 fingerprint under the task lock. Description or metadata amendment makes
+old advice stale; stale or already-claimed tasks fail before metadata mutation.
+Accepted suggestion and decision IDs are validated together when task state is
+read.
+
+## Operator acceptance
+
+`requirements.analyze` permits explicit analysis; `requirements.decide` permits
+accept, modify, or reject. Both are service-enforced and project-scoped. Agent
+principals are hard-denied these capabilities even if misconfigured. Exact
+acceptance applies the suggestion's capability sets only while the task is
+queued and never claimed. Confidence 1.0 changes nothing by itself.
+
+## Modified acceptance
+
+Modify-and-accept validates operator-selected values against the closed
+`AgentTaskCapability` registry, persists them on a separate decision record,
+and links that decision from task state. The original suggestion remains
+historical input. Rejection records principal and reason but does not mutate
+task requirements.
+
+## Advisory provenance
+
+Accepted task state stores both suggestion and decision IDs. The next
+resolution attributes applied capability values to
+`accepted_advisory:<suggestion-id>` and adds an explicit advisory source marker.
+This preserves the Task → Suggestion → Operator decision → Resolution → Routing
+chain. `decided_by` is the immutable principal ID; analyzer name/version remain
+separate from operator identity.
+
+## Composition version
+
+Every new requirement resolution declares `composition_version: 1`. Legacy
+records without the field read as version 1. The version identifies the
+system-default/project-policy/task-metadata/accepted-advisory composition
+contract independently from record schema and policy fingerprint.
+
+## Analyzer failure isolation
+
+Unavailable executable, timeout, nonzero exit, invalid JSON, and schema failure
+produce a bounded durable `failed` suggestion plus audit visibility. They never
+change task status or metadata. The task can still follow its deterministic
+explicit/project/default requirements; analyzer retries require another
+operator action.
+
+## Why router remains deterministic
+
+AI output cannot construct a routing request. Only operator-linked metadata
+enters the existing deterministic resolver, after which required eligibility,
+preference scoring, priority, and stable tie breaking remain unchanged.
+Suggestion preview runs current deterministic resolution/routing without
+persisting a decision, task, workspace, event, or process.
+
+## Future planner/analyzer composition
+
+The analyzer port may later support another advisory provider or planner, but
+versioned composition and explicit operator acceptance remain the integration
+boundary. This release adds no keyword/regex classifier, embeddings,
+decomposition, DAG, reviewer agent, ensemble, learned router, or automatic
+acceptance.
 
 ## Gateways and configuration
 
@@ -1523,6 +1629,8 @@ Important environment variables:
 - `VIRTUOSO_MAX_UPLOAD_BYTES` defaults to 10 MiB.
 - `VIRTUOSO_PROJECTS_ROOT`, `VIRTUOSO_AGENT_CONFIG`, `VIRTUOSO_PLUGIN_ROOT` may
   override their repository defaults.
+- `VIRTUOSO_ANALYZER_CONFIG` selects the separate strict analyzer registry;
+  shipped configuration is disabled and has no default analyzer.
 - `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
 - `VIRTUOSO_SUPERVISOR_POLL_SECONDS` defaults to `1`.
 - `VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS` defaults to `5`.
