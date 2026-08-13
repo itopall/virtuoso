@@ -1285,13 +1285,106 @@ policy from operator authorization capabilities. In particular,
 `review.suggest` never grants `review.decide`, and no agent capability grants
 `publish.execute` or `cleanup.execute`.
 
-## Task requirements
+## Task requirement resolution
 
-Task state stores `requested_agent`, `routing_mode`, explicit required and
-preferred capabilities, exclusions, the latest `selected_agent`, and the
-current `routing_decision_id`. Requirements come only from task metadata,
-gateway fields, CLI flags, or the conservative `code.modify` default. Virtuoso
-does not inspect prompt prose or infer requirements from keywords.
+`TaskRequirementResolver` is the typed boundary between durable task input and
+agent routing. The current `CompositeTaskRequirementResolver` consumes only
+explicit task metadata, the project-local routing policy, and the conservative
+system default. It produces immutable `ResolvedTaskRequirements`; it never
+reads task prose, invokes an agent, or chooses an adapter.
+
+The supervisor order is claim, resolve, persist the resolution, link task
+state, route, persist the decision, create the worktree, then execute. A
+resolution failure therefore blocks the task as `requirement_resolution_failed`
+before filesystem or agent-process creation. An invalid policy affects only
+that project; other projects continue normally and a bounded runtime issue is
+visible to the operator.
+
+## Requirement sources
+
+Every resolved value has a compact source record: `task_metadata`,
+`project_policy`, or `system_default`. The source list is field/value based,
+not a general provenance graph. Prompts, policy file contents, and credentials
+are excluded from requirement audit events.
+
+Task state retains the raw explicit required/preferred capabilities and agent
+exclusions as user input. It links the latest `requirement_resolution_id`,
+`routing_decision_id`, and selected agent; those links do not replace immutable
+history.
+
+## Project routing policy
+
+An optional `<project>/.ai/routing.json` uses strict schema version 1:
+
+```json
+{
+  "schema_version": 1,
+  "required_capabilities": ["test.write"],
+  "preferred_capabilities": ["architecture.analyze"],
+  "preferred_agents": ["claude"],
+  "excluded_agents": []
+}
+```
+
+Missing policy is normal. Unknown fields, capabilities, agents, duplicates,
+invalid types, `auto` as an agent key, and preferred/excluded overlap fail
+closed. Policy files are loaded at each resolution, so a later attempt may use
+a changed policy without rewriting earlier records.
+
+## Resolution precedence
+
+Resolution uses field-specific deterministic merge rules rather than a general
+override hierarchy. Project policy supplies project invariants and preferences;
+explicit metadata adds task-specific requirements and preferences. The system
+default applies only when the combined required set is empty. Ordered unions
+preserve first occurrence and remove duplicates.
+
+## Required union semantics
+
+Project-required and task-required capabilities are unioned. A task cannot
+silently remove a project minimum. If both inputs are empty, `code.modify` is
+the sole required capability. Every automatic candidate must still match the
+entire resolved set.
+
+## Preferred semantics
+
+Project and task preferred capabilities are unioned. Each matched preferred
+capability adds 1000 routing points after mandatory eligibility checks. A
+preference can rank eligible agents but cannot make an ineligible agent
+eligible.
+
+## Agent exclusions
+
+Project and task exclusions are unioned. Project exclusion also blocks an
+explicit request for that adapter; it is treated as a policy constraint rather
+than a scoring hint. Exclusion never falls back to an unavailable or
+capability-mismatched candidate.
+
+## Preferred agents
+
+The project may name preferred adapters. An eligible preferred adapter receives
+a fixed 101-point bonus: stronger than the maximum configured priority, weaker
+than one preferred-capability match. Preferred adapters are not accepted from
+raw task metadata in this release, and the bonus never bypasses enabled,
+availability, exclusion, or required-capability checks.
+
+## Resolution persistence
+
+Every resolution is append-created under
+`.ai/tasks/<task-id>/requirements/requirement_<uuid>.json`. It records task,
+project, outer attempt, normalized sets, sources, creation time, stable event
+ID, and the SHA-256 fingerprint of normalized policy JSON when a policy exists.
+Retry and rework append new records; no prior record is overwritten. Existing
+tasks with no link or history remain readable.
+
+## Resolution vs routing
+
+Requirement resolution answers what the task requires. `AgentRouter` receives
+only a typed `ResolvedTaskRequirements` projection and answers which eligible
+agent should execute it. The router does not interpret provenance or policy
+files. `AgentOrchestrator` remains responsible for how the selected adapter is
+executed, while principal authorization remains the separate boundary for who
+may approve, publish, or clean.
 
 ## Automatic routing
 
@@ -1323,12 +1416,15 @@ Required capability match is mandatory rather than scored. Among eligible
 automatic candidates, the score is:
 
 ```text
-(matched preferred capability count × 1000) + configured priority
+(matched preferred capability count × 1000)
++ (preferred agent ? 101 : 0)
++ configured priority
 ```
 
-Priority is an integer from 0 through 100, so one preferred match always wins
-over priority. Equal scores use ascending stable agent key. There is no
-randomness, learned quality score, live pricing, or network lookup.
+Priority is an integer from 0 through 100, so a project agent preference beats
+priority while one preferred capability beats both. Equal scores use ascending
+stable agent key. There is no randomness, learned quality score, live pricing,
+or network lookup.
 
 ## Availability
 
@@ -1342,19 +1438,49 @@ selection fails safely instead of choosing another agent.
 
 Every selected or failed decision is append-created under
 `.ai/tasks/<task-id>/routing/routing_<uuid>.json`. Records include mode,
-requirements, exclusions, candidate eligibility/scores, bounded reasons,
-selected agent, attempt, timestamp, and a stable event ID. Task state only links
-the latest decision; immutable history is never overwritten. `routing.selected`
-and `routing.failed` go to local audit handlers. They are not terminal task
-events and therefore do not enter the terminal outbox.
+resolved requirements, preferred/excluded agents, requirement resolution ID,
+candidate eligibility/scores, bounded reasons, selected agent, attempt,
+timestamp, and a stable event ID. Task state only links the latest decision;
+immutable history is never overwritten. `routing.selected` and `routing.failed`
+go to local audit handlers. They are not terminal task events and therefore do
+not enter the terminal outbox.
+
+The same audit-only policy applies to `requirements.resolved`,
+`requirements.failed`, and `task.requirements_amended`. Requirement and routing
+records are durable source data, while these non-terminal decisions do not use
+the terminal task outbox.
 
 ## Retry/rework routing
 
 An automatic task is re-evaluated on every newly claimed outer attempt, so a
-retry or review rework can choose a different currently available eligible
-agent. Earlier routing, run, workspace, validation, and review records remain.
-An explicit task retains its requested agent and records a new explicit
-decision on the next attempt.
+retry or review rework first creates a new requirement resolution and then can
+choose a different currently available eligible agent. A policy edit between
+attempts is therefore deliberate and visible through distinct policy
+fingerprints. Earlier requirement, routing, run, workspace, validation, and
+review records remain. An explicit task retains its requested agent and records
+new resolution and explicit decision records on the next attempt.
+
+## Routing preview
+
+The read-only preview path loads current project policy, resolves supplied
+metadata, and runs the same registry and availability checks as actual routing.
+It requires `task.read`, but creates no task, requirement record, routing
+record, workspace, audit event, or process. Given identical configuration and
+availability it returns the same candidate scoring and selection.
+
+Queued, never-claimed tasks may have explicit requirement metadata amended by
+a principal with `task.submit`. The amendment is rejected after the first
+claim and emits a bounded audit event. No new authorization capability is
+introduced solely for this narrow pre-claim operation.
+
+## Requirement and routing link reconciliation
+
+A crash may occur after append-only resolution or routing persistence but
+before the latest ID reaches task state. Startup reconciliation links a record
+only when task ID, project, current outer attempt, and resolution relationship
+match exactly and there is one unambiguous candidate. Competing records or a
+failed decision produce an operator-visible issue; reconciliation never guesses
+or rewrites history.
 
 ## Router vs fallback
 
@@ -1374,13 +1500,13 @@ enums, registries, services, and configuration. Agent principals remain denied
 review decisions, publish execution, and cleanup execution even if an adapter
 declares advisory `review.suggest`.
 
-## Future task requirement resolver
+## Future LLM requirement resolver
 
-`RoutingRequest` is the stable input boundary for a future
-`TaskRequirementResolver`. The current resolver is explicit metadata plus a
-generic default. A later planner or advisory classifier can produce the same
-typed request, but no AI task analyzer, decomposition, DAG, voting, or learned
-router exists in this release.
+The resolver port can later compose metadata, project policy, planner, or LLM
+implementations while keeping router input stable. This release deliberately
+activates only deterministic metadata/policy/default resolution. There is no
+keyword table, regex prompt classifier, model call, embedding, decomposition,
+DAG, voting, or learned router.
 
 ## Gateways and configuration
 
