@@ -1,11 +1,29 @@
 """Project-local immutable goals/plans and mutable execution links."""
 import json, re
-from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus
+from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus
 from .filesystem import atomic_create_json, atomic_write_json
 from .locking import FileLock
 from .project_store import ProjectBoundaryError, ProjectStore
 
 SAFE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+INTEGRATION_TRANSITIONS={
+    PlanIntegrationStatus.COMPOSING:{PlanIntegrationStatus.COMPOSED,PlanIntegrationStatus.CONFLICTED,PlanIntegrationStatus.FAILED,PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.COMPOSED:{PlanIntegrationStatus.READY,PlanIntegrationStatus.VALIDATION_FAILED,PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.VALIDATION_FAILED:{PlanIntegrationStatus.READY,PlanIntegrationStatus.VALIDATION_FAILED,PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.READY:{PlanIntegrationStatus.READY,PlanIntegrationStatus.VALIDATION_FAILED,PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.CONFLICTED:{PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.FAILED:{PlanIntegrationStatus.SUPERSEDED},
+    PlanIntegrationStatus.SUPERSEDED:set(),
+}
+PUBLISH_TRANSITIONS={
+    PlanPublishStatus.PROPOSED:{PlanPublishStatus.CHECKING,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED},
+    PlanPublishStatus.CHECKING:{PlanPublishStatus.READY,PlanPublishStatus.CONFLICTED,PlanPublishStatus.FAILED},
+    PlanPublishStatus.READY:{PlanPublishStatus.CHECKING,PlanPublishStatus.AUTHORIZED,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED},
+    PlanPublishStatus.CONFLICTED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED},
+    PlanPublishStatus.FAILED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED},
+    PlanPublishStatus.AUTHORIZED:{PlanPublishStatus.PUBLISHED,PlanPublishStatus.FAILED},
+    PlanPublishStatus.PUBLISHED:set(),PlanPublishStatus.CANCELLED:set(),
+}
 class PlanStoreIssue:
     def __init__(self,project,path,record_type,error): self.project=project; self.path=path; self.record_type=record_type; self.error=error
 
@@ -49,6 +67,30 @@ class PlanStore:
         if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.decision_id)
         return value
     def decisions(self,goal_id): return self._scan(self._goal_root(goal_id)/"decisions","decision_*.json",PlanDecision.from_dict,"plan_decision")
+    def create_integration(self,value):
+        path=self._goal_root(value.goal_id)/"integrations"/f"{value.integration_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.integration_id)
+        return value
+    def get_integration(self,goal_id,integration_id):
+        value=PlanIntegrationRecord.from_dict(self._read(self._goal_root(goal_id)/"integrations"/f"{integration_id}.json")); self._identity(value.integration_id,integration_id); return value
+    def update_integration(self,value):
+        current=self.get_integration(value.goal_id,value.integration_id)
+        if (current.plan_version_id,current.node_snapshots,current.composition_order,current.base_target_branch,current.base_target_head)!=(value.plan_version_id,value.node_snapshots,value.composition_order,value.base_target_branch,value.base_target_head): raise ValueError("Plan integration source is immutable")
+        if value.status!=current.status and value.status not in INTEGRATION_TRANSITIONS[current.status]:raise ValueError("Invalid plan integration transition")
+        atomic_write_json(self._goal_root(value.goal_id)/"integrations"/f"{value.integration_id}.json",value.to_dict()); return value
+    def integrations(self,goal_id): return self._scan(self._goal_root(goal_id)/"integrations","integration_*.json",PlanIntegrationRecord.from_dict,"plan_integration")
+    def create_publish(self,value):
+        path=self._goal_root(value.goal_id)/"publishes"/f"{value.publish_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.publish_id)
+        return value
+    def get_publish(self,goal_id,publish_id):
+        value=PlanPublishRecord.from_dict(self._read(self._goal_root(goal_id)/"publishes"/f"{publish_id}.json")); self._identity(value.publish_id,publish_id); return value
+    def update_publish(self,value):
+        current=self.get_publish(value.goal_id,value.publish_id)
+        if (current.plan_version_id,current.integration_id,current.source_commit,current.target_branch)!=(value.plan_version_id,value.integration_id,value.source_commit,value.target_branch): raise ValueError("Plan publish source and target are immutable")
+        if value.status!=current.status and value.status not in PUBLISH_TRANSITIONS[current.status]:raise ValueError("Invalid plan publish transition")
+        atomic_write_json(self._goal_root(value.goal_id)/"publishes"/f"{value.publish_id}.json",value.to_dict()); return value
+    def publishes(self,goal_id): return self._scan(self._goal_root(goal_id)/"publishes","plan_publish_*.json",PlanPublishRecord.from_dict,"plan_publish")
     def scan_goals(self):
         values=[]; issues=[]
         if not self.root.is_dir(): return values,issues
@@ -56,6 +98,17 @@ class PlanStore:
             try: values.append(Goal.from_dict(self._read(path)))
             except Exception as error: issues.append(PlanStoreIssue(self.project.project_name,path,"goal",str(error)))
         return values,issues
+    def scan_issues(self):
+        goals,issues=self.scan_goals()
+        for goal in goals:
+            for scanner in (self.proposals,self.versions,self.decisions,self.integrations,self.publishes):
+                _,selected=scanner(goal.goal_id); issues.extend(selected)
+            versions,_=self.versions(goal.goal_id)
+            for version in versions:
+                _,selected=self.links(goal.goal_id,version.version_id); issues.extend(selected)
+                try:self.get_execution(goal.goal_id,version.version_id)
+                except (OSError,ValueError,TypeError) as error:issues.append(PlanStoreIssue(self.project.project_name,self._execution_path(goal.goal_id,version.version_id),"plan_execution",str(error)))
+        return issues
     def operation_lock(self,goal_id): return FileLock(self.project.ai_dir/"locks"/f"goal-{goal_id}.lock",owner="goal:operation",timeout_seconds=5,stale_after_seconds=300)
     def _scan(self,root,pattern,parser,kind):
         values=[]; issues=[]

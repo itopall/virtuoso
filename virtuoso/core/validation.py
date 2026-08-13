@@ -38,9 +38,10 @@ class ValidationCheck:
 
 
 class ValidationProfile:
-    def __init__(self, name: str, checks: List[ValidationCheck]) -> None:
+    def __init__(self, name: str, checks: List[ValidationCheck], source_path: Optional[Path] = None) -> None:
         self.name = name
         self.checks = checks
+        self.source_path = Path(source_path).resolve() if source_path else None
 
     @classmethod
     def from_file(cls, path: Path, profile: str = "default") -> "ValidationProfile":
@@ -91,7 +92,7 @@ class ValidationProfile:
             checks.append(
                 ValidationCheck(name, list(command), float(timeout), required, working, environment)
             )
-        return cls(profile, checks)
+        return cls(profile, checks, Path(path))
 
 
 class ValidationPipeline:
@@ -127,6 +128,7 @@ class ValidationPipeline:
         workspace_id: str,
         path: Path,
         fingerprint: Callable[[], str],
+        purpose: str = "integration",
     ) -> ValidationResult:
         """Reuse the configured commands with an explicit integration cwd."""
         return self._run_at(
@@ -135,7 +137,7 @@ class ValidationPipeline:
             workspace_id=workspace_id,
             path=Path(path).resolve(),
             fingerprint=fingerprint,
-            purpose="integration",
+            purpose=purpose,
             publish_id=publish_id,
         )
 

@@ -50,6 +50,23 @@ class PublishReconciliation:
 
 
 @dataclass(frozen=True)
+class PlanCompositionSource:
+    node_id: str
+    snapshot_commit: str
+    base_revision: str
+
+
+@dataclass(frozen=True)
+class PlanCompositionResult:
+    success: bool
+    workspace: Optional[IntegrationWorkspaceState] = None
+    integration_commit: Optional[str] = None
+    fingerprint: Optional[str] = None
+    diff_summary: Optional[Dict[str, object]] = None
+    reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class CleanupInspection:
     valid: bool
     exists: bool
@@ -98,6 +115,40 @@ class PublishVCS(ABC):
         target: PublishTarget,
         source_commit: str,
     ) -> IntegrationPreparation:
+        raise NotImplementedError
+
+    @abstractmethod
+    def compose_plan_integration(
+        self,
+        repository: Path,
+        integration_root: Path,
+        integration_id: str,
+        target: PublishTarget,
+        sources: Sequence[PlanCompositionSource],
+    ) -> PlanCompositionResult:
+        raise NotImplementedError
+
+    @abstractmethod
+    def prepare_commit_integration_workspace(
+        self,
+        repository: Path,
+        integration_root: Path,
+        publish_id: str,
+        target: PublishTarget,
+        source_commit: str,
+    ) -> IntegrationPreparation:
+        raise NotImplementedError
+
+    @abstractmethod
+    def committed_integration_fingerprint(
+        self, workspace: IntegrationWorkspaceState
+    ) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def snapshot_diff_summary(
+        self, repository: Path, base_revision: str, snapshot_commit: str
+    ) -> Dict[str, object]:
         raise NotImplementedError
 
     @abstractmethod

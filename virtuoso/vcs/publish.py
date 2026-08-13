@@ -16,6 +16,8 @@ from virtuoso.storage.project_store import ProjectBoundaryError
 
 from .base import (
     IntegrationPreparation,
+    PlanCompositionResult,
+    PlanCompositionSource,
     PublishMergeResult,
     PublishReconciliation,
     PublishTarget,
@@ -122,6 +124,33 @@ class GitPublishManager(PublishVCS):
         source_commit: str,
     ) -> IntegrationPreparation:
         repository = self._repository(repository)
+        if not self.verify_snapshot(
+            repository, self._source_branch(repository, source_commit), source_commit
+        ):
+            return IntegrationPreparation(False, reason="publish_source_invalid")
+        return self._prepare_commit_workspace(
+            repository, integration_root, publish_id, target, source_commit
+        )
+
+    def prepare_commit_integration_workspace(
+        self,
+        repository: Path,
+        integration_root: Path,
+        publish_id: str,
+        target: PublishTarget,
+        source_commit: str,
+    ) -> IntegrationPreparation:
+        repository = self._repository(repository)
+        exists = self._git(repository, ["cat-file", "-e", f"{source_commit}^{{commit}}"])
+        if not COMMIT.fullmatch(source_commit) or not exists.success:
+            return IntegrationPreparation(False, reason="publish_source_invalid")
+        return self._prepare_commit_workspace(
+            repository, integration_root, publish_id, target, source_commit
+        )
+
+    def _prepare_commit_workspace(
+        self, repository, integration_root, publish_id, target, source_commit
+    ):
         requested_root = Path(integration_root).resolve()
         if requested_root != self.integration_root:
             raise ProjectBoundaryError("Unexpected integration root")
@@ -134,9 +163,6 @@ class GitPublishManager(PublishVCS):
         current = self._branch_head(repository, target.branch)
         if current != target.head:
             return IntegrationPreparation(False, reason="publish_target_stale")
-        if not self.verify_snapshot(repository, self._source_branch(repository, source_commit), source_commit):
-            return IntegrationPreparation(False, reason="publish_source_invalid")
-
         destination = (
             self.integration_root
             / repository.name
@@ -199,6 +225,176 @@ class GitPublishManager(PublishVCS):
             workspace=workspace,
             fingerprint=self.integration_fingerprint(workspace),
             diff_summary=summary,
+        )
+
+    def compose_plan_integration(
+        self,
+        repository: Path,
+        integration_root: Path,
+        integration_id: str,
+        target: PublishTarget,
+        sources: Sequence[PlanCompositionSource],
+    ) -> PlanCompositionResult:
+        repository = self._repository(repository)
+        if Path(integration_root).resolve() != self.integration_root:
+            raise ProjectBoundaryError("Unexpected integration root")
+        if not sources:
+            return PlanCompositionResult(False, reason="plan_snapshot_set_empty")
+        if not self.canonical_is_clean(repository):
+            return PlanCompositionResult(False, reason="publish_target_dirty")
+        if self._target_checked_out_elsewhere(repository, target.branch):
+            return PlanCompositionResult(
+                False, reason="publish_target_checked_out_elsewhere"
+            )
+        if self._branch_head(repository, target.branch) != target.head:
+            return PlanCompositionResult(False, reason="plan_publish_target_stale")
+        destination = (
+            self.integration_root / repository.name / "plan" / integration_id
+            / f"composition-{uuid.uuid4().hex[:12]}"
+        ).resolve()
+        destination.relative_to(self.integration_root)
+        _, common = self._discover(repository)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self._repository_lock(common, integration_id):
+                created = self._git(
+                    repository,
+                    ["worktree", "add", "--detach", str(destination), target.head],
+                    timeout_seconds=60,
+                )
+                if not created.success:
+                    return PlanCompositionResult(
+                        False, reason="plan_integration_workspace_failed"
+                    )
+                for source in sources:
+                    if not self._verify_snapshot_parent(
+                        repository, source.snapshot_commit, source.base_revision
+                    ):
+                        workspace = self._plan_workspace(
+                            integration_id, destination, target, source.snapshot_commit,
+                            "failed", (),
+                        )
+                        return PlanCompositionResult(
+                            False, workspace=workspace,
+                            reason="plan_snapshot_provenance_invalid",
+                        )
+                    applied = self._git(
+                        destination,
+                        ["cherry-pick", "--no-commit", source.snapshot_commit],
+                        timeout_seconds=120,
+                    )
+                    conflicts = self._conflicts(destination)
+                    if conflicts:
+                        workspace = self._plan_workspace(
+                            integration_id, destination, target,
+                            source.snapshot_commit, "conflicted", conflicts,
+                        )
+                        return PlanCompositionResult(
+                            False, workspace=workspace,
+                            reason="plan_integration_conflicted",
+                        )
+                    if not applied.success:
+                        workspace = self._plan_workspace(
+                            integration_id, destination, target,
+                            source.snapshot_commit, "failed", (),
+                        )
+                        return PlanCompositionResult(
+                            False, workspace=workspace,
+                            reason="plan_integration_apply_failed",
+                        )
+                committed = self._git(
+                    destination,
+                    [
+                        "-c", "user.name=Virtuoso Planner",
+                        "-c", "user.email=virtuoso@localhost",
+                        "commit", "-m", f"integrate: Virtuoso plan {integration_id}",
+                    ],
+                    timeout_seconds=60,
+                )
+                if not committed.success:
+                    workspace = self._plan_workspace(
+                        integration_id, destination, target,
+                        sources[-1].snapshot_commit, "failed", (),
+                    )
+                    return PlanCompositionResult(
+                        False, workspace=workspace,
+                        reason="plan_integration_commit_failed",
+                    )
+                integration_commit = self._git(
+                    destination, ["rev-parse", "HEAD"]
+                ).stdout.strip()
+                parents = self._git(
+                    destination, ["show", "-s", "--format=%P", integration_commit]
+                )
+                if (
+                    not COMMIT.fullmatch(integration_commit)
+                    or not parents.success
+                    or parents.stdout.strip().split() != [target.head]
+                ):
+                    return PlanCompositionResult(
+                        False, reason="plan_integration_provenance_invalid"
+                    )
+        except LockTimeoutError:
+            return PlanCompositionResult(False, reason="publish_lock_timeout")
+        workspace = self._plan_workspace(
+            integration_id, destination, target, integration_commit, "composed", ()
+        )
+        return PlanCompositionResult(
+            True,
+            workspace=workspace,
+            integration_commit=integration_commit,
+            fingerprint=self.committed_integration_fingerprint(workspace),
+            diff_summary=self._diff_summary(repository, target.head, integration_commit),
+        )
+
+    def committed_integration_fingerprint(
+        self, workspace: IntegrationWorkspaceState
+    ) -> str:
+        path = self.integration_path(workspace)
+        head = self._git(path, ["rev-parse", "HEAD"])
+        status = self._git(
+            path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )
+        if not head.success or not status.success:
+            raise ValueError("integration_workspace_invalid")
+        digest = hashlib.sha256()
+        digest.update(head.stdout.strip().encode())
+        digest.update(b"\0")
+        digest.update(status.stdout.encode("utf-8", errors="surrogateescape"))
+        return f"sha256:{digest.hexdigest()}"
+
+    def snapshot_diff_summary(self, repository, base_revision, snapshot_commit):
+        repository = self._repository(repository)
+        if not self._verify_snapshot_parent(repository, snapshot_commit, base_revision):
+            raise ValueError("plan_snapshot_provenance_invalid")
+        return self._diff_summary(repository, base_revision, snapshot_commit)
+
+    def _verify_snapshot_parent(self, repository, snapshot_commit, base_revision):
+        if not COMMIT.fullmatch(snapshot_commit) or not COMMIT.fullmatch(base_revision):
+            return False
+        exists = self._git(repository, ["cat-file", "-e", f"{snapshot_commit}^{{commit}}"])
+        parent = self._git(repository, ["show", "-s", "--format=%P", snapshot_commit])
+        return bool(
+            exists.success and parent.success
+            and parent.stdout.strip().split() == [base_revision]
+        )
+
+    def _conflicts(self, path):
+        result = self._git(path, ["diff", "--name-only", "--diff-filter=U", "-z"])
+        return tuple(sorted(item for item in result.stdout.split("\0") if item))
+
+    def _plan_workspace(
+        self, integration_id, destination, target, source_commit, status, conflicts
+    ):
+        return IntegrationWorkspaceState(
+            publish_id=integration_id,
+            path=self._relative(destination),
+            target_branch=target.branch,
+            target_head=target.head,
+            source_commit=source_commit,
+            created_at=_utc_now(),
+            status=status,
+            conflicts=list(conflicts),
         )
 
     def integration_path(self, workspace: IntegrationWorkspaceState) -> Path:

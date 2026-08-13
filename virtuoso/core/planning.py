@@ -26,6 +26,7 @@ class GoalStatus(str, Enum):
     ACTIVE = "active"
     COMPLETED = "completed"
     BLOCKED = "blocked"
+    CANCELLED = "cancelled"
 
 
 class PlanProposalStatus(str, Enum):
@@ -45,6 +46,28 @@ class PlanExecutionStatus(str, Enum):
     COMPLETED = "completed"
     BLOCKED = "blocked"
     SUPERSEDED = "superseded"
+    CANCELLED = "cancelled"
+
+
+class PlanIntegrationStatus(str, Enum):
+    COMPOSING = "composing"
+    COMPOSED = "composed"
+    CONFLICTED = "conflicted"
+    VALIDATION_FAILED = "validation_failed"
+    READY = "ready"
+    FAILED = "failed"
+    SUPERSEDED = "superseded"
+
+
+class PlanPublishStatus(str, Enum):
+    PROPOSED = "proposed"
+    CHECKING = "checking"
+    READY = "ready"
+    CONFLICTED = "conflicted"
+    AUTHORIZED = "authorized"
+    PUBLISHED = "published"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True)
@@ -218,6 +241,8 @@ class PlanExecution:
     completed_at: Optional[str] = None
     failure_reason: Optional[str] = None
     terminal_event_id: Optional[str] = None
+    cancelled_by: Optional[str] = None
+    cancelled_at: Optional[str] = None
 
     def to_dict(self):
         value = asdict(self); value["status"] = self.status.value; return value
@@ -237,6 +262,108 @@ class PlanNodeTaskLink:
     created_at: str
 
     def to_dict(self): return asdict(self)
+
+
+@dataclass(frozen=True)
+class PlanNodeSnapshot:
+    node_id: str
+    task_id: str
+    workspace_id: str
+    review_id: str
+    snapshot_commit: str
+    base_revision: str
+    changed_files: Tuple[str, ...] = ()
+    insertions: int = 0
+    deletions: int = 0
+
+    def to_dict(self):
+        value = asdict(self)
+        value["changed_files"] = list(self.changed_files)
+        return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value)
+        value["changed_files"] = tuple(value.get("changed_files", ()))
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanIntegrationRecord:
+    schema_version: int
+    integration_id: str
+    goal_id: str
+    plan_version_id: str
+    project: str
+    node_snapshots: Tuple[PlanNodeSnapshot, ...]
+    composition_order: Tuple[str, ...]
+    base_target_branch: str
+    base_target_head: str
+    status: PlanIntegrationStatus
+    created_at: str
+    integration_workspace: Optional[dict] = None
+    integration_commit: Optional[str] = None
+    validation_id: Optional[str] = None
+    completed_at: Optional[str] = None
+    event_id: Optional[str] = None
+    failure_reason: Optional[str] = None
+    integration_fingerprint: Optional[str] = None
+    diff_summary: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        value = asdict(self)
+        value["status"] = self.status.value
+        value["node_snapshots"] = [item.to_dict() for item in self.node_snapshots]
+        value["composition_order"] = list(self.composition_order)
+        return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value)
+        value["status"] = PlanIntegrationStatus(value["status"])
+        value["node_snapshots"] = tuple(
+            PlanNodeSnapshot.from_dict(item) for item in value.get("node_snapshots", ())
+        )
+        value["composition_order"] = tuple(value.get("composition_order", ()))
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanPublishRecord:
+    schema_version: int
+    publish_id: str
+    goal_id: str
+    plan_version_id: str
+    integration_id: str
+    project: str
+    source_commit: str
+    target_branch: str
+    status: PlanPublishStatus
+    created_at: str
+    expected_target_head: Optional[str] = None
+    integration_workspace: Optional[dict] = None
+    preflight_fingerprint: Optional[str] = None
+    preflight_result: dict = field(default_factory=dict)
+    authorized_by: Optional[str] = None
+    authorization_at: Optional[str] = None
+    merge_commit: Optional[str] = None
+    target_head_before: Optional[str] = None
+    target_head_after: Optional[str] = None
+    completed_at: Optional[str] = None
+    published_at: Optional[str] = None
+    event_id: Optional[str] = None
+    failure_reason: Optional[str] = None
+
+    def to_dict(self):
+        value = asdict(self)
+        value["status"] = self.status.value
+        return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value)
+        value["status"] = PlanPublishStatus(value["status"])
+        return cls(**value)
 
 
 class PlannerResultError(ValueError): pass
