@@ -64,6 +64,7 @@ class Settings:
     retention_config: Optional[Path] = None
     analyzer_config: Optional[Path] = None
     reviewer_config: Optional[Path] = None
+    planner_config: Optional[Path] = None
     web_principal: str = "operator:local"
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
@@ -154,6 +155,7 @@ class Settings:
         default_retention = configured_repository / "config" / "retention.json"
         default_analyzers = configured_repository / "config" / "analyzers.json"
         default_reviewers = configured_repository / "config" / "reviewers.json"
+        default_planners = configured_repository / "config" / "planners.json"
         return cls(
             repository_root=configured_repository,
             projects_root=Path(
@@ -286,6 +288,9 @@ class Settings:
             ).resolve(),
             reviewer_config=Path(
                 values.get("VIRTUOSO_REVIEWER_CONFIG", str(default_reviewers))
+            ).resolve(),
+            planner_config=Path(
+                values.get("VIRTUOSO_PLANNER_CONFIG", str(default_planners))
             ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),

@@ -120,6 +120,12 @@ class TaskState:
     last_error_message: Optional[str] = None
     rework_count: int = 0
     review_feedback: Optional[str] = None
+    goal_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    plan_version_id: Optional[str] = None
+    plan_version: Optional[int] = None
+    plan_node_id: Optional[str] = None
+    dependency_state: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -210,6 +216,10 @@ class WorkspaceState:
     cleanup_status: str = "preserved"
     removed_at: Optional[str] = None
     cleanup_plan_id: Optional[str] = None
+    dependency_snapshots: list[str] = field(default_factory=list)
+    composed_base_commit: Optional[str] = None
+    composition_order: list[str] = field(default_factory=list)
+    dependency_conflicts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)

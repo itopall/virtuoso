@@ -59,6 +59,10 @@ class Capability(str, Enum):
     REQUIREMENTS_DECIDE = "requirements.decide"
     CODE_EXECUTE = "code.execute"
     REVIEW_SUGGEST = "review.suggest"
+    PLAN_READ = "plan.read"
+    PLAN_GENERATE = "plan.generate"
+    PLAN_DECIDE = "plan.decide"
+    PLAN_EXECUTE = "plan.execute"
 
 
 KNOWN_CAPABILITIES = frozenset(item.value for item in Capability)
@@ -75,6 +79,8 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.REQUIREMENTS_ANALYZE,
         Capability.REQUIREMENTS_DECIDE,
         Capability.REVIEW_ADVISORY_RUN,
+        Capability.PLAN_DECIDE,
+        Capability.PLAN_EXECUTE,
     }
 )
 

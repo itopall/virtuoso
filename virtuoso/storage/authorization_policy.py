@@ -155,6 +155,7 @@ def bootstrap_authorization_policy(
             Capability.SUPERVISOR_READ,
             Capability.ISSUES_READ,
             Capability.CLEANUP_READ,
+            Capability.PLAN_READ,
         }
     )
     operator = frozenset(
@@ -165,6 +166,7 @@ def bootstrap_authorization_policy(
             Capability.TASK_RESUME,
             Capability.REQUIREMENTS_ANALYZE,
             Capability.REQUIREMENTS_DECIDE,
+            Capability.PLAN_GENERATE,
         }
     )
     reviewer = frozenset(
@@ -175,6 +177,8 @@ def bootstrap_authorization_policy(
             Capability.REVIEW_REWORK,
             Capability.REVIEW_REJECT,
             Capability.REVIEW_ADVISORY_RUN,
+            Capability.PLAN_DECIDE,
+            Capability.PLAN_EXECUTE,
         }
     )
     roles = {"viewer": viewer, "operator": operator, "reviewer": reviewer}

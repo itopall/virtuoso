@@ -115,6 +115,7 @@ class ReviewSuggestion:
     source_fingerprint: str
     event_id: str
     failure_reason: Optional[str] = None
+    reviewer_context_version: int = 1
 
     def to_dict(self) -> dict:
         payload = asdict(self)
@@ -282,6 +283,7 @@ def review_context_fingerprint(
         "validation_id": validation_id,
         "task_fingerprint": task_fingerprint,
         "conventions_sha256": hashlib.sha256(conventions.encode()).hexdigest(),
+        "reviewer_context_version": 1,
     }
     return "sha256:" + hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()

@@ -10,7 +10,8 @@
       "review.advisory.read",
       "publish.read",
       "supervisor.read",
-      "issues.read"
+      "issues.read",
+      "plan.read"
     ],
     "operator": [
       "task.submit",
@@ -18,7 +19,8 @@
       "task.retry",
       "task.resume",
       "requirements.analyze",
-      "requirements.decide"
+      "requirements.decide",
+      "plan.generate"
     ],
     "reviewer": [
       "validation.run",
@@ -26,7 +28,9 @@
       "review.decide",
       "review.rework",
       "review.reject",
-      "review.advisory.run"
+      "review.advisory.run",
+      "plan.decide",
+      "plan.execute"
     ],
     "publisher": [
       "publish.propose",
