@@ -8,7 +8,10 @@ class FilesystemOperation:
     schema_version:int;operation_id:str;operation_type:str;subject_id:str;intent:dict;started_at:str;committed_at:Optional[str]=None;status:str="started"
     def to_dict(self):return asdict(self)
 class FilesystemOperationJournal:
-    TYPES=frozenset({"delegation_materialization","parent_continuation"})
+    TYPES=frozenset({
+        "delegation_materialization", "parent_continuation",
+        "remote_delivery_push", "remote_pr_create",
+    })
     def __init__(self,project):self.project=project;self.root=project.ai_dir/"operations"
     def start(self,v):
         if v.operation_type not in self.TYPES or v.status!="started" or v.committed_at is not None:raise ValueError("Invalid operation intent")
