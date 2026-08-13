@@ -34,6 +34,9 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults.workspace_mode, "shared")
         self.assertEqual(defaults.review_mode, "operator")
         self.assertEqual(defaults.max_diff_bytes, 256 * 1024)
+        self.assertIsNone(defaults.cost_per_input_token)
+        self.assertIsNone(defaults.cost_per_output_token)
+        self.assertEqual(defaults.usage_currency, "USD")
         self.assertEqual(defaults.web_principal, "operator:local")
         self.assertIsNone(defaults.telegram_default_agent)
         self.assertEqual(
@@ -68,6 +71,9 @@ class ConfigurationTests(unittest.TestCase):
                 "VIRTUOSO_WEB_PRINCIPAL": "operator:configured",
                 "VIRTUOSO_AUTHORIZATION_CONFIG": "/tmp/authorization.json",
                 "VIRTUOSO_TELEGRAM_DEFAULT_AGENT": "auto",
+                "VIRTUOSO_COST_PER_INPUT_TOKEN": "0.000001",
+                "VIRTUOSO_COST_PER_OUTPUT_TOKEN": "0.000002",
+                "VIRTUOSO_USAGE_CURRENCY": "EUR",
             }
         )
         self.assertEqual(configured.orphan_policy, "retry")
@@ -81,6 +87,9 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configured.max_diff_bytes, 4096)
         self.assertEqual(configured.web_principal, "operator:configured")
         self.assertEqual(configured.telegram_default_agent, "auto")
+        self.assertEqual(configured.cost_per_input_token, "0.000001")
+        self.assertEqual(configured.cost_per_output_token, "0.000002")
+        self.assertEqual(configured.usage_currency, "EUR")
         self.assertEqual(
             configured.authorization_config, Path("/tmp/authorization.json")
         )
@@ -108,6 +117,13 @@ class ConfigurationTests(unittest.TestCase):
             Settings.from_environment({"VIRTUOSO_MAX_DIFF_BYTES": "0"})
         with self.assertRaises(ConfigurationError):
             Settings.from_environment({"VIRTUOSO_WEB_PRINCIPAL": "invalid"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({"VIRTUOSO_COST_PER_INPUT_TOKEN": "0.1"})
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environment({
+                "VIRTUOSO_COST_PER_INPUT_TOKEN": "-1",
+                "VIRTUOSO_COST_PER_OUTPUT_TOKEN": "0.1",
+            })
 
 
 if __name__ == "__main__":
