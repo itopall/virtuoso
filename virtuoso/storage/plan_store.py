@@ -1,6 +1,6 @@
 """Project-local immutable goals/plans and mutable execution links."""
 import json, re
-from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus
+from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeAction, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus
 from .filesystem import atomic_create_json, atomic_write_json
 from .locking import FileLock
 from .project_store import ProjectBoundaryError, ProjectStore
@@ -60,6 +60,13 @@ class PlanStore:
         value=ApprovedPlanVersion.from_dict(self._read(self._goal_root(goal_id)/"approved"/f"{version_id}.json")); self._identity(value.version_id,version_id); return value
     def versions(self,goal_id): return self._scan(self._goal_root(goal_id)/"approved","plan_version_*.json",ApprovedPlanVersion.from_dict,"approved_plan")
     def get_execution(self,goal_id,version_id): return PlanExecution.from_dict(self._read(self._execution_path(goal_id,version_id)))
+    def ensure_execution(self,version):
+        path=self._execution_path(version.goal_id,version.version_id)
+        expected=PlanExecution(1,version.version_id,version.goal_id,version.project,PlanExecutionStatus.APPROVED)
+        if atomic_create_json(path,expected.to_dict()): return expected
+        current=self.get_execution(version.goal_id,version.version_id)
+        if (current.goal_id,current.project)!=(version.goal_id,version.project): raise ValueError("Plan execution identity mismatch")
+        return current
     def update_execution(self,value): atomic_write_json(self._execution_path(value.goal_id,value.version_id),value.to_dict()); return value
     def create_link(self,link):
         path=self._link_path(link.goal_id,link.version_id,link.node_id); path.parent.mkdir(parents=True,exist_ok=True)
@@ -92,7 +99,20 @@ class PlanStore:
         value=PlanTransition.from_dict(self._read(self._goal_root(goal_id)/"transitions"/f"{transition_id}.json")); self._identity(value.transition_id,transition_id); return value
     def transition_for_version(self,goal_id,version_id):
         values,issues=self.transitions(goal_id); return next((item for item in values if item.to_version==version_id),None),issues
-    def transitions(self,goal_id): return self._scan(self._goal_root(goal_id)/"transitions","transition_*.json",PlanTransition.from_dict,"plan_transition")
+    def transitions(self,goal_id):
+        root=self._goal_root(goal_id)/"transitions"; values=[]; issues=[]
+        if not root.is_dir(): return values,issues
+        for path in sorted(root.glob("transition_*.json")):
+            try:
+                raw=self._read(path)
+                try:
+                    for action in raw.get("node_actions", ()): PlanNodeAction.from_dict(action)
+                except Exception as error:
+                    issues.append(PlanStoreIssue(self.project.project_name,path,"plan_transition_action",str(error)))
+                    continue
+                values.append(PlanTransition.from_dict(raw))
+            except Exception as error: issues.append(PlanStoreIssue(self.project.project_name,path,"plan_transition",str(error)))
+        return values,issues
     def update_transition(self,value):
         current=self.get_transition(value.goal_id,value.transition_id)
         if (current.from_version,current.to_version,current.comparison_id,current.node_actions,current.created_by,current.created_at)!=(value.from_version,value.to_version,value.comparison_id,value.node_actions,value.created_by,value.created_at): raise ValueError("Plan transition source is immutable")

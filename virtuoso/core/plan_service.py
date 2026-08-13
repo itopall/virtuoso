@@ -235,11 +235,96 @@ class PlanService:
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); results=[]
         goals,issues=store.scan_goals()
         for goal in goals:
+            self._reconcile_approval_records(project, store, goal.goal_id)
             versions,_=store.versions(goal.goal_id)
             for version in versions:
                 execution=store.get_execution(goal.goal_id,version.version_id)
                 if execution.status in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}: results.append(self.reconcile_version(project_name,goal.goal_id,version.version_id))
         return results
+
+    def _reconcile_approval_records(self, project, store, goal_id):
+        """Repair exact append-only approval links from an immutable version.
+
+        A version is authoritative evidence that the human approval completed.
+        This never invents approval for a proposal without an approved version.
+        """
+        with store.operation_lock(goal_id):
+            versions, version_issues = store.versions(goal_id)
+            decisions, decision_issues = store.decisions(goal_id)
+            transitions, transition_issues = store.transitions(goal_id)
+            if version_issues or decision_issues or transition_issues:
+                return
+            decision_versions = {item.version_id for item in decisions if item.version_id}
+            transition_versions = {item.to_version for item in transitions}
+            for version in sorted(versions, key=lambda item: item.version):
+                store.ensure_execution(version)
+                proposal = store.get_proposal(goal_id, version.source_plan_id)
+                if version.parent_version_id and version.version_id not in transition_versions:
+                    source = store.get_version(goal_id, version.parent_version_id)
+                    final_proposal = replace(
+                        proposal,
+                        nodes=version.nodes,
+                        edges=version.edges,
+                        summary=version.summary,
+                    )
+                    comparison = compare_plans(
+                        source,
+                        final_proposal,
+                        accepted_lineages(project, store, source),
+                    )
+                    comparison = replace(
+                        comparison,
+                        comparison_id=(
+                            "comparison_reconciled_"
+                            + hashlib.sha256(version.version_id.encode()).hexdigest()[:24]
+                        ),
+                        created_at=version.approved_at,
+                    )
+                    try:
+                        store.create_comparison(comparison)
+                    except FileExistsError:
+                        existing = store.get_comparison(goal_id, comparison.comparison_id)
+                        if existing.to_dict() != comparison.to_dict():
+                            raise InvalidPlanTransition("plan_approval_reconciliation_ambiguous")
+                    actions = build_node_actions(
+                        project, store, source, version.nodes, version.edges
+                    )
+                    transition = PlanTransition(
+                        1,
+                        "transition_reconciled_"
+                        + hashlib.sha256(version.version_id.encode()).hexdigest()[:24],
+                        goal_id,
+                        source.version_id,
+                        version.version_id,
+                        comparison.comparison_id,
+                        actions,
+                        version.decided_by,
+                        version.approved_at,
+                        PlanTransitionStatus.APPROVED,
+                        bool(comparison.accepted_node_changes),
+                        event_id="event_reconciled_"
+                        + hashlib.sha256((version.version_id + ":transition").encode()).hexdigest()[:24],
+                    )
+                    store.create_transition(transition)
+                    transition_versions.add(version.version_id)
+                if version.version_id not in decision_versions:
+                    decision = PlanDecision(
+                        1,
+                        "decision_reconciled_"
+                        + hashlib.sha256(version.version_id.encode()).hexdigest()[:24],
+                        goal_id,
+                        version.source_plan_id,
+                        version.project,
+                        version.decision,
+                        version.decided_by,
+                        version.approved_at,
+                        version.decision_reason,
+                        version.version_id,
+                        "event_reconciled_"
+                        + hashlib.sha256((version.version_id + ":decision").encode()).hexdigest()[:24],
+                    )
+                    store.create_decision(decision)
+                    decision_versions.add(version.version_id)
     def cancel(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
