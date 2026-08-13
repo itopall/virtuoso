@@ -7,12 +7,14 @@ from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Principal, PrincipalSource, PrincipalType
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
+from virtuoso.core.advisory_review import AdvisoryReviewer, parse_review_suggestion
 from virtuoso.core.planning import AdvisoryPlanner, PlannerResultError, parse_plan_output
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways.telegram import build_application, _format_task
 from virtuoso.gateways.web import create_app
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
+from virtuoso.reviewers.registry import ReviewerDefinition, ReviewerRegistry
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.project_store import ProjectStore
@@ -33,6 +35,13 @@ class FakePlanner(AdvisoryPlanner):
     def plan(self,context):
         self.calls+=1; value=self.outputs.pop(0)
         return parse_plan_output(value,context,planner=self.name,planner_version=self.version)
+
+class DagReviewer(AdvisoryReviewer):
+    name="dag-reviewer"; version="1"
+    def __init__(self): self.calls=0
+    def review(self,context):
+        self.calls+=1
+        return parse_review_suggestion(json.dumps({"schema_version":1,"verdict":"looks_good","confidence":1.0,"summary":"DAG node looks good.","findings":[]}),context,reviewer=self.name,reviewer_version=self.version)
 
 class DagAdapter(FakeAdapter):
     def detect(self): return AgentCapability(True,"fake","1",True)
@@ -57,12 +66,15 @@ class PlannerDagTests(unittest.TestCase):
         git(self.project.project_path,"init"); git(self.project.project_path,"config","user.name","Test"); git(self.project.project_path,"config","user.email","test@example.invalid"); git(self.project.project_path,"add","."); git(self.project.project_path,"commit","-m","initial")
         self.main=git(self.project.project_path,"rev-parse","HEAD")
         definition=AgentDefinition("worker","tests.fakes:FakeAdapter","Worker",True,"fake",5,capabilities=(AgentTaskCapability.CODE_MODIFY,AgentTaskCapability.TEST_WRITE,AgentTaskCapability.ARCHITECTURE_ANALYZE))
-        agents=AgentRegistry([definition],default_agent="worker"); agents.register_instance(definition,DagAdapter("worker",[]))
+        reviewer_agent=AgentDefinition("reviewer","tests.fakes:FakeAdapter","Reviewer",True,"fake",5,capabilities=(AgentTaskCapability.REVIEW_SUGGEST,))
+        agents=AgentRegistry([definition,reviewer_agent],default_agent="worker"); agents.register_instance(definition,DagAdapter("worker",[])); agents.register_instance(reviewer_agent,FakeAdapter("reviewer",[]))
         self.fake=FakePlanner([]); planner_def=PlannerDefinition("fake","virtuoso.planners.cli:ConfiguredCliAdvisoryPlanner",True,"fake",("{prompt}",),2,"1")
         planners=PlannerRegistry([planner_def],default_planner="fake"); planners.register_instance(planner_def,self.fake)
+        self.dag_reviewer=DagReviewer(); reviewer_def=ReviewerDefinition("dag-reviewer","reviewer","virtuoso.reviewers.cli:ConfiguredCliAdvisoryReviewer",True,"fake",("{prompt}",),2,"1")
+        reviewers=ReviewerRegistry([reviewer_def]); reviewers.register_instance(reviewer_def,self.dag_reviewer)
         manager=GitWorktreeManager(self.projects,self.projects/".virtuoso"/"worktrees")
         profile=self.root/"validation.json"; profile.write_text(json.dumps({"profiles":{"default":{"checks":[{"name":"pass","command":[sys.executable,"-c","print('ok')"],"timeout_seconds":5,"required":True,"working_directory":"task_workspace"}]}}}))
-        self.service=CoordinationService(repository_root=self.root,projects_root=self.projects,agent_registry=agents,planner_registry=planners,workspace_mode="worktree",workspace_manager=manager,validation_pipeline=ValidationPipeline(ValidationProfile.from_file(profile),manager),event_outbox_retry_seconds=0)
+        self.service=CoordinationService(repository_root=self.root,projects_root=self.projects,agent_registry=agents,planner_registry=planners,reviewer_registry=reviewers,workspace_mode="worktree",workspace_manager=manager,validation_pipeline=ValidationPipeline(ValidationProfile.from_file(profile),manager),event_outbox_retry_seconds=0)
         self.operator=Principal.local_operator()
     def tearDown(self): self.temp.cleanup()
     def proposal(self,raw):
@@ -174,5 +186,22 @@ class PlannerDagTests(unittest.TestCase):
         from virtuoso.core.advisory_review import ReviewSuggestion
         fields=ReviewSuggestion.__dataclass_fields__
         self.assertIn("reviewer_context_version",fields); self.assertEqual(fields["reviewer_context_version"].default,1)
+
+    def test_dag_node_auto_reviewer_is_separated_and_human_gate_remains_authoritative(self):
+        goal,_,version=self.approve_activate(plan_json([("a","A","root")]))
+        task=self.node_tasks(goal,version)["a"]
+        outcome=self.service.execute_task("demo",task.state.id); self.assertTrue(outcome.success)
+        detail=self.service.get_task("demo",task.state.id); workspace=detail.workspaces[-1]
+        self.service.snapshot_workspace("demo",workspace.workspace_id,principal=self.operator)
+        suggestion=self.service.run_advisory_review("demo",task.state.id,principal=self.operator,reviewer_name="auto")
+        pending=self.service.get_task("demo",task.state.id)
+        self.assertEqual(pending.reviews[-1].status,ReviewStatus.PENDING)
+        self.assertEqual(pending.reviewer_routings[-1].selected_reviewer,"dag-reviewer")
+        self.assertEqual(pending.reviewer_routings[-1].implementing_agent,"worker")
+        self.assertEqual(suggestion.confidence,1.0); self.assertEqual(self.dag_reviewer.calls,1)
+        self.service.review_task("demo",task.state.id,"accepted",principal=self.operator,advisory_suggestion_id=suggestion.suggestion_id)
+        execution=PlanStore(self.project).get_execution(goal.goal_id,version.version_id)
+        self.assertEqual(execution.status.value,"completed")
+        self.assertEqual(self.service.get_task("demo",task.state.id).publishes,[])
 
 if __name__=='__main__': unittest.main()
