@@ -116,6 +116,10 @@ class ReviewSuggestion:
     event_id: str
     failure_reason: Optional[str] = None
     reviewer_context_version: int = 1
+    reviewer_selection_id: Optional[str] = None
+    reviewer_selection_mode: Optional[str] = None
+    reviewer_selection_reason: Optional[str] = None
+    reviewer_policy_fingerprint: Optional[str] = None
 
     def to_dict(self) -> dict:
         payload = asdict(self)
@@ -132,6 +136,11 @@ class ReviewSuggestion:
         values["findings"] = tuple(
             ReviewFinding.from_dict(item) for item in values.get("findings", ())
         )
+        values.setdefault("reviewer_context_version", 1)
+        values.setdefault("reviewer_selection_id", None)
+        values.setdefault("reviewer_selection_mode", None)
+        values.setdefault("reviewer_selection_reason", None)
+        values.setdefault("reviewer_policy_fingerprint", None)
         return cls(**values)
 
     @classmethod
@@ -142,6 +151,10 @@ class ReviewSuggestion:
         reviewer: str,
         reviewer_version: str,
         reason: str,
+        reviewer_selection_id: Optional[str] = None,
+        reviewer_selection_mode: Optional[str] = None,
+        reviewer_selection_reason: Optional[str] = None,
+        reviewer_policy_fingerprint: Optional[str] = None,
     ) -> "ReviewSuggestion":
         return cls(
             1,
@@ -161,6 +174,11 @@ class ReviewSuggestion:
             context.source_fingerprint,
             f"event_{uuid.uuid4().hex}",
             _bounded(reason, 500),
+            1,
+            reviewer_selection_id,
+            reviewer_selection_mode,
+            reviewer_selection_reason,
+            reviewer_policy_fingerprint,
         )
 
 

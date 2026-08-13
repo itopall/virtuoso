@@ -89,6 +89,10 @@ class AdvisoryReviewStore:
         self._validate_id(record.task_id)
         self._validate_id(record.suggestion_id)
         self._validate_id(record.workspace_id)
+        if record.reviewer_selection_id:
+            self._validate_id(record.reviewer_selection_id)
+        if record.reviewer_selection_mode not in {None, "explicit", "automatic"}:
+            raise ValueError("Advisory reviewer selection mode is invalid")
         if not HASH.fullmatch(record.snapshot_commit):
             raise ValueError("Advisory review snapshot hash is invalid")
         if not FINGERPRINT.fullmatch(record.source_fingerprint):

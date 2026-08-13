@@ -4,7 +4,7 @@ import logging
 import re
 import unicodedata
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
@@ -31,6 +31,11 @@ from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.requirement_store import RequirementStore
 from virtuoso.storage.suggestion_store import SuggestionStore
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
+from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore
+from virtuoso.storage.reviewer_routing_policy import (
+    ReviewerRoutingPolicyError,
+    ReviewerRoutingPolicyLoader,
+)
 from virtuoso.storage.routing_store import RoutingStore
 from virtuoso.storage.routing_policy import (
     ProjectRoutingPolicyError,
@@ -65,6 +70,8 @@ from .events import (
     REVIEW_ADVISORY_STARTED,
     REVIEW_ADVISORY_GENERATED,
     REVIEW_ADVISORY_FAILED,
+    REVIEW_ROUTING_SELECTED,
+    REVIEW_ROUTING_FAILED,
     CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
@@ -143,6 +150,10 @@ from .advisory_review import (
     ReviewSuggestion,
     review_context_fingerprint,
 )
+from .reviewer_routing import (
+    ReviewerRouter,
+    ReviewerSelectionRequest,
+)
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
@@ -203,6 +214,8 @@ ALL_EVENTS = (
     REVIEW_ADVISORY_STARTED,
     REVIEW_ADVISORY_GENERATED,
     REVIEW_ADVISORY_FAILED,
+    REVIEW_ROUTING_SELECTED,
+    REVIEW_ROUTING_FAILED,
     *PLAN_EVENTS,
     *PLAN_PUBLISH_EVENTS,
 )
@@ -247,6 +260,7 @@ class TaskDetails:
     suggestion_decisions: list = field(default_factory=list)
     current_source_fingerprint: Optional[str] = None
     advisory_reviews: list = field(default_factory=list)
+    reviewer_routings: list = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -335,6 +349,13 @@ class TaskDetails:
                     self.state.accepted_requirement_decision_id
                 ),
                 "advisory_reviews": advisory_views,
+                "reviewer_routing": (
+                    self.reviewer_routings[-1].to_dict()
+                    if self.reviewer_routings else None
+                ),
+                "reviewer_routings": [
+                    item.to_dict() for item in self.reviewer_routings
+                ],
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -405,6 +426,9 @@ class CoordinationService:
         self.agent_router = AgentRouter(agent_registry)
         self.analyzer_registry = analyzer_registry or AnalyzerRegistry()
         self.reviewer_registry = reviewer_registry or ReviewerRegistry()
+        self.reviewer_router = ReviewerRouter(
+            self.reviewer_registry, self.agent_registry
+        )
         self.planner_registry = planner_registry or PlannerRegistry()
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
@@ -567,6 +591,57 @@ class CoordinationService:
 
     def reviewer_names(self) -> tuple[str, ...]:
         return self.reviewer_registry.keys()
+
+    def get_reviewer_routing_policy(self, project_name: str) -> dict:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        return ReviewerRoutingPolicyLoader(
+            project, self.reviewer_registry
+        ).load().to_dict()
+
+    def reviewer_statuses(self, project_name: Optional[str] = None) -> List[dict]:
+        preferred, excluded, fingerprint = (), (), None
+        if project_name:
+            try:
+                policy = ReviewerRoutingPolicyLoader(
+                    ProjectStore.from_name(self.projects_root, project_name),
+                    self.reviewer_registry,
+                ).load()
+                preferred, excluded, fingerprint = (
+                    policy.preferred_reviewers,
+                    policy.excluded_reviewers,
+                    policy.fingerprint,
+                )
+            except ReviewerRoutingPolicyError:
+                pass
+        statuses = []
+        for definition in self.reviewer_registry.definitions(enabled_only=False):
+            provider_ok, provider_reason = self.reviewer_registry.provider_status(
+                definition.name
+            )
+            available = False
+            has_capability = False
+            try:
+                agent = self.agent_registry.get_definition(definition.agent_key)
+                has_capability = AgentTaskCapability.REVIEW_SUGGEST in agent.capabilities
+                probe = self.agent_registry.detect(definition.agent_key)
+                available = bool(probe.available and probe.supported and provider_ok)
+            except (KeyError, ValueError, OSError):
+                pass
+            statuses.append(
+                {
+                    "reviewer": definition.name,
+                    "agent_key": definition.agent_key,
+                    "enabled": definition.enabled,
+                    "available": available,
+                    "review_suggest": has_capability,
+                    "priority": definition.priority,
+                    "preferred": definition.name in preferred,
+                    "excluded": definition.name in excluded,
+                    "policy_fingerprint": fingerprint,
+                    "diagnostic": None if available else provider_reason[:160],
+                }
+            )
+        return statuses
 
     def planner_names(self) -> tuple[str, ...]:
         return self.planner_registry.keys()
@@ -792,6 +867,9 @@ class CoordinationService:
         advisory_reviews, advisory_review_issues = AdvisoryReviewStore(
             tasks.project
         ).scan(task_id)
+        reviewer_routings, reviewer_routing_issues = ReviewerRoutingStore(
+            tasks.project
+        ).scan(task_id)
         self.record_storage_issues(validation_issues)
         self.record_storage_issues(review_issues)
         self.record_storage_issues(publish_issues)
@@ -799,6 +877,7 @@ class CoordinationService:
         self.record_storage_issues(requirement_issues)
         self.record_storage_issues(suggestion_issues)
         self.record_storage_issues(advisory_review_issues)
+        self.record_storage_issues(reviewer_routing_issues)
         self._record_advisory_link_issues(
             tasks.project,
             record.state,
@@ -823,6 +902,7 @@ class CoordinationService:
             suggestion_decisions,
             fingerprint,
             advisory_reviews,
+            reviewer_routings,
         )
 
     def _record_advisory_link_issues(
@@ -1811,6 +1891,8 @@ class CoordinationService:
         *,
         principal: Principal,
         reviewer_name: Optional[str] = None,
+        preferred_reviewers: Iterable[str] = (),
+        excluded_reviewers: Iterable[str] = (),
     ) -> ReviewSuggestion:
         self.require_capability(
             principal,
@@ -1829,19 +1911,118 @@ class CoordinationService:
         validation, review = self._review_context(project, workspace)
         if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
             raise InvalidReviewTransition("Snapshot commit is required for advisory review")
-        definition = self.reviewer_registry.definition(reviewer_name)
-        implementing_agent = details.state.agent or details.state.selected_agent or "unknown"
-        if definition.agent_key == implementing_agent:
-            raise InvalidReviewTransition("self_review_forbidden")
+        requested = reviewer_name or self.reviewer_registry.default_reviewer or "auto"
+        known_reviewers = set(self.reviewer_registry.keys(enabled_only=False))
+        if requested != "auto" and requested not in known_reviewers:
+            raise InvalidReviewTransition("unknown_reviewer")
+        requested_preferred = tuple(dict.fromkeys(preferred_reviewers))
+        requested_excluded = tuple(dict.fromkeys(excluded_reviewers))
+        if (set(requested_preferred) | set(requested_excluded)) - known_reviewers:
+            raise ValueError("Unknown preferred or excluded reviewer")
+        implementing_agent = (
+            details.state.completed_by
+            or details.state.agent
+            or details.state.selected_agent
+            or "unknown"
+        )
+        request = ReviewerSelectionRequest(
+            task_id=task_id,
+            project=project_name,
+            workspace_id=workspace.workspace_id,
+            snapshot_commit=workspace.snapshot_commit,
+            implementing_agent=implementing_agent,
+            requested_reviewer=requested,
+            preferred_reviewers=requested_preferred,
+            excluded_reviewers=requested_excluded,
+        )
+        policy_fingerprint = None
         try:
-            agent_definition = self.agent_registry.get_definition(definition.agent_key)
-        except KeyError as error:
-            raise InvalidReviewTransition("reviewer_agent_unavailable") from error
-        if AgentTaskCapability.REVIEW_SUGGEST not in agent_definition.capabilities:
-            raise InvalidReviewTransition("reviewer_missing_review_suggest")
+            policy = ReviewerRoutingPolicyLoader(
+                project, self.reviewer_registry
+            ).load()
+            request = replace(
+                request,
+                preferred_reviewers=tuple(
+                    dict.fromkeys((*policy.preferred_reviewers, *requested_preferred))
+                ),
+                excluded_reviewers=tuple(
+                    dict.fromkeys((*policy.excluded_reviewers, *requested_excluded))
+                ),
+            )
+            policy_fingerprint = policy.fingerprint
+            selection = self.reviewer_router.route(
+                request, policy_fingerprint=policy_fingerprint
+            )
+        except ReviewerRoutingPolicyError as error:
+            selection = self.reviewer_router.failed(
+                request, f"review_routing_policy_invalid: {error}"
+            )
+        ReviewerRoutingStore(project).create(selection)
+        dispatcher = self._dispatcher(project)
+        routing_event = (
+            REVIEW_ROUTING_SELECTED if selection.succeeded else REVIEW_ROUTING_FAILED
+        )
+        dispatcher.emit(
+            Event(
+                routing_event,
+                selection.created_at,
+                project_name,
+                task_id=task_id,
+                agent=(
+                    self.reviewer_registry.definition(selection.selected_reviewer).agent_key
+                    if selection.succeeded else None
+                ),
+                event_id=selection.event_id,
+                payload={
+                    "selection_id": selection.selection_id,
+                    "mode": selection.mode,
+                    "selected_reviewer": selection.selected_reviewer,
+                    "implementing_agent": implementing_agent,
+                    "reason": selection.reason[:200],
+                    "policy_fingerprint": selection.policy_fingerprint,
+                    **self._principal_payload(principal, Capability.REVIEW_ADVISORY_RUN),
+                },
+            )
+        )
+        if not selection.succeeded and selection.mode == "explicit":
+            raise InvalidReviewTransition(selection.reason)
+        if not selection.succeeded:
+            context = self._advisory_review_context(
+                project, details, workspace, validation, self.max_diff_bytes
+            )
+            suggestion = ReviewSuggestion.failed(
+                context,
+                reviewer=requested,
+                reviewer_version="selection-1",
+                reason=selection.reason,
+                reviewer_selection_id=selection.selection_id,
+                reviewer_selection_mode=selection.mode,
+                reviewer_selection_reason=selection.reason,
+                reviewer_policy_fingerprint=selection.policy_fingerprint,
+            )
+            AdvisoryReviewStore(project).create(suggestion)
+            dispatcher.emit(
+                Event(
+                    REVIEW_ADVISORY_FAILED,
+                    suggestion.created_at,
+                    project_name,
+                    task_id=task_id,
+                    event_id=suggestion.event_id,
+                    payload={
+                        "suggestion_id": suggestion.suggestion_id,
+                        "selection_id": selection.selection_id,
+                        "status": suggestion.status.value,
+                        "reason": selection.reason[:200],
+                        **self._principal_payload(
+                            principal, Capability.REVIEW_ADVISORY_RUN
+                        ),
+                    },
+                )
+            )
+            return suggestion
+        definition = self.reviewer_registry.definition(selection.selected_reviewer)
         reviewer_label = definition.name
         reviewer_version = definition.version
-        dispatcher = self._dispatcher(project)
         dispatcher.emit(
             Event(
                 REVIEW_ADVISORY_STARTED,
@@ -1864,7 +2045,7 @@ class CoordinationService:
             probe = self.agent_registry.detect(definition.agent_key)
             if not probe.available or not probe.supported:
                 raise AdvisoryReviewExecutionError("reviewer_agent_unavailable")
-            reviewer_adapter = self.reviewer_registry.get(reviewer_name)
+            reviewer_adapter = self.reviewer_registry.get(selection.selected_reviewer)
             suggestion = reviewer_adapter.review(context)
             if (
                 suggestion.task_id != task_id
@@ -1888,8 +2069,21 @@ class CoordinationService:
                 reviewer=reviewer_label,
                 reviewer_version=reviewer_version,
                 reason=str(error),
+                reviewer_selection_id=selection.selection_id,
+                reviewer_selection_mode=selection.mode,
+                reviewer_selection_reason=selection.reason,
+                reviewer_policy_fingerprint=selection.policy_fingerprint,
             )
             event_name = REVIEW_ADVISORY_FAILED
+        if suggestion.status == AdvisoryReviewStatus.GENERATED:
+            suggestion = replace(
+                suggestion,
+                reviewer_context_version=selection.reviewer_context_version,
+                reviewer_selection_id=selection.selection_id,
+                reviewer_selection_mode=selection.mode,
+                reviewer_selection_reason=selection.reason,
+                reviewer_policy_fingerprint=selection.policy_fingerprint,
+            )
         AdvisoryReviewStore(project).create(suggestion)
         dispatcher.emit(
             Event(
@@ -1901,6 +2095,7 @@ class CoordinationService:
                 event_id=suggestion.event_id,
                 payload={
                     "suggestion_id": suggestion.suggestion_id,
+                    "selection_id": selection.selection_id,
                     "workspace_id": suggestion.workspace_id,
                     "snapshot_commit": suggestion.snapshot_commit,
                     "reviewer": suggestion.reviewer,

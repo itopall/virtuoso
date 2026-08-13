@@ -3,6 +3,7 @@
 import importlib
 import json
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple, Type
@@ -31,6 +32,7 @@ class ReviewerDefinition:
     max_summary_chars: int = 2000
     max_finding_chars: int = 2000
     max_patch_bytes: int = 256 * 1024
+    priority: int = 50
 
 
 class ReviewerRegistry:
@@ -69,7 +71,7 @@ class ReviewerRegistry:
         allowed = {
             "agent_key", "adapter", "enabled", "executable", "arguments",
             "timeout_seconds", "version", "max_findings", "max_summary_chars",
-            "max_finding_chars", "max_patch_bytes",
+            "max_finding_chars", "max_patch_bytes", "priority",
         }
         definitions = []
         for name, values in raw.items():
@@ -91,6 +93,7 @@ class ReviewerRegistry:
                         arguments=tuple(arguments),
                         timeout_seconds=float(values.get("timeout_seconds", 60)),
                         version=_string(values, "version", name),
+                        priority=values.get("priority", 50),
                         max_findings=int(values.get("max_findings", 50)),
                         max_summary_chars=int(values.get("max_summary_chars", 2000)),
                         max_finding_chars=int(values.get("max_finding_chars", 2000)),
@@ -101,8 +104,14 @@ class ReviewerRegistry:
                 raise ReviewerConfigError(f"Invalid reviewer {name}: {error}") from error
         return cls(definitions, default_reviewer=payload.get("default_reviewer"))
 
-    def keys(self) -> Tuple[str, ...]:
-        return tuple(key for key, value in self._definitions.items() if value.enabled)
+    def keys(self, *, enabled_only: bool = True) -> Tuple[str, ...]:
+        return tuple(
+            key for key, value in self._definitions.items()
+            if value.enabled or not enabled_only
+        )
+
+    def definitions(self, *, enabled_only: bool = True) -> Tuple[ReviewerDefinition, ...]:
+        return tuple(self._definitions[key] for key in self.keys(enabled_only=enabled_only))
 
     def definition(self, name: Optional[str] = None) -> ReviewerDefinition:
         key = name or self.default_reviewer
@@ -125,6 +134,23 @@ class ReviewerRegistry:
         self._definitions[definition.name] = definition
         self._instances[definition.name] = reviewer
 
+    def provider_status(self, name: str) -> tuple[bool, str]:
+        """Validate the argv-only provider contract without invoking a reviewer."""
+        try:
+            definition = self._definitions[name]
+        except KeyError:
+            return False, "unknown_reviewer"
+        if not definition.enabled:
+            return False, "reviewer_disabled"
+        if definition.arguments.count("{prompt}") != 1:
+            return False, "reviewer_prompt_contract_invalid"
+        # Explicitly injected adapters are already constructed test/local providers.
+        if name in self._instances:
+            return True, "configured_instance"
+        if not shutil.which(definition.executable):
+            return False, "reviewer_executable_unavailable"
+        return True, "provider_contract_valid"
+
     @staticmethod
     def _validate(definition: ReviewerDefinition) -> None:
         if not KEY.fullmatch(definition.name) or not KEY.fullmatch(definition.agent_key):
@@ -135,6 +161,10 @@ class ReviewerRegistry:
             raise ReviewerConfigError("Reviewer timeout must be between 0 and 300")
         if definition.arguments.count("{prompt}") != 1:
             raise ReviewerConfigError("Reviewer requires one prompt placeholder")
+        if isinstance(definition.priority, bool) or not isinstance(
+            definition.priority, int
+        ) or not 0 <= definition.priority <= 100:
+            raise ReviewerConfigError("Reviewer priority must be an integer from 0 to 100")
         for value, limit, name in (
             (definition.max_findings, 200, "max_findings"),
             (definition.max_summary_chars, 10000, "max_summary_chars"),

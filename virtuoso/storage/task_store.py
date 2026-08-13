@@ -718,6 +718,7 @@ class TaskStore:
                 if resolved_status == TaskStatus.SUCCEEDED:
                     task.state.result = execution.stdout[-4000:]
                     task.state.error = None
+                    task.state.completed_by = execution.agent
                 else:
                     message = (
                         execution.stderr

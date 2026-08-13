@@ -87,6 +87,21 @@ def create_app(
             for agent in coordination.agent_definitions()
         )
         agent_rows = "".join(_agent_row(item) for item in coordination.agent_statuses())
+        reviewer_rows = []
+        for name in projects:
+            try:
+                reviewer_rows.extend(
+                    _reviewer_status_row(name, item)
+                    for item in coordination.reviewer_statuses(name)
+                )
+            except ValueError as error:
+                reviewer_rows.append(
+                    f'<tr><td>{html.escape(name)}</td><td colspan="8">'
+                    f'{html.escape(str(error)[:200])}</td></tr>'
+                )
+        reviewer_rows_html = "".join(reviewer_rows) or (
+            '<tr><td colspan="9">No configured reviewers</td></tr>'
+        )
         policy_rows = []
         for name in projects:
             try:
@@ -261,6 +276,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <section class="card"><h2>Agents</h2><table><thead><tr>
 <th>Agent</th><th>Enabled</th><th>Available</th><th>Version</th><th>Capabilities</th><th>Priority</th>
 </tr></thead><tbody>{agent_rows}</tbody></table></section>
+<section class="card"><h2>Advisory Reviewers</h2><table><thead><tr>
+<th>Project</th><th>Reviewer</th><th>Agent</th><th>Enabled</th><th>Available</th>
+<th>review.suggest</th><th>Priority</th><th>Policy</th><th>Diagnostic</th>
+</tr></thead><tbody>{reviewer_rows_html}</tbody></table></section>
 <section class="card"><h2>Project Routing Policies</h2><table><thead><tr>
 <th>Project</th><th>Required</th><th>Preferred capabilities</th><th>Preferred agents</th><th>Excluded</th><th>Policy ID</th>
 </tr></thead><tbody>{policy_rows_html}</tbody></table></section>
@@ -356,6 +375,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                     principal, Capability.REVIEW_ADVISORY_READ, item.state.project
                 ):
                     payload.pop("advisory_reviews", None)
+                    payload.pop("reviewer_routing", None)
+                    payload.pop("reviewer_routings", None)
                 visible.append(payload)
             if project:
                 _require(
@@ -660,6 +681,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             payload = coordination.get_task(project, task_id).to_dict()
             if not coordination.can(principal, Capability.REVIEW_ADVISORY_READ, project):
                 payload.pop("advisory_reviews", None)
+                payload.pop("reviewer_routing", None)
+                payload.pop("reviewer_routings", None)
             return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -864,6 +887,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         project: str,
         task_id: str,
         reviewer_name: Optional[str] = Form(None),
+        excluded_reviewers: str = Form(""),
     ):
         try:
             selected = (
@@ -876,6 +900,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 task_id,
                 principal=principal,
                 reviewer_name=selected,
+                excluded_reviewers=_csv(excluded_reviewers),
             ).to_dict()
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -1511,6 +1536,26 @@ def _agent_row(agent):
     )
 
 
+def _reviewer_status_row(project, reviewer):
+    policy = []
+    if reviewer.get("preferred"):
+        policy.append("preferred")
+    if reviewer.get("excluded"):
+        policy.append("excluded")
+    return (
+        f"<tr><td>{html.escape(str(project))}</td>"
+        f"<td>{html.escape(str(reviewer.get('reviewer') or '-'))}</td>"
+        f"<td>{html.escape(str(reviewer.get('agent_key') or '-'))}</td>"
+        f"<td>{'yes' if reviewer.get('enabled') else 'no'}</td>"
+        f"<td>{'yes' if reviewer.get('available') else 'no'}</td>"
+        f"<td>{'yes' if reviewer.get('review_suggest') else 'no'}</td>"
+        f"<td>{int(reviewer.get('priority') or 0)}</td>"
+        f"<td>{html.escape(', '.join(policy) or 'neutral')}<br><code>"
+        f"{html.escape(str(reviewer.get('policy_fingerprint') or 'none'))}</code></td>"
+        f"<td>{html.escape(str(reviewer.get('diagnostic') or '-')[:160])}</td></tr>"
+    )
+
+
 def _routing_policy_row(project, policy):
     return (
         f"<tr><td>{html.escape(project)}</td>"
@@ -1541,7 +1586,7 @@ def _suggestion_rows(task, permissions, analyzer_names):
         and _has(permissions, Capability.REQUIREMENTS_ANALYZE)
         and analyzer_names
     ):
-        options = "".join(
+        options = '<option value="auto">Auto (deterministic)</option>' + "".join(
             f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
             for name in analyzer_names
         )
@@ -1622,6 +1667,7 @@ def _advisory_review_rows(task, permissions, reviewer_names):
             "Generate immutable advisory evidence for the exact snapshot</td>"
             f'<td><form method="post" action="/tasks/{project}/{task_id}/advisory-reviews">'
             f'<select name="reviewer_name">{options}</select>'
+            '<input name="excluded_reviewers" placeholder="Optional exclusions, comma-separated">'
             '<button type="submit">Run Advisory Review</button></form></td></tr>'
         )
     for suggestion in task.get("advisory_reviews") or []:
@@ -1642,7 +1688,9 @@ def _advisory_review_rows(task, permissions, reviewer_names):
             f"<tr><td><code>{task_id}</code><br><code>"
             f"{html.escape(str(suggestion.get('suggestion_id') or '-'))}</code></td>"
             f"<td>{html.escape(str(suggestion.get('reviewer') or '-'))}<br>"
-            f"{html.escape(str(suggestion.get('reviewer_version') or '-'))}</td>"
+            f"{html.escape(str(suggestion.get('reviewer_version') or '-'))}<br>"
+            f"mode={html.escape(str(suggestion.get('reviewer_selection_mode') or '-'))}<br>"
+            f"{html.escape(str(suggestion.get('reviewer_selection_reason') or '-')[:240])}</td>"
             f"<td>{html.escape(str(suggestion.get('verdict') or '-'))}</td>"
             f"<td>{float(suggestion.get('confidence') or 0.0) * 100:.0f}%</td>"
             f"<td>{html.escape(str(suggestion.get('summary') or '-')[:2000])}<br>"

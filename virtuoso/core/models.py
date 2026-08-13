@@ -97,6 +97,7 @@ class TaskState:
     agent: Optional[str] = None
     requested_agent: Optional[str] = None
     selected_agent: Optional[str] = None
+    completed_by: Optional[str] = None
     routing_mode: str = "explicit"
     required_capabilities: List[str] = field(default_factory=list)
     preferred_capabilities: List[str] = field(default_factory=list)

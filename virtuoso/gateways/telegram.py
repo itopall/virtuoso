@@ -643,6 +643,7 @@ def _format_task(task) -> str:
     latest_suggestion = suggestions[-1] if suggestions else {}
     advisory_reviews = task.get("advisory_reviews") or []
     latest_advisory = advisory_reviews[-1] if advisory_reviews else {}
+    reviewer_routing = task.get("reviewer_routing") or {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -678,6 +679,9 @@ def _format_task(task) -> str:
         f"{latest_advisory.get('verdict') or '-'} · "
         f"{float(latest_advisory.get('confidence') or 0.0) * 100:.0f}% · "
         f"{len(latest_advisory.get('findings') or [])} findings\n"
+        f"AI reviewer routing: {reviewer_routing.get('mode') or '-'} · "
+        f"{reviewer_routing.get('selected_reviewer') or '-'} · "
+        f"{reviewer_routing.get('reason') or '-'}\n"
         f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Publish: {publish.get('status') or 'not proposed'} → "
