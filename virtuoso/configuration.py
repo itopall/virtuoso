@@ -64,6 +64,10 @@ class Settings:
     max_artifact_item_chars: int = 4000
     max_artifacts_per_task: int = 20
     max_handoff_context_bytes: int = 128 * 1024
+    max_delegation_depth: int = 1
+    max_delegations_per_task: int = 3
+    max_delegated_tasks_per_plan: int = 10
+    max_delegation_proposals_per_manifest: int = 3
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
     authorization_config: Optional[Path] = None
@@ -131,6 +135,8 @@ class Settings:
             raise ConfigurationError("Maximum diff bytes must be positive")
         if min(self.max_artifact_bytes,self.max_artifact_summary_chars,self.max_artifact_list_items,self.max_artifact_item_chars,self.max_artifacts_per_task,self.max_handoff_context_bytes)<=0:
             raise ConfigurationError("Artifact limits must be positive")
+        if self.max_delegation_depth<0 or min(self.max_delegations_per_task,self.max_delegated_tasks_per_plan,self.max_delegation_proposals_per_manifest)<=0:
+            raise ConfigurationError("Delegation limits must be valid")
         if any(not item.strip() for item in self.publish_targets):
             raise ConfigurationError("Publish targets must not be empty")
         if self.integration_root is not None:
@@ -262,6 +268,10 @@ class Settings:
             max_artifact_item_chars=int(values.get("VIRTUOSO_MAX_ARTIFACT_ITEM_CHARS","4000")),
             max_artifacts_per_task=int(values.get("VIRTUOSO_MAX_ARTIFACTS_PER_TASK","20")),
             max_handoff_context_bytes=int(values.get("VIRTUOSO_MAX_HANDOFF_CONTEXT_BYTES",str(128*1024))),
+            max_delegation_depth=int(values.get("VIRTUOSO_MAX_DELEGATION_DEPTH","1")),
+            max_delegations_per_task=int(values.get("VIRTUOSO_MAX_DELEGATIONS_PER_TASK","3")),
+            max_delegated_tasks_per_plan=int(values.get("VIRTUOSO_MAX_DELEGATED_TASKS_PER_PLAN","10")),
+            max_delegation_proposals_per_manifest=int(values.get("VIRTUOSO_MAX_DELEGATION_PROPOSALS_PER_MANIFEST","3")),
             publish_targets=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_PUBLISH_TARGETS", "").split(",")

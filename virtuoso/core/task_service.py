@@ -15,6 +15,7 @@ from virtuoso.agents.capabilities import (
     parse_agent_capabilities,
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.agents.roles import parse_agent_roles
 from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
@@ -166,6 +167,8 @@ from .plan_service import PlanService, PLAN_EVENTS, InvalidPlanTransition
 from .plan_publish import PlanPublishService, PLAN_PUBLISH_EVENTS
 from .artifact_service import ArtifactService, ARTIFACT_EVENTS
 from .artifacts import ArtifactLimits, ArtifactValidationError
+from .delegation import DelegationLimits, DelegationValidationError
+from .delegation_service import DelegationService, DELEGATION_EVENTS
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -222,6 +225,7 @@ ALL_EVENTS = (
     *PLAN_EVENTS,
     *PLAN_PUBLISH_EVENTS,
     *ARTIFACT_EVENTS,
+    *DELEGATION_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -270,6 +274,9 @@ class TaskDetails:
     outgoing_artifact_handoffs: list = field(default_factory=list)
     execution_contexts: list = field(default_factory=list)
     artifact_issues: list = field(default_factory=list)
+    delegations: list = field(default_factory=list)
+    continuations: list = field(default_factory=list)
+    delegation_issues: list = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -375,6 +382,11 @@ class TaskDetails:
                     self.execution_contexts[-1] if self.execution_contexts else None
                 ),
                 "artifact_issues": list(self.artifact_issues),
+                "delegations": list(self.delegations),
+                "delegation_proposal_count": len(self.delegations),
+                "active_specialist_count": sum(1 for item in self.delegations if item.get("derived_status") in {"materialized","running","awaiting_artifact"}),
+                "continuations": list(self.continuations),
+                "delegation_issues": list(self.delegation_issues),
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -438,6 +450,7 @@ class CoordinationService:
         reviewer_registry: Optional[ReviewerRegistry] = None,
         planner_registry: Optional[PlannerRegistry] = None,
         artifact_limits: Optional[ArtifactLimits] = None,
+        delegation_limits: Optional[DelegationLimits] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -520,6 +533,13 @@ class CoordinationService:
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
             limits=artifact_limits or ArtifactLimits(),
+        )
+        self.delegation_service = DelegationService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            dispatcher_factory=self._dispatcher,
+            artifact_service=self.artifact_service,
+            limits=delegation_limits or DelegationLimits(),
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -722,6 +742,8 @@ class CoordinationService:
                     )
                     node["incoming_artifact_handoffs"] = artifact_details["incoming_handoffs"]
                     node["outgoing_artifact_handoffs"] = artifact_details["outgoing_handoffs"]
+                    delegation_details=self.delegation_service.details(project_name,node["task_id"])
+                    node["support_delegations"]=delegation_details["delegations"]
         if self.plan_publish_service is not None:
             publish_details = self.plan_publish_service.details(project_name, goal_id)
             details["integrations"] = publish_details["integrations"]
@@ -757,6 +779,13 @@ class CoordinationService:
         for name in projects: output.extend(self.plan_service.reconcile_project(name))
         return output
 
+    def reconcile_delegations(self,project_name=None):
+        projects=[project_name] if project_name else self.list_projects();results=[]
+        for name in projects:
+            completed,issues=self.delegation_service.reconcile_project(name);results.extend(completed)
+            for path,kind,error in issues:self.runtime.record_issue(project=name,path=str(path),record_type=kind,error=error)
+        return results
+
     def agent_statuses(self) -> List[dict]:
         statuses = []
         for definition in self.agent_registry.definitions(enabled_only=False):
@@ -785,6 +814,7 @@ class CoordinationService:
                     "available": available and supported,
                     "version": version,
                     "capabilities": [item.value for item in definition.capabilities],
+                    "roles": [item.value for item in definition.roles],
                     "priority": definition.priority,
                     "reason": reason,
                 }
@@ -936,6 +966,16 @@ class CoordinationService:
             principal=principal,
         )
 
+    def get_delegations(self, project_name, task_id, *, principal):
+        self.require_capability(principal,Capability.DELEGATION_READ,project_name,resource_type="delegations",resource_id=task_id)
+        return self.delegation_service.details(project_name,task_id)
+
+    def decide_delegation(self,project_name,task_id,delegation_id,decision,*,principal,reason="",modified=None,allow_parent_agent=False):
+        return self.delegation_service.decide(project_name,task_id,delegation_id,decision,principal=principal,reason=reason,modified=modified,allow_parent_agent=allow_parent_agent)
+
+    def continue_parent_with_delegation(self,project_name,task_id,delegation_id,artifact_ids,*,principal):
+        return self.delegation_service.continue_parent(project_name,task_id,delegation_id,artifact_ids,principal=principal)
+
     def find_task(self, task_id: str) -> TaskDetails:
         for project_name in self.list_projects():
             try:
@@ -996,6 +1036,9 @@ class CoordinationService:
         artifact_details = self.artifact_service.details(
             tasks.project.project_name, task_id
         )
+        delegation_details = self.delegation_service.details(
+            tasks.project.project_name, task_id
+        )
         for error in artifact_details["issues"]:
             self.runtime.record_issue(
                 project=tasks.project.project_name,
@@ -1023,6 +1066,9 @@ class CoordinationService:
             artifact_details["outgoing_handoffs"],
             artifact_details["execution_contexts"],
             artifact_details["issues"],
+            delegation_details["delegations"],
+            delegation_details["continuations"],
+            delegation_details["issues"],
         )
 
     def _record_advisory_link_issues(
@@ -1147,6 +1193,27 @@ class CoordinationService:
 
     def list_reviewer_routing_issues(self):
         return [item for item in self.list_issues() if item.get("record_type")=="reviewer_routing_state"]
+
+    def list_artifact_quarantine(self, *, principal):
+        self.require_capability(principal,Capability.ARTIFACT_READ,resource_type="artifact_quarantine",resource_id="artifact")
+        acknowledgements={item.get("payload",{}).get("issue_id"):item for item in self.runtime.read_events() if item.get("event")=="artifact.quarantine_acknowledged"}
+        output=[]
+        for issue in self.list_issues():
+            if not str(issue.get("record_type") or "").startswith("artifact_"):continue
+            item=dict(issue);item["acknowledged"]=item.get("issue_id") in acknowledgements;output.append(item)
+        return output
+
+    def acknowledge_artifact_quarantine(self,issue_id,*,principal,reason=""):
+        self.require_capability(principal,Capability.QUARANTINE_ACKNOWLEDGE,resource_type="artifact_quarantine",resource_id=issue_id)
+        issue=next((x for x in self.list_artifact_quarantine(principal=principal) if x.get("issue_id")==issue_id),None)
+        if issue is None:raise ValueError("Artifact quarantine issue not found")
+        return self.runtime.append_event("artifact.quarantine_acknowledged",owner_id=principal.principal_id,payload={"issue_id":issue_id,"reason":str(reason)[:2000]})
+
+    def export_artifact_quarantine(self,issue_id,*,principal):
+        self.require_capability(principal,Capability.QUARANTINE_EXPORT,resource_type="artifact_quarantine",resource_id=issue_id)
+        issue=next((x for x in self.list_artifact_quarantine(principal=principal) if x.get("issue_id")==issue_id),None)
+        if issue is None:raise ValueError("Artifact quarantine issue not found")
+        return {"schema_version":1,"exported_at":_utc_now(),"exported_by":principal.principal_id,"issue":issue,"source_record_mutated":False}
 
     def list_outbox_events(self, project_name: Optional[str] = None):
         projects = [project_name] if project_name else self.list_projects()
@@ -1369,6 +1436,16 @@ class CoordinationService:
         project = ProjectStore.from_name(self.projects_root, project_name)
         tasks = TaskStore(project)
         record = tasks.get_task(task_id)
+        if record.state.task_category == "support_task":
+            try:
+                parent = tasks.get_task(record.state.parent_task_id).state
+                self.delegation_service._require_plan_active(project, parent)
+            except (OSError, ValueError):
+                if record.state.status == TaskStatus.QUEUED:
+                    tasks.mark_blocked(task_id, "delegation_parent_plan_not_active")
+                return self._not_runnable_outcome(
+                    tasks, task_id, record.state.agent or "auto"
+                )
         agent_key = agent or record.state.agent or self.agent_registry.default_agent
         requested_agent = agent or record.state.requested_agent or self.agent_registry.default_agent
         dispatcher = self._dispatcher(project)
@@ -1621,6 +1698,7 @@ class CoordinationService:
             )
         )
         request = RoutingRequest.from_requirements(requested_agent, resolution)
+        request = replace(request,preferred_roles=parse_agent_roles(claimed.state.preferred_roles,field_name="preferred_roles"))
         decision = self.agent_router.route(request, attempt=outer_attempt)
         RoutingStore(project).create(decision)
         event_name = ROUTING_SELECTED if decision.succeeded else ROUTING_FAILED
@@ -1703,6 +1781,7 @@ class CoordinationService:
         )
         completed_workspace = None
         artifact_manifest = None
+        delegation_manifest = None
         def create_execution_context(attempt: int, run_id: str, selected_agent: str):
             return self.artifact_service.create_execution_context(
                 project,
@@ -1728,6 +1807,9 @@ class CoordinationService:
             )
             if execution_path is not None:
                 artifact_manifest = self._take_artifact_manifest(
+                    project, execution_path
+                )
+                delegation_manifest = self._take_delegation_manifest(
                     project, execution_path
                 )
         finally:
@@ -1773,10 +1855,20 @@ class CoordinationService:
             except (OSError, ValueError) as error:
                 self.runtime.record_issue(
                     project=project.project_name,
-                    path=(Path(execution_path) / ".virtuoso-artifacts.json"),
+                    path=str(Path(execution_path) / ".virtuoso-artifacts.json"),
                     record_type="artifact_manifest",
                     error=str(error) or error.__class__.__name__,
                 )
+        if delegation_manifest is not None:
+            try:
+                if not outcome.success or not outcome.completed_by:
+                    raise DelegationValidationError("delegation_source_execution_not_successful")
+                self.delegation_service.create_from_manifest(
+                    project.project_name,record.state.id,delegation_manifest,
+                    source_agent=outcome.completed_by,internal=True,
+                )
+            except (OSError,ValueError) as error:
+                self.runtime.record_issue(project=project.project_name,path=str(Path(execution_path)/".virtuoso-delegations.json"),record_type="delegation_manifest",error=str(error) or error.__class__.__name__)
         if (
             outcome.success
             and completed_workspace is not None
@@ -1840,7 +1932,7 @@ class CoordinationService:
         except (OSError, ValueError, json.JSONDecodeError) as error:
             self.runtime.record_issue(
                 project=project.project_name,
-                path=manifest_path,
+                path=str(manifest_path),
                 record_type="artifact_manifest",
                 error=str(error) or error.__class__.__name__,
             )
@@ -1851,10 +1943,22 @@ class CoordinationService:
             except OSError as error:
                 self.runtime.record_issue(
                     project=project.project_name,
-                    path=manifest_path,
+                    path=str(manifest_path),
                     record_type="artifact_manifest_cleanup",
                     error=str(error),
                 )
+
+    def _take_delegation_manifest(self,project,execution_path):
+        manifest_path=Path(execution_path)/".virtuoso-delegations.json"
+        if not manifest_path.is_file():return None
+        try:
+            if manifest_path.stat().st_size>64*1024:raise DelegationValidationError("delegation_manifest_too_large")
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError) as error:
+            self.runtime.record_issue(project=project.project_name,path=str(manifest_path),record_type="delegation_manifest",error=str(error) or error.__class__.__name__);return None
+        finally:
+            try:manifest_path.unlink(missing_ok=True)
+            except OSError as error:self.runtime.record_issue(project=project.project_name,path=str(manifest_path),record_type="delegation_manifest_cleanup",error=str(error))
 
     @staticmethod
     def _not_runnable_outcome(

@@ -237,6 +237,7 @@ class TaskSupervisor:
 
     def run_once(self) -> int:
         self.coordination.reconcile_events(limit=50)
+        self.coordination.reconcile_delegations()
         self.coordination.reconcile_plans()
         candidates = []
         selected_projects = set()

@@ -165,6 +165,12 @@ class TaskStore:
         plan_version_id: Optional[str] = None,
         plan_version: Optional[int] = None,
         plan_node_id: Optional[str] = None,
+        preferred_roles: Iterable[str] = (),
+        task_category: str = "primary_task",
+        parent_task_id: Optional[str] = None,
+        delegation_id: Optional[str] = None,
+        delegation_depth: int = 0,
+        approved_delegation_spec_id: Optional[str] = None,
     ) -> TaskRecord:
         required = self._validated_capabilities(
             required_capabilities, "required_capabilities"
@@ -173,6 +179,11 @@ class TaskStore:
             preferred_capabilities, "preferred_capabilities"
         )
         excluded = self._validated_agents(excluded_agents, "excluded_agents")
+        from virtuoso.agents.roles import parse_agent_roles
+        roles=tuple(item.value for item in parse_agent_roles(preferred_roles,field_name="preferred_roles"))
+        if task_category not in {"primary_task","support_task"}: raise ValueError("Invalid task category")
+        if delegation_depth<0: raise ValueError("Invalid delegation depth")
+        if task_category=="support_task" and not all((parent_task_id,delegation_id,approved_delegation_spec_id)): raise ValueError("Support task linkage must be complete")
         if routing_mode not in {"explicit", "automatic"}:
             raise ValueError(f"Invalid routing mode: {routing_mode}")
         if routing_mode == "automatic" and agent != "auto":
@@ -210,6 +221,9 @@ class TaskStore:
             plan_version=plan_version,
             plan_node_id=plan_node_id,
             dependency_state=("waiting" if initial_status == TaskStatus.BLOCKED and goal_id else None),
+            preferred_roles=list(roles),task_category=task_category,parent_task_id=parent_task_id,
+            delegation_id=delegation_id,delegation_depth=delegation_depth,
+            approved_delegation_spec_id=approved_delegation_spec_id,
         )
         temporary_dir = Path(
             tempfile.mkdtemp(prefix=".task.", dir=str(self.project.tasks_dir))
@@ -1190,6 +1204,14 @@ class TaskStore:
             state.preferred_capabilities, "preferred_capabilities"
         )
         cls._validated_agents(state.excluded_agents, "excluded_agents")
+        from virtuoso.agents.roles import parse_agent_roles
+        parse_agent_roles(state.preferred_roles,field_name="preferred_roles")
+        if state.task_category not in {"primary_task","support_task"}:
+            raise ValueError("Invalid task category")
+        if state.delegation_depth<0:
+            raise ValueError("Invalid delegation depth")
+        if state.task_category=="support_task" and not all((state.parent_task_id,state.delegation_id,state.approved_delegation_spec_id)):
+            raise ValueError("Support task linkage is incomplete")
         if state.routing_mode not in {"explicit", "automatic"}:
             raise ValueError(f"Invalid routing mode: {state.routing_mode}")
         suggestion_id = state.accepted_requirement_suggestion_id

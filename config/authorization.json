@@ -12,7 +12,8 @@
       "supervisor.read",
       "issues.read",
       "plan.read",
-      "artifact.read"
+      "artifact.read",
+      "delegation.read"
     ],
     "operator": [
       "task.submit",
@@ -23,7 +24,11 @@
       "requirements.decide",
       "plan.generate",
       "artifact.accept",
-      "artifact.handoff"
+      "artifact.handoff",
+      "delegation.decide",
+      "delegation.continue",
+      "quarantine.acknowledge",
+      "quarantine.export"
     ],
     "reviewer": [
       "validation.run",

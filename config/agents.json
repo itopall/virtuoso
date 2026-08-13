@@ -16,11 +16,13 @@
         "test.write",
         "test.fix",
         "architecture.analyze",
+        "research.perform",
         "documentation.write",
         "review.suggest",
         "shell.execute"
       ],
       "priority": 60,
+      "roles": ["architect", "researcher", "reviewer", "generalist"],
       "fallback": ["antigravity"],
       "fallback_on": ["quota", "unavailable"]
     },
@@ -38,6 +40,7 @@
         "shell.execute"
       ],
       "priority": 40,
+      "roles": ["implementer"],
       "fallback": [],
       "fallback_on": []
     },
@@ -59,6 +62,7 @@
         "shell.execute"
       ],
       "priority": 50,
+      "roles": ["implementer", "tester"],
       "fallback": [],
       "fallback_on": []
     }

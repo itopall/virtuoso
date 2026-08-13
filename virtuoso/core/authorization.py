@@ -70,6 +70,11 @@ class Capability(str, Enum):
     ARTIFACT_CREATE = "artifact.create"
     ARTIFACT_ACCEPT = "artifact.accept"
     ARTIFACT_HANDOFF = "artifact.handoff"
+    DELEGATION_READ = "delegation.read"
+    DELEGATION_DECIDE = "delegation.decide"
+    DELEGATION_CONTINUE = "delegation.continue"
+    QUARANTINE_ACKNOWLEDGE = "quarantine.acknowledge"
+    QUARANTINE_EXPORT = "quarantine.export"
 
 
 KNOWN_CAPABILITIES = frozenset(item.value for item in Capability)
@@ -93,6 +98,10 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.PLAN_PUBLISH_EXECUTE,
         Capability.ARTIFACT_ACCEPT,
         Capability.ARTIFACT_HANDOFF,
+        Capability.DELEGATION_DECIDE,
+        Capability.DELEGATION_CONTINUE,
+        Capability.QUARANTINE_ACKNOWLEDGE,
+        Capability.QUARANTINE_EXPORT,
     }
 )
 

@@ -1,5 +1,6 @@
 """Human-controlled artifact validation, handoff, and context composition."""
 
+import hashlib
 import json
 import uuid
 from pathlib import Path
@@ -87,6 +88,23 @@ class ArtifactService:
     def handoff(self,project_name,source_task_id,artifact_id,target_task_id,*,principal):
         self.authorization.require(principal,Capability.ARTIFACT_HANDOFF,project_name)
         if principal.principal_type==PrincipalType.AGENT: raise ArtifactTransitionError("agent_artifact_handoff_forbidden")
+        return self._create_handoff(
+            project_name, source_task_id, artifact_id, target_task_id,
+            created_by=principal.principal_id,
+        )
+
+    def _reconcile_handoff(self,project_name,source_task_id,artifact_id,target_task_id,*,created_by):
+        """Forward-complete an already authorized journaled handoff.
+
+        This is intentionally not an authorization entry point.  Callers must hold
+        an immutable operator-created intent proving the exact inputs.
+        """
+        return self._create_handoff(
+            project_name, source_task_id, artifact_id, target_task_id,
+            created_by=created_by,
+        )
+
+    def _create_handoff(self,project_name,source_task_id,artifact_id,target_task_id,*,created_by):
         project=ProjectStore.from_name(self.projects_root,project_name); tasks=TaskStore(project); target=tasks.get_task(target_task_id).state
         store=ArtifactStore(project); artifact=store.get_artifact(source_task_id,artifact_id)
         if artifact.project!=project_name: raise ArtifactTransitionError("cross_project_handoff_forbidden")
@@ -98,7 +116,8 @@ class ArtifactService:
         if issues: raise ArtifactTransitionError("artifact_handoff_history_corrupt")
         duplicate=next((item for item in existing if item.artifact_id==artifact_id and item.target_plan_version==target.plan_version_id and item.target_node_id==target.plan_node_id),None)
         if duplicate:return duplicate
-        record=ArtifactHandoff(1,f"handoff_{uuid.uuid4().hex}",artifact_id,source_task_id,target_task_id,project_name,target.plan_version_id,target.plan_node_id,principal.principal_id,utc_now(),ArtifactHandoffStatus.ACTIVE,artifact.content_fingerprint,f"event_{uuid.uuid4().hex}")
+        identity=canonical_fingerprint({"artifact_id":artifact_id,"source_task_id":source_task_id,"target_task_id":target_task_id,"target_plan_version":target.plan_version_id,"target_node_id":target.plan_node_id})[7:39]
+        record=ArtifactHandoff(1,f"handoff_{identity}",artifact_id,source_task_id,target_task_id,project_name,target.plan_version_id,target.plan_node_id,created_by,utc_now(),ArtifactHandoffStatus.ACTIVE,artifact.content_fingerprint,f"event_{hashlib.sha256(('handoff:'+identity).encode()).hexdigest()[:32]}")
         store.create_handoff(record); self._event(project,ARTIFACT_HANDOFF_CREATED,record.event_id,target_task_id,{"handoff_id":record.handoff_id,"artifact_id":artifact_id,"source_task_id":source_task_id,"target_task_id":target_task_id})
         return record
 
@@ -148,7 +167,19 @@ class ArtifactService:
             item=artifact.to_dict(); validation=validation_by.get(artifact.artifact_id); fresh=self.is_fresh(project,artifact); current_validation=self._validate_source(project,artifact)
             status="stale" if not fresh else decision_by[artifact.artifact_id].decision.value if artifact.artifact_id in decision_by else "validated" if current_validation.valid else "draft"
             item.update({"validation":validation.to_dict() if validation else None,"current_validation":{"valid":current_validation.valid,"reason":current_validation.reason},"finalized_source_snapshot_commit":validation.finalized_source_snapshot_commit if validation else None,"decision":decision_by.get(artifact.artifact_id).to_dict() if decision_by.get(artifact.artifact_id) else None,"fresh":fresh,"derived_status":status}); output.append(item)
-        return {"artifacts":output,"incoming_handoffs":[item.to_dict() for item in incoming],"outgoing_handoffs":[item.to_dict() for item in sorted(outgoing,key=lambda value:(value.created_at,value.handoff_id))],"execution_contexts":[item.to_dict() for item in contexts],"issues":[item.error for item in (*aissues,*vissues,*dissues,*hissues,*outgoing_issues,*cissues)]}
+        def handoff_view(value):
+            item=value.to_dict();derived="active"
+            try:
+                artifact=store.get_artifact(value.source_task_id,value.artifact_id)
+                target=TaskStore(project).get_task(value.target_task_id).state
+                if not self.is_fresh(project,artifact):derived="stale_source"
+                elif target.plan_version_id:
+                    execution=PlanStore(project).get_execution(target.goal_id,target.plan_version_id)
+                    if execution.status not in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:derived="stale_target_version"
+            except (OSError,ValueError):derived="stale_or_corrupt"
+            item["derived_status"]=derived;return item
+        ordered_contexts=sorted(contexts,key=lambda item:(item.attempt,item.created_at,item.context_id))
+        return {"artifacts":output,"incoming_handoffs":[handoff_view(item) for item in incoming],"outgoing_handoffs":[handoff_view(item) for item in sorted(outgoing,key=lambda value:(value.created_at,value.handoff_id))],"execution_contexts":[item.to_dict() for item in ordered_contexts],"issues":[item.error for item in (*aissues,*vissues,*dissues,*hissues,*outgoing_issues,*cissues)]}
 
     def is_fresh(self,project,artifact):
         task=TaskStore(project).get_task(artifact.source_task_id).state

@@ -12,6 +12,7 @@ from .capabilities import (
     AgentTaskCapability,
     parse_agent_capabilities,
 )
+from .roles import AgentRole, parse_agent_roles
 
 
 class AgentConfigError(ValueError):
@@ -30,6 +31,7 @@ class AgentDefinition:
     fallback_on: List[str] = field(default_factory=list)
     capabilities: Tuple[AgentTaskCapability, ...] = DEFAULT_TASK_CAPABILITIES
     priority: int = 50
+    roles: Tuple[AgentRole, ...] = ()
 
 
 class AgentRegistry:
@@ -97,6 +99,9 @@ class AgentRegistry:
                         field_name=f"agent {key} capabilities",
                     ),
                     priority=values.get("priority", 50),
+                    roles=parse_agent_roles(
+                        values.get("roles", ()), field_name=f"agent {key} roles"
+                    ),
                 )
             except (TypeError, ValueError) as error:
                 raise AgentConfigError(f"Invalid agent {key}: {error}") from error
@@ -180,6 +185,9 @@ class AgentRegistry:
             raise AgentConfigError(
                 f"Agent {definition.key} capabilities must be typed and unique"
             )
+        try: roles=parse_agent_roles(definition.roles,field_name=f"agent {definition.key} roles")
+        except ValueError as error: raise AgentConfigError(str(error)) from error
+        if tuple(definition.roles)!=roles: raise AgentConfigError(f"Agent {definition.key} roles must be typed and unique")
         if isinstance(definition.priority, bool) or not isinstance(
             definition.priority, int
         ) or not 0 <= definition.priority <= 100:

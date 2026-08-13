@@ -127,6 +127,12 @@ class TaskState:
     plan_version: Optional[int] = None
     plan_node_id: Optional[str] = None
     dependency_state: Optional[str] = None
+    preferred_roles: List[str] = field(default_factory=list)
+    task_category: str = "primary_task"
+    parent_task_id: Optional[str] = None
+    delegation_id: Optional[str] = None
+    delegation_depth: int = 0
+    approved_delegation_spec_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)

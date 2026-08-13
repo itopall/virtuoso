@@ -12,6 +12,7 @@ from .core.supervisor import TaskSupervisor
 from .core.validation import ValidationPipeline, ValidationProfile
 from .core.authorization import AuthorizationService
 from .core.artifacts import ArtifactLimits
+from .core.delegation import DelegationLimits
 from .storage.authorization_policy import (
     bootstrap_authorization_policy,
     load_authorization_policy,
@@ -115,6 +116,12 @@ def create_service(
             settings.max_artifact_bytes,settings.max_artifact_summary_chars,
             settings.max_artifact_list_items,settings.max_artifact_item_chars,
             settings.max_artifacts_per_task,settings.max_handoff_context_bytes,
+        ),
+        delegation_limits=DelegationLimits(
+            settings.max_delegation_depth,
+            settings.max_delegations_per_task,
+            settings.max_delegated_tasks_per_plan,
+            settings.max_delegation_proposals_per_manifest,
         ),
     )
 

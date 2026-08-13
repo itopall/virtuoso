@@ -173,6 +173,13 @@ class BaseAgentAdapter(ABC):
                 "change source files only in this workspace. The canonical .ai "
                 "directory remains authoritative and must not be copied or rewritten."
                 f"{context_instruction}"
+                " If specialist help would be useful, you may write only a strict "
+                ".virtuoso-delegations.json proposal manifest in the workspace; "
+                "it does not create a task or grant authority. Its version-1 shape is "
+                "{\"schema_version\":1,\"delegations\":[{\"title\":str,"
+                "\"description\":str,\"reason\":str,"
+                "\"required_capabilities\":[str],\"preferred_capabilities\":[str],"
+                "\"preferred_roles\":[str],\"expected_artifact_types\":[str]}]}."
                 f" If review feedback exists, read the newest JSON record under "
                 f"{canonical / relative_task.parent / 'reviews'} and address its reason."
             )

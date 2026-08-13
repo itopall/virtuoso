@@ -14,6 +14,7 @@ class AgentTaskCapability(str, Enum):
     ARCHITECTURE_ANALYZE = "architecture.analyze"
     DOCUMENTATION_WRITE = "documentation.write"
     REVIEW_SUGGEST = "review.suggest"
+    RESEARCH_PERFORM = "research.perform"
     SHELL_EXECUTE = "shell.execute"
 
 

@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentRegistry
+from virtuoso.agents.roles import AgentRole
 
 
 def _utc_now() -> str:
@@ -28,6 +29,7 @@ class RoutingRequest:
     excluded_agents: Tuple[str, ...] = ()
     preferred_agents: Tuple[str, ...] = ()
     requirement_resolution_id: Optional[str] = None
+    preferred_roles: Tuple[AgentRole, ...] = ()
 
     @classmethod
     def from_requirements(
@@ -55,6 +57,7 @@ class RoutingCandidate:
     missing_required: Tuple[str, ...]
     matched_preferred: Tuple[str, ...]
     preferred_agent: bool
+    matched_roles: Tuple[str, ...]
     priority: int
     score: int
     reason: str
@@ -65,7 +68,7 @@ class RoutingCandidate:
     @classmethod
     def from_dict(cls, payload: dict) -> "RoutingCandidate":
         values = dict(payload)
-        for name in ("matched_required", "missing_required", "matched_preferred"):
+        for name in ("matched_required", "missing_required", "matched_preferred", "matched_roles"):
             values[name] = tuple(values.get(name, ()))
         values.setdefault("preferred_agent", False)
         return cls(**values)
@@ -84,6 +87,7 @@ class RoutingDecision:
     preferred_capabilities: Tuple[str, ...]
     excluded_agents: Tuple[str, ...]
     preferred_agents: Tuple[str, ...]
+    preferred_roles: Tuple[str, ...]
     requirement_resolution_id: Optional[str]
     matched_capabilities: Tuple[str, ...]
     candidate_scores: Tuple[RoutingCandidate, ...]
@@ -109,6 +113,7 @@ class RoutingDecision:
             "excluded_agents",
             "matched_capabilities",
             "preferred_agents",
+            "preferred_roles",
         ):
             values[name] = tuple(values.get(name, ()))
         values["candidate_scores"] = tuple(
@@ -175,6 +180,7 @@ class AgentRouter:
             preferred_capabilities=tuple(item.value for item in request.preferred_capabilities),
             excluded_agents=request.excluded_agents,
             preferred_agents=request.preferred_agents,
+            preferred_roles=tuple(item.value for item in request.preferred_roles),
             requirement_resolution_id=request.requirement_resolution_id,
             matched_capabilities=tuple(dict.fromkeys(matched)),
             candidate_scores=candidates,
@@ -197,6 +203,7 @@ class AgentRouter:
         missing_required = tuple(sorted(item.value for item in required - capabilities))
         matched_preferred = tuple(sorted(item.value for item in preferred & capabilities))
         preferred_agent = definition.key in request.preferred_agents
+        matched_roles=tuple(sorted(item.value for item in set(definition.roles)&set(request.preferred_roles)))
         available = False
         probe_reason = None
         if definition.enabled and evaluate:
@@ -213,6 +220,7 @@ class AgentRouter:
         score = (
             len(matched_preferred) * 1000
             + (101 if preferred_agent else 0)
+            + len(matched_roles) * 250
             + definition.priority
         )
         if not evaluate:
@@ -232,6 +240,7 @@ class AgentRouter:
                 f"matched {len(matched_required)} required, "
                 f"{len(matched_preferred)} preferred; "
                 f"preferred agent {'yes' if preferred_agent else 'no'}; "
+                f"roles {', '.join(matched_roles) or 'none'}; "
                 f"priority {definition.priority}"
             )
         return RoutingCandidate(
@@ -242,6 +251,7 @@ class AgentRouter:
             missing_required=missing_required,
             matched_preferred=matched_preferred,
             preferred_agent=preferred_agent,
+            matched_roles=matched_roles,
             priority=definition.priority,
             score=score,
             reason=reason[:200],
