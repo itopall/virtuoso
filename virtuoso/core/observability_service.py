@@ -22,6 +22,7 @@ from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.requirement_store import RequirementStore
+from virtuoso.storage.remote_delivery_store import RemoteDeliveryStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore
 from virtuoso.storage.routing_store import RoutingStore
@@ -247,6 +248,25 @@ class ObservabilityService:
         add(data["delegations"],"delegation","Delegation proposed","delegation_id","proposed_by_agent","status","reason",lambda x:f"delegations/{x.delegation_id}.json")
         add(data["continuations"],"continuation","Parent continuation created","continuation_id","created_by","status",None,lambda x:f"continuations/{x.continuation_id}.json")
         add(data["publishes"],"publish","Task publish","publish_id","authorized_by","status","failure_reason",lambda x:f"publishes/{x.publish_id}.json")
+        delivery_store = RemoteDeliveryStore(project)
+        publish_ids = {item.publish_id for item in data["publishes"]}
+        deliveries = [item for item in delivery_store.deliveries()[0]
+                      if item.source_publish_id in publish_ids]
+        delivery_ids = {item.delivery_id for item in deliveries}
+        for item in deliveries:
+            reference=f"remote-delivery/deliveries/{item.delivery_id}.json"
+            items.append(TimelineItem(item.created_at,"remote_delivery","Remote delivery proposed",item.delivery_id,item.created_by,"proposed",None,reference))
+            if item.preflight_at:items.append(TimelineItem(item.preflight_at,"remote_delivery","Remote preflight",item.delivery_id,item.authorized_by,item.preflight_result.get("branch_state") or item.status.value,item.failure_reason,reference))
+            if item.authorized_at:items.append(TimelineItem(item.authorized_at,"remote_delivery","Remote push authorized",item.delivery_id,item.authorized_by,"authorized",None,reference))
+            if item.pushed_at:items.append(TimelineItem(item.pushed_at,"remote_delivery","Dedicated remote branch pushed",item.delivery_id,item.authorized_by,"pushed",None,reference))
+        for item in delivery_store.pull_requests()[0]:
+            if item.delivery_id in delivery_ids:
+                reference=f"remote-delivery/pull-requests/{item.pr_record_id}.json"
+                items.append(TimelineItem(item.created_at,"pull_request","Pull request proposed",item.pr_record_id,item.created_by,"proposed",None,reference))
+                if item.preflight_at:items.append(TimelineItem(item.preflight_at,"pull_request","Pull request preflight",item.pr_record_id,item.authorized_by,item.status.value,item.failure_reason,reference))
+                if item.authorized_at:items.append(TimelineItem(item.authorized_at,"pull_request","Pull request creation authorized",item.pr_record_id,item.authorized_by,"authorized",None,reference))
+                if item.remote_created_at:items.append(TimelineItem(item.remote_created_at,"pull_request","Remote pull request created",item.pr_record_id,item.authorized_by,"created",None,reference))
+                if item.remote_state_observed_at:items.append(TimelineItem(item.remote_state_observed_at,"pull_request","Remote pull request state observed",item.pr_record_id,None,item.remote_state.value,None,reference))
         items.append(TimelineItem(task.updated_at,"task","Current task state",task_id,task.completed_by,task.status.value,task.last_error_message or task.error,"state.json"))
         return sorted(items,key=lambda x:(x.timestamp is None,x.timestamp or "",x.kind,x.record_reference))
 
@@ -261,6 +281,20 @@ class ObservabilityService:
         for task_id in self._goal_task_ids(store,goal_id):
             task=TaskStore(project).get_task(task_id).state
             items.append(TimelineItem(task.created_at,"task","Plan task materialized",task.id,None,task.status.value,None,f"tasks/{task.id}/state.json"))
+        delivery_store = RemoteDeliveryStore(project)
+        plan_publish_ids = {item.publish_id for item in store.publishes(goal_id)[0]}
+        deliveries = [item for item in delivery_store.deliveries()[0]
+                      if item.source_publish_id in plan_publish_ids]
+        delivery_ids = {item.delivery_id for item in deliveries}
+        for item in deliveries:
+            reference=f"remote-delivery/deliveries/{item.delivery_id}.json";items.append(TimelineItem(item.created_at,"remote_delivery","Plan remote delivery proposed",item.delivery_id,item.created_by,"proposed",None,reference))
+            if item.preflight_at:items.append(TimelineItem(item.preflight_at,"remote_delivery","Plan remote preflight",item.delivery_id,item.authorized_by,item.status.value,item.failure_reason,reference))
+            if item.authorized_at:items.append(TimelineItem(item.authorized_at,"remote_delivery","Plan remote push authorized",item.delivery_id,item.authorized_by,"authorized",None,reference))
+            if item.pushed_at:items.append(TimelineItem(item.pushed_at,"remote_delivery","Plan dedicated branch pushed",item.delivery_id,item.authorized_by,"pushed",None,reference))
+        for item in delivery_store.pull_requests()[0]:
+            if item.delivery_id in delivery_ids:
+                reference=f"remote-delivery/pull-requests/{item.pr_record_id}.json";items.append(TimelineItem(item.created_at,"pull_request","Plan pull request proposed",item.pr_record_id,item.created_by,"proposed",None,reference))
+                if item.remote_created_at:items.append(TimelineItem(item.remote_created_at,"pull_request","Plan remote pull request created",item.pr_record_id,item.authorized_by,"created",None,reference))
         return sorted(items,key=lambda x:(x.timestamp is None,x.timestamp or "",x.kind,x.record_reference))
 
     def _task_spans(self, project, task_id):
@@ -304,7 +338,8 @@ class ObservabilityService:
 
     def _decision_trace(self,project,task_id):
         d=self._records(project,task_id);artifact_details=self.delegation_service.artifact_service.details(project.project_name,task_id);delegations=self.delegation_service.details(project.project_name,task_id)
-        return {"task":d["task"].to_dict(),"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":artifact_details["execution_contexts"],"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]]}
+        publish_ids={x.publish_id for x in d["publishes"]};remote_store=RemoteDeliveryStore(project);remote=[x for x in remote_store.deliveries()[0] if x.source_publish_id in publish_ids];remote_ids={x.delivery_id for x in remote}
+        return {"task":d["task"].to_dict(),"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":artifact_details["execution_contexts"],"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
 
     def _replay(self,project,task_id,attempt):
         if isinstance(attempt,bool) or not isinstance(attempt,int) or attempt<1:raise ValueError("Replay attempt must be positive")
@@ -319,7 +354,8 @@ class ObservabilityService:
         except (OSError,ValueError,TypeError):attempt_data={}
         task_text=self.redactor.redact_text(task_record.task_path.read_text(encoding="utf-8"),max_chars=32000)
         run_result=None if run is None else {"run_id":run.run_id,"attempt":run.attempt,"agent":run.agent,"status":run.status.value,"started_at":run.started_at,"finished_at":run.finished_at,"exit_code":run.exit_code,"error_type":run.error_type,"error_excerpt":self.redactor.redact_text(str(attempt_data.get("stderr") or ""),max_chars=500),"stdout_bytes":len(str(attempt_data.get("stdout") or "").encode()),"stderr_bytes":len(str(attempt_data.get("stderr") or "").encode())}
-        body={"schema_version":1,"trace":trace.to_dict(),"task":{"task_id":task_id,"attempt":attempt,"description":task_text,"source_fingerprint":task_store.source_fingerprint(task_id),"goal_id":task.goal_id,"plan_version_id":task.plan_version_id,"plan_node_id":task.plan_node_id},"requirements":requirements.to_dict() if requirements else None,"routing":routing.to_dict() if routing else None,"selected_agent":run.agent if run else routing.selected_agent if routing else None,"execution_context":context.to_dict() if context else None,"dependency_snapshot_ids":list(context.dependency_snapshots) if context else [],"artifact_handoffs":list(context.artifact_handoffs) if context else [],"workspace":{"workspace_id":workspace.workspace_id,"base_revision":workspace.base_revision,"snapshot_commit":workspace.snapshot_commit,"changed_files_count":len(workspace.changed_files),"insertions":workspace.insertions,"deletions":workspace.deletions} if workspace else None,"validations":[{"validation_id":x.validation_id,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"workspace_fingerprint":x.workspace_fingerprint} for x in validations],"reviewer_routing":[{"selection_id":x.selection_id,"selected_reviewer":x.selected_reviewer,"reason":x.reason,"snapshot_commit":x.snapshot_commit} for x in reviewer],"advisory_reviews":[{"suggestion_id":x.suggestion_id,"reviewer":x.reviewer,"verdict":x.verdict.value,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"source_fingerprint":x.source_fingerprint} for x in advisory],"human_reviews":[{"review_id":x.review_id,"status":x.status.value,"reviewer":x.reviewer,"decision":x.decision,"reason":self.redactor.redact_text(x.reason or "",max_chars=1000),"snapshot_commit":x.snapshot_commit} for x in reviews],"run_result":run_result,"usage":usage.to_dict() if usage else None,"record_references":{"task":str(task_record.state_path.relative_to(project.project_path)),"task_description":str(task_record.task_path.relative_to(project.project_path)),"attempt":f".ai/tasks/{task_id}/attempts/attempt_{attempt:03d}.json","run":f".ai/tasks/{task_id}/runs/{run.run_id}.json" if run else None,"context":f".ai/tasks/{task_id}/execution-context/{context.context_id}.json" if context else None},"issues":issues}
+        publish_ids={x.publish_id for x in d["publishes"]};remote_store=RemoteDeliveryStore(project);remote_ids=tuple(sorted(x.delivery_id for x in remote_store.deliveries()[0] if x.source_publish_id in publish_ids));pr_ids=tuple(sorted(x.pr_record_id for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids))
+        body={"schema_version":1,"trace":trace.to_dict(),"task":{"task_id":task_id,"attempt":attempt,"description":task_text,"source_fingerprint":task_store.source_fingerprint(task_id),"goal_id":task.goal_id,"plan_version_id":task.plan_version_id,"plan_node_id":task.plan_node_id},"requirements":requirements.to_dict() if requirements else None,"routing":routing.to_dict() if routing else None,"selected_agent":run.agent if run else routing.selected_agent if routing else None,"execution_context":context.to_dict() if context else None,"dependency_snapshot_ids":list(context.dependency_snapshots) if context else [],"artifact_handoffs":list(context.artifact_handoffs) if context else [],"workspace":{"workspace_id":workspace.workspace_id,"base_revision":workspace.base_revision,"snapshot_commit":workspace.snapshot_commit,"changed_files_count":len(workspace.changed_files),"insertions":workspace.insertions,"deletions":workspace.deletions} if workspace else None,"validations":[{"validation_id":x.validation_id,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"workspace_fingerprint":x.workspace_fingerprint} for x in validations],"reviewer_routing":[{"selection_id":x.selection_id,"selected_reviewer":x.selected_reviewer,"reason":x.reason,"snapshot_commit":x.snapshot_commit} for x in reviewer],"advisory_reviews":[{"suggestion_id":x.suggestion_id,"reviewer":x.reviewer,"verdict":x.verdict.value,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"source_fingerprint":x.source_fingerprint} for x in advisory],"human_reviews":[{"review_id":x.review_id,"status":x.status.value,"reviewer":x.reviewer,"decision":x.decision,"reason":self.redactor.redact_text(x.reason or "",max_chars=1000),"snapshot_commit":x.snapshot_commit} for x in reviews],"run_result":run_result,"usage":usage.to_dict() if usage else None,"record_references":{"task":str(task_record.state_path.relative_to(project.project_path)),"task_description":str(task_record.task_path.relative_to(project.project_path)),"attempt":f".ai/tasks/{task_id}/attempts/attempt_{attempt:03d}.json","run":f".ai/tasks/{task_id}/runs/{run.run_id}.json" if run else None,"context":f".ai/tasks/{task_id}/execution-context/{context.context_id}.json" if context else None,"local_publish_ids":sorted(publish_ids),"remote_delivery_ids":list(remote_ids),"pull_request_record_ids":list(pr_ids)},"issues":issues}
         body=self._redact(body);fingerprint=canonical_fingerprint(body)
         return ExecutionReplayBundle(1,body["trace"],body["task"],body["requirements"],body["routing"],body["selected_agent"],body["execution_context"],tuple(body["dependency_snapshot_ids"]),tuple(body["artifact_handoffs"]),body["workspace"],tuple(body["validations"]),tuple(body["reviewer_routing"]),tuple(body["advisory_reviews"]),tuple(body["human_reviews"]),body["run_result"],body["usage"],body["record_references"],tuple(body["issues"]),fingerprint)
 

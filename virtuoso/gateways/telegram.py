@@ -51,6 +51,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🤖 Virtuoso AI Orchestrator Online [{platform.system()}]\n\n"
         "• /tasks - Son task durumları\n"
         "• /status <task_id> - Task detayı\n"
+        "• /remote <task_id> - Read-only remote delivery status\n"
         "• /observe <task_id> - Read-only timeline ve kullanım özeti\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
@@ -165,6 +166,43 @@ async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{usage.get('known_output_tokens') if usage.get('known_output_tokens') is not None else 'unknown'}\n"
         f"Blocked: {blocker.get('code') or 'no'}\n"
         "Timeline (bounded):\n" + ("\n".join(lines) or "No records")
+    )
+
+
+async def remote_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /remote <task_id>")
+        return
+    task_id = context.args[0]
+    try:
+        task = service.find_task(task_id).state
+        details = service.get_remote_delivery_records(
+            task.project, principal=_principal(update, service)
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    except (TaskNotFoundError, ValueError):
+        await update.message.reply_text("❌ Remote delivery kaydı bulunamadı.")
+        return
+    deliveries = [item for item in details.get("deliveries") or []
+                  if (item.get("source_provenance") or {}).get("task_id") == task_id]
+    ids = {item.get("delivery_id") for item in deliveries}
+    prs = [item for item in details.get("pull_requests") or []
+           if item.get("delivery_id") in ids]
+    lines = [
+        f"{item.get('status')} | {item.get('remote_name')}/{item.get('remote_branch')} | {str(item.get('source_commit') or '')[:12]}"
+        for item in deliveries
+    ]
+    lines.extend(
+        f"PR {item.get('remote_pr_number') or '-'} | {item.get('status')} | remote {item.get('remote_state')}"
+        for item in prs
+    )
+    await update.message.reply_text(
+        "Remote status (read-only):\n" + ("\n".join(lines) or "No remote records")
     )
 
 
@@ -639,6 +677,7 @@ def build_application(
     application.add_handler(CommandHandler("tasks", tasks))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("observe", observe_task))
+    application.add_handler(CommandHandler("remote", remote_status))
     application.add_handler(CommandHandler("cancel", cancel_task))
     application.add_handler(CommandHandler("retry", retry_task))
     application.add_handler(CommandHandler("resume", resume_task))

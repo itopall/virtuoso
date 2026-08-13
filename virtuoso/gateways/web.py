@@ -16,6 +16,7 @@ from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
 from virtuoso.core.delegation import DelegationTransitionError
+from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -413,9 +414,23 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.get("/goals/{project}/{goal_id}")
     def goal_detail(project: str, goal_id: str):
         try:
-            return coordination.get_plan_details(
+            payload = coordination.get_plan_details(
                 project, goal_id, principal=principal
             )
+            if coordination.can(principal, Capability.REMOTE_READ, project):
+                remote = coordination.get_remote_delivery_records(
+                    project, principal=principal
+                )
+                deliveries = [item for item in remote.get("deliveries") or []
+                              if (item.get("source_provenance") or {}).get("goal_id") == goal_id]
+                delivery_ids = {item.get("delivery_id") for item in deliveries}
+                payload["remote_delivery"] = {
+                    "deliveries": deliveries,
+                    "pull_requests": [item for item in remote.get("pull_requests") or []
+                                      if item.get("delivery_id") in delivery_ids],
+                    "status_url": f"/remote/{project}",
+                }
+            return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
@@ -771,6 +786,19 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 payload.pop("advisory_reviews", None)
                 payload.pop("reviewer_routing", None)
                 payload.pop("reviewer_routings", None)
+            if coordination.can(principal, Capability.REMOTE_READ, project):
+                remote = coordination.get_remote_delivery_records(
+                    project, principal=principal
+                )
+                deliveries = [item for item in remote.get("deliveries") or []
+                              if (item.get("source_provenance") or {}).get("task_id") == task_id]
+                delivery_ids = {item.get("delivery_id") for item in deliveries}
+                payload["remote_delivery"] = {
+                    "deliveries": deliveries,
+                    "pull_requests": [item for item in remote.get("pull_requests") or []
+                                      if item.get("delivery_id") in delivery_ids],
+                    "status_url": f"/remote/{project}",
+                }
             return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -1333,6 +1361,140 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    @application.get("/remote/{project}", response_class=HTMLResponse)
+    def remote_delivery_page(project: str):
+        try:
+            details = coordination.get_remote_delivery_records(
+                project, principal=principal
+            )
+            return _remote_delivery_page(
+                project, details,
+                frozenset(
+                    item.value for item in Capability
+                    if coordination.can(principal, item, project)
+                ),
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/remote/{project}/deliveries")
+    def create_remote_delivery(
+        project: str,
+        subject_type: str = Form(...),
+        source_publish_id: str = Form(...),
+        remote_name: Optional[str] = Form(None),
+        remote_branch: Optional[str] = Form(None),
+        target_branch: Optional[str] = Form(None),
+    ):
+        try:
+            return coordination.create_remote_delivery(
+                project, subject_type, source_publish_id, principal=principal,
+                remote_name=remote_name or None,
+                remote_branch=remote_branch or None,
+                target_branch=target_branch or None,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/deliveries/{delivery_id}/preflight")
+    def preflight_remote_delivery(project: str, delivery_id: str):
+        try:
+            return coordination.preflight_remote_delivery(
+                project, delivery_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/deliveries/{delivery_id}/push")
+    def push_remote_delivery(
+        project: str, delivery_id: str, confirm: str = Form(...)
+    ):
+        if confirm != "push_exact_commit":
+            raise HTTPException(status_code=400, detail="Push confirmation is required")
+        try:
+            return coordination.push_remote_delivery(
+                project, delivery_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/deliveries/{delivery_id}/pull-requests")
+    def propose_remote_pull_request(
+        project: str, delivery_id: str,
+        title: Optional[str] = Form(None), body: Optional[str] = Form(None),
+    ):
+        try:
+            return coordination.propose_remote_pull_request(
+                project, delivery_id, principal=principal,
+                title=title or None, body=body if body else None,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/pull-requests/{pr_record_id}/preflight")
+    def preflight_remote_pull_request(
+        project: str, pr_record_id: str,
+        title: Optional[str] = Form(None), body: Optional[str] = Form(None),
+    ):
+        try:
+            return coordination.preflight_remote_pull_request(
+                project, pr_record_id, principal=principal,
+                title=title or None, body=body if body else None,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/pull-requests/{pr_record_id}/create")
+    def create_remote_pull_request(
+        project: str, pr_record_id: str, confirm: str = Form(...)
+    ):
+        if confirm != "create_pull_request":
+            raise HTTPException(status_code=400, detail="PR creation confirmation is required")
+        try:
+            return coordination.create_remote_pull_request(
+                project, pr_record_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/pull-requests/{pr_record_id}/refresh")
+    def refresh_remote_pull_request(project: str, pr_record_id: str):
+        try:
+            return coordination.refresh_remote_pull_request(
+                project, pr_record_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/reconcile")
+    def reconcile_remote_delivery(project: str, confirm: str = Form(...)):
+        if confirm != "reconcile_forward_only":
+            raise HTTPException(status_code=400, detail="Reconciliation confirmation is required")
+        try:
+            return coordination.reconcile_remote_delivery(
+                project, principal=principal
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     return application
 
 
@@ -1488,6 +1650,8 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
         f'<a href="/goals/{project}/{goal_id}/visual">Version selector / DAG</a>'
         + (f' · <a href="/goals/{project}/{goal_id}/observability">Timeline</a>'
            if _has(permissions, Capability.OBSERVABILITY_READ) else "")
+        + (f' · <a href="/remote/{project}">Remote delivery</a>'
+           if _has(permissions, Capability.REMOTE_READ) else "")
     )
     rows = []
     planners = "".join(
@@ -1945,10 +2109,71 @@ def _operations_page(details):
         for key in labels
     )
     projects = "".join(
-        f'<tr><td>{html.escape(str(item["project"]))}</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a></td></tr>'
+        f'<tr><td>{html.escape(str(item["project"]))}</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a> · <a href="/remote/{html.escape(str(item["project"]))}">Remote delivery</a></td></tr>'
         for item in details.get("projects") or []
     ) or '<tr><td colspan="4">No visible projects</td></tr>'
     return _observability_shell("Operations", f'<p>Local, derived, read-oriented operational state.</p><div class="cards">{cards}</div><section><h2>Projects</h2><table><thead><tr><th>Project</th><th>Tasks</th><th>Goals</th><th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>')
+
+
+def _remote_delivery_page(project, details, capabilities):
+    delivery_rows = []
+    for item in details.get("deliveries") or []:
+        delivery_id = html.escape(str(item["delivery_id"]))
+        status = str(item.get("status") or "unknown")
+        actions = []
+        if Capability.REMOTE_DELIVERY_PREFLIGHT.value in capabilities and status not in {"pushed", "cancelled"}:
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/preflight"><button type="submit">Run remote preflight</button></form>')
+        if Capability.REMOTE_DELIVERY_PUSH.value in capabilities and status == "ready":
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/push"><input type="hidden" name="confirm" value="push_exact_commit"><button type="submit">Confirm: push exact commit</button></form>')
+        if Capability.REMOTE_PR_PROPOSE.value in capabilities and status == "pushed":
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/pull-requests"><button type="submit">Create PR proposal</button></form>')
+        preflight = item.get("preflight_result") or {}
+        delivery_rows.append(
+            f'<tr><td><code>{delivery_id}</code><br>{html.escape(str(item.get("subject_type")))}</td>'
+            f'<td>{html.escape(str(item.get("remote_name")))}<br><small>{html.escape(str(item.get("remote_url") or "unavailable"))}</small></td>'
+            f'<td><code>{html.escape(str(item.get("remote_branch")))}</code><br>→ <code>{html.escape(str(item.get("target_branch")))}</code></td>'
+            f'<td><code>{html.escape(str(item.get("source_commit")))}</code></td>'
+            f'<td>{html.escape(status)}<br>{html.escape(str(item.get("failure_reason") or "-"))}</td>'
+            f'<td>branch: <code>{html.escape(str(item.get("expected_remote_branch_head") or "missing"))}</code><br>target: <code>{html.escape(str(item.get("expected_remote_target_head") or "unknown"))}</code><br>divergence: {html.escape(str(preflight.get("divergence") or "unknown"))}</td>'
+            f'<td>{html.escape(str(item.get("authorized_by") or "-"))}<br>{html.escape(str(item.get("pushed_at") or "-"))}</td>'
+            f'<td>{"".join(actions) or "Read-only"}</td></tr>'
+        )
+    pr_rows = []
+    for item in details.get("pull_requests") or []:
+        pr_id = html.escape(str(item["pr_record_id"]))
+        status = str(item.get("status") or "unknown")
+        actions = []
+        if Capability.REMOTE_PR_PROPOSE.value in capabilities and status not in {"created", "cancelled"}:
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/preflight"><label>Title <input name="title" value="{html.escape(str(item.get("title") or ""))}"></label><label>Body <textarea name="body">{html.escape(str(item.get("body_summary") or ""))}</textarea></label><button type="submit">Remote PR preflight</button></form>')
+        if Capability.REMOTE_PR_CREATE.value in capabilities and status == "ready":
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/create"><input type="hidden" name="confirm" value="create_pull_request"><button type="submit">Confirm: create PR</button></form>')
+        if Capability.REMOTE_PR_READ.value in capabilities and status == "created":
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/refresh"><button type="submit">Refresh remote status</button></form>')
+        url = item.get("remote_pr_url")
+        link = f'<a rel="noopener noreferrer" href="{html.escape(str(url))}">PR #{int(item["remote_pr_number"])}</a>' if url and item.get("remote_pr_number") is not None else "-"
+        pr_rows.append(
+            f'<tr><td><code>{pr_id}</code><br>{html.escape(str(item.get("provider")))}</td>'
+            f'<td>{html.escape(str(item.get("title")))}</td>'
+            f'<td><code>{html.escape(str(item.get("source_branch")))}</code> → <code>{html.escape(str(item.get("target_branch")))}</code></td>'
+            f'<td>{html.escape(status)} / remote {html.escape(str(item.get("remote_state") or "unknown"))}<br>checks {html.escape(str(item.get("checks_state") or "unknown"))}</td>'
+            f'<td>{link}</td><td>{"".join(actions) or "Read-only"}</td></tr>'
+        )
+    proposal = ""
+    if Capability.REMOTE_DELIVERY_PROPOSE.value in capabilities:
+        proposal = f'''<section><h2>Create Remote Delivery Proposal</h2><p>Only an already-published task or plan is eligible. This form does not push.</p><form method="post" action="/remote/{html.escape(project)}/deliveries"><label>Subject type <select name="subject_type"><option value="task_publish">task_publish</option><option value="plan_publish">plan_publish</option></select></label><label>Source publish ID <input required name="source_publish_id"></label><label>Allowlisted remote <input name="remote_name" placeholder="configured default"></label><label>Dedicated branch override <input name="remote_branch" placeholder="virtuoso/task/..."></label><label>PR target override <input name="target_branch"></label><button type="submit">Create proposal only</button></form></section>'''
+    reconcile = ""
+    if Capability.REMOTE_DELIVERY_PREFLIGHT.value in capabilities:
+        reconcile = f'<section><h2>Crash reconciliation</h2><p>Forward-only: inspect exact remote branch/PR identity; never push, create, merge, or edit a remote object.</p><form method="post" action="/remote/{html.escape(project)}/reconcile"><input type="hidden" name="confirm" value="reconcile_forward_only"><button type="submit">Confirm: reconcile exact remote state</button></form></section>'
+    body = (
+        f'<p><strong>Remote mutation feature:</strong> {"enabled" if details.get("enabled") else "disabled"}. <strong>GitHub PR feature:</strong> {"enabled" if details.get("github_pr_enabled") else "disabled"}. Local publish never triggers either.</p>'
+        + proposal + reconcile
+        + '<section><h2>Remote Deliveries</h2><table><thead><tr><th>Delivery/source</th><th>Remote</th><th>Branch/target</th><th>Exact commit</th><th>Status</th><th>Preflight/freshness</th><th>Authorization</th><th>Explicit actions</th></tr></thead><tbody>'
+        + ("".join(delivery_rows) or '<tr><td colspan="8">No remote delivery proposals</td></tr>')
+        + '</tbody></table></section><section><h2>Pull Requests</h2><p>Virtuoso can propose, create, and observe. It has no merge, approval, auto-merge, branch deletion, or CI mutation action.</p><table><thead><tr><th>Record</th><th>Title</th><th>Refs</th><th>State</th><th>Safe external link</th><th>Explicit actions</th></tr></thead><tbody>'
+        + ("".join(pr_rows) or '<tr><td colspan="6">No PR records</td></tr>')
+        + '</tbody></table></section>'
+    )
+    return _observability_shell(f"Remote Delivery — {project}", body)
 
 
 def _analytics_page(project, details):
