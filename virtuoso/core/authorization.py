@@ -78,6 +78,13 @@ class Capability(str, Enum):
     OBSERVABILITY_READ = "observability.read"
     OBSERVABILITY_EXPORT = "observability.export"
     OBSERVABILITY_RETRY = "observability.retry"
+    REMOTE_READ = "remote.read"
+    REMOTE_DELIVERY_PROPOSE = "remote.delivery.propose"
+    REMOTE_DELIVERY_PREFLIGHT = "remote.delivery.preflight"
+    REMOTE_DELIVERY_PUSH = "remote.delivery.push"
+    REMOTE_PR_PROPOSE = "remote.pr.propose"
+    REMOTE_PR_CREATE = "remote.pr.create"
+    REMOTE_PR_READ = "remote.pr.read"
 
 
 KNOWN_CAPABILITIES = frozenset(item.value for item in Capability)
@@ -107,6 +114,11 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.QUARANTINE_EXPORT,
         Capability.OBSERVABILITY_EXPORT,
         Capability.OBSERVABILITY_RETRY,
+        Capability.REMOTE_DELIVERY_PROPOSE,
+        Capability.REMOTE_DELIVERY_PREFLIGHT,
+        Capability.REMOTE_DELIVERY_PUSH,
+        Capability.REMOTE_PR_PROPOSE,
+        Capability.REMOTE_PR_CREATE,
     }
 )
 

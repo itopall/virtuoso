@@ -71,6 +71,11 @@ class Settings:
     cost_per_input_token: Optional[str] = None
     cost_per_output_token: Optional[str] = None
     usage_currency: str = "USD"
+    remote_delivery_enabled: bool = False
+    github_pr_enabled: bool = False
+    allowed_remotes: Tuple[str, ...] = ()
+    default_remote: Optional[str] = None
+    remote_operation_timeout_seconds: int = 30
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
     authorization_config: Optional[Path] = None
@@ -147,6 +152,20 @@ class Settings:
             UsageCostRates(self.cost_per_input_token,self.cost_per_output_token,self.usage_currency)
         except ValueError as error:
             raise ConfigurationError(str(error)) from error
+        if self.remote_operation_timeout_seconds <= 0:
+            raise ConfigurationError("Remote operation timeout must be positive")
+        if len(set(self.allowed_remotes)) != len(self.allowed_remotes):
+            raise ConfigurationError("Allowed remotes must be unique")
+        try:
+            from .core.remote_delivery import validate_remote_name
+            for item in self.allowed_remotes:
+                validate_remote_name(item)
+            if self.default_remote:
+                validate_remote_name(self.default_remote)
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from error
+        if self.default_remote and self.default_remote not in self.allowed_remotes:
+            raise ConfigurationError("Default remote must be allowlisted")
         if any(not item.strip() for item in self.publish_targets):
             raise ConfigurationError("Publish targets must not be empty")
         if self.integration_root is not None:
@@ -285,6 +304,21 @@ class Settings:
             cost_per_input_token=values.get("VIRTUOSO_COST_PER_INPUT_TOKEN") or None,
             cost_per_output_token=values.get("VIRTUOSO_COST_PER_OUTPUT_TOKEN") or None,
             usage_currency=values.get("VIRTUOSO_USAGE_CURRENCY","USD"),
+            remote_delivery_enabled=_boolean(
+                values.get("VIRTUOSO_REMOTE_DELIVERY_ENABLED", "false")
+            ),
+            github_pr_enabled=_boolean(
+                values.get("VIRTUOSO_GITHUB_PR_ENABLED", "false")
+            ),
+            allowed_remotes=tuple(
+                item.strip()
+                for item in values.get("VIRTUOSO_ALLOWED_REMOTES", "").split(",")
+                if item.strip()
+            ),
+            default_remote=values.get("VIRTUOSO_DEFAULT_REMOTE") or None,
+            remote_operation_timeout_seconds=int(
+                values.get("VIRTUOSO_REMOTE_OPERATION_TIMEOUT_SECONDS", "30")
+            ),
             publish_targets=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_PUBLISH_TARGETS", "").split(",")

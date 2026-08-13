@@ -171,6 +171,9 @@ from .delegation import DelegationLimits, DelegationValidationError
 from .delegation_service import DelegationService, DELEGATION_EVENTS
 from .observability import UsageCostRates
 from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
+from .remote_delivery_service import RemoteDeliveryService, REMOTE_DELIVERY_EVENTS
+from virtuoso.remote.git import GitRemoteDeliveryProvider
+from virtuoso.remote.github import GhCliPullRequestProvider
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -229,6 +232,7 @@ ALL_EVENTS = (
     *ARTIFACT_EVENTS,
     *DELEGATION_EVENTS,
     *OBSERVABILITY_EVENTS,
+    *REMOTE_DELIVERY_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -455,6 +459,11 @@ class CoordinationService:
         artifact_limits: Optional[ArtifactLimits] = None,
         delegation_limits: Optional[DelegationLimits] = None,
         usage_cost_rates: Optional[UsageCostRates] = None,
+        remote_delivery_enabled: bool = False,
+        github_pr_enabled: bool = False,
+        allowed_remotes=(),
+        default_remote: Optional[str] = None,
+        remote_operation_timeout_seconds: int = 30,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -544,6 +553,22 @@ class CoordinationService:
             dispatcher_factory=self._dispatcher,
             artifact_service=self.artifact_service,
             limits=delegation_limits or DelegationLimits(),
+        )
+        self.remote_delivery_service = RemoteDeliveryService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            git_provider=GitRemoteDeliveryProvider(
+                timeout_seconds=remote_operation_timeout_seconds
+            ),
+            pr_provider=GhCliPullRequestProvider(
+                timeout_seconds=remote_operation_timeout_seconds
+            ),
+            dispatcher_factory=self._dispatcher,
+            runtime=self.runtime,
+            enabled=remote_delivery_enabled,
+            github_pr_enabled=github_pr_enabled,
+            allowed_remotes=allowed_remotes,
+            default_remote=default_remote,
         )
         self.observability_service = ObservabilityService(
             projects_root=self.projects_root,
@@ -1008,6 +1033,54 @@ class CoordinationService:
 
     def retry_quarantined_operation(self,project_name,issue_id,operation_id,*,principal):
         return self.observability_service.retry_quarantined_operation(project_name,issue_id,operation_id,principal=principal)
+
+    def get_remote_delivery_records(self, project_name, *, principal):
+        return self.remote_delivery_service.records(project_name, principal)
+
+    def discover_remote_repositories(self, project_name, *, principal):
+        return self.remote_delivery_service.discover_remotes(project_name, principal)
+
+    def create_remote_delivery(self, project_name, subject_type, source_publish_id,
+                               *, principal, remote_name=None, remote_branch=None,
+                               target_branch=None):
+        return self.remote_delivery_service.create_delivery(
+            project_name, subject_type, source_publish_id, principal,
+            remote_name=remote_name, remote_branch=remote_branch,
+            target_branch=target_branch,
+        )
+
+    def preflight_remote_delivery(self, project_name, delivery_id, *, principal):
+        return self.remote_delivery_service.preflight_delivery(
+            project_name, delivery_id, principal
+        )
+
+    def push_remote_delivery(self, project_name, delivery_id, *, principal):
+        return self.remote_delivery_service.push(project_name, delivery_id, principal)
+
+    def propose_remote_pull_request(self, project_name, delivery_id, *, principal,
+                                    title=None, body=None):
+        return self.remote_delivery_service.propose_pull_request(
+            project_name, delivery_id, principal, title=title, body=body
+        )
+
+    def preflight_remote_pull_request(self, project_name, pr_record_id, *, principal,
+                                      title=None, body=None):
+        return self.remote_delivery_service.preflight_pull_request(
+            project_name, pr_record_id, principal, title=title, body=body
+        )
+
+    def create_remote_pull_request(self, project_name, pr_record_id, *, principal):
+        return self.remote_delivery_service.create_pull_request(
+            project_name, pr_record_id, principal
+        )
+
+    def refresh_remote_pull_request(self, project_name, pr_record_id, *, principal):
+        return self.remote_delivery_service.refresh_pull_request(
+            project_name, pr_record_id, principal
+        )
+
+    def reconcile_remote_delivery(self, project_name, *, principal):
+        return self.remote_delivery_service.reconcile(project_name, principal)
 
     def find_task(self, task_id: str) -> TaskDetails:
         for project_name in self.list_projects():

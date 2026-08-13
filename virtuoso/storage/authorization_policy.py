@@ -159,6 +159,8 @@ def bootstrap_authorization_policy(
             Capability.ARTIFACT_READ,
             Capability.DELEGATION_READ,
             Capability.OBSERVABILITY_READ,
+            Capability.REMOTE_READ,
+            Capability.REMOTE_PR_READ,
         }
     )
     operator = frozenset(
@@ -178,6 +180,9 @@ def bootstrap_authorization_policy(
             Capability.QUARANTINE_EXPORT,
             Capability.OBSERVABILITY_EXPORT,
             Capability.OBSERVABILITY_RETRY,
+            Capability.REMOTE_DELIVERY_PROPOSE,
+            Capability.REMOTE_DELIVERY_PREFLIGHT,
+            Capability.REMOTE_PR_PROPOSE,
         }
     )
     reviewer = frozenset(
@@ -192,9 +197,13 @@ def bootstrap_authorization_policy(
             Capability.PLAN_EXECUTE,
         }
     )
-    roles = {"viewer": viewer, "operator": operator, "reviewer": reviewer}
+    publisher = frozenset(
+        {Capability.REMOTE_DELIVERY_PUSH, Capability.REMOTE_PR_CREATE}
+    )
+    roles = {"viewer": viewer, "operator": operator, "reviewer": reviewer,
+             "publisher": publisher}
     local_roles = (
-        ("viewer", "operator", "reviewer")
+        ("viewer", "operator", "reviewer", "publisher")
         if enable_local_review
         else ("viewer", "operator")
     )

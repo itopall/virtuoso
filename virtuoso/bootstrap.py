@@ -129,6 +129,11 @@ def create_service(
             settings.cost_per_output_token,
             settings.usage_currency,
         ),
+        remote_delivery_enabled=settings.remote_delivery_enabled,
+        github_pr_enabled=settings.github_pr_enabled,
+        allowed_remotes=settings.allowed_remotes,
+        default_remote=settings.default_remote,
+        remote_operation_timeout_seconds=settings.remote_operation_timeout_seconds,
     )
 
 

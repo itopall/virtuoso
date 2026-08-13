@@ -14,7 +14,9 @@
       "plan.read",
       "artifact.read",
       "delegation.read",
-      "observability.read"
+      "observability.read",
+      "remote.read",
+      "remote.pr.read"
     ],
     "operator": [
       "task.submit",
@@ -31,7 +33,10 @@
       "quarantine.acknowledge",
       "quarantine.export",
       "observability.export",
-      "observability.retry"
+      "observability.retry",
+      "remote.delivery.propose",
+      "remote.delivery.preflight",
+      "remote.pr.propose"
     ],
     "reviewer": [
       "validation.run",
@@ -50,7 +55,9 @@
       "publish.cancel",
       "plan.publish.propose",
       "plan.publish.preflight",
-      "plan.publish.execute"
+      "plan.publish.execute",
+      "remote.delivery.push",
+      "remote.pr.create"
     ],
     "coding-agent": [
       "code.execute",
