@@ -55,6 +55,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
         "• /publishstatus <task_id> - Read-only publish durumu\n"
         "• /cleanupstatus [project] - Read-only retention durumu\n"
+        "• /planstatus <goal-id> - Read-only DAG durumu\n"
         "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
         "• /issues - Data ve event delivery issues\n"
@@ -282,6 +283,56 @@ async def cleanup_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Cleanup {project}: eligible={eligible}, preserved={preserved}, "
         f"latest plan={latest}. Mutation yalnız Web/operator boundary üzerinden."
     )
+
+
+async def plan_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /planstatus <goal-id>")
+        return
+    goal_id = context.args[0]
+    principal = _principal(update, service)
+    detail = None
+    visible_projects = 0
+    for project in service.list_projects():
+        if not service.can(principal, Capability.PLAN_READ, project):
+            continue
+        visible_projects += 1
+        try:
+            detail = service.get_plan_details(
+                project, goal_id, principal=principal
+            )
+            break
+        except (FileNotFoundError, ValueError):
+            continue
+    if detail is None:
+        if not visible_projects:
+            await _deny(update)
+        else:
+            await update.message.reply_text("❌ Goal bulunamadı.")
+        return
+    goal = detail["goal"]
+    versions = detail.get("versions") or []
+    latest = max(
+        versions, key=lambda item: int(item.get("version") or 0), default={}
+    )
+    lines = [
+        f"Goal: {goal['title']}",
+        f"ID: {goal['goal_id']}",
+        f"Project: {goal['project']}",
+        f"Status: {goal['status']}",
+        f"Approved version: {latest.get('version') or '-'}",
+        f"Execution: {(latest.get('execution') or {}).get('status') or '-'}",
+    ]
+    for node in latest.get("nodes") or []:
+        dependencies = ",".join(node.get("depends_on") or []) or "root"
+        lines.append(
+            f"- {node['node_key']}: {node.get('derived_status') or '-'} "
+            f"(depends: {dependencies}; task: {node.get('task_id') or '-'})"
+        )
+    await update.message.reply_text("\n".join(lines)[:3500])
 
 
 async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -523,6 +574,7 @@ def build_application(
     application.add_handler(CommandHandler("review", review_task))
     application.add_handler(CommandHandler("publishstatus", publish_status))
     application.add_handler(CommandHandler("cleanupstatus", cleanup_status))
+    application.add_handler(CommandHandler("planstatus", plan_status))
     application.add_handler(CommandHandler("snapshot", snapshot_task))
     application.add_handler(CommandHandler("accept", accept_review))
     application.add_handler(CommandHandler("rework", rework_review))
@@ -571,6 +623,9 @@ def _format_task(task) -> str:
         f"Requirements: {', '.join(resolution.get('required_capabilities') or []) or 'code.modify (default)'}\n"
         f"Preferred: {', '.join(resolution.get('preferred_capabilities') or []) or '-'}\n"
         f"Policy: {resolution.get('policy_fingerprint') or 'none'}\n"
+        f"Goal / plan node: {task.get('goal_id') or '-'} / "
+        f"{task.get('plan_node_id') or '-'}\n"
+        f"Dependency state: {task.get('dependency_state') or '-'}\n"
         f"Advisory suggestion: {latest_suggestion.get('status') or 'none'} · "
         f"{latest_suggestion.get('suggested_task_kind') or '-'} · "
         f"{float(latest_suggestion.get('confidence') or 0.0) * 100:.0f}%\n"

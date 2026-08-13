@@ -1,6 +1,7 @@
 """FastAPI gateway backed by the shared CoordinationService."""
 
 import html
+import json
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -11,6 +12,7 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.models import TaskStatus
+from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -177,6 +179,29 @@ def create_app(
         cleanup_rows_html = "".join(cleanup_rows) or (
             '<tr><td colspan="6">Cleanup unavailable or no visible records</td></tr>'
         )
+        goal_rows = []
+        for name in projects:
+            if not coordination.can(principal, Capability.PLAN_READ, name):
+                continue
+            permissions = frozenset(
+                item.value for item in Capability
+                if coordination.can(principal, item, name)
+            )
+            for goal in coordination.list_goals(name, principal=principal):
+                goal_rows.append(
+                    _goal_rows(
+                        coordination.get_plan_details(
+                            name, goal.goal_id, principal=principal
+                        ),
+                        permissions,
+                        coordination.planner_names(),
+                    )
+                )
+            if _has(permissions, Capability.PLAN_GENERATE):
+                goal_rows.append(_new_goal_row(name))
+        goal_rows_html = "".join(goal_rows) or (
+            '<tr><td colspan="8">No visible goals or plans</td></tr>'
+        )
         supervisor_state = html.escape(str(supervisor.get("state", "offline")).upper())
         supervisor_summary = (
             f"<strong>{supervisor_state}</strong> · PID "
@@ -238,6 +263,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <section class="card"><h2>Project Routing Policies</h2><table><thead><tr>
 <th>Project</th><th>Required</th><th>Preferred capabilities</th><th>Preferred agents</th><th>Excluded</th><th>Policy ID</th>
 </tr></thead><tbody>{policy_rows_html}</tbody></table></section>
+<section class="card"><h2>Goals / Human-approved Task DAGs</h2>
+<p>Planner output is advisory. Tasks are created only after human approval and explicit activation.</p>
+<table><thead><tr><th>Project / Goal</th><th>Plan</th><th>Node</th><th>Dependencies</th>
+<th>Capabilities</th><th>Task</th><th>State</th><th>Actions</th></tr></thead>
+<tbody>{goal_rows_html}</tbody></table></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>Validation</th><th>Review</th><th>Snapshot</th>
@@ -335,6 +365,98 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/goals")
+    def create_goal(
+        project: str = Form(...),
+        title: str = Form(...),
+        description: str = Form(...),
+    ):
+        try:
+            return coordination.create_goal(
+                project, title, description, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/goals/{project}/{goal_id}")
+    def goal_detail(project: str, goal_id: str):
+        try:
+            return coordination.get_plan_details(
+                project, goal_id, principal=principal
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @application.post("/goals/{project}/{goal_id}/plans")
+    def generate_plan(
+        project: str,
+        goal_id: str,
+        planner_name: Optional[str] = Form(None),
+    ):
+        try:
+            selected = planner_name.strip() if planner_name else None
+            return coordination.generate_plan(
+                project,
+                goal_id,
+                principal=principal,
+                planner_name=selected,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/plans/{plan_id}/{decision}"
+    )
+    def decide_plan(
+        project: str,
+        goal_id: str,
+        plan_id: str,
+        decision: str,
+        reason: str = Form(""),
+        modified_output: Optional[str] = Form(None),
+    ):
+        try:
+            record, version = coordination.decide_plan(
+                project,
+                goal_id,
+                plan_id,
+                decision,
+                principal=principal,
+                reason=reason,
+                modified_output=modified_output,
+            )
+            return {
+                "decision": record.to_dict(),
+                "approved_version": version.to_dict() if version else None,
+            }
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/versions/{version_id}/activate"
+    )
+    def activate_plan(project: str, goal_id: str, version_id: str):
+        try:
+            return coordination.activate_plan(
+                project, goal_id, version_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/supervisor")
@@ -827,6 +949,142 @@ def _review_operation(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+def _new_goal_row(project: str) -> str:
+    escaped = html.escape(project)
+    return (
+        f'<tr><td>{escaped}<form method="post" action="/goals">'
+        f'<input type="hidden" name="project" value="{escaped}">'
+        '<input name="title" maxlength="300" placeholder="Goal title" required>'
+        '<textarea name="description" maxlength="32000" '
+        'placeholder="Goal description" required></textarea>'
+        '<button type="submit">Create Goal</button></form></td>'
+        '<td>advisory only</td><td>-</td><td>-</td><td>-</td><td>-</td>'
+        '<td>not planned</td><td>-</td></tr>'
+    )
+
+
+def _proposal_edit_json(proposal: dict) -> str:
+    keys = {
+        str(item["node_id"]): str(item["node_key"])
+        for item in proposal.get("nodes") or []
+    }
+    payload = {
+        "schema_version": 1,
+        "summary": proposal.get("summary") or "Plan",
+        "confidence": float(proposal.get("confidence") or 0.0),
+        "nodes": [
+            {
+                "node_key": item["node_key"],
+                "title": item["title"],
+                "description": item["description"],
+                "required_capabilities": item.get("required_capabilities") or [],
+                "preferred_capabilities": item.get("preferred_capabilities") or [],
+                "requested_agent": item.get("requested_agent") or "auto",
+            }
+            for item in proposal.get("nodes") or []
+        ],
+        "edges": [
+            {
+                "from": keys.get(str(item.get("from_node")), ""),
+                "to": keys.get(str(item.get("to_node")), ""),
+            }
+            for item in proposal.get("edges") or []
+        ],
+    }
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def _goal_rows(details: dict, permissions, planner_names) -> str:
+    goal = details["goal"]
+    project = html.escape(str(goal["project"]))
+    goal_id = html.escape(str(goal["goal_id"]))
+    header = (
+        f'<strong>{html.escape(str(goal["title"]))}</strong><br>'
+        f'<code>{goal_id}</code><br>{html.escape(str(goal["status"]))}'
+    )
+    rows = []
+    planners = "".join(
+        f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
+        for name in planner_names
+    )
+    if _has(permissions, Capability.PLAN_GENERATE):
+        generate = (
+            f'<form method="post" action="/goals/{project}/{goal_id}/plans">'
+            f'<select name="planner_name">{planners}</select>'
+            '<button type="submit">Generate Plan</button></form>'
+            if planners else "No enabled planner"
+        )
+    else:
+        generate = "read only"
+    rows.append(
+        f'<tr><td>{project}<br>{header}</td><td>proposal</td><td>-</td>'
+        f'<td>-</td><td>-</td><td>-</td><td>advisory</td><td>{generate}</td></tr>'
+    )
+    decided = {item.get("plan_id") for item in details.get("decisions") or []}
+    for proposal in details.get("proposals") or []:
+        plan_id = html.escape(str(proposal["plan_id"]))
+        actions = ""
+        if (
+            proposal.get("status") == "generated"
+            and proposal.get("plan_id") not in decided
+            and _has(permissions, Capability.PLAN_DECIDE)
+        ):
+            base = f"/goals/{project}/{goal_id}/plans/{plan_id}"
+            editable = html.escape(_proposal_edit_json(proposal))
+            actions = (
+                f'<form method="post" action="{base}/approved">'
+                '<input name="reason" placeholder="Decision reason">'
+                '<button type="submit" onclick="return confirm(\'Approve this plan? No task is created until activation.\')">Approve</button></form>'
+                f'<form method="post" action="{base}/modified">'
+                f'<textarea name="modified_output" required>{editable}</textarea>'
+                '<input name="reason" placeholder="Modification reason">'
+                '<button type="submit" onclick="return confirm(\'Approve the edited DAG?\')">Modify &amp; Approve</button></form>'
+                f'<form method="post" action="{base}/rejected">'
+                '<input name="reason" placeholder="Rejection reason">'
+                '<button type="submit">Reject</button></form>'
+            )
+        rows.append(
+            f'<tr><td>{project}<br>{header}</td><td><code>{plan_id}</code><br>'
+            f'{html.escape(str(proposal.get("planner") or "-"))} · '
+            f'{float(proposal.get("confidence") or 0.0) * 100:.0f}%</td>'
+            f'<td>{len(proposal.get("nodes") or [])} nodes</td>'
+            f'<td>{len(proposal.get("edges") or [])} edges</td><td>-</td><td>-</td>'
+            f'<td>{html.escape(str(proposal.get("status") or "-"))}</td>'
+            f'<td class="actions">{actions or "-"}</td></tr>'
+        )
+    for version in details.get("versions") or []:
+        execution = version.get("execution") or {}
+        activate = ""
+        if (
+            execution.get("status") == "approved"
+            and _has(permissions, Capability.PLAN_EXECUTE)
+        ):
+            activate = (
+                f'<form method="post" action="/goals/{project}/{goal_id}/versions/'
+                f'{html.escape(str(version["version_id"]))}/activate">'
+                '<button type="submit" onclick="return confirm(\'Activate this approved DAG and materialize its tasks?\')">Activate</button></form>'
+            )
+        for node in version.get("nodes") or []:
+            dependencies = ", ".join(
+                str(item) for item in node.get("depends_on") or []
+            ) or "root"
+            capabilities = ", ".join(
+                node.get("required_capabilities") or []
+            ) or "code.modify (default)"
+            rows.append(
+                f'<tr><td>{project}<br>{header}</td><td>v{int(version["version"])} '
+                f'<code>{html.escape(str(version["version_id"]))}</code></td>'
+                f'<td>{html.escape(str(node["node_key"]))}<br>'
+                f'{html.escape(str(node["title"]))}</td>'
+                f'<td>{html.escape(dependencies)}</td><td>{html.escape(capabilities)}</td>'
+                f'<td><code>{html.escape(str(node.get("task_id") or "-"))}</code></td>'
+                f'<td>{html.escape(str(node.get("derived_status") or "-"))}</td>'
+                f'<td>{activate or "-"}</td></tr>'
+            )
+            activate = ""
+    return "".join(rows)
 
 
 def _task_row(task, permissions=None):
