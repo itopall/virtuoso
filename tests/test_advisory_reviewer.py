@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from fakes import FakeAdapter
@@ -33,6 +34,10 @@ from virtuoso.core.authorization import (
 )
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.reviewer_routing import (
+    ReviewerRouter,
+    ReviewerSelectionRequest,
+)
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.gateways.telegram import _format_task
 from virtuoso.gateways.web import create_app
@@ -43,6 +48,7 @@ from virtuoso.reviewers.registry import (
     ReviewerRegistry,
 )
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
+from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.suggestion_store import SuggestionStore
@@ -159,7 +165,7 @@ def agent_definition(key):
     )
 
 
-def review_definition(name, agent_key):
+def review_definition(name, agent_key, priority=50):
     return ReviewerDefinition(
         name=name,
         agent_key=agent_key,
@@ -169,6 +175,7 @@ def review_definition(name, agent_key):
         arguments=("{prompt}",),
         timeout_seconds=2,
         version="fake-1",
+        priority=priority,
         max_findings=10,
         max_summary_chars=2000,
         max_finding_chars=2000,
@@ -365,6 +372,198 @@ class AdvisoryReviewerTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReviewerConfigError, "prompt placeholder"):
             ReviewerRegistry.from_file(path)
+
+    def test_auto_selection_is_snapshot_bound_durable_and_self_review_safe(self):
+        submission, snapshot = self.snapshotted()
+        self.cross.outputs.append(reviewer_output(confidence=1.0))
+        before = list(self.service.get_task("demo", submission.task_id).routings)
+
+        suggestion = self.service.run_advisory_review(
+            "demo", submission.task_id, principal=self.operator, reviewer_name="auto"
+        )
+
+        decisions, issues = ReviewerRoutingStore(self.project).scan(submission.task_id)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(decisions), 1)
+        decision = decisions[0]
+        self.assertEqual(decision.mode, "automatic")
+        self.assertEqual(decision.selected_reviewer, "claude-reviewer")
+        self.assertEqual(decision.implementing_agent, "codex")
+        self.assertEqual(decision.snapshot_commit, snapshot)
+        codex = next(item for item in decision.candidate_scores if item.agent_key == "codex")
+        self.assertFalse(codex.eligible)
+        self.assertEqual(codex.reason, "self_review_forbidden")
+        self.assertEqual(suggestion.reviewer_selection_id, decision.selection_id)
+        self.assertEqual(suggestion.reviewer_context_version, 1)
+        self.assertEqual(before, self.service.get_task("demo", submission.task_id).routings)
+        self.assertEqual(
+            self.service.get_task("demo", submission.task_id).reviews[-1].status,
+            ReviewStatus.PENDING,
+        )
+
+    def test_project_preference_exclusion_tie_and_second_opinion_are_deterministic(self):
+        gemini = agent_definition("gemini")
+        self.agents.register_instance(gemini, AvailableAdapter("gemini", []))
+        gemini_reviewer = FakeReviewer([])
+        gemini_definition = review_definition("gemini-reviewer", "gemini", priority=50)
+        self.reviewers.register_instance(gemini_definition, gemini_reviewer)
+        policy_path = self.project.ai_dir / "review-routing.json"
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "preferred_reviewers": ["claude-reviewer"],
+                    "excluded_reviewers": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        submission, _ = self.snapshotted()
+        self.cross.outputs.append(reviewer_output(summary="first"))
+        gemini_reviewer.outputs.append(reviewer_output(summary="second"))
+        first = self.service.run_advisory_review(
+            "demo", submission.task_id, principal=self.operator, reviewer_name="auto"
+        )
+        second = self.service.run_advisory_review(
+            "demo",
+            submission.task_id,
+            principal=self.operator,
+            reviewer_name="auto",
+            excluded_reviewers=("claude-reviewer",),
+        )
+        self.assertEqual(first.reviewer_selection_mode, "automatic")
+        self.assertEqual(second.reviewer_selection_mode, "automatic")
+        decisions, _ = ReviewerRoutingStore(self.project).scan(submission.task_id)
+        self.assertEqual(
+            [item.selected_reviewer for item in decisions],
+            ["claude-reviewer", "gemini-reviewer"],
+        )
+        self.assertIsNotNone(decisions[0].policy_fingerprint)
+        self.assertEqual(len(self.service.get_task("demo", submission.task_id).advisory_reviews), 2)
+
+        request = ReviewerSelectionRequest(
+            submission.task_id,
+            "demo",
+            "workspace_1",
+            "a" * 40,
+            "other-agent",
+            "auto",
+        )
+        router = ReviewerRouter(self.reviewers, self.agents)
+        selected = {router.route(request).selected_reviewer for _ in range(100)}
+        self.assertEqual(selected, {"claude-reviewer"})
+
+    def test_no_eligible_auto_review_is_advisory_failure_only(self):
+        submission, _ = self.snapshotted()
+        failed = self.service.run_advisory_review(
+            "demo",
+            submission.task_id,
+            principal=self.operator,
+            reviewer_name="auto",
+            excluded_reviewers=("claude-reviewer",),
+        )
+        self.assertEqual(failed.status.value, "failed")
+        self.assertEqual(failed.failure_reason, "no_eligible_reviewer")
+        self.assertEqual(self.cross.calls, 0)
+        self.assertEqual(self.self_reviewer.calls, 0)
+        accepted = self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.operator
+        )
+        self.assertEqual(accepted.status, ReviewStatus.ACCEPTED)
+
+    def test_fallback_actual_implementer_drives_separation(self):
+        primary = replace(
+            agent_definition("codex"),
+            fallback=["claude"],
+            fallback_on=["unavailable"],
+        )
+        fallback = agent_definition("claude")
+        agents = AgentRegistry([primary, fallback], default_agent="codex")
+        agents.register_instance(
+            primary,
+            FakeAdapter(
+                "codex",
+                [ExecutionResult(False, "codex", 1, error_type="unavailable")],
+            ),
+        )
+        writer = WritingAdapter("claude")
+        agents.register_instance(fallback, writer)
+        codex_review = FakeReviewer([reviewer_output()])
+        claude_review = FakeReviewer([])
+        codex_reviewer = review_definition("codex-reviewer", "codex", priority=100)
+        claude_reviewer = review_definition("claude-reviewer", "claude", priority=50)
+        reviewers = ReviewerRegistry([codex_reviewer, claude_reviewer])
+        reviewers.register_instance(codex_reviewer, codex_review)
+        reviewers.register_instance(claude_reviewer, claude_review)
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=agents,
+            workspace_mode="worktree",
+            workspace_manager=self.manager,
+            validation_pipeline=self.service.validation_pipeline,
+            reviewer_registry=reviewers,
+            event_outbox_retry_seconds=0,
+        )
+        submission = service.submit_task(
+            "Fallback implementation", project_name="demo", agent="codex"
+        )
+        outcome = service.execute_task("demo", submission.task_id)
+        self.assertEqual(outcome.completed_by, "claude")
+        detail = service.get_task("demo", submission.task_id)
+        self.assertEqual(detail.state.completed_by, "claude")
+        service.snapshot_workspace(
+            "demo", detail.workspaces[-1].workspace_id, principal=self.operator
+        )
+        service.run_advisory_review(
+            "demo", submission.task_id, principal=self.operator, reviewer_name="auto"
+        )
+        decision = service.get_task("demo", submission.task_id).reviewer_routings[-1]
+        self.assertEqual(decision.implementing_agent, "claude")
+        self.assertEqual(decision.selected_reviewer, "codex-reviewer")
+        self.assertEqual(codex_review.calls, 1)
+        self.assertEqual(claude_review.calls, 0)
+
+    def test_project_exclusion_blocks_explicit_and_provider_contract_is_visible(self):
+        (self.project.ai_dir / "review-routing.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "preferred_reviewers": [],
+                    "excluded_reviewers": ["claude-reviewer"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        submission, _ = self.snapshotted()
+        with self.assertRaisesRegex(InvalidReviewTransition, "reviewer_excluded"):
+            self.service.run_advisory_review(
+                "demo",
+                submission.task_id,
+                principal=self.operator,
+                reviewer_name="claude-reviewer",
+            )
+        decisions, _ = ReviewerRoutingStore(self.project).scan(submission.task_id)
+        self.assertEqual(decisions[-1].reason, "reviewer_excluded")
+
+        unverified = ReviewerRegistry(
+            [
+                ReviewerDefinition(
+                    "missing-provider",
+                    "claude",
+                    "virtuoso.reviewers.cli:ConfiguredCliAdvisoryReviewer",
+                    True,
+                    "definitely-not-a-real-reviewer-command",
+                    ("{prompt}",),
+                    1,
+                    "1",
+                )
+            ]
+        )
+        self.assertEqual(
+            unverified.provider_status("missing-provider"),
+            (False, "reviewer_executable_unavailable"),
+        )
 
     def test_looks_good_is_advisory_even_at_full_confidence(self):
         submission, snapshot = self.snapshotted()
