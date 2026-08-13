@@ -14,6 +14,7 @@ from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
+from virtuoso.core.artifacts import ArtifactTransitionError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -737,6 +738,13 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 resource_type="task", resource_id=task_id,
             )
             payload = coordination.get_task(project, task_id).to_dict()
+            if not coordination.can(principal, Capability.ARTIFACT_READ, project):
+                for key in (
+                    "artifacts", "incoming_artifact_handoffs",
+                    "outgoing_artifact_handoffs", "execution_contexts",
+                    "execution_context", "artifact_issues",
+                ):
+                    payload.pop(key, None)
             if not coordination.can(principal, Capability.REVIEW_ADVISORY_READ, project):
                 payload.pop("advisory_reviews", None)
                 payload.pop("reviewer_routing", None)
@@ -747,6 +755,99 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except TaskNotFoundError as error:
             raise HTTPException(status_code=404, detail="Task not found") from error
         except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/artifacts", response_class=HTMLResponse
+    )
+    def task_artifacts(project: str, task_id: str):
+        try:
+            details = coordination.get_task_artifacts(
+                project, task_id, principal=principal
+            )
+            targets = [
+                item.to_dict()
+                for item in coordination.list_tasks(project)
+                if item.state.id != task_id
+                and item.state.status in {TaskStatus.QUEUED, TaskStatus.BLOCKED}
+                and item.state.active_run_id is None
+            ]
+            permissions = frozenset(
+                capability.value for capability in Capability
+                if coordination.can(principal, capability, project)
+            )
+            return _artifact_page(project, task_id, details, targets, permissions)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/artifacts/{artifact_id}",
+        response_class=HTMLResponse,
+    )
+    def artifact_detail(project: str, task_id: str, artifact_id: str):
+        try:
+            details = coordination.get_task_artifacts(
+                project, task_id, principal=principal
+            )
+            artifact = next(
+                item for item in details["artifacts"]
+                if item["artifact_id"] == artifact_id
+            )
+            return _artifact_detail_page(artifact)
+        except StopIteration as error:
+            raise HTTPException(status_code=404, detail="Artifact not found") from error
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/tasks/{project}/{task_id}/artifacts/{artifact_id}/{decision}"
+    )
+    def decide_artifact(
+        project: str,
+        task_id: str,
+        artifact_id: str,
+        decision: str,
+        reason: str = Form(""),
+    ):
+        if decision not in {"accepted", "rejected"}:
+            raise HTTPException(status_code=404, detail="Unknown artifact decision")
+        try:
+            return coordination.decide_artifact(
+                project, task_id, artifact_id, decision,
+                principal=principal, reason=reason,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ArtifactTransitionError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/tasks/{project}/{task_id}/artifacts/{artifact_id}/handoffs"
+    )
+    def create_artifact_handoff(
+        project: str,
+        task_id: str,
+        artifact_id: str,
+        target_task_id: str = Form(...),
+    ):
+        try:
+            return coordination.handoff_artifact(
+                project, task_id, artifact_id, target_task_id,
+                principal=principal,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ArtifactTransitionError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (TaskNotFoundError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/routing/{project}/policy")
@@ -1133,7 +1234,8 @@ def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = Non
         dependencies=", ".join(str(item) for item in node.get("depends_on") or []) or "root"
         provenance=node.get("reuse_provenance") or {}; snapshot=(provenance.get("accepted_snapshot") or {}).get("snapshot_commit") or "-"
         state=str(node.get("derived_status") or "unmaterialized")
-        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p></details></article>')
+        artifact_relation=f'incoming {len(node.get("incoming_artifact_handoffs") or [])} · outgoing {len(node.get("outgoing_artifact_handoffs") or [])}'
+        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p><p><strong>Artifact relationships (information, not DAG edges):</strong> {html.escape(artifact_relation)}</p></details></article>')
     comparisons="".join(f'<li><a href="/goals/{project}/{goal_id}/comparisons/{html.escape(str(item["comparison_id"]))}">{html.escape(str(item["comparison_id"]))}</a> — impact {html.escape(str(item.get("impact") or "none"))}</li>' for item in details.get("comparisons") or []) or "<li>No comparisons</li>"
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>Plan v{int(selected["version"])}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or "unknown"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{"current" if selected["version_id"]==current else "historical / read-only"}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p><section class="dag">{"".join(nodes)}</section><h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
 
@@ -1458,6 +1560,12 @@ def _task_row(task, permissions=None):
         f'<button type="submit">{html.escape(action.title())}</button></form>'
         for action in actions
     )
+    if _has(permissions, Capability.ARTIFACT_READ):
+        buttons += (
+            f'<a href="/tasks/{project}/{task_id}/artifacts">Artifacts '
+            f'({int(task.get("artifact_count") or 0)} / incoming '
+            f'{int(task.get("incoming_artifact_count") or 0)})</a>'
+        )
     if review.get("status") == "pending":
         if (
             not workspace.get("snapshot_commit")
@@ -1561,6 +1669,77 @@ def _task_row(task, permissions=None):
         f"<td>{html.escape(str(task.get('last_error') or '-')[:160])}</td>"
         f'<td class="actions">{buttons}</td></tr>'
     )
+
+
+def _artifact_page(project, task_id, details, targets, permissions):
+    escaped_project = html.escape(str(project))
+    escaped_task = html.escape(str(task_id))
+    target_options = "".join(
+        f'<option value="{html.escape(str(item["id"]))}">'
+        f'{html.escape(str(item["id"]))} — {html.escape(str(item["status"]))}</option>'
+        for item in targets
+    )
+    rows = []
+    for artifact in details.get("artifacts") or []:
+        artifact_id = html.escape(str(artifact["artifact_id"]))
+        actions = "read only"
+        if not artifact.get("decision") and _has(permissions, Capability.ARTIFACT_ACCEPT):
+            base = f"/tasks/{escaped_project}/{escaped_task}/artifacts/{artifact_id}"
+            actions = (
+                f'<form method="post" action="{base}/accepted">'
+                '<input name="reason" maxlength="2000" placeholder="Acceptance reason">'
+                '<button type="submit">Accept</button></form>'
+                f'<form method="post" action="{base}/rejected">'
+                '<input name="reason" maxlength="2000" placeholder="Rejection reason">'
+                '<button type="submit">Reject</button></form>'
+            )
+        if (
+            (artifact.get("decision") or {}).get("decision") == "accepted"
+            and artifact.get("fresh")
+            and target_options
+            and _has(permissions, Capability.ARTIFACT_HANDOFF)
+        ):
+            actions += (
+                f'<form method="post" action="/tasks/{escaped_project}/{escaped_task}/artifacts/{artifact_id}/handoffs">'
+                f'<select name="target_task_id" required>{target_options}</select>'
+                '<button type="submit">Attach to Task…</button></form>'
+            )
+        rows.append(
+            f'<tr><td><a href="/tasks/{escaped_project}/{escaped_task}/artifacts/{artifact_id}"><code>{artifact_id}</code></a></td>'
+            f'<td>{html.escape(str(artifact["artifact_type"]))}</td>'
+            f'<td>{html.escape(str(artifact["title"]))}<br>{html.escape(str(artifact["summary"]))}</td>'
+            f'<td><code>{html.escape(str(artifact["source_task_id"]))}</code><br>{html.escape(str(artifact["source_agent"]))}</td>'
+            f'<td>{html.escape(str(artifact.get("derived_status") or "draft"))}<br>{"fresh" if artifact.get("fresh") else "STALE"}</td>'
+            f'<td><code>{html.escape(str(artifact["content_fingerprint"]))}</code></td><td>{actions}</td></tr>'
+        )
+    incoming = "".join(
+        f'<li><code>{html.escape(str(item["handoff_id"]))}</code>: artifact '
+        f'<code>{html.escape(str(item["artifact_id"]))}</code> from '
+        f'<code>{html.escape(str(item["source_task_id"]))}</code>, target version '
+        f'<code>{html.escape(str(item.get("target_plan_version") or "standalone"))}</code></li>'
+        for item in details.get("incoming_handoffs") or []
+    ) or "<li>None</li>"
+    outgoing = "".join(
+        f'<li><code>{html.escape(str(item["handoff_id"]))}</code>: artifact '
+        f'<code>{html.escape(str(item["artifact_id"]))}</code> to task '
+        f'<code>{html.escape(str(item["target_task_id"]))}</code></li>'
+        for item in details.get("outgoing_handoffs") or []
+    ) or "<li>None</li>"
+    contexts = "".join(
+        f'<li>Attempt {int(item["attempt"])} · <code>{html.escape(str(item["context_id"]))}</code> · '
+        f'fingerprint <code>{html.escape(str(item["content_fingerprint"]))}</code> · '
+        f'{len(item.get("dependency_snapshots") or [])} dependencies · '
+        f'{len(item.get("artifact_handoffs") or [])} artifacts</li>'
+        for item in details.get("execution_contexts") or []
+    ) or "<li>None</li>"
+    body = "".join(rows) or '<tr><td colspan="7">No artifacts</td></tr>'
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Task artifacts</title><style>body{{font-family:system-ui;max-width:1200px;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}th,td{{border-bottom:1px solid #94a3b8;padding:.6rem;text-align:left;vertical-align:top}}code{{word-break:break-all}}form{{margin:.3rem 0}}</style></head><body><h1>Typed artifacts</h1><p>Task <code>{escaped_task}</code>. Artifact data is immutable reference input; it grants no execution, review, routing, task-creation, or publish authority.</p><table><thead><tr><th>ID</th><th>Type</th><th>Title / summary</th><th>Source provenance</th><th>Status</th><th>Fingerprint</th><th>Operator controls</th></tr></thead><tbody>{body}</tbody></table><h2>Incoming artifacts</h2><ul>{incoming}</ul><h2>Outgoing artifact handoffs</h2><ul>{outgoing}</ul><h2>Execution Context</h2><p>Each attempt freezes its exact dependency and artifact inputs before process launch.</p><ul>{contexts}</ul></body></html>'''
+
+
+def _artifact_detail_page(artifact):
+    payload = html.escape(json.dumps(artifact.get("payload") or {}, indent=2, sort_keys=True, ensure_ascii=False))
+    provenance = html.escape(json.dumps(artifact.get("provenance") or {}, indent=2, sort_keys=True, ensure_ascii=False))
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Artifact detail</title><style>body{{font-family:system-ui;max-width:900px;margin:2rem auto;padding:0 1rem}}pre{{white-space:pre-wrap;border:1px solid #94a3b8;padding:1rem}}code{{word-break:break-all}}</style></head><body><h1>{html.escape(str(artifact["title"]))}</h1><p><strong>Type:</strong> {html.escape(str(artifact["artifact_type"]))} · <strong>Status:</strong> {html.escape(str(artifact.get("derived_status") or "draft"))} · <strong>Freshness:</strong> {"fresh" if artifact.get("fresh") else "stale"}</p><p><strong>Source:</strong> task <code>{html.escape(str(artifact["source_task_id"]))}</code>, workspace <code>{html.escape(str(artifact.get("source_workspace_id") or "none"))}</code>, finalized snapshot <code>{html.escape(str(artifact.get("finalized_source_snapshot_commit") or artifact.get("source_snapshot_commit") or "none"))}</code>, agent {html.escape(str(artifact["source_agent"]))}</p><p><strong>Fingerprint:</strong> <code>{html.escape(str(artifact["content_fingerprint"]))}</code></p><h2>Summary</h2><p>{html.escape(str(artifact["summary"]))}</p><h2>Structured payload (read-only)</h2><pre>{payload}</pre><h2>Provenance</h2><pre>{provenance}</pre></body></html>'''
 
 
 def _issue_row(issue):

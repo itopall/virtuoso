@@ -683,6 +683,8 @@ def _format_task(task) -> str:
         f"{reviewer_routing.get('selected_reviewer') or '-'} · "
         f"{reviewer_routing.get('reason') or '-'}\n"
         f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
+        f"Artifacts: {int(task.get('artifact_count') or 0)} · incoming handoffs: "
+        f"{int(task.get('incoming_artifact_count') or 0)}\n"
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Publish: {publish.get('status') or 'not proposed'} → "
         f"{publish.get('target_branch') or '-'}\n"
