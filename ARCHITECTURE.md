@@ -2373,6 +2373,127 @@ Only server-side principals and capabilities can cross those boundaries.
 Collaboration is `agent output → typed validation → human decision → exact
 handoff → frozen downstream context`. There is no free-form agent chat, voting,
 swarm, recursive delegation, autonomous task creation, blackboard planner loop,
-or automatic publish. Filesystem records are append-preserving and idempotent;
-a future small transaction journal may wrap multi-record writes, but this phase
-does not introduce a database or generic transaction system.
+or automatic publish. Filesystem records are append-preserving and idempotent.
+Phase 19 adds a narrow intent/commit journal for its two authoritative
+multi-record workflows without introducing a database or generic transaction
+system.
+
+## Agent roles
+
+Agent registry entries may declare zero or more closed operational roles:
+`generalist`, `architect`, `implementer`, `tester`, `researcher`, and `reviewer`.
+Roles describe specialization and improve operator visibility; they grant no
+authorization and never make a capability-ineligible agent eligible.
+
+## Delegation proposals
+
+A successful executing agent may leave the reserved
+`.virtuoso-delegations.json` schema-v1 manifest. It is strictly parsed and
+removed before source diff collection. Each immutable `DelegationProposal`
+binds the parent task and attempt, actual proposing agent, exact execution
+context ID/fingerprint, bounded rationale, required/preferred capabilities,
+preferred roles, expected artifact types, and proposed depth. Manifest ingestion
+creates proposals only; it never calls `TaskStore.create_task`.
+
+## Delegation authority
+
+`delegation.read`, `delegation.decide`, and `delegation.continue` are separate
+server-side boundaries. Agent principals are hard-denied decision and
+continuation authority. Approve, Modify & Approve, and Reject create immutable
+decision/specification records; the original proposal is never edited.
+Confidence and preferred agent/role information cannot authorize task creation.
+
+## Delegation budgets
+
+Count limits bound proposals per manifest, materialized delegations per parent,
+and delegated tasks per plan version. Defaults are three proposals/delegations
+per parent and ten support tasks per plan. Budget exhaustion is an
+operator-visible denial, not a partial or silently dropped operation. This
+phase deliberately has no token or currency optimizer.
+
+## Delegation depth
+
+Root tasks have depth zero and delegated support tasks depth one. The default
+maximum is one: a support agent's delegation manifest is retained only as an
+inert quarantine issue and creates neither proposal nor child task. This makes
+delegation non-recursive by construction.
+
+## Delegated support tasks
+
+Approval materializes a normal Virtuoso task with a deterministic ID derived
+from the delegation identity and a durable parent/delegation/spec link. Its
+bounded description contains the approved specialist scope and parent summary.
+It uses ordinary requirements, routing, worktree, execution, validation,
+snapshot, advisory-review, and human-review services. `support_task` is not a
+plan node, adds no dependency edge, and does not independently count toward DAG
+completion.
+
+## Role-aware routing
+
+Required capabilities remain the hard eligibility gate. Matching preferred
+roles add a deterministic score below capability preference weight; stable
+tie-breaking remains unchanged. By default the completed parent agent is
+excluded when routing support work. If no alternative is eligible, routing
+fails closed unless an operator explicitly approved same-agent use.
+
+## Parent-agent separation
+
+Separation is captured in the immutable approved specification as
+`exclude_parent_agent`. It prevents silent self-delegation while allowing an
+operator-visible override for constrained installations. Existing reviewer
+self-review restrictions remain independent and unchanged.
+
+## Specialist lifecycle
+
+Delegation approval does not select or run an agent. The specialist follows the
+normal task lifecycle and its expected artifact types are visibility metadata,
+not an automatic completion gate. Completion neither accepts its review nor
+accepts/handoffs its artifacts.
+
+## Specialist artifacts
+
+Specialist output uses the Phase 18 typed artifact boundary without a second
+channel. An operator must separately accept a fresh artifact and authorize its
+handoff. No artifact can create tasks, alter routing, decide review, mutate a
+plan, or publish.
+
+## Parent continuation
+
+After specialist human acceptance, artifact acceptance, and exact handoff
+selection, an authorized operator may create `TaskContinuationRequest`.
+Continuation requeues the parent as a new rework generation; it never resumes
+the old CLI process. The next normal execution creates a fresh immutable
+context containing the selected artifact fingerprints. Accepted terminal,
+running, stale-plan, or incompatible parents fail closed.
+
+## Delegation vs DAG dependencies
+
+Delegation is follow-up support work, not an amendment to the human-approved
+DAG. It neither introduces nodes/edges nor gates existing DAG readiness.
+Changing the approved plan still requires the Phase 17 re-plan comparison,
+approval, and activation workflow.
+
+## Delegation traceability
+
+Durable links resolve goal/plan/node, parent task/attempt/context, proposal,
+human decision and approved spec, support task/routing/agent, specialist review
+and artifact, handoff, and parent continuation. Superseded or published plan
+versions keep this chain as history but cannot release new support execution.
+
+## Filesystem operation journal
+
+`FilesystemOperationJournal` is a small append-only intent/commit journal for
+delegation materialization and parent continuation. Intents name the exact
+deterministic records to create. Recovery only moves forward: it completes
+provably missing task/link/handoff records once, commits already complete work,
+and quarantines conflicts. It is not a rollback engine or general transaction
+language.
+
+## Why delegation is not autonomous spawning
+
+An agent states that specialist work would help; it does not create or route
+that work. Validation proves only that the request is bounded. Human approval
+authorizes one exact support-task specification, the existing router makes a
+separate capability-gated selection, and normal execution/review/artifact
+boundaries remain intact. Thus request, task creation, routing, execution,
+artifact trust, handoff, review, plan change, and publish remain distinct.
