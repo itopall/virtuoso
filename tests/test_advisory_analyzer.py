@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from fastapi import HTTPException
 
 from fakes import FakeAdapter
 from virtuoso.agents.base import AgentCapability
@@ -449,6 +450,23 @@ class AdvisoryAnalyzerTests(unittest.TestCase):
                     service.analyze_task_requirements(
                         "demo", task.task_id, principal=principal
                     )
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+            web_principal=viewer.principal_id,
+        )
+        web = create_app(settings=settings, service=service)
+        analyze_endpoint = next(
+            route.endpoint
+            for route in web.routes
+            if route.path == "/tasks/{project}/{task_id}/suggestions/analyze"
+            and "POST" in route.methods
+        )
+        with self.assertRaises(HTTPException) as denied:
+            analyze_endpoint("demo", task.task_id, "fake")
+        self.assertEqual(denied.exception.status_code, 403)
         suggestion = service.analyze_task_requirements(
             "demo", task.task_id, principal=operator
         )

@@ -1154,3 +1154,17 @@ class TaskStore:
         cls._validated_agents(state.excluded_agents, "excluded_agents")
         if state.routing_mode not in {"explicit", "automatic"}:
             raise ValueError(f"Invalid routing mode: {state.routing_mode}")
+        suggestion_id = state.accepted_requirement_suggestion_id
+        decision_id = state.accepted_requirement_decision_id
+        if bool(suggestion_id) != bool(decision_id):
+            raise ValueError("Accepted advisory links must be recorded together")
+        if suggestion_id and (
+            not TASK_ID_PATTERN.fullmatch(suggestion_id)
+            or not suggestion_id.startswith("suggestion_")
+        ):
+            raise ValueError("Accepted advisory suggestion id is invalid")
+        if decision_id and (
+            not TASK_ID_PATTERN.fullmatch(decision_id)
+            or not decision_id.startswith("decision_")
+        ):
+            raise ValueError("Accepted advisory decision id is invalid")

@@ -493,7 +493,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         analyzer_name: Optional[str] = Form(None),
     ):
         try:
-            selected = analyzer_name.strip() if analyzer_name else None
+            selected = (
+                analyzer_name.strip()
+                if isinstance(analyzer_name, str) and analyzer_name.strip()
+                else None
+            )
             return coordination.analyze_task_requirements(
                 project,
                 task_id,
