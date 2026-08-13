@@ -83,6 +83,13 @@ def create_app(
             for agent in coordination.agent_definitions()
         )
         agent_rows = "".join(_agent_row(item) for item in coordination.agent_statuses())
+        policy_rows = []
+        for name in projects:
+            try:
+                policy_rows.append(_routing_policy_row(name, coordination.get_project_routing_policy(name)))
+            except ValueError as error:
+                policy_rows.append(_routing_policy_error_row(name, str(error)))
+        policy_rows_html = "".join(policy_rows) or '<tr><td colspan="6">No projects</td></tr>'
         visible_tasks = [
             item for item in coordination.list_tasks()
             if coordination.can(principal, Capability.TASK_READ, item.state.project)
@@ -196,6 +203,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <section class="card"><h2>Agents</h2><table><thead><tr>
 <th>Agent</th><th>Enabled</th><th>Available</th><th>Version</th><th>Capabilities</th><th>Priority</th>
 </tr></thead><tbody>{agent_rows}</tbody></table></section>
+<section class="card"><h2>Project Routing Policies</h2><table><thead><tr>
+<th>Project</th><th>Required</th><th>Preferred capabilities</th><th>Preferred agents</th><th>Excluded</th><th>Policy ID</th>
+</tr></thead><tbody>{policy_rows_html}</tbody></table></section>
 <section class="card"><h2>Task Supervisor</h2><table><thead><tr>
 <th>Task</th><th>Project</th><th>Status</th><th>Selected</th><th>Current</th>
 <th>Attempts / Retries</th><th>Validation</th><th>Review</th><th>Snapshot</th>
@@ -394,6 +404,65 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/routing/{project}/policy")
+    def routing_policy(project: str):
+        try:
+            _require(
+                coordination, principal, Capability.TASK_READ, project,
+                resource_type="routing_policy", resource_id=project,
+            )
+            return coordination.get_project_routing_policy(project)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/routing/{project}/preview")
+    def routing_preview(
+        project: str,
+        agent: str = "auto",
+        required_capabilities: str = "",
+        preferred_capabilities: str = "",
+        excluded_agents: str = "",
+    ):
+        try:
+            return coordination.preview_routing(
+                project,
+                principal=principal,
+                requested_agent=agent,
+                required_capabilities=_csv(required_capabilities),
+                preferred_capabilities=_csv(preferred_capabilities),
+                excluded_agents=_csv(excluded_agents),
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/tasks/{project}/{task_id}/requirements")
+    def amend_requirements(
+        project: str,
+        task_id: str,
+        required_capabilities: str = Form(""),
+        preferred_capabilities: str = Form(""),
+        excluded_agents: str = Form(""),
+    ):
+        try:
+            return coordination.amend_task_requirements(
+                project,
+                task_id,
+                principal=principal,
+                required_capabilities=_csv(required_capabilities),
+                preferred_capabilities=_csv(preferred_capabilities),
+                excluded_agents=_csv(excluded_agents),
+            ).state.to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidTaskTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.post("/tasks/{project}/{task_id}/cancel")
     def cancel_task(project: str, task_id: str):
         return _task_operation(coordination, principal, "cancel", project, task_id)
@@ -570,6 +639,7 @@ def _task_row(task, permissions=None):
     workspace = task.get("workspace") or {}
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
+    resolution = task.get("requirement_resolution") or {}
     preflight = publish.get("preflight_result") or {}
     conflicts = preflight.get("conflicted_files") or []
     publish_summary = (
@@ -680,7 +750,9 @@ def _task_row(task, permissions=None):
         f"<td>{project}</td><td>{status}</td>"
         f"<td>{html.escape(str(task.get('selected_agent') or '-'))}<br>"
         f"<small>{html.escape(str(routing.get('mode') or task.get('routing_mode') or '-'))}: "
-        f"{html.escape(str(routing.get('reason') or '-'))}</small></td>"
+        f"{html.escape(str(routing.get('reason') or '-'))}<br>"
+        f"req {html.escape(str(resolution.get('resolution_id') or '-'))}: "
+        f"{html.escape(', '.join(resolution.get('required_capabilities') or []))}</small></td>"
         f"<td>{html.escape(str(task.get('current_agent') or '-'))}</td>"
         f"<td>{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}</td>"
         f"<td>{html.escape(str(validation.get('status') or '-'))}</td>"
@@ -784,6 +856,25 @@ def _agent_row(agent):
         f"<td>{html.escape(str(agent.get('version') or '-'))}</td>"
         f"<td>{html.escape(', '.join(agent.get('capabilities') or []))}</td>"
         f"<td>{int(agent.get('priority') or 0)}</td></tr>"
+    )
+
+
+def _routing_policy_row(project, policy):
+    return (
+        f"<tr><td>{html.escape(project)}</td>"
+        f"<td>{html.escape(', '.join(policy.get('required_capabilities') or []) or '-')}</td>"
+        f"<td>{html.escape(', '.join(policy.get('preferred_capabilities') or []) or '-')}</td>"
+        f"<td>{html.escape(', '.join(policy.get('preferred_agents') or []) or '-')}</td>"
+        f"<td>{html.escape(', '.join(policy.get('excluded_agents') or []) or '-')}</td>"
+        f"<td><code>{html.escape(str(policy.get('fingerprint') or 'none'))}</code> "
+        f'<a href="/routing/{html.escape(project)}/preview">preview</a></td></tr>'
+    )
+
+
+def _routing_policy_error_row(project, error):
+    return (
+        f"<tr><td>{html.escape(project)}</td><td colspan=\"4\">invalid policy: "
+        f"{html.escape(error[:240])}</td><td>blocked</td></tr>"
     )
 
 

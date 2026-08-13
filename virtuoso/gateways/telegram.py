@@ -545,6 +545,7 @@ def _format_task(task) -> str:
     review = task.get("review") or {}
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
+    resolution = task.get("requirement_resolution") or {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -554,6 +555,9 @@ def _format_task(task) -> str:
         f"Selected/Current: {task.get('selected_agent') or '-'} / "
         f"{task.get('current_agent') or '-'}\n"
         f"Routing reason: {routing.get('reason') or '-'}\n"
+        f"Requirements: {', '.join(resolution.get('required_capabilities') or []) or 'code.modify (default)'}\n"
+        f"Preferred: {', '.join(resolution.get('preferred_capabilities') or []) or '-'}\n"
+        f"Policy: {resolution.get('policy_fingerprint') or 'none'}\n"
         f"Attempts/Retries: {task.get('attempt_count', 0)} / "
         f"{task.get('retry_count', 0)}\n"
         f"PID: {task.get('active_pid') or '-'}\n"

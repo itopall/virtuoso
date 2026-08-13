@@ -13,6 +13,11 @@ from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.agents.capabilities import DEFAULT_TASK_CAPABILITIES, parse_agent_capabilities
 from virtuoso.core.orchestrator import Orchestrator
 from virtuoso.core.routing import AgentRouter, RoutingRequest
+from virtuoso.core.requirements import (
+    CompositeTaskRequirementResolver,
+    TaskRequirementContext,
+)
+from virtuoso.storage.routing_policy import ProjectRoutingPolicyLoader
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.vcs.git import GitAdapter
 
@@ -62,14 +67,19 @@ class AgentOrchestrator:
             field_name="preferred_capabilities",
             allow_empty=True,
         )
-        decision = AgentRouter(self.agent_registry).route(
-            RoutingRequest(
+        resolution = CompositeTaskRequirementResolver(
+            ProjectRoutingPolicyLoader(self.memory, self.agent_registry)
+        ).resolve(
+            TaskRequirementContext(
                 task_id=Path(task_file).stem,
                 project=self.memory.project_name,
-                requested_agent=agent_key,
+                outer_attempt=1,
                 required_capabilities=required,
                 preferred_capabilities=preferred,
-            ),
+            )
+        )
+        decision = AgentRouter(self.agent_registry).route(
+            RoutingRequest.from_requirements(agent_key, resolution),
             attempt=1,
         )
         if decision.selected_agent is None:
