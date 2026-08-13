@@ -2137,3 +2137,113 @@ invoke a real agent API.
 - Plugin idempotence is declared but does not yet have an execution ledger.
 - Agent-generated source code is intentionally not auto-committed.
 - Web has no multi-user authentication; safety currently relies on loopback bind.
+
+## Plan evolution
+
+An approved plan is an immutable version, never a mutable “current plan” row.
+Evolution is an explicit chain: operator re-plan request, advisory proposal,
+deterministic comparison, human decision, approved successor version, and a
+separate activation transition. The predecessor remains readable throughout.
+
+## Re-plan request
+
+`PlanReplanRequest` binds a bounded reason and requesting principal to an exact
+source version fingerprint. Only `plan.decide` authority can create it. A
+blocked or completed plan does not invoke a planner by itself; approved, active,
+blocked, completed, and cancelled current versions may be explicit sources.
+
+## Plan comparison
+
+`PlanComparison` is immutable metadata. It records added, removed, modified, and
+unchanged node lineages; independently records added/removed edges; and carries
+structured required/preferred capability and requested-agent changes. Runtime
+task/review state is evidence for protection and reuse, not an authoritative
+node field.
+
+## Node lineage
+
+`node_id` remains the version graph identity and `lineage_node_id` is the stable
+logical identity. Re-plan parsing preserves an existing identity only when the
+planner preserves the exact source `node_key`; no LLM or fuzzy semantic matcher
+is used. New keys receive new identities.
+
+## Plan impact
+
+Impact is deterministic display metadata: no change is `none`; description-only
+change is `low`; structural, routing, or independent-node change is `medium`;
+and accepted-node definition/removal or edge change around accepted work is
+`high`. Impact never approves or rejects a plan.
+
+## Accepted-node protection
+
+Title, description, required/preferred capabilities, requested agent,
+review-required, and publish-required are authoritative. Changing or removing
+an accepted lineage is highlighted as high impact and approval requires an
+explicit operator acknowledgement. Confidence, including 1.0, grants no
+authority.
+
+## Snapshot reuse
+
+An unchanged accepted lineage may link v2 to the exact historical task,
+workspace, review, snapshot commit, and source version. The link is provenance,
+not a mutation or copy of the old task. The scheduler treats that exact accepted
+snapshot as already satisfied and does not execute it again.
+
+## Dependency-aware reuse
+
+Reuse additionally requires an unchanged dependency-lineage set, reusable
+dependency snapshots with exact identities, no rework/rejection after the
+accepted review, and complete workspace provenance. Any failed check yields an
+explicit `rerun` action and a new version-scoped task. Thus changing `A → C` to
+`A + B → C` invalidates C even when C's own definition is unchanged.
+
+## Plan transition
+
+`PlanTransition` durably binds from/to versions, the final approved comparison,
+and per-lineage `reuse`, `rerun`, `new`, or `removed` decisions. Its compact
+lifecycle is proposed, approved, activated/blocked, then completed or failed.
+The migration plan is immutable while status and bounded diagnostics advance.
+
+## Version activation
+
+Approval does not activate. Activation revalidates reuse provenance, blocks on
+running/retry/cancel-requested or human-review-pending source work, reconciles
+deterministic task IDs, supersedes the source, and marks the successor active.
+Repeated activation is idempotent and partial task/link materialization is
+reconciled without duplicates. No running process is killed.
+
+## Superseded plan scheduling
+
+Only an active or blocked execution may be reconciled. A superseded execution
+returns without materialization or release. Its queued/waiting nodes are kept as
+historical tasks and marked `plan_superseded`; accepted snapshots and completed
+task history remain untouched.
+
+## DAG visualization
+
+The goal visual view has a bounded version selector, historical read-only
+labels, textual execution/review states, dependencies, agent/implementer,
+reviewer, blocked reason, migration action, requirements, task identity, and
+reuse provenance. The comparison view renders `+`, `−`, `~`, `=`, and rerun
+cards plus node, edge, capability, impact, and accepted-work details. HTML is
+escaped and color is never the only state signal; the Phase 14 node cap keeps
+the server-rendered CSS graph finite.
+
+## Plan-version publish freshness
+
+Integration validation, publish proposal creation, preflight, and publish all
+verify the bound version is the newest intended version. Activating v2
+supersedes non-published v1 integrations and publish proposals. A v1 publish
+therefore fails with a controlled stale/superseded result. Already published
+records, merge commits, target heads, and integration provenance remain immutable
+history.
+
+## Why re-planning is operator controlled
+
+Execution failure and blocked state are observations, not authority. Automatic
+re-planning could silently replace accepted definitions, cancel work, or turn a
+model suggestion into execution. Virtuoso therefore keeps request, proposal,
+comparison, approved version, active version, execution, integration, and
+publish as separate authorization boundaries. Planner principals can propose;
+they cannot request a human re-plan, approve, activate, review, cancel, or
+publish.
