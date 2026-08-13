@@ -11,14 +11,16 @@ from virtuoso.core.analyzer import (
     parse_structured_suggestion,
 )
 from virtuoso.process import ProcessRunner
+from virtuoso.core.redaction import ConservativeContextRedactor, ContextRedactor
 
 
 class ConfiguredCliRequirementAnalyzer(TaskRequirementAnalyzer):
-    def __init__(self, definition, process_runner=None) -> None:
+    def __init__(self, definition, process_runner=None, redactor: ContextRedactor = None) -> None:
         self.definition = definition
         self.name = definition.name
         self.version = definition.version
         self.process_runner = process_runner or ProcessRunner()
+        self.redactor = redactor or ConservativeContextRedactor()
 
     def analyze(self, context: AnalyzerContext) -> RequirementSuggestion:
         executable = shutil.which(self.definition.executable)
@@ -33,6 +35,8 @@ class ConfiguredCliRequirementAnalyzer(TaskRequirementAnalyzer):
             argv,
             actor=f"analyzer:{self.name}",
             timeout_seconds=self.definition.timeout_seconds,
+            max_stdout_bytes=16 * 1024,
+            max_stderr_bytes=8 * 1024,
         )
         if not result.success:
             raise AnalyzerExecutionError(result.error_type or "analyzer_nonzero_exit")
@@ -43,8 +47,7 @@ class ConfiguredCliRequirementAnalyzer(TaskRequirementAnalyzer):
             analyzer_version=self.version,
         )
 
-    @staticmethod
-    def _prompt(context: AnalyzerContext) -> str:
+    def _prompt(self, context: AnalyzerContext) -> str:
         contract = {
             "schema_version": 1,
             "required_capabilities": ["one or more known capability names"],
@@ -69,5 +72,5 @@ class ConfiguredCliRequirementAnalyzer(TaskRequirementAnalyzer):
             f"Known capabilities: {json.dumps([item.value for item in context.known_capabilities])}\n"
             f"Project routing policy summary: {json.dumps(policy, sort_keys=True)}\n"
             f"Output contract: {json.dumps(contract, sort_keys=True)}\n"
-            f"Task text:\n{context.task_text[:32000]}"
+            f"Task text:\n{self.redactor.redact_text(context.task_text, max_chars=32000)}"
         )

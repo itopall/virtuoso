@@ -1,7 +1,9 @@
 """Shared subprocess execution boundary for agents and scripts."""
 
 import os
+import queue
 import subprocess
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +36,15 @@ class ProcessRunner:
         timeout_seconds: Optional[float] = None,
         environment: Optional[Mapping[str, str]] = None,
         control: Optional[ProcessControl] = None,
+        max_stdout_bytes: Optional[int] = None,
+        max_stderr_bytes: Optional[int] = None,
     ) -> ExecutionResult:
+        for name, limit in (
+            ("max_stdout_bytes", max_stdout_bytes),
+            ("max_stderr_bytes", max_stderr_bytes),
+        ):
+            if limit is not None and (isinstance(limit, bool) or limit <= 0):
+                raise ValueError(f"{name} must be a positive integer")
         started_at = _utc_now()
         started = monotonic()
         env = dict(os.environ)
@@ -47,14 +57,18 @@ class ProcessRunner:
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
+            )
+            capture = _BoundedCapture(
+                process,
+                max_stdout_bytes=max_stdout_bytes,
+                max_stderr_bytes=max_stderr_bytes,
             )
             if control and control.on_started:
                 try:
                     control.on_started(process.pid)
                 except Exception as error:
-                    stdout, stderr = _terminate(process, control.cancel_grace_seconds)
+                    _stop_process(process, control.cancel_grace_seconds)
+                    stdout, stderr = capture.finish()
                     return ExecutionResult(
                         success=False,
                         agent=actor,
@@ -69,12 +83,30 @@ class ProcessRunner:
 
             last_heartbeat = monotonic()
             while True:
+                capture.drain()
+                if capture.exceeded_stream is not None:
+                    _stop_process(
+                        process, control.cancel_grace_seconds if control else 1.0
+                    )
+                    stdout, stderr = capture.finish()
+                    return ExecutionResult(
+                        success=False,
+                        agent=actor,
+                        exit_code=process.returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                        error_type="output_limit",
+                        started_at=started_at,
+                        finished_at=_utc_now(),
+                        duration_seconds=monotonic() - started,
+                    )
                 elapsed = monotonic() - started
                 if timeout_seconds is not None and elapsed >= timeout_seconds:
-                    stdout, stderr = _terminate(
+                    _stop_process(
                         process,
                         control.cancel_grace_seconds if control else 1.0,
                     )
+                    stdout, stderr = capture.finish()
                     return ExecutionResult(
                         success=False,
                         agent=actor,
@@ -93,9 +125,8 @@ class ProcessRunner:
                             control.is_cancel_requested
                             and control.is_cancel_requested()
                         ):
-                            stdout, stderr = _terminate(
-                                process, control.cancel_grace_seconds
-                            )
+                            _stop_process(process, control.cancel_grace_seconds)
+                            stdout, stderr = capture.finish()
                             return ExecutionResult(
                                 success=False,
                                 agent=actor,
@@ -115,7 +146,8 @@ class ProcessRunner:
                             control.on_heartbeat()
                             last_heartbeat = monotonic()
                     except Exception as error:
-                        stdout, _ = _terminate(process, control.cancel_grace_seconds)
+                        _stop_process(process, control.cancel_grace_seconds)
+                        stdout, _ = capture.finish()
                         return ExecutionResult(
                             success=False,
                             agent=actor,
@@ -127,11 +159,11 @@ class ProcessRunner:
                             finished_at=_utc_now(),
                             duration_seconds=monotonic() - started,
                         )
-                try:
-                    stdout, stderr = process.communicate(timeout=0.1)
+                if process.poll() is not None and capture.closed:
                     break
-                except subprocess.TimeoutExpired:
-                    continue
+                capture.wait(0.1)
+
+            stdout, stderr = capture.finish()
 
             return ExecutionResult(
                 success=process.returncode == 0,
@@ -156,11 +188,97 @@ class ProcessRunner:
                 duration_seconds=monotonic() - started,
             )
 def _terminate(process: subprocess.Popen, grace_seconds: float) -> tuple[str, str]:
+    """Backward-compatible helper retained for external imports."""
+    _stop_process(process, grace_seconds)
+    return "", ""
+
+
+def _stop_process(process: subprocess.Popen, grace_seconds: float) -> None:
     if process.poll() is None:
         process.terminate()
     try:
-        stdout, stderr = process.communicate(timeout=max(0.0, grace_seconds))
+        process.wait(timeout=max(0.0, grace_seconds))
     except subprocess.TimeoutExpired:
         process.kill()
-        stdout, stderr = process.communicate()
-    return stdout or "", stderr or ""
+        process.wait()
+
+
+class _BoundedCapture:
+    """Drain both pipes concurrently while retaining only configured byte limits."""
+
+    def __init__(
+        self,
+        process: subprocess.Popen,
+        *,
+        max_stdout_bytes: Optional[int],
+        max_stderr_bytes: Optional[int],
+    ) -> None:
+        self.process = process
+        self.limits = {
+            "stdout": max_stdout_bytes,
+            "stderr": max_stderr_bytes,
+        }
+        self.buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        self.totals = {"stdout": 0, "stderr": 0}
+        self.completed = set()
+        self.exceeded_stream: Optional[str] = None
+        self.messages: queue.Queue[tuple[str, Optional[bytes]]] = queue.Queue()
+        self.threads = []
+        for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+            thread = threading.Thread(
+                target=self._read,
+                args=(name, stream),
+                name=f"virtuoso-capture-{name}",
+                daemon=True,
+            )
+            thread.start()
+            self.threads.append(thread)
+
+    @property
+    def closed(self) -> bool:
+        return len(self.completed) == 2
+
+    def _read(self, name, stream) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                self.messages.put((name, chunk))
+        finally:
+            stream.close()
+            self.messages.put((name, None))
+
+    def _consume(self, name: str, chunk: Optional[bytes]) -> None:
+        if chunk is None:
+            self.completed.add(name)
+            return
+        self.totals[name] += len(chunk)
+        limit = self.limits[name]
+        remaining = len(chunk) if limit is None else max(0, limit - len(self.buffers[name]))
+        if remaining:
+            self.buffers[name].extend(chunk[:remaining])
+        if limit is not None and self.totals[name] > limit and self.exceeded_stream is None:
+            self.exceeded_stream = name
+
+    def drain(self) -> None:
+        while True:
+            try:
+                self._consume(*self.messages.get_nowait())
+            except queue.Empty:
+                return
+
+    def wait(self, timeout: float) -> None:
+        try:
+            self._consume(*self.messages.get(timeout=timeout))
+        except queue.Empty:
+            return
+
+    def finish(self) -> tuple[str, str]:
+        for thread in self.threads:
+            thread.join(timeout=2)
+        self.drain()
+        return tuple(
+            bytes(self.buffers[name]).decode("utf-8", errors="replace")
+            for name in ("stdout", "stderr")
+        )

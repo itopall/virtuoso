@@ -53,6 +53,52 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertGreaterEqual(seen["heartbeats"], 1)
         self.assertEqual(result.error_type, "cancelled")
 
+    def test_bounded_streaming_capture_stops_huge_stdout_and_stderr(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                target = "sys.stdout.buffer" if stream == "stdout" else "sys.stderr.buffer"
+                result = ProcessRunner().run(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"import sys,time; {target}.write(b'x'*200000); "
+                        f"{target}.flush(); time.sleep(10)",
+                    ],
+                    actor="bounded",
+                    timeout_seconds=5,
+                    max_stdout_bytes=4096,
+                    max_stderr_bytes=4096,
+                )
+                self.assertEqual(result.error_type, "output_limit")
+                self.assertLessEqual(len(result.stdout.encode()), 4096)
+                self.assertLessEqual(len(result.stderr.encode()), 4096)
+                self.assertLess(result.duration_seconds, 3)
+
+    def test_bounded_capture_drains_both_streams_without_deadlock(self):
+        result = ProcessRunner().run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.write('o'*3000); "
+                "sys.stderr.write('e'*3000)",
+            ],
+            actor="bounded-success",
+            timeout_seconds=2,
+            max_stdout_bytes=4096,
+            max_stderr_bytes=4096,
+        )
+        self.assertTrue(result.success)
+        self.assertEqual(len(result.stdout), 3000)
+        self.assertEqual(len(result.stderr), 3000)
+
+    def test_invalid_capture_limit_is_rejected(self):
+        with self.assertRaises(ValueError):
+            ProcessRunner().run(
+                [sys.executable, "-c", "pass"],
+                actor="invalid-limit",
+                max_stdout_bytes=0,
+            )
+
     @unittest.skipUnless(sys.platform != "win32", "POSIX signal behavior")
     def test_cancel_forces_process_that_ignores_termination(self):
         with tempfile.TemporaryDirectory() as directory:
