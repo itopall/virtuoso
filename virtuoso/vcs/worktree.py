@@ -57,6 +57,8 @@ class GitWorktreeManager(TaskWorkspaceManager):
         attempt: int,
         *,
         owner_supervisor_id: Optional[str] = None,
+        dependency_snapshots=(),
+        composition_order=(),
     ) -> WorkspaceState:
         if not SAFE_TASK_ID.fullmatch(task_id) or attempt <= 0:
             raise WorkspaceError(
@@ -87,6 +89,8 @@ class GitWorktreeManager(TaskWorkspaceManager):
             base_revision="",
             created_at=_utc_now(),
             owner_supervisor_id=owner_supervisor_id,
+            dependency_snapshots=list(dependency_snapshots),
+            composition_order=list(composition_order),
         )
         store = WorkspaceStore(project)
         store.create(state)
@@ -171,6 +175,10 @@ class GitWorktreeManager(TaskWorkspaceManager):
                     or "Cannot exclude canonical .ai state from task worktree",
                     error_type="workspace_create_failed",
                 )
+            if dependency_snapshots:
+                state = self._compose_dependencies(
+                    project, store, state, destination, tuple(dependency_snapshots)
+                )
             state = store.update(
                 task_id, workspace_id, status=WorkspaceStatus.READY
             )
@@ -193,6 +201,29 @@ class GitWorktreeManager(TaskWorkspaceManager):
             raise WorkspaceError(
                 str(error), error_type="workspace_create_failed"
             ) from error
+
+    def _compose_dependencies(self, project, store, state, destination, snapshots):
+        for snapshot in snapshots:
+            if not re.fullmatch(r"[0-9a-f]{40,64}", snapshot):
+                raise WorkspaceError("Dependency snapshot is invalid", error_type="dependency_snapshot_invalid")
+            exists = self._git(destination, ["cat-file", "-e", f"{snapshot}^{{commit}}"])
+            if not exists.success:
+                raise WorkspaceError("Dependency snapshot is unavailable", error_type="dependency_snapshot_invalid")
+            applied = self._git(destination, ["cherry-pick", "--no-commit", snapshot], timeout_seconds=60)
+            if not applied.success:
+                conflicts = self._git(destination, ["diff", "--name-only", "--diff-filter=U"])
+                store.update(state.task_id, state.workspace_id,
+                             dependency_conflicts=sorted(conflicts.stdout.splitlines()) if conflicts.success else [],
+                             last_error="dependency_conflict")
+                raise WorkspaceError("dependency_conflict", error_type="dependency_conflict")
+        committed = self._git(destination, ["commit", "-m", f"virtuoso(plan): compose dependencies for {state.task_id}"], timeout_seconds=60)
+        if not committed.success:
+            raise WorkspaceError(committed.stderr or "Cannot commit composed dependency base", error_type="dependency_composition_failed")
+        resolved = self._git(destination, ["rev-parse", "HEAD"])
+        commit = resolved.stdout.strip()
+        if not resolved.success or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            raise WorkspaceError("Composed base commit is invalid", error_type="dependency_composition_failed")
+        return store.update(state.task_id, state.workspace_id, base_revision=commit, composed_base_commit=commit)
 
     def validate_workspace(
         self, project: ProjectStore, workspace: WorkspaceState

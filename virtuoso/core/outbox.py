@@ -10,6 +10,7 @@ from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.cleanup_store import CleanupStore
+from virtuoso.storage.plan_store import PlanStore
 
 from .events import EventDispatchError, EventDispatcher
 
@@ -54,6 +55,9 @@ class EventOutboxReconciler:
         cleanup_rebuilt, cleanup_issues = self._reconcile_cleanup_outboxes()
         rebuilt += cleanup_rebuilt
         reconstruction_issues.extend(cleanup_issues)
+        plan_rebuilt, plan_issues = self._reconcile_plan_outboxes()
+        rebuilt += plan_rebuilt
+        reconstruction_issues.extend(plan_issues)
         records, issues = self.outbox.scan()
         issues = reconstruction_issues + issues
         attempted = delivered = failed = 0
@@ -251,6 +255,125 @@ class EventOutboxReconciler:
             ))
             rebuilt += 1
         return rebuilt, issues
+
+    def _reconcile_plan_outboxes(self):
+        rebuilt = 0
+        store = PlanStore(self.task_store.project)
+        goals, raw_issues = store.scan_goals()
+        issues = [
+            OutboxIssue(item.project, item.path, item.record_type, item.error)
+            for item in raw_issues
+        ]
+        for goal in goals:
+            versions, version_issues = store.versions(goal.goal_id)
+            issues.extend(
+                OutboxIssue(item.project, item.path, item.record_type, item.error)
+                for item in version_issues
+            )
+            for version in versions:
+                event_name = (
+                    "plan.modified"
+                    if version.decision.value == "modified"
+                    else "plan.approved"
+                )
+                rebuilt += self._create_plan_outbox_if_missing(
+                    version.event_id,
+                    event_name,
+                    goal.goal_id,
+                    version.version_id,
+                    version.decided_by,
+                    version.approved_at,
+                    {
+                        "goal_id": goal.goal_id,
+                        "plan_id": version.source_plan_id,
+                        "version_id": version.version_id,
+                        "version": version.version,
+                        "principal_id": version.decided_by,
+                    },
+                    issues,
+                )
+                try:
+                    execution = store.get_execution(
+                        goal.goal_id, version.version_id
+                    )
+                except (FileNotFoundError, OSError, ValueError) as error:
+                    issues.append(
+                        OutboxIssue(
+                            self.task_store.project.project_name,
+                            store.root / goal.goal_id / "executions"
+                            / f"{version.version_id}.json",
+                            "plan_execution",
+                            str(error),
+                        )
+                    )
+                    continue
+                if not execution.terminal_event_id or execution.status.value not in {
+                    "completed",
+                    "blocked",
+                }:
+                    continue
+                rebuilt += self._create_plan_outbox_if_missing(
+                    execution.terminal_event_id,
+                    (
+                        "plan.completed"
+                        if execution.status.value == "completed"
+                        else "plan.blocked"
+                    ),
+                    goal.goal_id,
+                    version.version_id,
+                    "service:plan-scheduler",
+                    execution.completed_at or version.approved_at,
+                    {
+                        "goal_id": goal.goal_id,
+                        "version_id": version.version_id,
+                        "result": execution.status.value,
+                        "reason": execution.failure_reason,
+                    },
+                    issues,
+                )
+        return rebuilt, issues
+
+    def _create_plan_outbox_if_missing(
+        self,
+        event_id,
+        event_name,
+        goal_id,
+        version_id,
+        actor,
+        created_at,
+        payload,
+        issues,
+    ):
+        try:
+            self.outbox.get(event_id)
+            return 0
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            issues.append(
+                OutboxIssue(
+                    self.task_store.project.project_name,
+                    self.outbox.root / f"{event_id}.json",
+                    "outbox_event",
+                    str(error),
+                )
+            )
+            return 0
+        self.outbox.create(
+            OutboxRecord(
+                1,
+                event_id,
+                event_name,
+                "project",
+                self.task_store.project.project_name,
+                goal_id,
+                version_id,
+                actor,
+                created_at,
+                payload,
+            )
+        )
+        return 1
 
     def deliver(self, event_id: str) -> bool:
         try:

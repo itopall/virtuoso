@@ -159,6 +159,12 @@ class TaskStore:
         required_capabilities: Iterable[str] = (),
         preferred_capabilities: Iterable[str] = (),
         excluded_agents: Iterable[str] = (),
+        initial_status: TaskStatus = TaskStatus.QUEUED,
+        goal_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        plan_version_id: Optional[str] = None,
+        plan_version: Optional[int] = None,
+        plan_node_id: Optional[str] = None,
     ) -> TaskRecord:
         required = self._validated_capabilities(
             required_capabilities, "required_capabilities"
@@ -173,6 +179,11 @@ class TaskStore:
             raise ValueError("Automatic routing requires agent=auto")
         if routing_mode == "explicit" and agent == "auto":
             raise ValueError("Explicit routing cannot use agent=auto")
+        if initial_status not in {TaskStatus.QUEUED, TaskStatus.BLOCKED}:
+            raise ValueError("Task initial status is invalid")
+        plan_values = (goal_id, plan_id, plan_version_id, plan_version, plan_node_id)
+        if any(item is not None for item in plan_values) and not all(item is not None for item in plan_values):
+            raise ValueError("Plan task linkage must be complete")
         identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
         if task_dir.exists():
@@ -181,7 +192,7 @@ class TaskStore:
         state = TaskState(
             id=identifier,
             project=self.project.project_name,
-            status=TaskStatus.QUEUED,
+            status=initial_status,
             agent=agent,
             requested_agent=agent,
             selected_agent=None if routing_mode == "automatic" else agent,
@@ -193,6 +204,12 @@ class TaskStore:
             created_at=created_at,
             updated_at=created_at,
             max_retries=max(0, max_retries),
+            goal_id=goal_id,
+            plan_id=plan_id,
+            plan_version_id=plan_version_id,
+            plan_version=plan_version,
+            plan_node_id=plan_node_id,
+            dependency_state=("waiting" if initial_status == TaskStatus.BLOCKED and goal_id else None),
         )
         temporary_dir = Path(
             tempfile.mkdtemp(prefix=".task.", dir=str(self.project.tasks_dir))
@@ -309,6 +326,26 @@ class TaskStore:
             state.selected_agent = None
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
+
+    def release_dependency_task(self, task_id: str) -> TaskRecord:
+        with self._task_lock(task_id, "dependency-ready"):
+            record = self.get_task(task_id); state = record.state
+            if state.status == TaskStatus.QUEUED and state.dependency_state == "ready":
+                return record
+            if state.status != TaskStatus.BLOCKED or state.dependency_state not in {"waiting", "blocked"}:
+                raise InvalidTaskTransition("Task is not dependency-waiting")
+            state.status = TaskStatus.QUEUED; state.dependency_state = "ready"
+            state.error = None; state.last_error_message = None; state.updated_at = _utc_now()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def mark_dependency_blocked(self, task_id: str, reason: str) -> TaskRecord:
+        with self._task_lock(task_id, "dependency-blocked"):
+            record=self.get_task(task_id); state=record.state
+            if state.status in {TaskStatus.RUNNING, TaskStatus.SUCCEEDED}: return record
+            state.status=TaskStatus.BLOCKED; state.dependency_state="blocked"
+            state.error=reason[:1000]; state.last_error_message=reason[:1000]; state.updated_at=_utc_now()
+            atomic_write_json(record.state_path,state.to_dict()); return TaskRecord(state,record.task_path,record.state_path)
 
     def claim_for_workspace(self, task_id: str, agent: Optional[str] = None) -> TaskRecord:
         """Backward-compatible wrapper around the route-before-workspace claim."""
@@ -1168,3 +1205,11 @@ class TaskStore:
             or not decision_id.startswith("decision_")
         ):
             raise ValueError("Accepted advisory decision id is invalid")
+        plan_values = (state.goal_id, state.plan_id, state.plan_version_id, state.plan_version, state.plan_node_id)
+        if any(item is not None for item in plan_values) and not all(item is not None for item in plan_values):
+            raise ValueError("Plan task linkage is incomplete")
+        for value in (state.goal_id, state.plan_id, state.plan_version_id, state.plan_node_id):
+            if value is not None and not TASK_ID_PATTERN.fullmatch(value):
+                raise ValueError("Plan task linkage contains invalid identity")
+        if state.dependency_state not in {None, "waiting", "ready", "blocked"}:
+            raise ValueError("Dependency state is invalid")

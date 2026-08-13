@@ -16,6 +16,7 @@ from virtuoso.agents.capabilities import (
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
+from virtuoso.planners.registry import PlannerRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
@@ -149,6 +150,7 @@ from .validation import ValidationPipeline
 from .publish import PublishService
 from .cleanup import CleanupService
 from .models import RetentionPolicy
+from .plan_service import PlanService, PLAN_EVENTS, InvalidPlanTransition
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -200,6 +202,7 @@ ALL_EVENTS = (
     REVIEW_ADVISORY_STARTED,
     REVIEW_ADVISORY_GENERATED,
     REVIEW_ADVISORY_FAILED,
+    *PLAN_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -391,6 +394,7 @@ class CoordinationService:
         retention_policy: Optional[RetentionPolicy] = None,
         analyzer_registry: Optional[AnalyzerRegistry] = None,
         reviewer_registry: Optional[ReviewerRegistry] = None,
+        planner_registry: Optional[PlannerRegistry] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -399,6 +403,7 @@ class CoordinationService:
         self.agent_router = AgentRouter(agent_registry)
         self.analyzer_registry = analyzer_registry or AnalyzerRegistry()
         self.reviewer_registry = reviewer_registry or ReviewerRegistry()
+        self.planner_registry = planner_registry or PlannerRegistry()
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
@@ -455,6 +460,14 @@ class CoordinationService:
             )
             if workspace_manager is not None and publish_vcs is not None
             else None
+        )
+        self.plan_service = PlanService(
+            projects_root=self.projects_root,
+            agent_registry=self.agent_registry,
+            planner_registry=self.planner_registry,
+            authorization=self.authorization,
+            dispatcher_factory=self._dispatcher,
+            event_retry_seconds=self.event_outbox_retry_seconds,
         )
 
     def can(
@@ -538,6 +551,34 @@ class CoordinationService:
 
     def reviewer_names(self) -> tuple[str, ...]:
         return self.reviewer_registry.keys()
+
+    def planner_names(self) -> tuple[str, ...]:
+        return self.planner_registry.keys()
+
+    def list_goals(self, project_name, *, principal=None):
+        if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goals", resource_id=project_name)
+        goals, issues = self.plan_service.list_goals(project_name); self.record_storage_issues(issues); return goals
+
+    def create_goal(self, project_name, title, description, *, principal):
+        return self.plan_service.create_goal(project_name, title, description, principal=principal)
+
+    def generate_plan(self, project_name, goal_id, *, principal, planner_name=None):
+        return self.plan_service.generate(project_name, goal_id, principal=principal, planner_name=planner_name)
+
+    def decide_plan(self, project_name, goal_id, plan_id, decision, *, principal, reason="", modified_output=None):
+        return self.plan_service.decide(project_name, goal_id, plan_id, decision, principal=principal, reason=reason, modified_output=modified_output)
+
+    def activate_plan(self, project_name, goal_id, version_id, *, principal):
+        return self.plan_service.activate(project_name, goal_id, version_id, principal=principal)
+
+    def get_plan_details(self, project_name, goal_id, *, principal=None):
+        if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goal", resource_id=goal_id)
+        return self.plan_service.details(project_name, goal_id)
+
+    def reconcile_plans(self, project_name=None):
+        projects=[project_name] if project_name else self.list_projects(); output=[]
+        for name in projects: output.extend(self.plan_service.reconcile_project(name))
+        return output
 
     def agent_statuses(self) -> List[dict]:
         statuses = []
@@ -1186,22 +1227,28 @@ class CoordinationService:
         if manager is None:  # validated at construction; defensive boundary
             raise RuntimeError("Workspace manager is unavailable")
         try:
+            dependency_snapshots, composition_order = self.plan_service.dependency_context(
+                project.project_name, claimed.state
+            )
             workspace = manager.create_workspace(
                 project,
                 record.state.id,
                 claimed.state.attempt + 1,
                 owner_supervisor_id=supervisor_id,
+                dependency_snapshots=dependency_snapshots,
+                composition_order=composition_order,
             )
-        except WorkspaceError as error:
+        except (WorkspaceError, InvalidPlanTransition) as error:
+            error_type = getattr(error, "error_type", "dependency_not_ready")
             tasks.block_workspace_failure(
-                record.state.id, str(error), error.error_type
+                record.state.id, str(error), error_type
             )
             result = ExecutionResult(
                 False,
                 agent_key,
                 None,
                 stderr=str(error),
-                error_type=error.error_type,
+                error_type=error_type,
                 started_at=_utc_now(),
                 finished_at=_utc_now(),
             )
@@ -1214,7 +1261,7 @@ class CoordinationService:
                     agent=agent_key,
                     payload={
                         "status": "blocked",
-                        "error_type": error.error_type,
+                        "error_type": error_type,
                     },
                 )
             )
@@ -1993,6 +2040,10 @@ class CoordinationService:
         ).deliver(outbox.event_id)
         if status == ReviewStatus.REWORK_REQUESTED:
             TaskStore(project).requeue_for_review(task_id, clean_reason)
+        if details.state.plan_version_id:
+            self.plan_service.reconcile_version(
+                project_name, details.state.goal_id, details.state.plan_version_id
+            )
         return decided
 
     def create_publish_proposal(
