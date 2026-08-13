@@ -15,6 +15,7 @@ from virtuoso.core.models import TaskStatus
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
+from virtuoso.core.delegation import DelegationTransitionError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -283,6 +284,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <th>review.suggest</th><th>Priority</th><th>Policy</th><th>Diagnostic</th>
 </tr></thead><tbody>{reviewer_rows_html}</tbody></table></section>
 <section class="card"><h2>Reviewer-routing quarantine</h2><p><a href="/issues/reviewer-routing">Filtered read-only view</a></p><table><thead><tr><th>Project</th><th>Path</th><th>Type</th><th>Error</th><th>Detected</th></tr></thead><tbody>{reviewer_issue_rows}</tbody></table></section>
+<section class="card"><h2>Artifact quarantine</h2><p><a href="/issues/artifacts">Acknowledge/export without source mutation</a></p></section>
 <section class="card"><h2>Project Routing Policies</h2><table><thead><tr>
 <th>Project</th><th>Required</th><th>Preferred capabilities</th><th>Preferred agents</th><th>Excluded</th><th>Policy ID</th>
 </tr></thead><tbody>{policy_rows_html}</tbody></table></section>
@@ -745,6 +747,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                     "execution_context", "artifact_issues",
                 ):
                     payload.pop(key, None)
+            if not coordination.can(principal,Capability.DELEGATION_READ,project):
+                for key in ("delegations","continuations","delegation_issues"):
+                    payload.pop(key,None)
             if not coordination.can(principal, Capability.REVIEW_ADVISORY_READ, project):
                 payload.pop("advisory_reviews", None)
                 payload.pop("reviewer_routing", None)
@@ -849,6 +854,54 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (TaskNotFoundError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/tasks/{project}/{task_id}/delegations",response_class=HTMLResponse)
+    def task_delegations(project:str,task_id:str):
+        try:return _delegation_page(project,task_id,coordination.get_delegations(project,task_id,principal=principal),frozenset(x.value for x in Capability if coordination.can(principal,x,project)))
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except ValueError as error:raise HTTPException(status_code=400,detail=str(error)) from error
+
+    @application.get("/tasks/{project}/{task_id}/delegations/{delegation_id}",response_class=HTMLResponse)
+    def delegation_detail(project:str,task_id:str,delegation_id:str):
+        try:
+            details=coordination.get_delegations(project,task_id,principal=principal);selected=next(x for x in details["delegations"] if x["delegation_id"]==delegation_id);return _delegation_trace_page(selected,details.get("continuations") or [])
+        except StopIteration as error:raise HTTPException(status_code=404,detail="Delegation not found") from error
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+
+    @application.post("/tasks/{project}/{task_id}/delegations/{delegation_id}/{decision}")
+    def decide_delegation(project:str,task_id:str,delegation_id:str,decision:str,reason:str=Form(""),modified_output:str=Form(""),allow_parent_agent:bool=Form(False)):
+        if decision not in {"approved","rejected","modified"}:raise HTTPException(status_code=404,detail="Unknown delegation decision")
+        try:
+            modified=json.loads(modified_output) if decision=="modified" else None
+            record,link=coordination.decide_delegation(project,task_id,delegation_id,"approved" if decision=="modified" else decision,principal=principal,reason=reason,modified=modified,allow_parent_agent=allow_parent_agent)
+            return {"decision":record.to_dict(),"link":link.to_dict() if link else None}
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except DelegationTransitionError as error:raise HTTPException(status_code=409,detail=str(error)) from error
+        except (ValueError,json.JSONDecodeError) as error:raise HTTPException(status_code=400,detail=str(error)) from error
+
+    @application.post("/tasks/{project}/{task_id}/delegations/{delegation_id}/continuations")
+    def continue_parent(project:str,task_id:str,delegation_id:str,artifact_ids:str=Form(...)):
+        try:return coordination.continue_parent_with_delegation(project,task_id,delegation_id,_csv(artifact_ids),principal=principal).to_dict()
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except DelegationTransitionError as error:raise HTTPException(status_code=409,detail=str(error)) from error
+        except ValueError as error:raise HTTPException(status_code=400,detail=str(error)) from error
+
+    @application.get("/issues/artifacts",response_class=HTMLResponse)
+    def artifact_quarantine():
+        try:return _artifact_quarantine_page(coordination.list_artifact_quarantine(principal=principal),coordination.can(principal,Capability.QUARANTINE_ACKNOWLEDGE),coordination.can(principal,Capability.QUARANTINE_EXPORT))
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+
+    @application.post("/issues/artifacts/{issue_id}/acknowledge")
+    def acknowledge_artifact_issue(issue_id:str,reason:str=Form("")):
+        try:return coordination.acknowledge_artifact_quarantine(issue_id,principal=principal,reason=reason)
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except ValueError as error:raise HTTPException(status_code=404,detail=str(error)) from error
+
+    @application.get("/issues/artifacts/{issue_id}/export")
+    def export_artifact_issue(issue_id:str):
+        try:return coordination.export_artifact_quarantine(issue_id,principal=principal)
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except ValueError as error:raise HTTPException(status_code=404,detail=str(error)) from error
 
     @application.get("/routing/{project}/policy")
     def routing_policy(project: str):
@@ -1235,7 +1288,8 @@ def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = Non
         provenance=node.get("reuse_provenance") or {}; snapshot=(provenance.get("accepted_snapshot") or {}).get("snapshot_commit") or "-"
         state=str(node.get("derived_status") or "unmaterialized")
         artifact_relation=f'incoming {len(node.get("incoming_artifact_handoffs") or [])} · outgoing {len(node.get("outgoing_artifact_handoffs") or [])}'
-        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p><p><strong>Artifact relationships (information, not DAG edges):</strong> {html.escape(artifact_relation)}</p></details></article>')
+        support=node.get("support_delegations") or []
+        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p><p><strong>Artifact relationships (information, not DAG edges):</strong> {html.escape(artifact_relation)}</p><p><strong>Support tasks (not DAG nodes/dependencies):</strong> {len(support)}</p></details></article>')
     comparisons="".join(f'<li><a href="/goals/{project}/{goal_id}/comparisons/{html.escape(str(item["comparison_id"]))}">{html.escape(str(item["comparison_id"]))}</a> — impact {html.escape(str(item.get("impact") or "none"))}</li>' for item in details.get("comparisons") or []) or "<li>No comparisons</li>"
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>Plan v{int(selected["version"])}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or "unknown"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{"current" if selected["version_id"]==current else "historical / read-only"}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p><section class="dag">{"".join(nodes)}</section><h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
 
@@ -1566,6 +1620,12 @@ def _task_row(task, permissions=None):
             f'({int(task.get("artifact_count") or 0)} / incoming '
             f'{int(task.get("incoming_artifact_count") or 0)})</a>'
         )
+    if _has(permissions, Capability.DELEGATION_READ):
+        buttons += (
+            f' <a href="/tasks/{project}/{task_id}/delegations">Delegations '
+            f'({int(task.get("delegation_proposal_count") or 0)} / active '
+            f'{int(task.get("active_specialist_count") or 0)})</a>'
+        )
     if review.get("status") == "pending":
         if (
             not workspace.get("snapshot_commit")
@@ -1716,13 +1776,15 @@ def _artifact_page(project, task_id, details, targets, permissions):
         f'<li><code>{html.escape(str(item["handoff_id"]))}</code>: artifact '
         f'<code>{html.escape(str(item["artifact_id"]))}</code> from '
         f'<code>{html.escape(str(item["source_task_id"]))}</code>, target version '
-        f'<code>{html.escape(str(item.get("target_plan_version") or "standalone"))}</code></li>'
+        f'<code>{html.escape(str(item.get("target_plan_version") or "standalone"))}</code> · '
+        f'{html.escape(str(item.get("derived_status") or "active"))}</li>'
         for item in details.get("incoming_handoffs") or []
     ) or "<li>None</li>"
     outgoing = "".join(
         f'<li><code>{html.escape(str(item["handoff_id"]))}</code>: artifact '
         f'<code>{html.escape(str(item["artifact_id"]))}</code> to task '
-        f'<code>{html.escape(str(item["target_task_id"]))}</code></li>'
+        f'<code>{html.escape(str(item["target_task_id"]))}</code> · '
+        f'{html.escape(str(item.get("derived_status") or "active"))}</li>'
         for item in details.get("outgoing_handoffs") or []
     ) or "<li>None</li>"
     contexts = "".join(
@@ -1740,6 +1802,36 @@ def _artifact_detail_page(artifact):
     payload = html.escape(json.dumps(artifact.get("payload") or {}, indent=2, sort_keys=True, ensure_ascii=False))
     provenance = html.escape(json.dumps(artifact.get("provenance") or {}, indent=2, sort_keys=True, ensure_ascii=False))
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Artifact detail</title><style>body{{font-family:system-ui;max-width:900px;margin:2rem auto;padding:0 1rem}}pre{{white-space:pre-wrap;border:1px solid #94a3b8;padding:1rem}}code{{word-break:break-all}}</style></head><body><h1>{html.escape(str(artifact["title"]))}</h1><p><strong>Type:</strong> {html.escape(str(artifact["artifact_type"]))} · <strong>Status:</strong> {html.escape(str(artifact.get("derived_status") or "draft"))} · <strong>Freshness:</strong> {"fresh" if artifact.get("fresh") else "stale"}</p><p><strong>Source:</strong> task <code>{html.escape(str(artifact["source_task_id"]))}</code>, workspace <code>{html.escape(str(artifact.get("source_workspace_id") or "none"))}</code>, finalized snapshot <code>{html.escape(str(artifact.get("finalized_source_snapshot_commit") or artifact.get("source_snapshot_commit") or "none"))}</code>, agent {html.escape(str(artifact["source_agent"]))}</p><p><strong>Fingerprint:</strong> <code>{html.escape(str(artifact["content_fingerprint"]))}</code></p><h2>Summary</h2><p>{html.escape(str(artifact["summary"]))}</p><h2>Structured payload (read-only)</h2><pre>{payload}</pre><h2>Provenance</h2><pre>{provenance}</pre></body></html>'''
+
+
+def _delegation_page(project,task_id,details,permissions):
+    project=html.escape(project);task_id=html.escape(task_id);rows=[]
+    for item in details.get("delegations") or []:
+        did=html.escape(item["delegation_id"]);actions="read only";base=f"/tasks/{project}/{task_id}/delegations/{did}"
+        if item["derived_status"]=="proposed" and _has(permissions,Capability.DELEGATION_DECIDE):
+            editable=html.escape(json.dumps({k:item[k] for k in ("title","description","reason","required_capabilities","preferred_capabilities","preferred_roles","expected_artifact_types")},indent=2,sort_keys=True))
+            actions=f'<form method="post" action="{base}/approved"><input name="reason" placeholder="Approval reason"><label><input type="checkbox" name="allow_parent_agent" value="true"> Explicitly allow parent agent</label><button type="submit">Approve</button></form><form method="post" action="{base}/modified"><textarea name="modified_output" required>{editable}</textarea><input name="reason" placeholder="Modification reason"><label><input type="checkbox" name="allow_parent_agent" value="true"> Explicitly allow parent agent</label><button type="submit">Modify &amp; Approve</button></form><form method="post" action="{base}/rejected"><input name="reason" required><button type="submit">Reject</button></form>'
+        specialist=item.get("specialist_task") or {};accepted=[a for a in specialist.get("artifacts",[]) if (a.get("decision") or {}).get("decision")=="accepted" and a.get("fresh")]
+        if specialist.get("human_review_accepted") and accepted and _has(permissions,Capability.DELEGATION_CONTINUE):
+            actions+=f'<form method="post" action="{base}/continuations"><label>Accepted artifact IDs</label><input name="artifact_ids" value="{html.escape(",".join(a["artifact_id"] for a in accepted))}" required><button type="submit">Continue Parent With Result</button></form>'
+        rows.append(f'<tr><td><a href="{base}"><code>{did}</code></a></td><td>{html.escape(item["title"])}</td><td>{html.escape(item["reason"])}</td><td>{html.escape(item["proposed_by_agent"])}</td><td>{html.escape(", ".join(item["required_capabilities"]))}</td><td>{html.escape(", ".join(item["preferred_roles"]) or "none")}</td><td>{html.escape(", ".join(item["expected_artifact_types"]) or "none")}</td><td>{int(item["depth"])} · {html.escape(item["derived_status"])}</td><td>{html.escape(str(specialist.get("id") or "-"))}<br>{html.escape(str(specialist.get("selected_agent") or specialist.get("agent") or "-"))}<br>{html.escape(str(specialist.get("status") or "-"))}</td><td>{actions}</td></tr>')
+    body="".join(rows) or '<tr><td colspan="10">No delegation proposals</td></tr>'
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Controlled delegations</title><style>body{{font-family:system-ui;max-width:1400px;margin:2rem auto}}table{{width:100%;border-collapse:collapse}}td,th{{border-bottom:1px solid #94a3b8;padding:.5rem;vertical-align:top}}textarea{{width:100%;min-height:9rem}}code{{word-break:break-all}}</style></head><body><h1>Delegation Proposals</h1><p>Agent requests are proposals only. Approval creates a support task; routing and execution remain separate.</p><table><thead><tr><th>ID</th><th>Title</th><th>Reason</th><th>Agent</th><th>Required</th><th>Roles</th><th>Expected artifacts</th><th>Depth / status</th><th>Specialist</th><th>Operator actions</th></tr></thead><tbody>{body}</tbody></table></body></html>'''
+
+
+def _delegation_trace_page(item,continuations):
+    specialist=item.get("specialist_task") or {};artifacts=specialist.get("artifacts") or [];trace={"goal_id":item.get("goal_id"),"plan_version_id":item.get("plan_version_id"),"plan_node_id":item.get("plan_node_id"),"parent_task_id":item["parent_task_id"],"parent_attempt":item["parent_attempt"],"source_context_id":item["source_context_id"],"source_context_fingerprint":item["source_fingerprint"],"proposal":item["delegation_id"],"decision":item.get("decision"),"approved_spec":item.get("approved_spec"),"delegated_task":item.get("link"),"specialist_agent":specialist.get("completed_by") or specialist.get("selected_agent"),"specialist_routing":specialist.get("routing_decisions") or [],"specialist_execution":specialist.get("execution_runs") or [],"specialist_review":specialist.get("human_reviews") or [],"specialist_artifacts":artifacts,"specialist_contexts":specialist.get("execution_contexts") or [],"continuations":[x for x in continuations if x["delegation_id"]==item["delegation_id"]]}
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Delegation trace</title><style>body{{font-family:system-ui;max-width:1000px;margin:2rem auto}}pre{{white-space:pre-wrap;border:1px solid #94a3b8;padding:1rem}}</style></head><body><h1>Delegation provenance chain</h1><p>Support relationships are informational and never DAG dependency edges.</p><pre>{html.escape(json.dumps(trace,indent=2,sort_keys=True,ensure_ascii=False))}</pre></body></html>'''
+
+
+def _artifact_quarantine_page(issues,can_ack,can_export):
+    rows=[]
+    for issue in issues:
+        iid=html.escape(str(issue["issue_id"]));actions=""
+        if can_ack and not issue.get("acknowledged"):actions+=f'<form method="post" action="/issues/artifacts/{iid}/acknowledge"><input name="reason" placeholder="Acknowledgement note"><button type="submit">Acknowledge</button></form>'
+        if can_export:actions+=f'<a href="/issues/artifacts/{iid}/export">Export</a>'
+        rows.append(f'<tr><td><code>{iid}</code></td><td>{html.escape(str(issue.get("project")))}</td><td>{html.escape(str(issue.get("record_type")))}</td><td><code>{html.escape(str(issue.get("path")))}</code></td><td>{html.escape(str(issue.get("error")))}</td><td>{"acknowledged" if issue.get("acknowledged") else "open"}</td><td>{actions}</td></tr>')
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Artifact quarantine</title></head><body><h1>Artifact quarantine remediation</h1><p>Acknowledgement and export never edit the quarantined source record.</p><table><thead><tr><th>ID</th><th>Project</th><th>Type</th><th>Path</th><th>Error</th><th>Status</th><th>Actions</th></tr></thead><tbody>{"".join(rows) or '<tr><td colspan="7">No artifact quarantine issues</td></tr>'}</tbody></table></body></html>'''
 
 
 def _issue_row(issue):
