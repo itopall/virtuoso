@@ -11,6 +11,7 @@ from virtuoso.storage.cleanup_store import CleanupStore, InvalidCleanupTransitio
 from virtuoso.storage.outbox import OutboxRecord, OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import PublishStore
+from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
@@ -33,6 +34,7 @@ from .models import (
     CleanupPlan,
     CleanupPlanStatus,
     Event,
+    IntegrationWorkspaceState,
     PublishStatus,
     RetentionPolicy,
     ReviewStatus,
@@ -273,6 +275,7 @@ class CleanupService:
     def _discover(self, project: ProjectStore) -> list[CleanupCandidate]:
         candidates = self._task_candidates(project)
         candidates.extend(self._integration_candidates(project))
+        candidates.extend(self._plan_integration_candidates(project))
         return sorted(candidates, key=lambda item: (item.action_type.value, item.resource_id))
 
     def _task_candidates(self, project: ProjectStore) -> list[CleanupCandidate]:
@@ -330,6 +333,17 @@ class CleanupService:
             newer = any(item.attempt > workspace.attempt for item in self._workspace_records(project=None, workspace=workspace))
             if newer:
                 return "rework_superseded_workspace", "retention_eligible"
+        if workspace.composed_base_commit and task.plan_version_id:
+            try:
+                execution = PlanStore(self.project_from_workspace(workspace)).get_execution(
+                    task.goal_id, task.plan_version_id
+                )
+                if execution.status.value == "completed":
+                    return "completed_plan_composed_base", "retention_eligible"
+                if execution.status.value in {"blocked", "cancelled", "superseded"}:
+                    return "blocked_plan_composed_base", "retention_eligible"
+            except (OSError, ValueError, TypeError):
+                return None, "cleanup_metadata_corrupt"
         if task.status in {TaskStatus.FAILED, TaskStatus.BLOCKED}:
             return "failed_workspace", "retention_eligible"
         if task.status == TaskStatus.CANCELLED:
@@ -341,6 +355,9 @@ class CleanupService:
         selected = ProjectStore.from_name(self.projects_root, workspace.project)
         records, _ = WorkspaceStore(selected).scan(workspace.task_id)
         return records
+
+    def project_from_workspace(self, workspace):
+        return ProjectStore.from_name(self.projects_root, workspace.project)
 
     def _task_candidate(self, project, workspace, task_status, category, reason):
         inspection = self.workspace_manager.inspect_for_cleanup(project, workspace)
@@ -462,6 +479,50 @@ class CleanupService:
             ))
         return results
 
+    def _plan_integration_candidates(self, project):
+        store = PlanStore(project); goals, goal_issues = store.scan_goals()
+        if goal_issues: return []
+        results=[]
+        for goal in goals:
+            integrations, integration_issues=store.integrations(goal.goal_id)
+            publishes, publish_issues=store.publishes(goal.goal_id)
+            if integration_issues or publish_issues: continue
+            published_ids={item.integration_id for item in publishes if item.status.value=="published"}
+            for record in integrations:
+                if not record.integration_workspace: continue
+                workspace=IntegrationWorkspaceState.from_dict(record.integration_workspace)
+                inspection=self.publish_vcs.inspect_integration_for_cleanup(project.project_path,workspace)
+                category=("plan_integration_conflict" if record.status.value=="conflicted" else "plan_integration_workspace")
+                terminal=record.status.value=="conflicted" or record.integration_id in published_ids
+                age=_age(record.completed_at or record.created_at); rule=self.policy.categories.get(category)
+                eligible=bool(terminal and workspace.cleanup_status!="removed" and rule and rule.eligible and age>=rule.min_age_seconds and inspection.valid and inspection.exists and inspection.clean)
+                reason="retention_eligible" if eligible else "cleanup_plan_integration_not_terminal"
+                if workspace.cleanup_status=="removed":reason="workspace_removed"
+                elif rule and not rule.eligible:reason="retention_preserve_policy"
+                elif rule and age<rule.min_age_seconds:reason="retention_too_young"
+                elif not inspection.valid:reason=inspection.reason or "cleanup_workspace_invalid"
+                elif not inspection.exists:reason="cleanup_workspace_missing"
+                elif not inspection.clean:reason="cleanup_workspace_dirty"
+                expected={"integration_status":record.status.value,"path":workspace.path,"head":inspection.head,"vcs_fingerprint":inspection.fingerprint,"metadata_fingerprint":_digest(record.to_dict()),"retention_policy_id":self.policy.policy_id}
+                results.append(CleanupCandidate(f"integration:{record.integration_id}",project.project_name,CleanupActionType.REMOVE_INTEGRATION_WORKTREE,record.integration_id,goal.goal_id,category,workspace.path,None,age,eligible,reason,inspection.estimated_bytes,["plan_history_preserved"],expected))
+            for record in publishes:
+                if not record.integration_workspace: continue
+                workspace=IntegrationWorkspaceState.from_dict(record.integration_workspace)
+                inspection=self.publish_vcs.inspect_integration_for_cleanup(project.project_path,workspace)
+                category="plan_integration_workspace"; terminal=record.status.value in {"published","failed","conflicted","cancelled"}
+                age=_age(record.completed_at or record.created_at); rule=self.policy.categories.get(category)
+                eligible=bool(terminal and workspace.cleanup_status!="removed" and rule and rule.eligible and age>=rule.min_age_seconds and inspection.valid and inspection.exists and inspection.clean)
+                reason="retention_eligible" if eligible else "cleanup_plan_publish_active"
+                if workspace.cleanup_status=="removed":reason="workspace_removed"
+                elif rule and not rule.eligible:reason="retention_preserve_policy"
+                elif rule and age<rule.min_age_seconds:reason="retention_too_young"
+                elif not inspection.valid:reason=inspection.reason or "cleanup_workspace_invalid"
+                elif not inspection.exists:reason="cleanup_workspace_missing"
+                elif not inspection.clean:reason="cleanup_workspace_dirty"
+                expected={"publish_status":record.status.value,"path":workspace.path,"head":inspection.head,"vcs_fingerprint":inspection.fingerprint,"metadata_fingerprint":_digest(record.to_dict()),"retention_policy_id":self.policy.policy_id}
+                results.append(CleanupCandidate(f"integration:{record.publish_id}",project.project_name,CleanupActionType.REMOVE_INTEGRATION_WORKTREE,record.publish_id,goal.goal_id,category,workspace.path,None,age,eligible,reason,inspection.estimated_bytes,["plan_publish_history_preserved"],expected))
+        return results
+
     def _fresh_candidates(self, project):
         return {
             (item.action_type, item.resource_id): item
@@ -478,9 +539,9 @@ class CleanupService:
                 project, workspace, fingerprint, plan_id
             )
         if action.action_type == CleanupActionType.REMOVE_INTEGRATION_WORKTREE:
-            publish = self._publish(project, action.resource_id)
+            publish = self._integration_resource(project, action.resource_id)
             return self.publish_vcs.remove_integration_worktree(
-                project.project_path, publish.integration_workspace, fingerprint, plan_id
+                project.project_path, publish, fingerprint, plan_id
             )
         raise InvalidCleanupTransition("Branch deletion is not implemented")
 
@@ -507,9 +568,9 @@ class CleanupService:
             return self.workspace_manager.inspect_for_cleanup(
                 project, self._workspace(project, action.resource_id)
             )
-        publish = self._publish(project, action.resource_id)
+        publish = self._integration_resource(project, action.resource_id)
         return self.publish_vcs.inspect_integration_for_cleanup(
-            project.project_path, publish.integration_workspace
+            project.project_path, publish
         )
 
     def _mark_resource_removed(self, project, action, plan_id):
@@ -523,6 +584,19 @@ class CleanupService:
                 removed_at=removed_at,
                 cleanup_plan_id=plan_id,
             )
+            return
+        if action.resource_id.startswith(("integration_","plan_publish_")):
+            store=PlanStore(project); goals,_=store.scan_goals()
+            selected=[]
+            for goal in goals:
+                try:
+                    record=(store.get_integration(goal.goal_id,action.resource_id) if action.resource_id.startswith("integration_") else store.get_publish(goal.goal_id,action.resource_id)); selected.append((record,goal.goal_id))
+                except FileNotFoundError:pass
+            if len(selected)!=1:raise InvalidCleanupTransition("cleanup_workspace_missing")
+            record,goal_id=selected[0]; workspace=IntegrationWorkspaceState.from_dict(record.integration_workspace)
+            updated=replace(workspace,cleanup_status="removed",removed_at=removed_at,cleanup_plan_id=plan_id)
+            if action.resource_id.startswith("integration_"):store.update_integration(replace(record,integration_workspace=updated.to_dict()))
+            else:store.update_publish(replace(record,integration_workspace=updated.to_dict()))
             return
         publish = self._publish(project, action.resource_id)
         integration = replace(
@@ -550,6 +624,16 @@ class CleanupService:
         if len(selected) != 1 or selected[0].integration_workspace is None:
             raise InvalidCleanupTransition("cleanup_workspace_missing")
         return selected[0]
+
+    def _integration_resource(self,project,resource_id):
+        if resource_id.startswith(("integration_","plan_publish_")):
+            store=PlanStore(project); goals,_=store.scan_goals(); selected=[]
+            for goal in goals:
+                try:selected.append(store.get_integration(goal.goal_id,resource_id) if resource_id.startswith("integration_") else store.get_publish(goal.goal_id,resource_id))
+                except FileNotFoundError:pass
+            if len(selected)!=1 or not selected[0].integration_workspace:raise InvalidCleanupTransition("cleanup_workspace_missing")
+            return IntegrationWorkspaceState.from_dict(selected[0].integration_workspace)
+        record=self._publish(project,resource_id); return record.integration_workspace
 
     def _complete(self, project, store, plan, principal):
         if plan.status == CleanupPlanStatus.EXECUTED:

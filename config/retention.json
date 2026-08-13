@@ -10,6 +10,10 @@
     "conflicted_integration_workspace": {"eligible": false, "min_age_seconds": 2592000},
     "published_integration_workspace": {"eligible": false, "min_age_seconds": 604800},
     "validation_failed_integration_workspace": {"eligible": false, "min_age_seconds": 2592000},
-    "failed_integration_workspace": {"eligible": false, "min_age_seconds": 2592000}
+    "failed_integration_workspace": {"eligible": false, "min_age_seconds": 2592000},
+    "completed_plan_composed_base": {"eligible": false, "min_age_seconds": 604800},
+    "blocked_plan_composed_base": {"eligible": false, "min_age_seconds": 2592000},
+    "plan_integration_workspace": {"eligible": false, "min_age_seconds": 604800},
+    "plan_integration_conflict": {"eligible": false, "min_age_seconds": 2592000}
   }
 }

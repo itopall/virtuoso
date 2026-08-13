@@ -17,6 +17,10 @@ RETENTION_CATEGORIES = frozenset({
     "published_integration_workspace",
     "validation_failed_integration_workspace",
     "failed_integration_workspace",
+    "completed_plan_composed_base",
+    "blocked_plan_composed_base",
+    "plan_integration_workspace",
+    "plan_integration_conflict",
 })
 
 

@@ -56,6 +56,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /publishstatus <task_id> - Read-only publish durumu\n"
         "• /cleanupstatus [project] - Read-only retention durumu\n"
         "• /planstatus <goal-id> - Read-only DAG durumu\n"
+        "• /planpublishstatus <goal-id> - Read-only plan publish durumu\n"
         "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
         "• /issues - Data ve event delivery issues\n"
@@ -335,6 +336,36 @@ async def plan_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines)[:3500])
 
 
+async def plan_publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings): return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /planpublishstatus <goal-id>"); return
+    goal_id=context.args[0]; principal=_principal(update,service); detail=None
+    for project in service.list_projects():
+        if not service.can(principal,Capability.PLAN_READ,project): continue
+        try: detail=service.get_plan_details(project,goal_id,principal=principal); break
+        except (FileNotFoundError,ValueError): continue
+    if detail is None:
+        await update.message.reply_text("❌ Goal bulunamadı."); return
+    integrations=detail.get("integrations") or []; publishes=detail.get("plan_publishes") or []
+    latest_integration=integrations[-1] if integrations else {}; latest_publish=publishes[-1] if publishes else {}
+    workspace=latest_integration.get("integration_workspace") or {}
+    await update.message.reply_text(
+        f"Goal: {goal_id}\n"
+        f"Integration: {latest_integration.get('status') or 'none'}\n"
+        f"Integration ID: {latest_integration.get('integration_id') or '-'}\n"
+        f"Commit: {latest_integration.get('integration_commit') or '-'}\n"
+        f"Validation: {latest_integration.get('validation_id') or '-'}\n"
+        f"Conflicts: {', '.join(workspace.get('conflicts') or [])[:500] or '-'}\n"
+        f"Publish: {latest_publish.get('status') or 'none'}\n"
+        f"Target: {latest_publish.get('target_branch') or '-'}\n"
+        f"Expected head: {latest_publish.get('expected_target_head') or '-'}\n"
+        f"Merge: {latest_publish.get('merge_commit') or '-'}\n"
+        "Plan publish mutation is available only through the Web/operator boundary."
+    )
+
+
 async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
@@ -575,6 +606,7 @@ def build_application(
     application.add_handler(CommandHandler("publishstatus", publish_status))
     application.add_handler(CommandHandler("cleanupstatus", cleanup_status))
     application.add_handler(CommandHandler("planstatus", plan_status))
+    application.add_handler(CommandHandler("planpublishstatus", plan_publish_status))
     application.add_handler(CommandHandler("snapshot", snapshot_task))
     application.add_handler(CommandHandler("accept", accept_review))
     application.add_handler(CommandHandler("rework", rework_review))

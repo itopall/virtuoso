@@ -13,6 +13,7 @@ from virtuoso.core.authorization import AuthorizationDenied, Capability, Princip
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.plan_service import InvalidPlanTransition
+from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -458,6 +459,93 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/versions/{version_id}/cancel"
+    )
+    def cancel_plan(project: str, goal_id: str, version_id: str):
+        try:
+            return coordination.cancel_plan(
+                project, goal_id, version_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/versions/{version_id}/integrations"
+    )
+    def create_plan_integration(
+        project: str,
+        goal_id: str,
+        version_id: str,
+        target_branch: Optional[str] = Form(None),
+    ):
+        try:
+            return coordination.create_plan_integration(
+                project, goal_id, version_id,
+                target_branch.strip() if target_branch else None,
+                principal=principal,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/integrations/{integration_id}/validate"
+    )
+    def validate_plan_integration(project: str, goal_id: str, integration_id: str):
+        try:
+            return coordination.validate_plan_integration(
+                project, goal_id, integration_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/integrations/{integration_id}/publishes"
+    )
+    def create_plan_publish(project: str, goal_id: str, integration_id: str):
+        try:
+            return coordination.create_plan_publish_proposal(
+                project, goal_id, integration_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/plan-publishes/{publish_id}/preflight"
+    )
+    def preflight_plan_publish(project: str, goal_id: str, publish_id: str):
+        try:
+            return coordination.preflight_plan_publish(
+                project, goal_id, publish_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post(
+        "/goals/{project}/{goal_id}/plan-publishes/{publish_id}/publish"
+    )
+    def publish_plan(project: str, goal_id: str, publish_id: str):
+        try:
+            return coordination.publish_plan(
+                project, goal_id, publish_id, principal=principal
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanPublishTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
 
     @application.get("/supervisor")
     def supervisor_status():
@@ -1066,6 +1154,27 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
                 f'{html.escape(str(version["version_id"]))}/activate">'
                 '<button type="submit" onclick="return confirm(\'Activate this approved DAG and materialize its tasks?\')">Activate</button></form>'
             )
+        cancel = ""
+        if (
+            execution.get("status") in {"approved", "active", "blocked"}
+            and _has(permissions, Capability.PLAN_EXECUTE)
+        ):
+            cancel = (
+                f'<form method="post" action="/goals/{project}/{goal_id}/versions/'
+                f'{html.escape(str(version["version_id"]))}/cancel">'
+                '<button type="submit" onclick="return confirm(\'Cancel this plan? Running nodes must settle first.\')">Cancel Plan</button></form>'
+            )
+        integrate = ""
+        if (
+            execution.get("status") == "completed"
+            and _has(permissions, Capability.PLAN_PUBLISH_PROPOSE)
+        ):
+            integrate = (
+                f'<form method="post" action="/goals/{project}/{goal_id}/versions/'
+                f'{html.escape(str(version["version_id"]))}/integrations">'
+                '<input name="target_branch" placeholder="Target branch (optional)">'
+                '<button type="submit">Create Plan Integration</button></form>'
+            )
         for node in version.get("nodes") or []:
             dependencies = ", ".join(
                 str(item) for item in node.get("depends_on") or []
@@ -1081,9 +1190,79 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
                 f'<td>{html.escape(dependencies)}</td><td>{html.escape(capabilities)}</td>'
                 f'<td><code>{html.escape(str(node.get("task_id") or "-"))}</code></td>'
                 f'<td>{html.escape(str(node.get("derived_status") or "-"))}</td>'
-                f'<td>{activate or "-"}</td></tr>'
+                f'<td>{activate}{cancel}{integrate or ""}</td></tr>'
             )
-            activate = ""
+            activate = ""; cancel = ""; integrate = ""
+    for integration in details.get("integrations") or []:
+        integration_id = html.escape(str(integration["integration_id"]))
+        summary = integration.get("diff_summary") or {}
+        contributions = "; ".join(
+            f"{item.get('node_id')}: {len(item.get('changed_files') or [])} files"
+            for item in integration.get("node_snapshots") or []
+        )
+        actions = ""
+        if (
+            integration.get("status") in {"composed", "validation_failed", "ready"}
+            and _has(permissions, Capability.PLAN_PUBLISH_PREFLIGHT)
+        ):
+            actions += (
+                f'<form method="post" action="/goals/{project}/{goal_id}/integrations/'
+                f'{integration_id}/validate"><button type="submit">Run/Re-run Plan Validation</button></form>'
+            )
+        if (
+            integration.get("status") == "ready"
+            and _has(permissions, Capability.PLAN_PUBLISH_PROPOSE)
+        ):
+            actions += (
+                f'<form method="post" action="/goals/{project}/{goal_id}/integrations/'
+                f'{integration_id}/publishes"><button type="submit">Create Plan Publish Proposal</button></form>'
+            )
+        conflicts = ", ".join(
+            (integration.get("integration_workspace") or {}).get("conflicts") or []
+        )
+        rows.append(
+            f'<tr><td>{project}<br>{header}</td><td>Plan Integration<br><code>{integration_id}</code></td>'
+            f'<td>{html.escape(str(integration.get("integration_commit") or "-"))}</td>'
+            f'<td>{html.escape(contributions or "-")}</td>'
+            f'<td>{len(summary.get("changed_files") or [])} files · +{int(summary.get("insertions") or 0)} -{int(summary.get("deletions") or 0)}</td>'
+            f'<td>{html.escape(str(integration.get("validation_id") or "-"))}</td>'
+            f'<td>{html.escape(str(integration.get("status") or "-"))}<br>{html.escape(conflicts)}</td>'
+            f'<td>{actions or "-"}</td></tr>'
+        )
+    for publish in details.get("plan_publishes") or []:
+        publish_id = html.escape(str(publish["publish_id"]))
+        actions = ""
+        if (
+            publish.get("status") in {"proposed", "ready", "conflicted", "failed"}
+            and _has(permissions, Capability.PLAN_PUBLISH_PREFLIGHT)
+        ):
+            actions += (
+                f'<form method="post" action="/goals/{project}/{goal_id}/plan-publishes/'
+                f'{publish_id}/preflight"><button type="submit">Preflight</button></form>'
+            )
+        if (
+            publish.get("status") == "ready"
+            and _has(permissions, Capability.PLAN_PUBLISH_EXECUTE)
+        ):
+            actions += (
+                f'<form method="post" action="/goals/{project}/{goal_id}/plan-publishes/'
+                f'{publish_id}/publish"><button type="submit" '
+                'onclick="return confirm(\'Publish this validated DAG to the target branch?\')">Publish Plan</button></form>'
+            )
+        rows.append(
+            f'<tr><td>{project}<br>{header}</td><td>Plan Publish<br><code>{publish_id}</code></td>'
+            f'<td>{html.escape(str(publish.get("source_commit") or "-"))}</td>'
+            f'<td>target {html.escape(str(publish.get("target_branch") or "-"))}</td>'
+            f'<td>expected {html.escape(str(publish.get("expected_target_head") or "-"))}</td>'
+            f'<td>merge {html.escape(str(publish.get("merge_commit") or "-"))}</td>'
+            f'<td>{html.escape(str(publish.get("status") or "-"))}<br>{html.escape(str(publish.get("failure_reason") or ""))}</td>'
+            f'<td>{actions or "-"}</td></tr>'
+        )
+    if details.get("issues"):
+        rows.append(
+            f'<tr><td>{project}<br>{header}</td><td>Corrupt plan issue</td><td colspan="5">'
+            f'{html.escape("; ".join(str(item)[:300] for item in details["issues"]))}</td><td>Preserved; no automatic repair</td></tr>'
+        )
     return "".join(rows)
 
 
