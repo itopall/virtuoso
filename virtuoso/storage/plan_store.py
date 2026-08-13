@@ -1,6 +1,6 @@
 """Project-local immutable goals/plans and mutable execution links."""
 import json, re
-from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus
+from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus
 from .filesystem import atomic_create_json, atomic_write_json
 from .locking import FileLock
 from .project_store import ProjectBoundaryError, ProjectStore
@@ -16,13 +16,20 @@ INTEGRATION_TRANSITIONS={
     PlanIntegrationStatus.SUPERSEDED:set(),
 }
 PUBLISH_TRANSITIONS={
-    PlanPublishStatus.PROPOSED:{PlanPublishStatus.CHECKING,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED},
-    PlanPublishStatus.CHECKING:{PlanPublishStatus.READY,PlanPublishStatus.CONFLICTED,PlanPublishStatus.FAILED},
-    PlanPublishStatus.READY:{PlanPublishStatus.CHECKING,PlanPublishStatus.AUTHORIZED,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED},
-    PlanPublishStatus.CONFLICTED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED},
-    PlanPublishStatus.FAILED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED},
-    PlanPublishStatus.AUTHORIZED:{PlanPublishStatus.PUBLISHED,PlanPublishStatus.FAILED},
-    PlanPublishStatus.PUBLISHED:set(),PlanPublishStatus.CANCELLED:set(),
+    PlanPublishStatus.PROPOSED:{PlanPublishStatus.CHECKING,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.CHECKING:{PlanPublishStatus.READY,PlanPublishStatus.CONFLICTED,PlanPublishStatus.FAILED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.READY:{PlanPublishStatus.CHECKING,PlanPublishStatus.AUTHORIZED,PlanPublishStatus.FAILED,PlanPublishStatus.CANCELLED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.CONFLICTED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.FAILED:{PlanPublishStatus.CHECKING,PlanPublishStatus.CANCELLED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.AUTHORIZED:{PlanPublishStatus.PUBLISHED,PlanPublishStatus.FAILED,PlanPublishStatus.SUPERSEDED},
+    PlanPublishStatus.PUBLISHED:set(),PlanPublishStatus.CANCELLED:set(),PlanPublishStatus.SUPERSEDED:set(),
+}
+TRANSITION_TRANSITIONS={
+    PlanTransitionStatus.PROPOSED:{PlanTransitionStatus.APPROVED,PlanTransitionStatus.FAILED},
+    PlanTransitionStatus.APPROVED:{PlanTransitionStatus.ACTIVATED,PlanTransitionStatus.BLOCKED,PlanTransitionStatus.FAILED},
+    PlanTransitionStatus.BLOCKED:{PlanTransitionStatus.ACTIVATED,PlanTransitionStatus.BLOCKED,PlanTransitionStatus.FAILED},
+    PlanTransitionStatus.ACTIVATED:{PlanTransitionStatus.COMPLETED,PlanTransitionStatus.FAILED},
+    PlanTransitionStatus.COMPLETED:set(),PlanTransitionStatus.FAILED:set(),
 }
 class PlanStoreIssue:
     def __init__(self,project,path,record_type,error): self.project=project; self.path=path; self.record_type=record_type; self.error=error
@@ -49,7 +56,8 @@ class PlanStore:
         execution=PlanExecution(1,value.version_id,value.goal_id,value.project,PlanExecutionStatus.APPROVED)
         atomic_create_json(self._execution_path(value.goal_id,value.version_id),execution.to_dict())
         return value
-    def get_version(self,goal_id,version_id): return ApprovedPlanVersion.from_dict(self._read(self._goal_root(goal_id)/"approved"/f"{version_id}.json"))
+    def get_version(self,goal_id,version_id):
+        value=ApprovedPlanVersion.from_dict(self._read(self._goal_root(goal_id)/"approved"/f"{version_id}.json")); self._identity(value.version_id,version_id); return value
     def versions(self,goal_id): return self._scan(self._goal_root(goal_id)/"approved","plan_version_*.json",ApprovedPlanVersion.from_dict,"approved_plan")
     def get_execution(self,goal_id,version_id): return PlanExecution.from_dict(self._read(self._execution_path(goal_id,version_id)))
     def update_execution(self,value): atomic_write_json(self._execution_path(value.goal_id,value.version_id),value.to_dict()); return value
@@ -60,8 +68,36 @@ class PlanStore:
             if existing.task_id!=link.task_id: raise ValueError("Plan node link collision")
             return existing
         return link
-    def get_link(self,goal_id,version_id,node_id): return PlanNodeTaskLink(**self._read(self._link_path(goal_id,version_id,node_id)))
-    def links(self,goal_id,version_id): return self._scan(self._goal_root(goal_id)/"links"/version_id,"node_*.json",lambda x:PlanNodeTaskLink(**x),"plan_task_link")
+    def get_link(self,goal_id,version_id,node_id): return PlanNodeTaskLink.from_dict(self._read(self._link_path(goal_id,version_id,node_id)))
+    def links(self,goal_id,version_id): return self._scan(self._goal_root(goal_id)/"links"/version_id,"node_*.json",PlanNodeTaskLink.from_dict,"plan_task_link")
+    def create_replan_request(self,value):
+        path=self._goal_root(value.goal_id)/"replans"/f"{value.request_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.request_id)
+        return value
+    def get_replan_request(self,goal_id,request_id):
+        value=PlanReplanRequest.from_dict(self._read(self._goal_root(goal_id)/"replans"/f"{request_id}.json")); self._identity(value.request_id,request_id); return value
+    def replan_requests(self,goal_id): return self._scan(self._goal_root(goal_id)/"replans","replan_*.json",PlanReplanRequest.from_dict,"plan_replan_request")
+    def create_comparison(self,value):
+        path=self._goal_root(value.goal_id)/"comparisons"/f"{value.comparison_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.comparison_id)
+        return value
+    def get_comparison(self,goal_id,comparison_id):
+        value=PlanComparison.from_dict(self._read(self._goal_root(goal_id)/"comparisons"/f"{comparison_id}.json")); self._identity(value.comparison_id,comparison_id); return value
+    def comparisons(self,goal_id): return self._scan(self._goal_root(goal_id)/"comparisons","comparison_*.json",PlanComparison.from_dict,"plan_comparison")
+    def create_transition(self,value):
+        path=self._goal_root(value.goal_id)/"transitions"/f"{value.transition_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.transition_id)
+        return value
+    def get_transition(self,goal_id,transition_id):
+        value=PlanTransition.from_dict(self._read(self._goal_root(goal_id)/"transitions"/f"{transition_id}.json")); self._identity(value.transition_id,transition_id); return value
+    def transition_for_version(self,goal_id,version_id):
+        values,issues=self.transitions(goal_id); return next((item for item in values if item.to_version==version_id),None),issues
+    def transitions(self,goal_id): return self._scan(self._goal_root(goal_id)/"transitions","transition_*.json",PlanTransition.from_dict,"plan_transition")
+    def update_transition(self,value):
+        current=self.get_transition(value.goal_id,value.transition_id)
+        if (current.from_version,current.to_version,current.comparison_id,current.node_actions,current.created_by,current.created_at)!=(value.from_version,value.to_version,value.comparison_id,value.node_actions,value.created_by,value.created_at): raise ValueError("Plan transition source is immutable")
+        if value.status!=current.status and value.status not in TRANSITION_TRANSITIONS[current.status]: raise ValueError("Invalid plan transition status")
+        atomic_write_json(self._goal_root(value.goal_id)/"transitions"/f"{value.transition_id}.json",value.to_dict()); return value
     def create_decision(self,value):
         path=self._goal_root(value.goal_id)/"decisions"/f"{value.decision_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
         if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.decision_id)
@@ -101,7 +137,7 @@ class PlanStore:
     def scan_issues(self):
         goals,issues=self.scan_goals()
         for goal in goals:
-            for scanner in (self.proposals,self.versions,self.decisions,self.integrations,self.publishes):
+            for scanner in (self.proposals,self.versions,self.decisions,self.replan_requests,self.comparisons,self.transitions,self.integrations,self.publishes):
                 _,selected=scanner(goal.goal_id); issues.extend(selected)
             versions,_=self.versions(goal.goal_id)
             for version in versions:

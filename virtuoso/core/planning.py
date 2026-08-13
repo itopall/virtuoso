@@ -68,6 +68,30 @@ class PlanPublishStatus(str, Enum):
     PUBLISHED = "published"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    SUPERSEDED = "superseded"
+
+
+class PlanImpact(str, Enum):
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class PlanNodeActionType(str, Enum):
+    REUSE = "reuse"
+    RERUN = "rerun"
+    NEW = "new"
+    REMOVED = "removed"
+
+
+class PlanTransitionStatus(str, Enum):
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    ACTIVATED = "activated"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -101,6 +125,7 @@ class PlanNode:
     review_required: bool = True
     publish_required: bool = False
     metadata: dict = field(default_factory=dict)
+    lineage_node_id: Optional[str] = None
 
     def to_dict(self):
         value = asdict(self)
@@ -113,6 +138,7 @@ class PlanNode:
         value = dict(value)
         value["required_capabilities"] = tuple(AgentTaskCapability(item) for item in value.get("required_capabilities", ()))
         value["preferred_capabilities"] = tuple(AgentTaskCapability(item) for item in value.get("preferred_capabilities", ()))
+        if not value.get("lineage_node_id"): value["lineage_node_id"] = value.get("node_id")
         return cls(**value)
 
 
@@ -137,6 +163,7 @@ class PlannerContext:
     conventions: str
     source_fingerprint: str
     planner_context_version: int = 1
+    replan_context: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +184,9 @@ class PlanProposal:
     event_id: str
     planner_context_version: int = 1
     failure_reason: Optional[str] = None
+    source_plan_version: Optional[str] = None
+    replan_reason: Optional[str] = None
+    replan_request_id: Optional[str] = None
 
     def to_dict(self):
         value = asdict(self); value["status"] = self.status.value
@@ -260,8 +290,165 @@ class PlanNodeTaskLink:
     node_id: str
     task_id: str
     created_at: str
+    reused_from_plan_version: Optional[str] = None
+    reused_task_id: Optional[str] = None
+    accepted_snapshot: Optional[dict] = None
 
     def to_dict(self): return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value):
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanReplanRequest:
+    schema_version: int
+    request_id: str
+    goal_id: str
+    source_plan_version: str
+    requested_by: str
+    reason: str
+    created_at: str
+    source_fingerprint: str
+
+    def to_dict(self): return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value): return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanNodeChange:
+    lineage_node_id: str
+    node_key: str
+    changed_fields: Tuple[str, ...] = ()
+    accepted_protected: bool = False
+
+    def to_dict(self):
+        value = asdict(self); value["changed_fields"] = list(self.changed_fields); return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value); value["changed_fields"] = tuple(value.get("changed_fields", ())); return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanCapabilityChange:
+    lineage_node_id: str
+    required_added: Tuple[str, ...] = ()
+    required_removed: Tuple[str, ...] = ()
+    preferred_added: Tuple[str, ...] = ()
+    preferred_removed: Tuple[str, ...] = ()
+
+    def to_dict(self): return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value)
+        for name in ("required_added", "required_removed", "preferred_added", "preferred_removed"):
+            value[name] = tuple(value.get(name, ()))
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanAgentRequestChange:
+    lineage_node_id: str
+    from_agent: str
+    to_agent: str
+
+    def to_dict(self): return asdict(self)
+
+
+@dataclass(frozen=True)
+class PlanComparison:
+    schema_version: int
+    comparison_id: str
+    goal_id: str
+    from_version: str
+    to_proposal_id: str
+    added_nodes: Tuple[PlanNodeChange, ...]
+    removed_nodes: Tuple[PlanNodeChange, ...]
+    modified_nodes: Tuple[PlanNodeChange, ...]
+    unchanged_nodes: Tuple[PlanNodeChange, ...]
+    added_edges: Tuple[PlanEdge, ...]
+    removed_edges: Tuple[PlanEdge, ...]
+    capability_changes: Tuple[PlanCapabilityChange, ...]
+    agent_request_changes: Tuple[PlanAgentRequestChange, ...]
+    created_at: str
+    impact: PlanImpact = PlanImpact.NONE
+    accepted_node_changes: Tuple[str, ...] = ()
+
+    def to_dict(self):
+        value = asdict(self); value["impact"] = self.impact.value
+        for name in ("added_nodes", "removed_nodes", "modified_nodes", "unchanged_nodes"):
+            value[name] = [item.to_dict() for item in getattr(self, name)]
+        value["added_edges"] = [item.to_dict() for item in self.added_edges]
+        value["removed_edges"] = [item.to_dict() for item in self.removed_edges]
+        value["capability_changes"] = [item.to_dict() for item in self.capability_changes]
+        value["agent_request_changes"] = [item.to_dict() for item in self.agent_request_changes]
+        value["accepted_node_changes"] = list(self.accepted_node_changes)
+        return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value); value["impact"] = PlanImpact(value.get("impact", "none"))
+        for name in ("added_nodes", "removed_nodes", "modified_nodes", "unchanged_nodes"):
+            value[name] = tuple(PlanNodeChange.from_dict(item) for item in value.get(name, ()))
+        for name in ("added_edges", "removed_edges"):
+            value[name] = tuple(PlanEdge(**item) for item in value.get(name, ()))
+        value["capability_changes"] = tuple(PlanCapabilityChange.from_dict(item) for item in value.get("capability_changes", ()))
+        value["agent_request_changes"] = tuple(PlanAgentRequestChange(**item) for item in value.get("agent_request_changes", ()))
+        value["accepted_node_changes"] = tuple(value.get("accepted_node_changes", ()))
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanNodeAction:
+    lineage_node_id: str
+    node_id: str
+    action: PlanNodeActionType
+    reason: str
+    reused_from_plan_version: Optional[str] = None
+    reused_task_id: Optional[str] = None
+    accepted_snapshot: Optional[dict] = None
+
+    def to_dict(self):
+        value = asdict(self); value["action"] = self.action.value; return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value); value["action"] = PlanNodeActionType(value["action"]); return cls(**value)
+
+
+@dataclass(frozen=True)
+class PlanTransition:
+    schema_version: int
+    transition_id: str
+    goal_id: str
+    from_version: str
+    to_version: str
+    comparison_id: str
+    node_actions: Tuple[PlanNodeAction, ...]
+    created_by: str
+    created_at: str
+    status: PlanTransitionStatus
+    high_impact_acknowledged: bool = False
+    activated_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    blocked_reason: Optional[str] = None
+    event_id: Optional[str] = None
+
+    def to_dict(self):
+        value = asdict(self); value["status"] = self.status.value
+        value["node_actions"] = [item.to_dict() for item in self.node_actions]
+        return value
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value); value["status"] = PlanTransitionStatus(value["status"])
+        value["node_actions"] = tuple(PlanNodeAction.from_dict(item) for item in value.get("node_actions", ()))
+        return cls(**value)
 
 
 @dataclass(frozen=True)
