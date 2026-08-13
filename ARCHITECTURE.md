@@ -2497,3 +2497,113 @@ authorizes one exact support-task specification, the existing router makes a
 separate capability-gated selection, and normal execution/review/artifact
 boundaries remain intact. Thus request, task creation, routing, execution,
 artifact trust, handoff, review, plan change, and publish remain distinct.
+
+## End-to-end observability
+
+Virtuoso projects durable domain records into a read-oriented operational view.
+The projection spans goal, plan, task, requirement resolution, routing,
+workspace, execution, validation, advisory and human review, artifacts,
+delegation, continuation, integration, and publish. It introduces no telemetry
+source of truth and cannot retry, re-plan, review, clean up, or publish.
+
+## Trace correlation
+
+`TraceContext` contains a deterministic `trace_id` plus the existing goal,
+plan-version, task, attempt, and run identities. These existing IDs remain
+authoritative. Legacy records need no rewrite: relationships are derived from
+store links, and missing relationships are reported as unresolved rather than
+guessed. `ExecutionSpan` uses a closed kind set and derives start, finish,
+status, subject, and bounded metadata from those same records.
+
+## Task timeline
+
+`ObservabilityService.task_view` exposes a chronologically sorted task timeline
+with stable tie-breaks. Items contain a title, subject, actor, normalized
+status/reason, and durable record reference rather than raw payloads. Offset
+cursors and bounded page sizes keep long histories usable. Missing or invalid
+timestamps remain `unknown`.
+
+## Goal timeline
+
+The goal projection joins goal creation, advisory proposals, decisions,
+immutable approved versions, re-plan requests/comparisons/transitions, plan
+task materialization, integration, and plan publish. It presents the exact
+operator re-plan reason and durable comparison/transition records.
+
+## Decision trace
+
+The task decision trace resolves requirements, routing candidates and selected
+agent, workspace, frozen execution context, run, validation, reviewer routing,
+advisory suggestion, human review, artifacts, delegations, continuations, and
+task publish. “Why this agent/reviewer?” uses persisted routing reasons and
+candidate facts; no model-generated explanation is added. Blocker explanations
+normalize dependency waiting/rejection, review pending, no eligible agent,
+oversized context, and superseded-plan conditions.
+
+## Usage accounting
+
+`UsageRecord` is an immutable derived measurement for an operation. It records
+duration, exit code, bounded byte counts, input context size, optional verified
+provider token metadata, and optional estimated cost. Provider usage is
+accepted only from the exact structured `input_tokens`/`output_tokens`
+contract; prose stdout is never parsed. Absent values are `null`/`unknown`, not
+zero, and negative clock durations are unknown.
+
+## Usage accuracy levels
+
+Each dimension is labeled `measured`, `provider_reported`, `estimated`, or
+`unknown`. Static local per-token rates may be configured for deterministic
+estimates; both rates and a three-letter currency are required. Virtuoso does
+not query a live pricing or billing API and the estimate is not billing
+authority. Aggregates preserve unknown values rather than inventing totals.
+
+## Delegation analytics
+
+Read-only analytics count proposals, approvals, rejections, materializations,
+and continuations. When timestamps exist they measure approval-to-specialist,
+specialist-to-artifact-acceptance, and acceptance-to-continuation latency.
+Reviewer views show verdict distributions and later human outcomes as
+correlation only; there is no reviewer quality score or agent leaderboard.
+
+## Replay bundle
+
+`ExecutionReplayBundle` is a schema-versioned evidence export for one exact
+task attempt. It includes bounded task text, requirements, routing, selected
+agent, execution-context fingerprint and handoffs, dependency snapshot IDs,
+workspace base/snapshot metadata, validation and review summaries, bounded run
+result metadata, usage, and original durable record references. JSON and
+Markdown exports are read-only and never invoke an adapter or process.
+
+## Replay security
+
+Replay excludes repository content, binaries, full diffs, raw stdout, and
+unbounded stderr. `ContextRedactor` is reapplied and secret-shaped keys are
+removed before export. Only `observability.export` principals may export;
+agent principals are hard-denied. Export produces a durable audit/event record
+because the metadata can be sensitive.
+
+## Replay fingerprint
+
+The bundle body is canonicalized with sorted JSON keys and hashed with SHA-256.
+The fingerprint is stable for identical authoritative attempt evidence. A
+changed context, artifact handoff, run, snapshot, validation, or review changes
+the evidence and therefore the fingerprint. It proves bundle integrity, not
+executable reproducibility of external tools.
+
+## Quarantine retry
+
+The Operations journal view exposes started, committed, quarantined, and
+reconciled states. An `observability.retry` operator may request exact,
+forward-only reconciliation for a selected journal operation and matching
+quarantine issue after manually restoring valid records. The retry never edits
+the quarantined source, never guesses through ambiguity, and audits principal,
+issue, operation, result, and failure. It is the sole mutation adjacent to the
+otherwise read-only observability surface.
+
+## Why metrics do not alter routing automatically
+
+Execution time, token use, estimated cost, failure counts, delegation latency,
+and reviewer/human outcome correlation are observations. Feeding them back into
+routing would create an unreviewed learned policy and silently change agent
+selection. Existing capability, role, preference, availability, priority, and
+deterministic tie-break rules remain the only routing inputs.
