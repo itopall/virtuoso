@@ -58,6 +58,12 @@ class Settings:
     validation_config: Optional[Path] = None
     review_mode: str = "operator"
     max_diff_bytes: int = 256 * 1024
+    max_artifact_bytes: int = 64 * 1024
+    max_artifact_summary_chars: int = 2000
+    max_artifact_list_items: int = 50
+    max_artifact_item_chars: int = 4000
+    max_artifacts_per_task: int = 20
+    max_handoff_context_bytes: int = 128 * 1024
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
     authorization_config: Optional[Path] = None
@@ -123,6 +129,8 @@ class Settings:
             raise ConfigurationError("Review mode must be 'operator'")
         if self.max_diff_bytes <= 0:
             raise ConfigurationError("Maximum diff bytes must be positive")
+        if min(self.max_artifact_bytes,self.max_artifact_summary_chars,self.max_artifact_list_items,self.max_artifact_item_chars,self.max_artifacts_per_task,self.max_handoff_context_bytes)<=0:
+            raise ConfigurationError("Artifact limits must be positive")
         if any(not item.strip() for item in self.publish_targets):
             raise ConfigurationError("Publish targets must not be empty")
         if self.integration_root is not None:
@@ -248,6 +256,12 @@ class Settings:
             ).resolve(),
             review_mode=values.get("VIRTUOSO_REVIEW_MODE", "operator").lower(),
             max_diff_bytes=int(values.get("VIRTUOSO_MAX_DIFF_BYTES", str(256 * 1024))),
+            max_artifact_bytes=int(values.get("VIRTUOSO_MAX_ARTIFACT_BYTES",str(64*1024))),
+            max_artifact_summary_chars=int(values.get("VIRTUOSO_MAX_ARTIFACT_SUMMARY_CHARS","2000")),
+            max_artifact_list_items=int(values.get("VIRTUOSO_MAX_ARTIFACT_LIST_ITEMS","50")),
+            max_artifact_item_chars=int(values.get("VIRTUOSO_MAX_ARTIFACT_ITEM_CHARS","4000")),
+            max_artifacts_per_task=int(values.get("VIRTUOSO_MAX_ARTIFACTS_PER_TASK","20")),
+            max_handoff_context_bytes=int(values.get("VIRTUOSO_MAX_HANDOFF_CONTEXT_BYTES",str(128*1024))),
             publish_targets=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_PUBLISH_TARGETS", "").split(",")

@@ -11,7 +11,8 @@
       "publish.read",
       "supervisor.read",
       "issues.read",
-      "plan.read"
+      "plan.read",
+      "artifact.read"
     ],
     "operator": [
       "task.submit",
@@ -20,7 +21,9 @@
       "task.resume",
       "requirements.analyze",
       "requirements.decide",
-      "plan.generate"
+      "plan.generate",
+      "artifact.accept",
+      "artifact.handoff"
     ],
     "reviewer": [
       "validation.run",
@@ -43,7 +46,8 @@
     ],
     "coding-agent": [
       "code.execute",
-      "review.suggest"
+      "review.suggest",
+      "artifact.create"
     ],
     "maintainer": [
       "cleanup.read",

@@ -11,6 +11,7 @@ from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
 from .core.validation import ValidationPipeline, ValidationProfile
 from .core.authorization import AuthorizationService
+from .core.artifacts import ArtifactLimits
 from .storage.authorization_policy import (
     bootstrap_authorization_policy,
     load_authorization_policy,
@@ -109,6 +110,11 @@ def create_service(
             PlannerRegistry.from_file(settings.planner_config)
             if settings.planner_config is not None
             else PlannerRegistry()
+        ),
+        artifact_limits=ArtifactLimits(
+            settings.max_artifact_bytes,settings.max_artifact_summary_chars,
+            settings.max_artifact_list_items,settings.max_artifact_item_chars,
+            settings.max_artifacts_per_task,settings.max_handoff_context_bytes,
         ),
     )
 
