@@ -1713,6 +1713,130 @@ publish-proposal eligible, and only the separate explicit publish authorization
 can mutate a target. Running or reading an AI review never proposes, authorizes,
 merges, or pushes anything.
 
+## Goal model
+
+A `Goal` is a project-local, durable statement of operator intent, not an
+executable task. It records its stable internal ID, project, bounded title and
+description, creating principal, timestamps, and derived open/active/completed/
+blocked status. Goal history lives below `.ai/goals/<goal-id>/` and links every
+proposal, decision, approved version, node task, and execution result.
+
+## Advisory planner
+
+`AdvisoryPlanner.plan(PlannerContext)` is a vendor-neutral port. Configured CLI
+adapters use argv-only `ProcessRunner`, bounded stdout/stderr, the shared
+`ContextRedactor`, and strict JSON. Planner context version 1 contains only the
+bounded goal, project routing-policy summary, known agent task capabilities and
+agent keys, and project conventions. Planners cannot create worktrees, tasks,
+reviews, publishes, or authorization decisions. Shipped `config/planners.json`
+has no enabled planner and planning runs only on explicit operator action.
+
+## Plan proposal vs approved plan
+
+A generated `PlanProposal` is immutable advisory evidence, even at confidence
+1.0. Approval, modification, and rejection are separate human decisions.
+Approve or Modify & Approve creates an immutable `ApprovedPlanVersion`; Reject
+creates no version or task. Approval itself still does not execute anything:
+the operator must separately activate the approved version.
+
+## Plan versioning
+
+Approved versions have an internal version ID, monotonic display version,
+parent-version link, source proposal, decision principal/reason, and stable
+event ID. A generated proposal is checked against a fingerprint of goal text,
+project-policy identity, and `planner_context_version: 1`. Changed input makes
+the proposal stale. An approved/active version must settle before a later
+version can supersede it; old proposals, versions, decisions, tasks, and links
+are never overwritten.
+
+## DAG invariants
+
+Schema-v1 planner output has bounded nodes and completion-only edges. Node keys,
+titles, descriptions, requested agents, and typed requirement sets are strictly
+validated. Unknown capabilities/agents/fields/nodes, duplicates, self-edges,
+cycles, excessive counts, excessive text, invalid confidence, and malformed JSON
+fail before any plan or task mutation. Human-edited plans pass the same parser
+and DAG validation.
+
+## Node materialization
+
+Explicit activation deterministically maps each `(approved version, node)` to
+one existing Virtuoso task. Durable node-task links make activation idempotent
+and permit exact crash reconciliation if task creation completed before link
+creation. Ambiguous identity is fail-closed. Node requirements enter existing
+task metadata, then pass through the existing requirement resolver and router;
+the planner never bypasses either boundary. All node tasks are visible
+immediately, but only dependency-ready nodes become queued.
+
+## Dependency scheduler
+
+`PlanService` contains a deterministic scheduler over approved DAG, task, and
+human ReviewRecord state. It identifies ready nodes, releases their already
+materialized task records, propagates permanent dependency blocks, and derives
+plan completion. It does not plan, route agents, decide reviews, or publish.
+Supervisor polling reconciles plans before claiming queued work, while human
+review decisions trigger prompt reconciliation.
+
+## Review-gated dependencies
+
+A completion edge is satisfied only by a human `accepted` ReviewRecord with an
+exact snapshot commit—not by successful execution or validation alone. Pending
+review and rework keep downstream nodes waiting; a later accepted generation
+releases them using its latest accepted snapshot. Rejection, terminal execution
+failure, or an uncertain dependency/composition state blocks downstream work.
+There is no automatic skip, retry, review, or re-plan.
+
+## Dependency snapshot composition
+
+Before a downstream workspace is created, the service resolves all transitive
+accepted dependency snapshots. `GitWorktreeManager` starts from canonical HEAD
+in a new isolated task worktree, applies those exact commits with non-committing
+Git operations, and creates one synthetic local composed-base commit. Canonical
+files, branch, and ref are not changed. The downstream task starts from that
+composed base; its validation, diff, and snapshot therefore describe only the
+node's own changes relative to the accepted dependency state.
+
+## Composed base
+
+Workspace metadata durably records `dependency_snapshots`, deterministic
+`composition_order`, `composed_base_commit`, and bounded conflict filenames.
+Transitive dependencies are topologically ordered; independent nodes use stable
+internal node-ID order. Exact source commits and the synthetic commit preserve
+the chain from downstream work back to every accepted upstream snapshot.
+
+## Dependency conflicts
+
+If dependency snapshots cannot compose cleanly, the downstream agent is never
+started. The task and plan become blocked with `dependency_conflict`, the
+isolated worktree is preserved for inspection, and canonical state remains
+unchanged. Virtuoso does not resolve, abort-and-retry, rebase, reset, clean, or
+publish conflicts automatically.
+
+## Plan completion and re-plan
+
+Plan execution completes when every node has a human-accepted review. Publish is
+not part of this completion predicate. A rejected/failed/conflicted dependency
+blocks the plan. Re-plan is another explicit proposal and human decision; no
+automatic re-plan occurs and previous version history remains immutable.
+
+## Human approval and planner authorization
+
+Project-scoped `plan.read`, `plan.generate`, `plan.decide`, and `plan.execute`
+capabilities separate visibility, advisory invocation, authoritative human
+decision, and task activation. Agent principals are hard-denied `plan.decide`
+and `plan.execute`, even if policy is misconfigured. Planner identity is merely
+the advisory producer; operator principal identity is stored on every decision.
+Web mutations are POST-only, and Telegram exposes only `/planstatus`.
+
+## Why plan completion does not publish
+
+An accepted DAG proves that its planned nodes reached human-approved snapshots
+in isolated history. It does not authorize a canonical target mutation. No plan
+action creates a publish proposal, runs publish preflight, merges, or pushes.
+Individual publish remains a separate explicit operator boundary; a future
+plan-level integration proposal must preserve the same freshness, validation,
+conflict, and authorization rules.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -1732,6 +1856,8 @@ Important environment variables:
   shipped configuration is disabled and has no default analyzer.
 - `VIRTUOSO_REVIEWER_CONFIG` selects the separate strict advisory reviewer
   registry; shipped configuration is disabled and has no default reviewer.
+- `VIRTUOSO_PLANNER_CONFIG` selects the separate strict advisory planner
+  registry; shipped configuration is disabled and has no default planner.
 - `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
 - `VIRTUOSO_SUPERVISOR_POLL_SECONDS` defaults to `1`.
 - `VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS` defaults to `5`.
