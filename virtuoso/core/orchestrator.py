@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
 
 from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
 from virtuoso.agents.registry import AgentRegistry
@@ -54,6 +54,7 @@ class Orchestrator:
         *,
         execution_path: Optional[Path] = None,
         required_capabilities: Iterable[str | AgentTaskCapability] = (),
+        execution_context_factory: Optional[Callable[[int, str, str], Any]] = None,
     ) -> OrchestrationOutcome:
         record = task_store.get_task(task_id)
         return self._execute(
@@ -68,6 +69,7 @@ class Orchestrator:
                 field_name="required_capabilities",
                 allow_empty=True,
             ),
+            execution_context_factory=execution_context_factory,
         )
 
     def execute_path(
@@ -81,6 +83,7 @@ class Orchestrator:
             task_store=None,
             execution_path=None,
             required_capabilities=(),
+            execution_context_factory=None,
         )
 
     def _execute(
@@ -93,6 +96,7 @@ class Orchestrator:
         task_store: Optional[TaskStore],
         execution_path: Optional[Path],
         required_capabilities: Iterable[AgentTaskCapability],
+        execution_context_factory: Optional[Callable[[int, str, str], Any]],
     ) -> OrchestrationOutcome:
         pending = [requested_agent]
         visited = set()
@@ -127,6 +131,44 @@ class Orchestrator:
                     },
                 )
             )
+            if execution_context_factory is not None:
+                try:
+                    execution_context_factory(
+                        attempt_number,
+                        tracked.run_id if tracked else f"attempt_{attempt_number}",
+                        agent_key,
+                    )
+                except (OSError, ValueError) as error:
+                    result = ExecutionResult(
+                        success=False,
+                        agent=agent_key,
+                        exit_code=None,
+                        stderr=str(error),
+                        error_type=(
+                            str(error)
+                            if str(error).startswith("artifact_")
+                            or str(error).startswith("execution_context_")
+                            else "execution_context_failed"
+                        ),
+                        started_at=_utc_now(),
+                        finished_at=_utc_now(),
+                    )
+                    attempts.append(result)
+                    if task_store:
+                        task_store.record_attempt(
+                            task_id,
+                            attempt_number,
+                            {"attempt": attempt_number, **result.to_dict()},
+                        )
+                    return self._finish_failure(
+                        project,
+                        task_id,
+                        requested_agent,
+                        result,
+                        attempts,
+                        task_store,
+                        tracked,
+                    )
             try:
                 definition = self.registry.get_definition(agent_key)
                 adapter = self.registry.get(agent_key)

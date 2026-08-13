@@ -1,5 +1,6 @@
 """Application service shared by CLI, Web, and Telegram gateways."""
 
+import json
 import logging
 import re
 import unicodedata
@@ -163,6 +164,8 @@ from .cleanup import CleanupService
 from .models import RetentionPolicy
 from .plan_service import PlanService, PLAN_EVENTS, InvalidPlanTransition
 from .plan_publish import PlanPublishService, PLAN_PUBLISH_EVENTS
+from .artifact_service import ArtifactService, ARTIFACT_EVENTS
+from .artifacts import ArtifactLimits, ArtifactValidationError
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -218,6 +221,7 @@ ALL_EVENTS = (
     REVIEW_ROUTING_FAILED,
     *PLAN_EVENTS,
     *PLAN_PUBLISH_EVENTS,
+    *ARTIFACT_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -261,6 +265,11 @@ class TaskDetails:
     current_source_fingerprint: Optional[str] = None
     advisory_reviews: list = field(default_factory=list)
     reviewer_routings: list = field(default_factory=list)
+    artifacts: list = field(default_factory=list)
+    incoming_artifact_handoffs: list = field(default_factory=list)
+    outgoing_artifact_handoffs: list = field(default_factory=list)
+    execution_contexts: list = field(default_factory=list)
+    artifact_issues: list = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -356,6 +365,16 @@ class TaskDetails:
                 "reviewer_routings": [
                     item.to_dict() for item in self.reviewer_routings
                 ],
+                "artifacts": list(self.artifacts),
+                "artifact_count": len(self.artifacts),
+                "incoming_artifact_handoffs": list(self.incoming_artifact_handoffs),
+                "incoming_artifact_count": len(self.incoming_artifact_handoffs),
+                "outgoing_artifact_handoffs": list(self.outgoing_artifact_handoffs),
+                "execution_contexts": list(self.execution_contexts),
+                "execution_context": (
+                    self.execution_contexts[-1] if self.execution_contexts else None
+                ),
+                "artifact_issues": list(self.artifact_issues),
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -418,6 +437,7 @@ class CoordinationService:
         analyzer_registry: Optional[AnalyzerRegistry] = None,
         reviewer_registry: Optional[ReviewerRegistry] = None,
         planner_registry: Optional[PlannerRegistry] = None,
+        artifact_limits: Optional[ArtifactLimits] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -494,6 +514,12 @@ class CoordinationService:
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
             event_retry_seconds=self.event_outbox_retry_seconds,
+        )
+        self.artifact_service = ArtifactService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            dispatcher_factory=self._dispatcher,
+            limits=artifact_limits or ArtifactLimits(),
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -686,6 +712,16 @@ class CoordinationService:
     def get_plan_details(self, project_name, goal_id, *, principal=None):
         if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goal", resource_id=goal_id)
         details = self.plan_service.details(project_name, goal_id)
+        if principal is None or self.can(principal, Capability.ARTIFACT_READ, project_name):
+            for version in details.get("versions", []):
+                for node in version.get("nodes", []):
+                    if not node.get("task_id"):
+                        continue
+                    artifact_details = self.artifact_service.details(
+                        project_name, node["task_id"]
+                    )
+                    node["incoming_artifact_handoffs"] = artifact_details["incoming_handoffs"]
+                    node["outgoing_artifact_handoffs"] = artifact_details["outgoing_handoffs"]
         if self.plan_publish_service is not None:
             publish_details = self.plan_publish_service.details(project_name, goal_id)
             details["integrations"] = publish_details["integrations"]
@@ -852,6 +888,54 @@ class CoordinationService:
         project = ProjectStore.from_name(self.projects_root, project_name)
         return self._task_details(TaskStore(project), task_id)
 
+    def get_task_artifacts(
+        self, project_name: str, task_id: str, *, principal: Principal
+    ) -> dict:
+        self.require_capability(
+            principal,
+            Capability.ARTIFACT_READ,
+            project_name,
+            resource_type="task_artifacts",
+            resource_id=task_id,
+        )
+        return self.artifact_service.details(project_name, task_id)
+
+    def decide_artifact(
+        self,
+        project_name: str,
+        task_id: str,
+        artifact_id: str,
+        decision: str,
+        *,
+        principal: Principal,
+        reason: str = "",
+    ):
+        return self.artifact_service.decide(
+            project_name,
+            task_id,
+            artifact_id,
+            decision,
+            principal=principal,
+            reason=reason,
+        )
+
+    def handoff_artifact(
+        self,
+        project_name: str,
+        source_task_id: str,
+        artifact_id: str,
+        target_task_id: str,
+        *,
+        principal: Principal,
+    ):
+        return self.artifact_service.handoff(
+            project_name,
+            source_task_id,
+            artifact_id,
+            target_task_id,
+            principal=principal,
+        )
+
     def find_task(self, task_id: str) -> TaskDetails:
         for project_name in self.list_projects():
             try:
@@ -909,6 +993,16 @@ class CoordinationService:
         fingerprint = task_source_fingerprint(
             record.task_path.read_text(encoding="utf-8"), record.state
         )
+        artifact_details = self.artifact_service.details(
+            tasks.project.project_name, task_id
+        )
+        for error in artifact_details["issues"]:
+            self.runtime.record_issue(
+                project=tasks.project.project_name,
+                path=f"{tasks.project.project_name}/.ai/tasks/{task_id}",
+                record_type="artifact_metadata",
+                error=error,
+            )
         return TaskDetails(
             record.state,
             runs,
@@ -924,6 +1018,11 @@ class CoordinationService:
             fingerprint,
             advisory_reviews,
             reviewer_routings,
+            artifact_details["artifacts"],
+            artifact_details["incoming_handoffs"],
+            artifact_details["outgoing_handoffs"],
+            artifact_details["execution_contexts"],
+            artifact_details["issues"],
         )
 
     def _record_advisory_link_issues(
@@ -1603,6 +1702,17 @@ class CoordinationService:
             on_process_started=on_process_started,
         )
         completed_workspace = None
+        artifact_manifest = None
+        def create_execution_context(attempt: int, run_id: str, selected_agent: str):
+            return self.artifact_service.create_execution_context(
+                project,
+                record.state.id,
+                attempt,
+                run_id,
+                selected_agent,
+                workspace=workspace,
+            )
+
         try:
             outcome = Orchestrator(
                 self.agent_registry,
@@ -1614,7 +1724,12 @@ class CoordinationService:
                 agent_key,
                 execution_path=execution_path,
                 required_capabilities=required_capabilities,
+                execution_context_factory=create_execution_context,
             )
+            if execution_path is not None:
+                artifact_manifest = self._take_artifact_manifest(
+                    project, execution_path
+                )
         finally:
             if workspace is not None and manager is not None:
                 try:
@@ -1641,6 +1756,27 @@ class CoordinationService:
                         record_type="workspace_state",
                         error=str(error),
                     )
+        if artifact_manifest is not None:
+            try:
+                if not outcome.success or not outcome.completed_by:
+                    raise ArtifactValidationError(
+                        "artifact_source_execution_not_successful"
+                    )
+                self.artifact_service.create_from_manifest(
+                    project.project_name,
+                    record.state.id,
+                    artifact_manifest,
+                    source_agent=outcome.completed_by,
+                    workspace_id=workspace.workspace_id if workspace else None,
+                    internal=True,
+                )
+            except (OSError, ValueError) as error:
+                self.runtime.record_issue(
+                    project=project.project_name,
+                    path=(Path(execution_path) / ".virtuoso-artifacts.json"),
+                    record_type="artifact_manifest",
+                    error=str(error) or error.__class__.__name__,
+                )
         if (
             outcome.success
             and completed_workspace is not None
@@ -1683,6 +1819,42 @@ class CoordinationService:
             )
         )
         return outcome
+
+    def _take_artifact_manifest(
+        self,
+        project: ProjectStore,
+        execution_path: Path,
+    ):
+        """Remove and parse the reserved channel before workspace diffing."""
+        manifest_path = Path(execution_path) / ".virtuoso-artifacts.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            maximum = (
+                self.artifact_service.limits.max_artifact_bytes
+                * self.artifact_service.limits.max_artifacts_per_task
+            )
+            if manifest_path.stat().st_size > maximum:
+                raise ArtifactValidationError("artifact_manifest_too_large")
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            self.runtime.record_issue(
+                project=project.project_name,
+                path=manifest_path,
+                record_type="artifact_manifest",
+                error=str(error) or error.__class__.__name__,
+            )
+            return None
+        finally:
+            try:
+                manifest_path.unlink(missing_ok=True)
+            except OSError as error:
+                self.runtime.record_issue(
+                    project=project.project_name,
+                    path=manifest_path,
+                    record_type="artifact_manifest_cleanup",
+                    error=str(error),
+                )
 
     @staticmethod
     def _not_runnable_outcome(
