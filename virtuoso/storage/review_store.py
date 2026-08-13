@@ -55,6 +55,8 @@ class ReviewStore:
             raise ValueError(f"Unsupported review schema: {record.schema_version}")
         if record.task_id != task_id or record.review_id != review_id:
             raise ValueError(f"Review identity mismatch: {path}")
+        if record.advisory_suggestion_id is not None:
+            self._validate(record.advisory_suggestion_id)
         return record
 
     def decide(self, record: ReviewRecord, status: ReviewStatus) -> ReviewRecord:

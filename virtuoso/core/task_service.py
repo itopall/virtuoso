@@ -15,6 +15,7 @@ from virtuoso.agents.capabilities import (
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
+from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
@@ -28,6 +29,7 @@ from virtuoso.storage.outbox import OutboxRecord
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.requirement_store import RequirementStore
 from virtuoso.storage.suggestion_store import SuggestionStore
+from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
 from virtuoso.storage.routing_store import RoutingStore
 from virtuoso.storage.routing_policy import (
     ProjectRoutingPolicyError,
@@ -59,6 +61,9 @@ from .events import (
     REQUIREMENT_SUGGESTION_ACCEPTED,
     REQUIREMENT_SUGGESTION_MODIFIED,
     REQUIREMENT_SUGGESTION_REJECTED,
+    REVIEW_ADVISORY_STARTED,
+    REVIEW_ADVISORY_GENERATED,
+    REVIEW_ADVISORY_FAILED,
     CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
@@ -129,6 +134,14 @@ from .analyzer import (
     SuggestionStatus,
     task_source_fingerprint,
 )
+from .advisory_review import (
+    AdvisoryReviewContext,
+    AdvisoryReviewExecutionError,
+    AdvisoryReviewResultError,
+    AdvisoryReviewStatus,
+    ReviewSuggestion,
+    review_context_fingerprint,
+)
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
@@ -184,6 +197,9 @@ ALL_EVENTS = (
     REQUIREMENT_SUGGESTION_ACCEPTED,
     REQUIREMENT_SUGGESTION_MODIFIED,
     REQUIREMENT_SUGGESTION_REJECTED,
+    REVIEW_ADVISORY_STARTED,
+    REVIEW_ADVISORY_GENERATED,
+    REVIEW_ADVISORY_FAILED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -225,6 +241,7 @@ class TaskDetails:
     suggestions: list = field(default_factory=list)
     suggestion_decisions: list = field(default_factory=list)
     current_source_fingerprint: Optional[str] = None
+    advisory_reviews: list = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -275,6 +292,21 @@ class TaskDetails:
                 }
             )
             suggestion_views.append(item)
+        latest_snapshot = latest_workspace.snapshot_commit if latest_workspace else None
+        advisory_views = []
+        for suggestion in self.advisory_reviews:
+            item = suggestion.to_dict()
+            item["fresh"] = bool(
+                suggestion.status == AdvisoryReviewStatus.GENERATED
+                and suggestion.snapshot_commit == latest_snapshot
+                and latest_review
+                and latest_review.status in {ReviewStatus.PENDING, ReviewStatus.IN_REVIEW}
+                and latest_review.snapshot_commit == suggestion.snapshot_commit
+            )
+            item["effective_status"] = (
+                suggestion.status.value if item["fresh"] else "stale"
+            )
+            advisory_views.append(item)
         payload.update(
             {
                 "requested_agent": self.state.requested_agent,
@@ -297,6 +329,7 @@ class TaskDetails:
                 "accepted_requirement_decision_id": (
                     self.state.accepted_requirement_decision_id
                 ),
+                "advisory_reviews": advisory_views,
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -357,6 +390,7 @@ class CoordinationService:
         authorization: Optional[AuthorizationService] = None,
         retention_policy: Optional[RetentionPolicy] = None,
         analyzer_registry: Optional[AnalyzerRegistry] = None,
+        reviewer_registry: Optional[ReviewerRegistry] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -364,6 +398,7 @@ class CoordinationService:
         self.agent_registry = agent_registry
         self.agent_router = AgentRouter(agent_registry)
         self.analyzer_registry = analyzer_registry or AnalyzerRegistry()
+        self.reviewer_registry = reviewer_registry or ReviewerRegistry()
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
@@ -500,6 +535,9 @@ class CoordinationService:
 
     def analyzer_names(self) -> tuple[str, ...]:
         return self.analyzer_registry.keys()
+
+    def reviewer_names(self) -> tuple[str, ...]:
+        return self.reviewer_registry.keys()
 
     def agent_statuses(self) -> List[dict]:
         statuses = []
@@ -665,12 +703,23 @@ class CoordinationService:
         suggestions, suggestion_decisions, suggestion_issues = SuggestionStore(
             tasks.project
         ).scan(task_id)
+        advisory_reviews, advisory_review_issues = AdvisoryReviewStore(
+            tasks.project
+        ).scan(task_id)
         self.record_storage_issues(validation_issues)
         self.record_storage_issues(review_issues)
         self.record_storage_issues(publish_issues)
         self.record_storage_issues(routing_issues)
         self.record_storage_issues(requirement_issues)
         self.record_storage_issues(suggestion_issues)
+        self.record_storage_issues(advisory_review_issues)
+        self._record_advisory_link_issues(
+            tasks.project,
+            record.state,
+            suggestion_decisions,
+            reviews,
+            advisory_reviews,
+        )
         fingerprint = task_source_fingerprint(
             record.task_path.read_text(encoding="utf-8"), record.state
         )
@@ -687,7 +736,55 @@ class CoordinationService:
             suggestions,
             suggestion_decisions,
             fingerprint,
+            advisory_reviews,
         )
+
+    def _record_advisory_link_issues(
+        self,
+        project: ProjectStore,
+        state: TaskState,
+        requirement_decisions,
+        reviews,
+        advisory_reviews,
+    ) -> None:
+        """Expose append-before-link crash windows without guessing or rewriting."""
+        if not state.accepted_requirement_decision_id:
+            required = tuple(state.required_capabilities)
+            preferred = tuple(state.preferred_capabilities)
+            for decision in requirement_decisions:
+                if (
+                    decision.status in {SuggestionStatus.ACCEPTED, SuggestionStatus.MODIFIED}
+                    and tuple(item.value for item in decision.required_capabilities) == required
+                    and tuple(item.value for item in decision.preferred_capabilities) == preferred
+                ):
+                    self.runtime.record_issue(
+                        project=project.project_name,
+                        path=(
+                            f"{project.project_name}/.ai/tasks/{state.id}/suggestions/"
+                            f"{decision.decision_id}.json"
+                        ),
+                        record_type="advisory_orphan_decision",
+                        error=(
+                            "Requirement suggestion decision exists without an "
+                            "authoritative task-state link; no automatic repair was attempted"
+                        ),
+                    )
+        known_reviews = {item.suggestion_id for item in advisory_reviews}
+        for review in reviews:
+            suggestion_id = review.advisory_suggestion_id
+            if suggestion_id and suggestion_id not in known_reviews:
+                self.runtime.record_issue(
+                    project=project.project_name,
+                    path=(
+                        f"{project.project_name}/.ai/tasks/{state.id}/reviews/"
+                        f"{review.review_id}.json"
+                    ),
+                    record_type="advisory_review_link",
+                    error=(
+                        f"Human review references missing advisory suggestion {suggestion_id}; "
+                        "no automatic repair was attempted"
+                    ),
+                )
 
     def list_workspaces(self, project_name: Optional[str] = None):
         projects = [project_name] if project_name else self.list_projects()
@@ -1615,6 +1712,164 @@ class CoordinationService:
         )
         return result
 
+    def run_advisory_review(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Principal,
+        reviewer_name: Optional[str] = None,
+    ) -> ReviewSuggestion:
+        self.require_capability(
+            principal,
+            Capability.REVIEW_ADVISORY_RUN,
+            project_name,
+            resource_type="advisory_review",
+            resource_id=task_id,
+        )
+        if self.workspace_manager is None:
+            raise InvalidReviewTransition("Advisory review requires worktree mode")
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        details = self.get_task(project_name, task_id)
+        if not details.workspaces:
+            raise InvalidReviewTransition("Task has no workspace to review")
+        workspace = max(details.workspaces, key=lambda item: (item.attempt, item.created_at))
+        validation, review = self._review_context(project, workspace)
+        if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
+            raise InvalidReviewTransition("Snapshot commit is required for advisory review")
+        definition = self.reviewer_registry.definition(reviewer_name)
+        implementing_agent = details.state.agent or details.state.selected_agent or "unknown"
+        if definition.agent_key == implementing_agent:
+            raise InvalidReviewTransition("self_review_forbidden")
+        try:
+            agent_definition = self.agent_registry.get_definition(definition.agent_key)
+        except KeyError as error:
+            raise InvalidReviewTransition("reviewer_agent_unavailable") from error
+        if AgentTaskCapability.REVIEW_SUGGEST not in agent_definition.capabilities:
+            raise InvalidReviewTransition("reviewer_missing_review_suggest")
+        reviewer_label = definition.name
+        reviewer_version = definition.version
+        dispatcher = self._dispatcher(project)
+        dispatcher.emit(
+            Event(
+                REVIEW_ADVISORY_STARTED,
+                _utc_now(),
+                project_name,
+                task_id=task_id,
+                agent=definition.agent_key,
+                payload={
+                    "workspace_id": workspace.workspace_id,
+                    "snapshot_commit": workspace.snapshot_commit,
+                    "reviewer": reviewer_label,
+                    **self._principal_payload(principal, Capability.REVIEW_ADVISORY_RUN),
+                },
+            )
+        )
+        context = self._advisory_review_context(
+            project, details, workspace, validation, definition.max_patch_bytes
+        )
+        try:
+            probe = self.agent_registry.detect(definition.agent_key)
+            if not probe.available or not probe.supported:
+                raise AdvisoryReviewExecutionError("reviewer_agent_unavailable")
+            reviewer_adapter = self.reviewer_registry.get(reviewer_name)
+            suggestion = reviewer_adapter.review(context)
+            if (
+                suggestion.task_id != task_id
+                or suggestion.project != project_name
+                or suggestion.workspace_id != workspace.workspace_id
+                or suggestion.snapshot_commit != workspace.snapshot_commit
+                or suggestion.source_fingerprint != context.source_fingerprint
+                or suggestion.status != AdvisoryReviewStatus.GENERATED
+            ):
+                raise AdvisoryReviewResultError("Reviewer returned mismatched evidence identity")
+            event_name = REVIEW_ADVISORY_GENERATED
+        except (
+            ReviewerConfigError,
+            AdvisoryReviewExecutionError,
+            AdvisoryReviewResultError,
+            OSError,
+            ValueError,
+        ) as error:
+            suggestion = ReviewSuggestion.failed(
+                context,
+                reviewer=reviewer_label,
+                reviewer_version=reviewer_version,
+                reason=str(error),
+            )
+            event_name = REVIEW_ADVISORY_FAILED
+        AdvisoryReviewStore(project).create(suggestion)
+        dispatcher.emit(
+            Event(
+                event_name,
+                suggestion.created_at,
+                project_name,
+                task_id=task_id,
+                agent=definition.agent_key,
+                event_id=suggestion.event_id,
+                payload={
+                    "suggestion_id": suggestion.suggestion_id,
+                    "workspace_id": suggestion.workspace_id,
+                    "snapshot_commit": suggestion.snapshot_commit,
+                    "reviewer": suggestion.reviewer,
+                    "verdict": suggestion.verdict.value,
+                    "finding_count": len(suggestion.findings),
+                    "status": suggestion.status.value,
+                    "reason": (suggestion.failure_reason or suggestion.summary)[:200],
+                    **self._principal_payload(principal, Capability.REVIEW_ADVISORY_RUN),
+                },
+            )
+        )
+        return suggestion
+
+    def _advisory_review_context(
+        self, project, details, workspace, validation, max_patch_bytes
+    ) -> AdvisoryReviewContext:
+        diff = self.workspace_manager.inspect_snapshot_diff(
+            project, workspace, max_patch_bytes
+        )
+        conventions = project.conventions_path.read_text(encoding="utf-8")[:16000]
+        task_text = TaskStore(project).get_task(workspace.task_id).task_path.read_text(
+            encoding="utf-8"
+        )
+        task_fingerprint = TaskStore(project).source_fingerprint(workspace.task_id)
+        fingerprint = review_context_fingerprint(
+            snapshot_commit=workspace.snapshot_commit,
+            base_revision=workspace.base_revision,
+            validation_id=validation.validation_id,
+            task_fingerprint=task_fingerprint,
+            conventions=conventions,
+        )
+        checks = [
+            {
+                "name": item.name,
+                "status": item.status,
+                "required": item.required,
+                "message": item.message[:500],
+            }
+            for item in validation.checks
+        ]
+        return AdvisoryReviewContext(
+            task_id=workspace.task_id,
+            project=project.project_name,
+            workspace_id=workspace.workspace_id,
+            snapshot_commit=workspace.snapshot_commit,
+            base_revision=workspace.base_revision,
+            implementing_agent=details.state.agent or details.state.selected_agent or "unknown",
+            task_description=task_text,
+            patch=diff.patch,
+            changed_files=tuple(diff.changed_files),
+            validation={
+                "validation_id": validation.validation_id,
+                "status": validation.status.value,
+                "summary": validation.summary[:1000],
+                "checks": checks,
+                "patch_truncated": diff.truncated,
+            },
+            conventions=conventions,
+            source_fingerprint=fingerprint,
+        )
+
     def review_task(
         self,
         project_name: str,
@@ -1623,6 +1878,7 @@ class CoordinationService:
         *,
         principal: Principal,
         reason: Optional[str] = None,
+        advisory_suggestion_id: Optional[str] = None,
     ) -> ReviewRecord:
         project = ProjectStore.from_name(self.projects_root, project_name)
         normalized = decision.strip().lower()
@@ -1657,6 +1913,25 @@ class CoordinationService:
             key=lambda item: (item.attempt, item.created_at),
         )
         validation, review = self._review_context(project, workspace)
+        if advisory_suggestion_id:
+            try:
+                advisory = AdvisoryReviewStore(project).get(
+                    task_id, advisory_suggestion_id
+                )
+            except (OSError, ValueError, TypeError) as error:
+                raise InvalidReviewTransition(
+                    "advisory_review_unavailable"
+                ) from error
+            current_context = self._advisory_review_context(
+                project, details, workspace, validation, max(self.max_diff_bytes, 1)
+            )
+            if (
+                advisory.status != AdvisoryReviewStatus.GENERATED
+                or advisory.workspace_id != workspace.workspace_id
+                or advisory.snapshot_commit != workspace.snapshot_commit
+                or advisory.source_fingerprint != current_context.source_fingerprint
+            ):
+                raise InvalidReviewTransition("advisory_review_stale")
         clean_reason = (reason or "").strip()
         if len(clean_reason) > 2000:
             raise ValueError("Review reason exceeds 2000 characters")
@@ -1683,6 +1958,7 @@ class CoordinationService:
                 "reason": clean_reason or None,
                 "snapshot_commit": workspace.snapshot_commit,
                 "event_id": event_id,
+                "advisory_suggestion_id": advisory_suggestion_id,
             }
         )
         decided = ReviewStore(project).decide(decided, status)
@@ -1707,6 +1983,7 @@ class CoordinationService:
                     "reviewer": principal.principal_id,
                     "reason": clean_reason[:500] or None,
                     "snapshot_commit": workspace.snapshot_commit,
+                    "advisory_suggestion_id": advisory_suggestion_id,
                     **self._principal_payload(principal, capability),
                 },
             )

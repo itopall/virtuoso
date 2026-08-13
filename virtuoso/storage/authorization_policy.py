@@ -150,6 +150,7 @@ def bootstrap_authorization_policy(
             Capability.WORKSPACE_DIFF,
             Capability.VALIDATION_READ,
             Capability.REVIEW_READ,
+            Capability.REVIEW_ADVISORY_READ,
             Capability.PUBLISH_READ,
             Capability.SUPERVISOR_READ,
             Capability.ISSUES_READ,
@@ -173,6 +174,7 @@ def bootstrap_authorization_policy(
             Capability.REVIEW_DECIDE,
             Capability.REVIEW_REWORK,
             Capability.REVIEW_REJECT,
+            Capability.REVIEW_ADVISORY_RUN,
         }
     )
     roles = {"viewer": viewer, "operator": operator, "reviewer": reviewer}

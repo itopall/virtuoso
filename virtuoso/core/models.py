@@ -295,6 +295,7 @@ class ReviewRecord:
     event_id: Optional[str] = None
     validation_id: Optional[str] = None
     snapshot_fingerprint: Optional[str] = None
+    advisory_suggestion_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)

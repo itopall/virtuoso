@@ -42,6 +42,8 @@ class Capability(str, Enum):
     REVIEW_DECIDE = "review.decide"
     REVIEW_REWORK = "review.rework"
     REVIEW_REJECT = "review.reject"
+    REVIEW_ADVISORY_READ = "review.advisory.read"
+    REVIEW_ADVISORY_RUN = "review.advisory.run"
     PUBLISH_READ = "publish.read"
     PUBLISH_PROPOSE = "publish.propose"
     PUBLISH_PREFLIGHT = "publish.preflight"
@@ -72,6 +74,7 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.CLEANUP_PLAN,
         Capability.REQUIREMENTS_ANALYZE,
         Capability.REQUIREMENTS_DECIDE,
+        Capability.REVIEW_ADVISORY_RUN,
     }
 )
 

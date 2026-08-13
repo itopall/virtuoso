@@ -7,6 +7,7 @@
       "workspace.diff",
       "validation.read",
       "review.read",
+      "review.advisory.read",
       "publish.read",
       "supervisor.read",
       "issues.read"
@@ -24,7 +25,8 @@
       "workspace.snapshot",
       "review.decide",
       "review.rework",
-      "review.reject"
+      "review.reject",
+      "review.advisory.run"
     ],
     "publisher": [
       "publish.propose",
