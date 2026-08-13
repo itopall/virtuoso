@@ -120,6 +120,24 @@ def create_app(
         )
         if not suggestion_rows:
             suggestion_rows = '<tr><td colspan="9">No requirement suggestions</td></tr>'
+        advisory_review_rows = "".join(
+            _advisory_review_rows(
+                item.to_dict(),
+                frozenset(
+                    capability.value for capability in Capability
+                    if coordination.can(principal, capability, item.state.project)
+                ),
+                coordination.reviewer_names(),
+            )
+            for item in visible_tasks
+            if coordination.can(
+                principal, Capability.REVIEW_ADVISORY_READ, item.state.project
+            )
+        )
+        if not advisory_review_rows:
+            advisory_review_rows = (
+                '<tr><td colspan="9">No visible advisory review suggestions</td></tr>'
+            )
         issue_rows = "".join(_issue_row(item) for item in issues[:50])
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
@@ -230,6 +248,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <table><thead><tr><th>Task</th><th>Analyzer</th><th>Required</th><th>Preferred</th>
 <th>Kind</th><th>Confidence</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead>
 <tbody>{suggestion_rows}</tbody></table></section>
+<section class="card"><h2>AI Review Suggestions</h2>
+<p>Snapshot-bound advisory evidence only; human review remains authoritative.</p>
+<table><thead><tr><th>Task / Suggestion</th><th>Reviewer</th><th>Verdict</th>
+<th>Confidence</th><th>Summary</th><th>Findings</th><th>Snapshot</th>
+<th>Status</th><th>Action</th></tr></thead>
+<tbody>{advisory_review_rows}</tbody></table></section>
 <section class="card"><h2>Task Workspaces</h2><table><thead><tr>
 <th>Workspace</th><th>Task</th><th>Project</th><th>Status</th><th>Branch</th>
 <th>Base</th><th>Path</th><th>Changes</th>
@@ -290,10 +314,18 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     def list_tasks(project: Optional[str] = None):
         try:
             items = coordination.list_tasks(project)
-            visible = [
-                item.to_dict() for item in items
-                if coordination.can(principal, Capability.TASK_READ, item.state.project)
-            ]
+            visible = []
+            for item in items:
+                if not coordination.can(
+                    principal, Capability.TASK_READ, item.state.project
+                ):
+                    continue
+                payload = item.to_dict()
+                if not coordination.can(
+                    principal, Capability.REVIEW_ADVISORY_READ, item.state.project
+                ):
+                    payload.pop("advisory_reviews", None)
+                visible.append(payload)
             if project:
                 _require(
                     coordination, principal, Capability.TASK_READ, project,
@@ -415,7 +447,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 coordination, principal, Capability.TASK_READ, project,
                 resource_type="task", resource_id=task_id,
             )
-            return coordination.get_task(project, task_id).to_dict()
+            payload = coordination.get_task(project, task_id).to_dict()
+            if not coordination.can(principal, Capability.REVIEW_ADVISORY_READ, project):
+                payload.pop("advisory_reviews", None)
+            return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except TaskNotFoundError as error:
@@ -580,22 +615,64 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         return _task_operation(coordination, principal, "resume", project, task_id)
 
     @application.post("/tasks/{project}/{task_id}/accept")
-    def accept_review(project: str, task_id: str):
+    def accept_review(
+        project: str,
+        task_id: str,
+        advisory_suggestion_id: Optional[str] = Form(None),
+    ):
         return _review_operation(
-            coordination, principal, "accepted", project, task_id, None
+            coordination, principal, "accepted", project, task_id, None,
+            advisory_suggestion_id,
         )
 
     @application.post("/tasks/{project}/{task_id}/rework")
-    def rework_review(project: str, task_id: str, reason: str = Form(...)):
+    def rework_review(
+        project: str,
+        task_id: str,
+        reason: str = Form(...),
+        advisory_suggestion_id: Optional[str] = Form(None),
+    ):
         return _review_operation(
-            coordination, principal, "rework_requested", project, task_id, reason
+            coordination, principal, "rework_requested", project, task_id, reason,
+            advisory_suggestion_id,
         )
 
     @application.post("/tasks/{project}/{task_id}/reject")
-    def reject_review(project: str, task_id: str, reason: str = Form(...)):
+    def reject_review(
+        project: str,
+        task_id: str,
+        reason: str = Form(...),
+        advisory_suggestion_id: Optional[str] = Form(None),
+    ):
         return _review_operation(
-            coordination, principal, "rejected", project, task_id, reason
+            coordination, principal, "rejected", project, task_id, reason,
+            advisory_suggestion_id,
         )
+
+    @application.post("/tasks/{project}/{task_id}/advisory-reviews")
+    def run_advisory_review(
+        project: str,
+        task_id: str,
+        reviewer_name: Optional[str] = Form(None),
+    ):
+        try:
+            selected = (
+                reviewer_name.strip()
+                if isinstance(reviewer_name, str) and reviewer_name.strip()
+                else None
+            )
+            return coordination.run_advisory_review(
+                project,
+                task_id,
+                principal=principal,
+                reviewer_name=selected,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidReviewTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (KeyError, ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post("/tasks/{project}/{task_id}/publishes")
     def create_publish_proposal(
@@ -719,10 +796,28 @@ def _task_operation(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def _review_operation(coordination, principal, decision, project, task_id, reason):
+def _review_operation(
+    coordination,
+    principal,
+    decision,
+    project,
+    task_id,
+    reason,
+    advisory_suggestion_id=None,
+):
     try:
         return coordination.review_task(
-            project, task_id, decision, principal=principal, reason=reason
+            project,
+            task_id,
+            decision,
+            principal=principal,
+            reason=reason,
+            advisory_suggestion_id=(
+                advisory_suggestion_id.strip()
+                if isinstance(advisory_suggestion_id, str)
+                and advisory_suggestion_id.strip()
+                else None
+            ),
         ).to_dict()
     except AuthorizationDenied as error:
         raise _forbidden(error) from error
@@ -744,6 +839,19 @@ def _task_row(task, permissions=None):
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
     resolution = task.get("requirement_resolution") or {}
+    advisory_reviews = task.get("advisory_reviews") or []
+    fresh_advisory = next(
+        (
+            item for item in reversed(advisory_reviews)
+            if item.get("fresh") and item.get("status") == "generated"
+        ),
+        None,
+    )
+    advisory_link = (
+        '<input type="hidden" name="advisory_suggestion_id" value="'
+        + html.escape(str(fresh_advisory.get("suggestion_id")))
+        + '">' if fresh_advisory else ""
+    )
     preflight = publish.get("preflight_result") or {}
     conflicts = preflight.get("conflicted_files") or []
     publish_summary = (
@@ -804,6 +912,7 @@ def _task_row(task, permissions=None):
         ):
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
+                f'{advisory_link}'
                 '<button type="submit">Accept</button></form>'
             )
         decisions = (
@@ -815,7 +924,9 @@ def _task_row(task, permissions=None):
                 continue
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
-                '<input name="reason" maxlength="2000" required placeholder="Reason">'
+                f'{advisory_link}'
+                '<input name="reason" maxlength="2000" required placeholder="Reason" '
+                f'value="{html.escape(str((fresh_advisory or {}).get("summary") or ""))}">'
                 f'<button type="submit">{action.title()}</button></form>'
             )
     if (
@@ -1049,6 +1160,61 @@ def _suggestion_rows(task, permissions, analyzer_names):
             f"<td>{html.escape(status)} · fresh={bool(suggestion.get('fresh'))}"
             f"<br>by {html.escape(str(decision.get('decided_by') or '-'))}</td>"
             f'<td class="actions">{actions or "No action"}</td></tr>'
+        )
+    return "".join(rows)
+
+
+def _advisory_review_rows(task, permissions, reviewer_names):
+    project = html.escape(str(task["project"]))
+    task_id = html.escape(str(task["id"]))
+    rows = []
+    review = task.get("review") or {}
+    workspace = task.get("workspace") or {}
+    if (
+        review.get("status") == "pending"
+        and workspace.get("snapshot_commit")
+        and reviewer_names
+        and _has(permissions, Capability.REVIEW_ADVISORY_RUN)
+    ):
+        options = "".join(
+            f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
+            for name in reviewer_names
+        )
+        rows.append(
+            f"<tr><td><code>{task_id}</code></td><td colspan=\"7\">"
+            "Generate immutable advisory evidence for the exact snapshot</td>"
+            f'<td><form method="post" action="/tasks/{project}/{task_id}/advisory-reviews">'
+            f'<select name="reviewer_name">{options}</select>'
+            '<button type="submit">Run Advisory Review</button></form></td></tr>'
+        )
+    for suggestion in task.get("advisory_reviews") or []:
+        findings = suggestion.get("findings") or []
+        finding_html = "".join(
+            "<li>"
+            f"<strong>{html.escape(str(item.get('severity') or '-'))} / "
+            f"{html.escape(str(item.get('category') or '-'))}</strong> "
+            f"<code>{html.escape(str(item.get('file') or '-'))}"
+            f":{html.escape(str(item.get('line_start') or '-'))}</code><br>"
+            f"{html.escape(str(item.get('title') or '-'))}: "
+            f"{html.escape(str(item.get('message') or '-')[:2000])}<br>"
+            f"Action: {html.escape(str(item.get('suggested_action') or '-')[:2000])}"
+            "</li>"
+            for item in findings
+        ) or "No findings"
+        rows.append(
+            f"<tr><td><code>{task_id}</code><br><code>"
+            f"{html.escape(str(suggestion.get('suggestion_id') or '-'))}</code></td>"
+            f"<td>{html.escape(str(suggestion.get('reviewer') or '-'))}<br>"
+            f"{html.escape(str(suggestion.get('reviewer_version') or '-'))}</td>"
+            f"<td>{html.escape(str(suggestion.get('verdict') or '-'))}</td>"
+            f"<td>{float(suggestion.get('confidence') or 0.0) * 100:.0f}%</td>"
+            f"<td>{html.escape(str(suggestion.get('summary') or '-')[:2000])}<br>"
+            f"{html.escape(str(suggestion.get('failure_reason') or '')[:500])}</td>"
+            f"<td><ul>{finding_html}</ul></td>"
+            f"<td><code>{html.escape(str(suggestion.get('snapshot_commit') or '-')[:12])}</code></td>"
+            f"<td>{html.escape(str(suggestion.get('effective_status') or '-'))}<br>"
+            f"fresh={bool(suggestion.get('fresh'))}</td>"
+            "<td>Human Accept / Rework / Reject remains separate</td></tr>"
         )
     return "".join(rows)
 

@@ -74,6 +74,10 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             detail = service.find_task(task_id).to_dict()
             principal = _principal(update, service)
             _require(service, principal, Capability.TASK_READ, detail["project"], "task", task_id)
+            if not service.can(
+                principal, Capability.REVIEW_ADVISORY_READ, detail["project"]
+            ):
+                detail.pop("advisory_reviews", None)
         except AuthorizationDenied:
             await _deny(update)
             return
@@ -192,10 +196,15 @@ async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         detail = service.find_task(context.args[0]).to_dict()
+        principal = _principal(update, service)
         _require(
-            service, _principal(update, service), Capability.REVIEW_READ,
+            service, principal, Capability.REVIEW_READ,
             detail["project"], "task", context.args[0],
         )
+        if not service.can(
+            principal, Capability.REVIEW_ADVISORY_READ, detail["project"]
+        ):
+            detail.pop("advisory_reviews", None)
     except AuthorizationDenied:
         await _deny(update)
         return
@@ -548,6 +557,8 @@ def _format_task(task) -> str:
     resolution = task.get("requirement_resolution") or {}
     suggestions = task.get("requirement_suggestions") or []
     latest_suggestion = suggestions[-1] if suggestions else {}
+    advisory_reviews = task.get("advisory_reviews") or []
+    latest_advisory = advisory_reviews[-1] if advisory_reviews else {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -576,6 +587,10 @@ def _format_task(task) -> str:
         f"{validation.get('summary') or '-'}\n"
         f"Review: {review.get('status') or 'not reviewed'}\n"
         f"Review reason: {review.get('reason') or '-'}\n"
+        f"AI review: {latest_advisory.get('effective_status') or 'none'} · "
+        f"{latest_advisory.get('verdict') or '-'} · "
+        f"{float(latest_advisory.get('confidence') or 0.0) * 100:.0f}% · "
+        f"{len(latest_advisory.get('findings') or [])} findings\n"
         f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Publish: {publish.get('status') or 'not proposed'} → "
