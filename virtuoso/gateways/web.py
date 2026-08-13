@@ -102,6 +102,7 @@ def create_app(
         reviewer_rows_html = "".join(reviewer_rows) or (
             '<tr><td colspan="9">No configured reviewers</td></tr>'
         )
+        reviewer_issue_rows = "".join(_issue_row(item) for item in issues if item.get("record_type")=="reviewer_routing_state") or '<tr><td colspan="5">No quarantined reviewer-routing records</td></tr>'
         policy_rows = []
         for name in projects:
             try:
@@ -280,6 +281,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <th>Project</th><th>Reviewer</th><th>Agent</th><th>Enabled</th><th>Available</th>
 <th>review.suggest</th><th>Priority</th><th>Policy</th><th>Diagnostic</th>
 </tr></thead><tbody>{reviewer_rows_html}</tbody></table></section>
+<section class="card"><h2>Reviewer-routing quarantine</h2><p><a href="/issues/reviewer-routing">Filtered read-only view</a></p><table><thead><tr><th>Project</th><th>Path</th><th>Type</th><th>Error</th><th>Detected</th></tr></thead><tbody>{reviewer_issue_rows}</tbody></table></section>
 <section class="card"><h2>Project Routing Policies</h2><table><thead><tr>
 <th>Project</th><th>Required</th><th>Preferred capabilities</th><th>Preferred agents</th><th>Excluded</th><th>Policy ID</th>
 </tr></thead><tbody>{policy_rows_html}</tbody></table></section>
@@ -415,6 +417,26 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
+    @application.get("/goals/{project}/{goal_id}/visual", response_class=HTMLResponse)
+    def goal_visual(project: str, goal_id: str, version_id: Optional[str] = None):
+        try:
+            details = coordination.get_plan_details(project, goal_id, principal=principal)
+            return _plan_evolution_page(details, selected_version_id=version_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @application.get("/goals/{project}/{goal_id}/comparisons/{comparison_id}", response_class=HTMLResponse)
+    def plan_comparison(project: str, goal_id: str, comparison_id: str):
+        try:
+            details = coordination.get_plan_details(project, goal_id, principal=principal)
+            return _comparison_page(details, comparison_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
     @application.post("/goals/{project}/{goal_id}/plans")
     def generate_plan(
         project: str,
@@ -434,6 +456,29 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (KeyError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.post("/goals/{project}/{goal_id}/versions/{version_id}/replans")
+    def request_replan(project: str, goal_id: str, version_id: str, reason: str = Form(...)):
+        try:
+            return coordination.request_plan_replan(project, goal_id, version_id, reason, principal=principal).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/goals/{project}/{goal_id}/replans/{request_id}/plans")
+    def generate_replan(project: str, goal_id: str, request_id: str, planner_name: Optional[str] = Form(None)):
+        try:
+            selected = planner_name.strip() if planner_name else None
+            return coordination.generate_replan(project, goal_id, request_id, principal=principal, planner_name=selected).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidPlanTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (KeyError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.post(
         "/goals/{project}/{goal_id}/plans/{plan_id}/{decision}"
     )
@@ -444,6 +489,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         decision: str,
         reason: str = Form(""),
         modified_output: Optional[str] = Form(None),
+        high_impact_acknowledged: bool = Form(False),
     ):
         try:
             record, version = coordination.decide_plan(
@@ -454,6 +500,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 principal=principal,
                 reason=reason,
                 modified_output=modified_output,
+                high_impact_acknowledged=high_impact_acknowledged,
             )
             return {
                 "decision": record.to_dict(),
@@ -583,6 +630,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             resource_type="issues", resource_id="all",
         )
         return {"issues": coordination.list_issues()}
+
+    @application.get("/issues/reviewer-routing")
+    def reviewer_routing_issues():
+        _require(coordination,principal,Capability.ISSUES_READ,resource_type="issues",resource_id="reviewer-routing")
+        return {"issues":coordination.list_reviewer_routing_issues(),"filter":"reviewer_routing_state"}
+
+    @application.get("/reviewer-routing/{project}/{task_id}/preview")
+    def reviewer_routing_preview(project: str, task_id: str, requested_reviewer: str = "auto"):
+        try:return coordination.preview_reviewer_routing(project,task_id,principal=principal,requested_reviewer=requested_reviewer)
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (InvalidReviewTransition,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
 
     @application.get("/outbox")
     def outbox_status(project: Optional[str] = None):
@@ -1064,6 +1122,36 @@ def _review_operation(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = None) -> str:
+    goal=details["goal"]; versions=sorted(details.get("versions") or [],key=lambda item:int(item["version"]))
+    if not versions: raise ValueError("Goal has no approved plan versions")
+    selected=next((item for item in versions if item["version_id"]==selected_version_id),versions[-1])
+    current=versions[-1]["version_id"]; project=html.escape(str(goal["project"])); goal_id=html.escape(str(goal["goal_id"]))
+    options="".join(f'<option value="{html.escape(str(item["version_id"]))}" {"selected" if item["version_id"]==selected["version_id"] else ""}>Plan v{int(item["version"])} — {html.escape(str((item.get("execution") or {}).get("status") or "unknown"))}{" (current)" if item["version_id"]==current else " (historical, read-only)"}</option>' for item in versions)
+    nodes=[]
+    for node in selected.get("nodes") or []:
+        dependencies=", ".join(str(item) for item in node.get("depends_on") or []) or "root"
+        provenance=node.get("reuse_provenance") or {}; snapshot=(provenance.get("accepted_snapshot") or {}).get("snapshot_commit") or "-"
+        state=str(node.get("derived_status") or "unmaterialized")
+        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p></details></article>')
+    comparisons="".join(f'<li><a href="/goals/{project}/{goal_id}/comparisons/{html.escape(str(item["comparison_id"]))}">{html.escape(str(item["comparison_id"]))}</a> — impact {html.escape(str(item.get("impact") or "none"))}</li>' for item in details.get("comparisons") or []) or "<li>No comparisons</li>"
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>Plan v{int(selected["version"])}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or "unknown"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{"current" if selected["version_id"]==current else "historical / read-only"}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p><section class="dag">{"".join(nodes)}</section><h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
+
+
+def _comparison_page(details: dict, comparison_id: str) -> str:
+    comparison=next((item for item in details.get("comparisons") or [] if item["comparison_id"]==comparison_id),None)
+    if comparison is None: raise ValueError("Plan comparison not found")
+    def node_list(name):
+        values=comparison.get(name) or []
+        return "".join(f'<li><code>{html.escape(str(item["lineage_node_id"]))}</code> {html.escape(str(item.get("node_key") or ""))} {html.escape(", ".join(item.get("changed_fields") or []))}{" — ACCEPTED WORK PROTECTED" if item.get("accepted_protected") else ""}</li>' for item in values) or "<li>None</li>"
+    def edge_list(name):
+        return "".join(f'<li><code>{html.escape(str(item["from_node"]))} → {html.escape(str(item["to_node"]))}</code></li>' for item in comparison.get(name) or []) or "<li>None</li>"
+    capabilities="".join(f'<li><code>{html.escape(str(item["lineage_node_id"]))}</code>: required +{html.escape(", ".join(item.get("required_added") or []) or "none")} / -{html.escape(", ".join(item.get("required_removed") or []) or "none")}; preferred +{html.escape(", ".join(item.get("preferred_added") or []) or "none")} / -{html.escape(", ".join(item.get("preferred_removed") or []) or "none")}</li>' for item in comparison.get("capability_changes") or []) or "<li>None</li>"
+    transition=next((item for item in details.get("transitions") or [] if item.get("comparison_id")==comparison_id),None); actions=transition.get("node_actions") if transition else []
+    action_cards="".join(f'<div class="card"><strong>{html.escape(str(item["action"]).upper())}</strong><br><code>{html.escape(str(item["lineage_node_id"]))}</code><br>{html.escape(str(item["reason"]))}</div>' for item in actions) or '<div class="card">Migration decisions are finalized at human approval.</div>'
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan comparison</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}}.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.8rem}}.card{{border:1px solid #64748b;border-radius:.6rem;padding:1rem}}code{{word-break:break-all}}.high{{border:3px solid #991b1b;padding:1rem}}</style></head><body><h1>Plan comparison</h1><p>From <code>{html.escape(str(comparison["from_version"]))}</code> to proposal <code>{html.escape(str(comparison["to_proposal_id"]))}</code>.</p><p class="{ "high" if comparison.get("impact")=="high" else ""}"><strong>Deterministic impact:</strong> {html.escape(str(comparison.get("impact") or "none"))}. This is advisory display only.</p><section class="cards"><div class="card">+ Added<br>{len(comparison.get("added_nodes") or [])}</div><div class="card">− Removed<br>{len(comparison.get("removed_nodes") or [])}</div><div class="card">~ Modified<br>{len(comparison.get("modified_nodes") or [])}</div><div class="card">= Unchanged/Reused candidates<br>{len(comparison.get("unchanged_nodes") or [])}</div><div class="card">↻ Rerun<br>{sum(1 for item in actions if item.get("action")=="rerun")}</div></section><h2>Added nodes</h2><ul>{node_list("added_nodes")}</ul><h2>Removed nodes</h2><ul>{node_list("removed_nodes")}</ul><h2>Modified nodes</h2><ul>{node_list("modified_nodes")}</ul><h2>Unchanged nodes</h2><ul>{node_list("unchanged_nodes")}</ul><h2>Added dependencies</h2><ul>{edge_list("added_edges")}</ul><h2>Removed dependencies</h2><ul>{edge_list("removed_edges")}</ul><h2>Capability changes</h2><ul>{capabilities}</ul><h2>Reuse / rerun decisions</h2><section class="cards">{action_cards}</section></body></html>'''
+
+
 def _new_goal_row(project: str) -> str:
     escaped = html.escape(project)
     return (
@@ -1115,7 +1203,8 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
     goal_id = html.escape(str(goal["goal_id"]))
     header = (
         f'<strong>{html.escape(str(goal["title"]))}</strong><br>'
-        f'<code>{goal_id}</code><br>{html.escape(str(goal["status"]))}'
+        f'<code>{goal_id}</code><br>{html.escape(str(goal["status"]))}<br>'
+        f'<a href="/goals/{project}/{goal_id}/visual">Version selector / DAG</a>'
     )
     rows = []
     planners = "".join(
@@ -1149,10 +1238,12 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
             actions = (
                 f'<form method="post" action="{base}/approved">'
                 '<input name="reason" placeholder="Decision reason">'
+                '<label><input type="checkbox" name="high_impact_acknowledged" value="true"> Acknowledge highlighted accepted-node changes</label>'
                 '<button type="submit" onclick="return confirm(\'Approve this plan? No task is created until activation.\')">Approve</button></form>'
                 f'<form method="post" action="{base}/modified">'
                 f'<textarea name="modified_output" required>{editable}</textarea>'
                 '<input name="reason" placeholder="Modification reason">'
+                '<label><input type="checkbox" name="high_impact_acknowledged" value="true"> Acknowledge highlighted accepted-node changes</label>'
                 '<button type="submit" onclick="return confirm(\'Approve the edited DAG?\')">Modify &amp; Approve</button></form>'
                 f'<form method="post" action="{base}/rejected">'
                 '<input name="reason" placeholder="Rejection reason">'
@@ -1200,6 +1291,17 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
                 '<input name="target_branch" placeholder="Target branch (optional)">'
                 '<button type="submit">Create Plan Integration</button></form>'
             )
+        replan = ""
+        if (
+            execution.get("status") in {"approved", "active", "blocked", "completed", "cancelled"}
+            and _has(permissions, Capability.PLAN_DECIDE)
+        ):
+            replan = (
+                f'<form method="post" action="/goals/{project}/{goal_id}/versions/'
+                f'{html.escape(str(version["version_id"]))}/replans">'
+                '<input name="reason" maxlength="2000" placeholder="Why is a new plan version needed?" required>'
+                '<button type="submit">Re-plan</button></form>'
+            )
         for node in version.get("nodes") or []:
             dependencies = ", ".join(
                 str(item) for item in node.get("depends_on") or []
@@ -1215,9 +1317,18 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
                 f'<td>{html.escape(dependencies)}</td><td>{html.escape(capabilities)}</td>'
                 f'<td><code>{html.escape(str(node.get("task_id") or "-"))}</code></td>'
                 f'<td>{html.escape(str(node.get("derived_status") or "-"))}</td>'
-                f'<td>{activate}{cancel}{integrate or ""}</td></tr>'
+                f'<td>{activate}{cancel}{integrate}{replan}</td></tr>'
             )
-            activate = ""; cancel = ""; integrate = ""
+            activate = ""; cancel = ""; integrate = ""; replan = ""
+    for request in details.get("replan_requests") or []:
+        request_id=html.escape(str(request["request_id"])); actions=""
+        if _has(permissions,Capability.PLAN_GENERATE):
+            actions=(f'<form method="post" action="/goals/{project}/{goal_id}/replans/{request_id}/plans">'
+                     f'<select name="planner_name">{planners}</select><button type="submit">Generate advisory re-plan</button></form>')
+        rows.append(f'<tr><td>{project}<br>{header}</td><td>Re-plan request<br><code>{request_id}</code></td><td>-</td><td>source {html.escape(str(request["source_plan_version"]))}</td><td>-</td><td>-</td><td>operator requested<br>{html.escape(str(request["reason"]))}</td><td>{actions or "read only"}</td></tr>')
+    for comparison in details.get("comparisons") or []:
+        cid=html.escape(str(comparison["comparison_id"])); summary=(f'+{len(comparison.get("added_nodes") or [])} -{len(comparison.get("removed_nodes") or [])} ~{len(comparison.get("modified_nodes") or [])} ={len(comparison.get("unchanged_nodes") or [])}')
+        rows.append(f'<tr><td>{project}<br>{header}</td><td>Plan comparison<br><code>{cid}</code></td><td>{html.escape(summary)}</td><td>+{len(comparison.get("added_edges") or [])} / -{len(comparison.get("removed_edges") or [])} edges</td><td>{len(comparison.get("capability_changes") or [])} capability changes</td><td>-</td><td>impact: {html.escape(str(comparison.get("impact") or "none"))}</td><td><a href="/goals/{project}/{goal_id}/comparisons/{cid}">Compare v1 ↔ proposal/v2</a></td></tr>')
     for integration in details.get("integrations") or []:
         integration_id = html.escape(str(integration["integration_id"]))
         summary = integration.get("diff_summary") or {}
