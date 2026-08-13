@@ -18,6 +18,7 @@ from virtuoso.core.models import (
     TaskState,
     TaskStatus,
 )
+from virtuoso.agents.capabilities import parse_agent_capabilities
 
 from .filesystem import (
     atomic_create_json,
@@ -154,6 +155,19 @@ class TaskStore:
         preferred_capabilities: Iterable[str] = (),
         excluded_agents: Iterable[str] = (),
     ) -> TaskRecord:
+        required = self._validated_capabilities(
+            required_capabilities, "required_capabilities"
+        )
+        preferred = self._validated_capabilities(
+            preferred_capabilities, "preferred_capabilities"
+        )
+        excluded = self._validated_agents(excluded_agents, "excluded_agents")
+        if routing_mode not in {"explicit", "automatic"}:
+            raise ValueError(f"Invalid routing mode: {routing_mode}")
+        if routing_mode == "automatic" and agent != "auto":
+            raise ValueError("Automatic routing requires agent=auto")
+        if routing_mode == "explicit" and agent == "auto":
+            raise ValueError("Explicit routing cannot use agent=auto")
         identifier = self._validate_task_id(task_id or self.generate_task_id())
         task_dir = self._task_directory(identifier)
         if task_dir.exists():
@@ -167,9 +181,9 @@ class TaskStore:
             requested_agent=agent,
             selected_agent=None if routing_mode == "automatic" else agent,
             routing_mode=routing_mode,
-            required_capabilities=list(required_capabilities),
-            preferred_capabilities=list(preferred_capabilities),
-            excluded_agents=list(excluded_agents),
+            required_capabilities=list(required),
+            preferred_capabilities=list(preferred),
+            excluded_agents=list(excluded),
             attempt=0,
             created_at=created_at,
             updated_at=created_at,
@@ -203,6 +217,7 @@ class TaskStore:
             raise TaskNotFoundError(task_id)
         with state_path.open("r", encoding="utf-8") as handle:
             state = TaskState.from_dict(json.load(handle))
+        self._validate_routing_state(state)
         return TaskRecord(state, task_path, state_path)
 
     def iter_tasks(self) -> Iterable[TaskRecord]:
@@ -284,6 +299,9 @@ class TaskStore:
             state.completed_at = None
             state.active_run_id = None
             state.error = None
+            state.requirement_resolution_id = None
+            state.routing_decision_id = None
+            state.selected_agent = None
             atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
@@ -324,6 +342,79 @@ class TaskStore:
 
     def block_routing_failure(self, task_id: str, message: str) -> TaskRecord:
         return self.block_workspace_failure(task_id, message, "no_eligible_agent")
+
+    def record_requirement_resolution(
+        self, task_id: str, resolution_id: str
+    ) -> TaskRecord:
+        with self._task_lock(task_id, f"requirements:{resolution_id}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RUNNING or state.active_run_id is not None:
+                raise InvalidTaskTransition(
+                    f"Cannot record requirement resolution from {state.status.value}"
+                )
+            state.requirement_resolution_id = resolution_id
+            state.updated_at = _utc_now()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def amend_requirements(
+        self,
+        task_id: str,
+        *,
+        required_capabilities: Iterable[str] = (),
+        preferred_capabilities: Iterable[str] = (),
+        excluded_agents: Iterable[str] = (),
+    ) -> TaskRecord:
+        required = self._validated_capabilities(
+            required_capabilities, "required_capabilities"
+        )
+        preferred = self._validated_capabilities(
+            preferred_capabilities, "preferred_capabilities"
+        )
+        excluded = self._validated_agents(excluded_agents, "excluded_agents")
+        with self._task_lock(task_id, "requirements-amend"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.QUEUED or state.started_at is not None:
+                raise InvalidTaskTransition(
+                    "Task requirements can only be amended before the first claim"
+                )
+            state.required_capabilities = list(required)
+            state.preferred_capabilities = list(preferred)
+            state.excluded_agents = list(excluded)
+            state.updated_at = _utc_now()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def reconcile_decision_links(
+        self,
+        task_id: str,
+        *,
+        resolution_id: Optional[str] = None,
+        routing_decision_id: Optional[str] = None,
+        selected_agent: Optional[str] = None,
+        routing_mode: Optional[str] = None,
+    ) -> TaskRecord:
+        with self._task_lock(task_id, "decision-link-reconcile"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.RUNNING or state.active_run_id is not None:
+                raise InvalidTaskTransition(
+                    f"Cannot reconcile decision links from {state.status.value}"
+                )
+            if resolution_id and state.requirement_resolution_id is None:
+                state.requirement_resolution_id = resolution_id
+            if routing_decision_id and state.routing_decision_id is None:
+                if not selected_agent or routing_mode not in {"explicit", "automatic"}:
+                    raise ValueError("Routing reconciliation requires selected agent and mode")
+                state.routing_decision_id = routing_decision_id
+                state.selected_agent = selected_agent
+                state.agent = selected_agent
+                state.routing_mode = routing_mode
+            state.updated_at = _utc_now()
+            atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
 
     def block_workspace_failure(
         self, task_id: str, message: str, error_type: str
@@ -966,3 +1057,37 @@ class TaskStore:
             timeout_seconds=self.lock_timeout_seconds,
             stale_after_seconds=self.stale_lock_seconds,
         )
+
+    @staticmethod
+    def _validated_capabilities(values: Iterable[str], field_name: str) -> Tuple[str, ...]:
+        if isinstance(values, (str, bytes)):
+            raise ValueError(f"{field_name} must be a capability list")
+        parsed = parse_agent_capabilities(
+            values, field_name=field_name, allow_empty=True
+        )
+        return tuple(item.value for item in parsed)
+
+    @staticmethod
+    def _validated_agents(values: Iterable[str], field_name: str) -> Tuple[str, ...]:
+        if isinstance(values, (str, bytes)):
+            raise ValueError(f"{field_name} must be an agent list")
+        selected = tuple(values)
+        if not all(isinstance(item, str) and TASK_ID_PATTERN.fullmatch(item) for item in selected):
+            raise ValueError(f"{field_name} contains an invalid agent key")
+        if "auto" in selected:
+            raise ValueError(f"{field_name} cannot contain auto")
+        if len(selected) != len(set(selected)):
+            raise ValueError(f"{field_name} contains duplicates")
+        return selected
+
+    @classmethod
+    def _validate_routing_state(cls, state: TaskState) -> None:
+        cls._validated_capabilities(
+            state.required_capabilities, "required_capabilities"
+        )
+        cls._validated_capabilities(
+            state.preferred_capabilities, "preferred_capabilities"
+        )
+        cls._validated_agents(state.excluded_agents, "excluded_agents")
+        if state.routing_mode not in {"explicit", "automatic"}:
+            raise ValueError(f"Invalid routing mode: {state.routing_mode}")

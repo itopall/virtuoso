@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 
 from virtuoso.agents.capabilities import (
-    DEFAULT_TASK_CAPABILITIES,
     AgentTaskCapability,
     parse_agent_capabilities,
 )
@@ -26,7 +25,12 @@ from virtuoso.storage.runtime import RuntimeStore
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.outbox import OutboxRecord
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
+from virtuoso.storage.requirement_store import RequirementStore
 from virtuoso.storage.routing_store import RoutingStore
+from virtuoso.storage.routing_policy import (
+    ProjectRoutingPolicyError,
+    ProjectRoutingPolicyLoader,
+)
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.task_store import (
     InvalidTaskTransition,
@@ -45,6 +49,9 @@ from .events import (
     CLEANUP_FAILED,
     ROUTING_FAILED,
     ROUTING_SELECTED,
+    REQUIREMENTS_FAILED,
+    REQUIREMENTS_RESOLVED,
+    TASK_REQUIREMENTS_AMENDED,
     CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
@@ -101,6 +108,11 @@ from .models import (
 )
 from .orchestrator import OrchestrationOutcome, Orchestrator
 from .routing import AgentRouter, RoutingDecision, RoutingRequest
+from .requirements import (
+    CompositeTaskRequirementResolver,
+    ResolvedTaskRequirements,
+    TaskRequirementContext,
+)
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
@@ -148,6 +160,9 @@ ALL_EVENTS = (
     CLEANUP_FAILED,
     ROUTING_SELECTED,
     ROUTING_FAILED,
+    REQUIREMENTS_RESOLVED,
+    REQUIREMENTS_FAILED,
+    TASK_REQUIREMENTS_AMENDED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -185,6 +200,7 @@ class TaskDetails:
     reviews: List[ReviewRecord] = field(default_factory=list)
     publishes: List[PublishRecord] = field(default_factory=list)
     routings: List[RoutingDecision] = field(default_factory=list)
+    requirement_resolutions: List[ResolvedTaskRequirements] = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -209,6 +225,14 @@ class TaskDetails:
                 "current_agent": self.state.agent,
                 "routing": self.routings[-1].to_dict() if self.routings else None,
                 "routings": [item.to_dict() for item in self.routings],
+                "requirement_resolution": (
+                    self.requirement_resolutions[-1].to_dict()
+                    if self.requirement_resolutions
+                    else None
+                ),
+                "requirement_resolutions": [
+                    item.to_dict() for item in self.requirement_resolutions
+                ],
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -442,6 +466,66 @@ class CoordinationService:
             )
         return statuses
 
+    def get_project_routing_policy(self, project_name: str) -> dict:
+        if project_name not in self.list_projects():
+            raise ValueError(f"Unknown project: {project_name}")
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        return ProjectRoutingPolicyLoader(project, self.agent_registry).load().to_dict()
+
+    def preview_routing(
+        self,
+        project_name: str,
+        *,
+        principal: Optional[Principal] = None,
+        requested_agent: str = "auto",
+        required_capabilities: Iterable[str | AgentTaskCapability] = (),
+        preferred_capabilities: Iterable[str | AgentTaskCapability] = (),
+        excluded_agents: Iterable[str] = (),
+    ) -> dict:
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_READ,
+                project_name,
+                resource_type="routing_preview",
+                resource_id=project_name,
+            )
+        if project_name not in self.list_projects():
+            raise ValueError(f"Unknown project: {project_name}")
+        if requested_agent != "auto":
+            self.agent_registry.get_definition(requested_agent)
+        excluded = self._validated_task_agents(excluded_agents)
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        resolution = CompositeTaskRequirementResolver(
+            ProjectRoutingPolicyLoader(project, self.agent_registry)
+        ).resolve(
+            TaskRequirementContext(
+                task_id="preview",
+                project=project_name,
+                outer_attempt=0,
+                required_capabilities=parse_agent_capabilities(
+                    required_capabilities,
+                    field_name="required_capabilities",
+                    allow_empty=True,
+                ),
+                preferred_capabilities=parse_agent_capabilities(
+                    preferred_capabilities,
+                    field_name="preferred_capabilities",
+                    allow_empty=True,
+                ),
+                excluded_agents=excluded,
+            )
+        )
+        decision = self.agent_router.route(
+            RoutingRequest.from_requirements(requested_agent, resolution),
+            attempt=0,
+        )
+        return {
+            "requirements": resolution.to_dict(),
+            "routing": decision.to_dict(),
+            "persisted": False,
+        }
+
     def list_projects(self) -> List[str]:
         names = sorted(
             path.name
@@ -508,10 +592,12 @@ class CoordinationService:
         reviews, review_issues = ReviewStore(tasks.project).scan(task_id)
         publishes, publish_issues = PublishStore(tasks.project).scan(task_id)
         routings, routing_issues = RoutingStore(tasks.project).scan(task_id)
+        resolutions, requirement_issues = RequirementStore(tasks.project).scan(task_id)
         self.record_storage_issues(validation_issues)
         self.record_storage_issues(review_issues)
         self.record_storage_issues(publish_issues)
         self.record_storage_issues(routing_issues)
+        self.record_storage_issues(requirement_issues)
         return TaskDetails(
             record.state,
             runs,
@@ -521,6 +607,7 @@ class CoordinationService:
             reviews,
             publishes,
             routings,
+            resolutions,
         )
 
     def list_workspaces(self, project_name: Optional[str] = None):
@@ -707,24 +794,16 @@ class CoordinationService:
         if routing_mode == "explicit":
             self.agent_registry.get_definition(agent_key)
         required = parse_agent_capabilities(
-            required_capabilities or DEFAULT_TASK_CAPABILITIES,
+            required_capabilities,
             field_name="required_capabilities",
+            allow_empty=True,
         )
         preferred = parse_agent_capabilities(
             preferred_capabilities,
             field_name="preferred_capabilities",
             allow_empty=True,
         )
-        excluded = tuple(excluded_agents)
-        if len(excluded) != len(set(excluded)):
-            raise ValueError("excluded_agents contains duplicates")
-        unknown_excluded = set(excluded) - set(
-            self.agent_registry.keys(enabled_only=False)
-        )
-        if unknown_excluded:
-            raise ValueError(
-                "Unknown excluded agents: " + ", ".join(sorted(unknown_excluded))
-            )
+        excluded = self._validated_task_agents(excluded_agents)
         if asset_content is not None and len(asset_content) > self.max_upload_bytes:
             raise ValueError(f"Upload exceeds {self.max_upload_bytes} byte limit")
         selected_project = project_name or generate_project_slug(description)
@@ -985,24 +1064,86 @@ class CoordinationService:
         requested_agent: str,
         dispatcher: EventDispatcher,
     ):
-        required = parse_agent_capabilities(
-            claimed.state.required_capabilities or DEFAULT_TASK_CAPABILITIES,
-            field_name="required_capabilities",
+        outer_attempt = claimed.state.attempt + 1
+        try:
+            resolution = CompositeTaskRequirementResolver(
+                ProjectRoutingPolicyLoader(project, self.agent_registry)
+            ).resolve(
+                TaskRequirementContext(
+                    task_id=claimed.state.id,
+                    project=project.project_name,
+                    outer_attempt=outer_attempt,
+                    required_capabilities=parse_agent_capabilities(
+                        claimed.state.required_capabilities,
+                        field_name="required_capabilities",
+                        allow_empty=True,
+                    ),
+                    preferred_capabilities=parse_agent_capabilities(
+                        claimed.state.preferred_capabilities,
+                        field_name="preferred_capabilities",
+                        allow_empty=True,
+                    ),
+                    excluded_agents=tuple(claimed.state.excluded_agents),
+                )
+            )
+        except (ProjectRoutingPolicyError, ValueError) as error:
+            message = str(error)[:500]
+            dispatcher.emit(
+                Event(
+                    REQUIREMENTS_FAILED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=claimed.state.id,
+                    payload={"outer_attempt": outer_attempt, "reason": message},
+                )
+            )
+            self.runtime.record_issue(
+                project=project.project_name,
+                path=f"{project.project_name}/.ai/routing.json",
+                record_type="routing_policy",
+                error=message,
+            )
+            tasks.block_workspace_failure(
+                claimed.state.id, message, "requirement_resolution_failed"
+            )
+            result = ExecutionResult(
+                False,
+                requested_agent,
+                None,
+                stderr=message,
+                error_type="requirement_resolution_failed",
+                started_at=_utc_now(),
+                finished_at=_utc_now(),
+            )
+            return OrchestrationOutcome(False, requested_agent, None, result, [result])
+        RequirementStore(project).create(resolution)
+        tasks.record_requirement_resolution(
+            claimed.state.id, resolution.resolution_id
         )
-        preferred = parse_agent_capabilities(
-            claimed.state.preferred_capabilities,
-            field_name="preferred_capabilities",
-            allow_empty=True,
+        dispatcher.emit(
+            Event(
+                REQUIREMENTS_RESOLVED,
+                resolution.created_at,
+                project.project_name,
+                task_id=claimed.state.id,
+                event_id=resolution.event_id,
+                payload={
+                    "resolution_id": resolution.resolution_id,
+                    "outer_attempt": resolution.outer_attempt,
+                    "required_capabilities": [
+                        item.value for item in resolution.required_capabilities
+                    ],
+                    "preferred_capabilities": [
+                        item.value for item in resolution.preferred_capabilities
+                    ],
+                    "excluded_agents": list(resolution.excluded_agents),
+                    "preferred_agents": list(resolution.preferred_agents),
+                    "policy_fingerprint": resolution.policy_fingerprint,
+                },
+            )
         )
-        request = RoutingRequest(
-            task_id=claimed.state.id,
-            project=project.project_name,
-            requested_agent=requested_agent,
-            required_capabilities=required,
-            preferred_capabilities=preferred,
-            excluded_agents=tuple(claimed.state.excluded_agents),
-        )
-        decision = self.agent_router.route(request, attempt=claimed.state.attempt + 1)
+        request = RoutingRequest.from_requirements(requested_agent, resolution)
+        decision = self.agent_router.route(request, attempt=outer_attempt)
         RoutingStore(project).create(decision)
         event_name = ROUTING_SELECTED if decision.succeeded else ROUTING_FAILED
         dispatcher.emit(
@@ -1637,6 +1778,58 @@ class CoordinationService:
         )
         return record
 
+    def amend_task_requirements(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Principal,
+        required_capabilities: Iterable[str | AgentTaskCapability] = (),
+        preferred_capabilities: Iterable[str | AgentTaskCapability] = (),
+        excluded_agents: Iterable[str] = (),
+    ):
+        self.require_capability(
+            principal,
+            Capability.TASK_SUBMIT,
+            project_name,
+            resource_type="task_requirements",
+            resource_id=task_id,
+        )
+        required = parse_agent_capabilities(
+            required_capabilities,
+            field_name="required_capabilities",
+            allow_empty=True,
+        )
+        preferred = parse_agent_capabilities(
+            preferred_capabilities,
+            field_name="preferred_capabilities",
+            allow_empty=True,
+        )
+        excluded = self._validated_task_agents(excluded_agents)
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        record = TaskStore(project).amend_requirements(
+            task_id,
+            required_capabilities=(item.value for item in required),
+            preferred_capabilities=(item.value for item in preferred),
+            excluded_agents=excluded,
+        )
+        self._dispatcher(project).emit(
+            Event(
+                TASK_REQUIREMENTS_AMENDED,
+                _utc_now(),
+                project.project_name,
+                task_id=task_id,
+                agent=record.state.requested_agent,
+                payload={
+                    "required_capabilities": list(record.state.required_capabilities),
+                    "preferred_capabilities": list(record.state.preferred_capabilities),
+                    "excluded_agents": list(record.state.excluded_agents),
+                    **self._principal_payload(principal, Capability.TASK_SUBMIT),
+                },
+            )
+        )
+        return record
+
     def cancel_task(
         self,
         project_name: str,
@@ -1715,6 +1908,7 @@ class CoordinationService:
             project = ProjectStore.from_name(self.projects_root, name)
             tasks = TaskStore(project)
             try:
+                self.reconcile_requirement_routing_links(name)
                 if self.publish_service is not None:
                     self.publish_service.reconcile(name)
                 if self.cleanup_service is not None:
@@ -1736,6 +1930,118 @@ class CoordinationService:
                     error=str(error),
                 )
         return summaries
+
+    def reconcile_requirement_routing_links(self, project_name: str) -> list[dict]:
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        reconciled = []
+        records, task_issues = tasks.scan_tasks()
+        self.record_storage_issues(task_issues)
+        for task in records:
+            state = task.state
+            if state.status != TaskStatus.RUNNING or state.active_run_id is not None:
+                continue
+            expected_attempt = state.attempt + 1
+            resolutions, resolution_issues = RequirementStore(project).scan(state.id)
+            routings, routing_issues = RoutingStore(project).scan(state.id)
+            self.record_storage_issues(resolution_issues)
+            self.record_storage_issues(routing_issues)
+            resolution_id = state.requirement_resolution_id
+            if resolution_id is None:
+                candidates = [
+                    item for item in resolutions if item.outer_attempt == expected_attempt
+                ]
+                if len(candidates) == 1:
+                    resolution_id = candidates[0].resolution_id
+                elif len(candidates) > 1:
+                    self._record_link_issue(
+                        project,
+                        state.id,
+                        "requirement_link_ambiguous",
+                    )
+                    continue
+            routing_id = state.routing_decision_id
+            selected_agent = None
+            routing_mode = None
+            if routing_id is None and resolution_id:
+                candidates = [
+                    item
+                    for item in routings
+                    if item.attempt == expected_attempt
+                    and item.requirement_resolution_id == resolution_id
+                    and item.selected_agent is not None
+                ]
+                if len(candidates) == 1:
+                    routing_id = candidates[0].routing_id
+                    selected_agent = candidates[0].selected_agent
+                    routing_mode = candidates[0].mode
+                elif len(candidates) > 1:
+                    if resolution_id != state.requirement_resolution_id:
+                        tasks.reconcile_decision_links(
+                            state.id, resolution_id=resolution_id
+                        )
+                    self._record_link_issue(
+                        project,
+                        state.id,
+                        "routing_link_ambiguous",
+                    )
+                    continue
+                else:
+                    failed = [
+                        item
+                        for item in routings
+                        if item.attempt == expected_attempt
+                        and item.requirement_resolution_id == resolution_id
+                    ]
+                    if failed:
+                        if resolution_id != state.requirement_resolution_id:
+                            tasks.reconcile_decision_links(
+                                state.id, resolution_id=resolution_id
+                            )
+                        self._record_link_issue(
+                            project,
+                            state.id,
+                            "routing_link_unresolved",
+                        )
+                        continue
+            if (
+                resolution_id != state.requirement_resolution_id
+                or routing_id != state.routing_decision_id
+            ):
+                tasks.reconcile_decision_links(
+                    state.id,
+                    resolution_id=resolution_id,
+                    routing_decision_id=routing_id,
+                    selected_agent=selected_agent,
+                    routing_mode=routing_mode,
+                )
+                reconciled.append(
+                    {
+                        "task_id": state.id,
+                        "requirement_resolution_id": resolution_id,
+                        "routing_decision_id": routing_id,
+                    }
+                )
+        return reconciled
+
+    def _record_link_issue(self, project, task_id: str, reason: str) -> None:
+        self.runtime.record_issue(
+            project=project.project_name,
+            path=f"{project.project_name}/.ai/tasks/{task_id}",
+            record_type="decision_link",
+            error=reason,
+        )
+
+    def _validated_task_agents(self, values: Iterable[str]) -> tuple[str, ...]:
+        selected = tuple(values)
+        if len(selected) != len(set(selected)):
+            raise ValueError("excluded_agents contains duplicates")
+        if "auto" in selected:
+            raise ValueError("excluded_agents cannot contain auto")
+        unknown = set(selected) - set(self.agent_registry.keys(enabled_only=False))
+        if unknown:
+            raise ValueError("Unknown excluded agents: " + ", ".join(sorted(unknown)))
+        return selected
 
     def resume_task(
         self,

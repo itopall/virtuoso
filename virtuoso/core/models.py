@@ -101,6 +101,7 @@ class TaskState:
     required_capabilities: List[str] = field(default_factory=list)
     preferred_capabilities: List[str] = field(default_factory=list)
     excluded_agents: List[str] = field(default_factory=list)
+    requirement_resolution_id: Optional[str] = None
     routing_decision_id: Optional[str] = None
     attempt: int = 0
     created_at: str = ""
