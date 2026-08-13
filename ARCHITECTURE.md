@@ -1671,10 +1671,11 @@ its own independent-looking evidence.
 
 ## Cross-agent review
 
-Operator selection is explicit. The configured reviewer must be enabled,
-available, declare agent task capability `review.suggest`, and differ from the
-implementing agent. Automatic reviewer routing, fallback, voting, and ensembles
-are deliberately absent.
+Operator selection may be explicit or `auto`. In both modes the configured
+reviewer must be enabled, provider-valid, agent-available, declare agent task
+capability `review.suggest`, and differ from the actual completing agent.
+Voting, consensus, learned scoring, and reviewer fallback are deliberately
+absent.
 
 ## Reviewer authorization
 
@@ -1712,6 +1713,106 @@ terminal outbox. Only a human accepted `ReviewRecord` can make a snapshot
 publish-proposal eligible, and only the separate explicit publish authorization
 can mutate a target. Running or reading an AI review never proposes, authorizes,
 merges, or pushes anything.
+
+## Reviewer selection
+
+`ReviewerRouter` answers only who should produce advisory evidence. A typed
+request binds task, project, workspace, exact snapshot, actual completing agent,
+requested mode, preferences, and exclusions. A typed decision records every
+candidate, the selected reviewer or bounded failure reason, policy fingerprint,
+context version, and stable event ID. It never writes a human `ReviewRecord`.
+
+## Reviewer eligibility
+
+Eligibility is fail-closed: reviewer configuration and provider contract must be
+enabled and valid; the mapped agent must be enabled, available, supported, and
+declare `review.suggest`; project/operator exclusions must not apply; and the
+mapped agent must not be the implementer. Capability mismatch, disabled state,
+missing executable, or uncertainty excludes the candidate.
+
+## Self-review separation
+
+Self-review compares the reviewer definition's `agent_key` with durable
+`TaskState.completed_by`, not the originally requested agent. This remains
+correct when the orchestrator fallback completes the task. Legacy task records
+without `completed_by` conservatively use their current/selected agent. The
+constraint has no explicit-mode override.
+
+## Reviewer project policy
+
+Optional `.ai/review-routing.json` schema v1 contains only
+`preferred_reviewers` and `excluded_reviewers`. Names must exist in the reviewer
+registry, duplicates and `auto` are rejected, and a reviewer cannot be both
+preferred and excluded. Normalized JSON has a SHA-256 fingerprint stored with
+the decision. Missing policy is normal; malformed policy fails only that review
+selection.
+
+## Reviewer deterministic scoring
+
+Eligibility is mandatory before scoring. An eligible project/operator-preferred
+reviewer receives 1000 points, then the configured reviewer priority (0–100) is
+added. Descending score is followed by ascending reviewer key. Availability,
+historical findings, human decisions, prose, randomness, and learned quality do
+not alter the score.
+
+## Explicit reviewer
+
+An explicit reviewer bypasses preference ranking but not eligibility,
+availability, project exclusion, capability, provider-contract, or separation
+checks. An ineligible explicit request persists a failed selection decision and
+returns a controlled lifecycle conflict before reviewer process invocation.
+
+## Automatic reviewer
+
+`reviewer=auto` is a mode, never a registry entry. The highest-ranked eligible
+reviewer is selected deterministically. If none exists, a failed advisory record
+with `no_eligible_reviewer` is visible, while human Accept/Rework/Reject remains
+available and task/review lifecycle state is unchanged.
+
+## Reviewer selection history
+
+Decisions append under
+`.ai/tasks/<task-id>/reviewer-routing/reviewer_routing_<uuid>.json`. They are
+persisted before process invocation and never overwritten. Every rerun and new
+snapshot creates a new decision; malformed records become quarantine issues and
+are neither guessed nor deleted. This small metadata is preserved indefinitely
+by default.
+
+## Reviewer selection vs review suggestion
+
+Selection records answer who should review. `ReviewSuggestion` records answer
+what that reviewer found and link the selection ID, mode, reason, policy
+fingerprint, and exact snapshot. Coding routing history and task requirements are
+not read or mutated by advisory output.
+
+## Reviewer context version
+
+Both selection and suggestion persist `reviewer_context_version=1`. Future
+context composition changes create new versioned evidence without invalidating
+or rewriting historical suggestions.
+
+## Provider contract verification
+
+Reviewer definitions require exactly one `{prompt}` placeholder, bounded timeout
+and limits, a 0–100 priority, and an argv-only adapter. Selection checks that the
+configured executable exists (or that an explicitly injected provider instance
+is present) before agent availability. No shell or unverified vendor preset is
+introduced.
+
+## Second opinions
+
+Operators may rerun `auto` with a previous reviewer excluded or explicitly run a
+different eligible reviewer. Every selection and suggestion remains immutable.
+There is no rotation, voting, aggregation, or consensus; the human decision is
+still singular and authoritative.
+
+## Why reviewer selection cannot decide review
+
+`review.advisory.run` authorizes only advisory selection and invocation. Agent
+principals remain hard-denied `review.decide`, `publish.execute`,
+`cleanup.execute`, `plan.decide`, and `plan.publish.execute`. Even
+`looks_good` at confidence 1.0 leaves the human review pending and creates no
+task- or plan-level publish proposal.
 
 ## Goal model
 
@@ -1963,7 +2064,9 @@ Important environment variables:
 - `VIRTUOSO_ANALYZER_CONFIG` selects the separate strict analyzer registry;
   shipped configuration is disabled and has no default analyzer.
 - `VIRTUOSO_REVIEWER_CONFIG` selects the separate strict advisory reviewer
-  registry; shipped configuration is disabled and has no default reviewer.
+  registry; reviewer definitions may set priority 0–100, and shipped
+  configuration is disabled with no default reviewer. Optional project-local
+  `.ai/review-routing.json` adds deterministic preferences and exclusions.
 - `VIRTUOSO_PLANNER_CONFIG` selects the separate strict advisory planner
   registry; shipped configuration is disabled and has no default planner.
 - `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
