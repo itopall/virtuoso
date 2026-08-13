@@ -424,6 +424,52 @@ class GitWorktreeManager(TaskWorkspaceManager):
             )
             return SnapshotResult(commit, True)
 
+    def inspect_snapshot_diff(
+        self, project: ProjectStore, workspace: WorkspaceState, max_bytes: int
+    ) -> WorkspaceDiff:
+        if max_bytes <= 0 or not workspace.snapshot_commit:
+            raise WorkspaceError(
+                "Snapshot diff requires a bounded committed snapshot",
+                error_type="snapshot_required",
+            )
+        self.validate_workspace(project, workspace)
+        path = self.workspace_path(workspace)
+        head = self._git(path, ["rev-parse", "HEAD"])
+        if not head.success or head.stdout.strip() != workspace.snapshot_commit:
+            raise WorkspaceError("Snapshot commit is not workspace HEAD", error_type="snapshot_stale")
+        names = self._git(
+            path,
+            ["diff", "--name-only", workspace.base_revision, workspace.snapshot_commit, "--"],
+        )
+        patch = self.process_runner.run(
+            [
+                self.executable, "diff", "--no-ext-diff", "--no-color",
+                workspace.base_revision, workspace.snapshot_commit, "--",
+            ],
+            actor="git-worktree",
+            cwd=path,
+            timeout_seconds=60,
+            max_stdout_bytes=max_bytes,
+            max_stderr_bytes=8192,
+        )
+        if not names.success or (not patch.success and patch.error_type != "output_limit"):
+            raise WorkspaceError(
+                names.stderr or patch.stderr or "Cannot inspect snapshot diff",
+                error_type="snapshot_diff_failed",
+            )
+        changed = tuple(line for line in names.stdout.splitlines() if line)
+        return WorkspaceDiff(
+            workspace.workspace_id,
+            patch.stdout,
+            list(changed),
+            patch.error_type == "output_limit",
+            (
+                max_bytes + 1
+                if patch.error_type == "output_limit"
+                else len(patch.stdout.encode("utf-8", errors="replace"))
+            ),
+        )
+
     def inspect_for_cleanup(
         self, project: ProjectStore, workspace: WorkspaceState
     ) -> CleanupInspection:

@@ -55,6 +55,7 @@
         "test.write",
         "test.fix",
         "documentation.write",
+        "review.suggest",
         "shell.execute"
       ],
       "priority": 50,

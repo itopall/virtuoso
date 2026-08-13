@@ -68,6 +68,12 @@ class TaskWorkspaceManager(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def inspect_snapshot_diff(
+        self, project: ProjectStore, workspace: WorkspaceState, max_bytes: int
+    ) -> WorkspaceDiff:
+        raise NotImplementedError
+
+    @abstractmethod
     def snapshot_workspace(
         self, project: ProjectStore, workspace: WorkspaceState
     ) -> SnapshotResult:

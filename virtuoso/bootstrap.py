@@ -4,6 +4,7 @@ from typing import Optional
 
 from .agents.registry import AgentRegistry
 from .analyzers.registry import AnalyzerRegistry
+from .reviewers.registry import ReviewerRegistry
 from .configuration import Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
@@ -97,6 +98,11 @@ def create_service(
             AnalyzerRegistry.from_file(settings.analyzer_config)
             if settings.analyzer_config is not None
             else AnalyzerRegistry()
+        ),
+        reviewer_registry=(
+            ReviewerRegistry.from_file(settings.reviewer_config)
+            if settings.reviewer_config is not None
+            else ReviewerRegistry()
         ),
     )
 
