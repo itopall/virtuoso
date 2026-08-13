@@ -643,6 +643,18 @@ class CoordinationService:
             )
         return statuses
 
+    def preview_reviewer_routing(self, project_name, task_id, *, principal, requested_reviewer="auto"):
+        self.require_capability(principal,Capability.REVIEW_ADVISORY_READ,project_name,resource_type="reviewer_routing_preview",resource_id=task_id)
+        project=ProjectStore.from_name(self.projects_root,project_name); details=self.get_task(project_name,task_id)
+        if not details.workspaces: raise InvalidReviewTransition("Task has no workspace to preview")
+        workspace=max(details.workspaces,key=lambda item:(item.attempt,item.created_at))
+        if not workspace.snapshot_commit: raise InvalidReviewTransition("Snapshot commit is required for reviewer preview")
+        implementing=details.state.completed_by or details.state.agent or details.state.selected_agent or "unknown"
+        policy=ReviewerRoutingPolicyLoader(project,self.reviewer_registry).load()
+        request=ReviewerSelectionRequest(task_id,project_name,workspace.workspace_id,workspace.snapshot_commit,implementing,requested_reviewer,policy.preferred_reviewers,policy.excluded_reviewers)
+        decision=self.reviewer_router.route(request,policy_fingerprint=policy.fingerprint)
+        value=decision.to_dict(); value["persisted"]=False; return value
+
     def planner_names(self) -> tuple[str, ...]:
         return self.planner_registry.keys()
 
@@ -656,8 +668,17 @@ class CoordinationService:
     def generate_plan(self, project_name, goal_id, *, principal, planner_name=None):
         return self.plan_service.generate(project_name, goal_id, principal=principal, planner_name=planner_name)
 
-    def decide_plan(self, project_name, goal_id, plan_id, decision, *, principal, reason="", modified_output=None):
-        return self.plan_service.decide(project_name, goal_id, plan_id, decision, principal=principal, reason=reason, modified_output=modified_output)
+    def request_plan_replan(self, project_name, goal_id, source_version_id, reason, *, principal):
+        return self.plan_service.request_replan(project_name, goal_id, source_version_id, reason, principal=principal)
+
+    def generate_replan(self, project_name, goal_id, request_id, *, principal, planner_name=None):
+        return self.plan_service.generate_replan(project_name, goal_id, request_id, principal=principal, planner_name=planner_name)
+
+    def compare_plan(self, project_name, goal_id, plan_id, *, principal):
+        return self.plan_service.compare(project_name, goal_id, plan_id, principal=principal)
+
+    def decide_plan(self, project_name, goal_id, plan_id, decision, *, principal, reason="", modified_output=None, high_impact_acknowledged=False):
+        return self.plan_service.decide(project_name, goal_id, plan_id, decision, principal=principal, reason=reason, modified_output=modified_output,high_impact_acknowledged=high_impact_acknowledged)
 
     def activate_plan(self, project_name, goal_id, version_id, *, principal):
         return self.plan_service.activate(project_name, goal_id, version_id, principal=principal)
@@ -1024,6 +1045,9 @@ class CoordinationService:
             key=lambda item: item.get("last_seen_at", ""),
             reverse=True,
         )
+
+    def list_reviewer_routing_issues(self):
+        return [item for item in self.list_issues() if item.get("record_type")=="reviewer_routing_state"]
 
     def list_outbox_events(self, project_name: Optional[str] = None):
         projects = [project_name] if project_name else self.list_projects()

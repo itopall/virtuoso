@@ -164,6 +164,7 @@ class PlanPublishService:
         store = PlanStore(project)
         with store.operation_lock(goal_id):
             record = store.get_integration(goal_id, integration_id)
+            self._require_current_version(store, goal_id, record.plan_version_id)
             if record.status not in {
                 PlanIntegrationStatus.COMPOSED,
                 PlanIntegrationStatus.VALIDATION_FAILED,
@@ -245,6 +246,7 @@ class PlanPublishService:
         store = PlanStore(project)
         with store.operation_lock(goal_id):
             integration = store.get_integration(goal_id, integration_id)
+            self._require_current_version(store, goal_id, integration.plan_version_id)
             if integration.status != PlanIntegrationStatus.READY or not integration.integration_commit:
                 raise InvalidPlanPublishTransition("plan_integration_not_ready")
             target = self.vcs.resolve_target(
@@ -281,6 +283,7 @@ class PlanPublishService:
         store = PlanStore(project)
         with store.operation_lock(goal_id):
             record = store.get_publish(goal_id, publish_id)
+            self._require_current_version(store, goal_id, record.plan_version_id)
             if record.status not in {
                 PlanPublishStatus.PROPOSED, PlanPublishStatus.READY,
                 PlanPublishStatus.CONFLICTED, PlanPublishStatus.FAILED,
@@ -344,6 +347,7 @@ class PlanPublishService:
             record = store.get_publish(goal_id, publish_id)
             if record.status == PlanPublishStatus.PUBLISHED:
                 return record
+            self._require_current_version(store, goal_id, record.plan_version_id)
             if record.status == PlanPublishStatus.AUTHORIZED:
                 reconciled = self._reconcile_record(project, store, record)
                 if reconciled.status in {PlanPublishStatus.PUBLISHED, PlanPublishStatus.FAILED}:
@@ -419,11 +423,17 @@ class PlanPublishService:
         if execution.status != PlanExecutionStatus.COMPLETED:
             raise InvalidPlanPublishTransition("plan_not_review_complete")
 
+    @staticmethod
+    def _require_current_version(store, goal_id, version_id):
+        versions, issues = store.versions(goal_id)
+        if issues or not versions or max(versions, key=lambda item: item.version).version_id != version_id:
+            raise InvalidPlanPublishTransition("plan_version_superseded")
+
     def _snapshot_set(self, project, store, version):
         links, issues = store.links(version.goal_id, version.version_id)
         if issues or len(links) != len(version.nodes):
             raise InvalidPlanPublishTransition("plan_linkage_inconsistent")
-        mapping = {item.node_id: item.task_id for item in links}
+        mapping = {item.node_id: item for item in links}
         if set(mapping) != {item.node_id for item in version.nodes}:
             raise InvalidPlanPublishTransition("plan_linkage_inconsistent")
         order = tuple(self._topological(version))
@@ -431,10 +441,11 @@ class PlanPublishService:
         tasks = TaskStore(project)
         workspaces = WorkspaceStore(project)
         for node_id in order:
-            task = tasks.get_task(mapping[node_id]).state
+            link = mapping[node_id]
+            task = tasks.get_task(link.task_id).state
             if (
-                task.plan_version_id != version.version_id
-                or task.plan_node_id != node_id
+                (not link.reused_task_id and task.plan_version_id != version.version_id)
+                or (not link.reused_task_id and task.plan_node_id != node_id)
                 or task.status != TaskStatus.SUCCEEDED
             ):
                 raise InvalidPlanPublishTransition("plan_linkage_inconsistent")
@@ -445,6 +456,15 @@ class PlanPublishService:
             review = max(accepted, key=lambda item: item.completed_at or item.created_at, default=None)
             if review is None or not review.snapshot_commit:
                 raise InvalidPlanPublishTransition("plan_node_not_accepted")
+            if link.reused_task_id:
+                provenance = link.accepted_snapshot or {}
+                if (
+                    link.task_id != link.reused_task_id
+                    or provenance.get("review_id") != review.review_id
+                    or provenance.get("snapshot_commit") != review.snapshot_commit
+                    or provenance.get("workspace_id") != review.workspace_id
+                ):
+                    raise InvalidPlanPublishTransition("plan_reuse_provenance_mismatch")
             workspace = workspaces.get(task.id, review.workspace_id)
             if workspace.snapshot_commit != review.snapshot_commit:
                 raise InvalidPlanPublishTransition("plan_snapshot_mismatch")

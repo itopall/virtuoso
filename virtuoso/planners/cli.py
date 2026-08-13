@@ -20,7 +20,12 @@ class ConfiguredCliAdvisoryPlanner(AdvisoryPlanner):
         description=self.redactor.redact_text(context.description,max_chars=32000)
         conventions=self.redactor.redact_text(context.conventions,max_chars=16000)
         policy=self.redactor.redact_mapping(context.routing_policy,max_chars=8000)
+        replan = ""
+        if context.replan_context:
+            bounded = self.redactor.redact_mapping(context.replan_context, max_chars=32000)
+            replan = ("\nThis is an operator-requested re-plan. Preserve provided node_key values for unchanged logical nodes; use new keys for new work. Accepted work is evidence, not authority to rewrite it. "
+                      f"Bounded re-plan context: {json.dumps(bounded,sort_keys=True)}")
         return ("Advisory planning only. Do not execute, approve, review, publish, or edit. Return exactly schema-v1 JSON with fields summary, confidence, nodes, edges. "
                 "Each node has node_key,title,description,required_capabilities,preferred_capabilities,requested_agent. Each edge has from,to. No hidden reasoning.\n"
                 f"Project: {context.project}\nGoal: {title}\nDescription:\n{description}\nRouting policy: {json.dumps(policy,sort_keys=True)}\n"
-                f"Known capabilities: {json.dumps(context.known_capabilities)}\nKnown agents: {json.dumps(context.known_agents)}\nConventions:\n{conventions}")
+                f"Known capabilities: {json.dumps(context.known_capabilities)}\nKnown agents: {json.dumps(context.known_agents)}\nConventions:\n{conventions}{replan}")

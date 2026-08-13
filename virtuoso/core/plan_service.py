@@ -8,6 +8,15 @@ from virtuoso.core.authorization import AuthorizationService, Capability, Princi
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
 from virtuoso.core.outbox import EventOutboxReconciler
+from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.plan_evolution import (
+    accepted_lineages,
+    align_proposal_to_source,
+    build_node_actions,
+    compare_plans,
+    lineage,
+    version_fingerprint,
+)
 from virtuoso.core.planning import (
     ApprovedPlanVersion,
     Goal,
@@ -15,12 +24,17 @@ from virtuoso.core.planning import (
     PlanDecision,
     PlanDecisionStatus,
     PlanExecutionStatus,
+    PlanImpact,
+    PlanNodeActionType,
     PlanNodeTaskLink,
     PlanProposal,
     PlanProposalStatus,
     PlannerContext,
     PlannerExecutionError,
     PlannerResultError,
+    PlanReplanRequest,
+    PlanTransition,
+    PlanTransitionStatus,
     parse_plan_output,
     goal_fingerprint,
     utc_now,
@@ -38,7 +52,9 @@ PLAN_GENERATED="plan.generated"; PLAN_FAILED="plan.failed"; PLAN_APPROVED="plan.
 PLAN_MODIFIED="plan.modified"; PLAN_REJECTED="plan.rejected"; PLAN_ACTIVATED="plan.activated"
 PLAN_COMPLETED="plan.completed"; PLAN_BLOCKED="plan.blocked"
 PLAN_CANCELLED="plan.cancelled"
-PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED)
+PLAN_REPLAN_REQUESTED="plan.replan_requested"; PLAN_COMPARISON_CREATED="plan.comparison_created"
+PLAN_TRANSITION_APPROVED="plan.transition_approved"; PLAN_TRANSITION_ACTIVATED="plan.transition_activated"; PLAN_TRANSITION_BLOCKED="plan.transition_blocked"
+PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED,PLAN_REPLAN_REQUESTED,PLAN_COMPARISON_CREATED,PLAN_TRANSITION_APPROVED,PLAN_TRANSITION_ACTIVATED,PLAN_TRANSITION_BLOCKED)
 
 class InvalidPlanTransition(ValueError): pass
 
@@ -75,7 +91,52 @@ class PlanService:
             proposal=PlanProposal.failed(context,definition.name,definition.version,error); event=PLAN_FAILED
         store.create_proposal(proposal); self._audit(project,event,proposal.event_id,goal_id,{"plan_id":proposal.plan_id,"status":proposal.status.value,"planner":proposal.planner,"principal_id":principal.principal_id})
         return proposal
-    def decide(self,project_name,goal_id,plan_id,decision,*,principal,reason="",modified_output=None):
+    def request_replan(self,project_name,goal_id,source_version_id,reason,*,principal):
+        self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
+        if not isinstance(reason,str) or not reason.strip() or len(reason)>2000:
+            raise ValueError("Re-plan reason is invalid")
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        with store.operation_lock(goal_id):
+            version=store.get_version(goal_id,source_version_id); execution=store.get_execution(goal_id,source_version_id)
+            versions,issues=store.versions(goal_id)
+            if issues or not versions or max(versions,key=lambda item:item.version).version_id!=source_version_id:
+                raise InvalidPlanTransition("replan_source_not_current")
+            if execution.status not in {PlanExecutionStatus.APPROVED,PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED,PlanExecutionStatus.COMPLETED,PlanExecutionStatus.CANCELLED}:
+                raise InvalidPlanTransition("replan_source_state_not_allowed")
+            request=PlanReplanRequest(1,f"replan_{uuid.uuid4().hex}",goal_id,source_version_id,principal.principal_id,reason.strip(),utc_now(),version_fingerprint(version))
+            store.create_replan_request(request)
+        self._durable(project,PLAN_REPLAN_REQUESTED,f"event_{uuid.uuid4().hex}",goal_id,source_version_id,principal.principal_id,{"goal_id":goal_id,"source_version":source_version_id,"request_id":request.request_id,"reason":request.reason})
+        return request
+    def generate_replan(self,project_name,goal_id,request_id,*,principal,planner_name=None):
+        self.authorization.require(principal,Capability.PLAN_GENERATE,project_name)
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        request=store.get_replan_request(goal_id,request_id); source=store.get_version(goal_id,request.source_plan_version)
+        if request.source_fingerprint!=version_fingerprint(source): raise InvalidPlanTransition("replan_source_fingerprint_mismatch")
+        context=self._replan_context(project,store.get_goal(goal_id),source,request); definition=self.planner_registry.definition(planner_name)
+        try:
+            proposal=self.planner_registry.get(planner_name).plan(context)
+            if proposal.goal_id!=goal_id or proposal.project!=project_name or proposal.source_fingerprint!=context.source_fingerprint or proposal.status!=PlanProposalStatus.GENERATED:
+                raise PlannerResultError("Planner returned mismatched proposal identity")
+            proposal=align_proposal_to_source(proposal,source)
+            proposal=replace(proposal,source_plan_version=source.version_id,replan_reason=request.reason,replan_request_id=request.request_id)
+            event=PLAN_GENERATED
+        except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,ValueError) as error:
+            proposal=PlanProposal.failed(context,definition.name,definition.version,error)
+            proposal=replace(proposal,source_plan_version=source.version_id,replan_reason=request.reason,replan_request_id=request.request_id)
+            event=PLAN_FAILED
+        store.create_proposal(proposal); self._audit(project,event,proposal.event_id,goal_id,{"plan_id":proposal.plan_id,"status":proposal.status.value,"planner":proposal.planner,"principal_id":principal.principal_id,"replan_request_id":request_id})
+        if proposal.status==PlanProposalStatus.GENERATED:
+            self.compare(project_name,goal_id,proposal.plan_id,principal=principal)
+        return proposal
+    def compare(self,project_name,goal_id,plan_id,*,principal):
+        self.authorization.require(principal,Capability.PLAN_READ,project_name)
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); proposal=store.get_proposal(goal_id,plan_id)
+        if not proposal.source_plan_version: raise InvalidPlanTransition("proposal_is_not_replan")
+        source=store.get_version(goal_id,proposal.source_plan_version)
+        comparison=compare_plans(source,proposal,accepted_lineages(project,store,source)); store.create_comparison(comparison)
+        self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,source.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value})
+        return comparison
+    def decide(self,project_name,goal_id,plan_id,decision,*,principal,reason="",modified_output=None,high_impact_acknowledged=False):
         self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
         try: selected=PlanDecisionStatus(decision)
         except ValueError as error: raise ValueError("Plan decision is invalid") from error
@@ -83,18 +144,37 @@ class PlanService:
         with store.operation_lock(goal_id):
             goal=store.get_goal(goal_id); proposal=store.get_proposal(goal_id,plan_id)
             if proposal.status!=PlanProposalStatus.GENERATED: raise InvalidPlanTransition("Only generated plans can be decided")
-            if proposal.source_fingerprint!=self._context(project,goal).source_fingerprint: raise InvalidPlanTransition("plan_proposal_stale")
+            expected_fingerprint=(
+                self._replan_context(project,goal,store.get_version(goal_id,proposal.source_plan_version),store.get_replan_request(goal_id,proposal.replan_request_id)).source_fingerprint
+                if proposal.source_plan_version else self._context(project,goal).source_fingerprint
+            )
+            if proposal.source_fingerprint!=expected_fingerprint: raise InvalidPlanTransition("plan_proposal_stale")
             if any(item.plan_id==plan_id for item in store.decisions(goal_id)[0]): raise InvalidPlanTransition("Plan already decided")
-            version=None
+            version=None; transition=None; comparison=None
             if selected in {PlanDecisionStatus.APPROVED,PlanDecisionStatus.MODIFIED}:
                 nodes,edges,summary=proposal.nodes,proposal.edges,proposal.summary
                 if selected==PlanDecisionStatus.MODIFIED:
                     if not modified_output: raise ValueError("Modified approval requires plan JSON")
                     parsed=parse_plan_output(modified_output,self._context(project,goal),planner="operator",planner_version="human",max_nodes=100,max_edges=1000,max_node_description_chars=20000,max_plan_bytes=2*1024*1024)
+                    if proposal.source_plan_version:
+                        parsed=align_proposal_to_source(parsed,store.get_version(goal_id,proposal.source_plan_version))
                     nodes,edges,summary=parsed.nodes,parsed.edges,parsed.summary
                 validate_dag(nodes,edges)
                 versions,_=store.versions(goal_id); current=max(versions,key=lambda x:x.version,default=None)
-                if current:
+                if current and not proposal.source_plan_version:
+                    raise InvalidPlanTransition("replan_request_required")
+                if current and proposal.source_plan_version:
+                    if current.version_id!=proposal.source_plan_version:
+                        raise InvalidPlanTransition("replan_source_not_current")
+                    request=store.get_replan_request(goal_id,proposal.replan_request_id)
+                    if request.source_plan_version!=current.version_id or request.source_fingerprint!=version_fingerprint(current):
+                        raise InvalidPlanTransition("replan_request_stale")
+                    final_proposal=replace(proposal,nodes=nodes,edges=edges,summary=summary)
+                    comparison=compare_plans(current,final_proposal,accepted_lineages(project,store,current))
+                    store.create_comparison(comparison)
+                    if comparison.accepted_node_changes and not high_impact_acknowledged:
+                        raise InvalidPlanTransition("accepted_node_change_acknowledgement_required")
+                elif current:
                     current_execution = store.get_execution(
                         goal_id, current.version_id
                     )
@@ -106,22 +186,19 @@ class PlanService:
                 version=ApprovedPlanVersion(1,f"plan_version_{uuid.uuid4().hex}",goal_id,project_name,plan_id,
                     (current.version+1 if current else 1),(current.version_id if current else None),selected,summary,nodes,edges,
                     principal.principal_id,str(reason)[:2000],utc_now(),f"event_{uuid.uuid4().hex}")
-                store.create_version(version); store.update_goal(replace(goal,status=GoalStatus.OPEN))
+                store.create_version(version)
+                if current is None: store.update_goal(replace(goal,status=GoalStatus.OPEN))
                 if current:
-                    prior = store.get_execution(goal_id, current.version_id)
-                    if prior.status in {
-                        PlanExecutionStatus.COMPLETED,
-                        PlanExecutionStatus.BLOCKED,
-                        PlanExecutionStatus.CANCELLED,
-                    }:
-                        store.update_execution(replace(
-                            prior, status=PlanExecutionStatus.SUPERSEDED
-                        ))
+                    actions=build_node_actions(project,store,current,nodes,edges)
+                    transition=PlanTransition(1,f"transition_{uuid.uuid4().hex}",goal_id,current.version_id,version.version_id,comparison.comparison_id,actions,principal.principal_id,utc_now(),PlanTransitionStatus.APPROVED,bool(high_impact_acknowledged),event_id=f"event_{uuid.uuid4().hex}")
+                    store.create_transition(transition)
             record=PlanDecision(1,f"decision_{uuid.uuid4().hex}",goal_id,plan_id,project_name,selected,principal.principal_id,utc_now(),str(reason)[:2000],version.version_id if version else None,f"event_{uuid.uuid4().hex}")
             store.create_decision(record)
         event={PlanDecisionStatus.APPROVED:PLAN_APPROVED,PlanDecisionStatus.MODIFIED:PLAN_MODIFIED,PlanDecisionStatus.REJECTED:PLAN_REJECTED}[selected]
         if version: self._durable(project,event,version.event_id,goal_id,version.version_id,principal.principal_id,{"goal_id":goal_id,"plan_id":plan_id,"version_id":version.version_id,"version":version.version,"principal_id":principal.principal_id})
         else: self._audit(project,event,record.event_id,goal_id,{"goal_id":goal_id,"plan_id":plan_id,"principal_id":principal.principal_id})
+        if comparison: self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,version.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value,"final_approval":True})
+        if transition: self._durable(project,PLAN_TRANSITION_APPROVED,transition.event_id,goal_id,version.version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version,"comparison_id":transition.comparison_id})
         return record,version
     def activate(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
@@ -129,10 +206,30 @@ class PlanService:
         with store.operation_lock(goal_id):
             version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
             if execution.status==PlanExecutionStatus.COMPLETED: return execution
-            self._materialize(project,store,version)
+            transition,transition_issues=store.transition_for_version(goal_id,version_id)
+            if transition_issues: raise InvalidPlanTransition("plan_transition_history_corrupt")
+            if transition and transition.status==PlanTransitionStatus.ACTIVATED:
+                return execution
+            if execution.status not in {PlanExecutionStatus.APPROVED,PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:
+                raise InvalidPlanTransition("plan_version_not_activatable")
+            if transition:
+                blocking=self._activation_blocker(project,store,goal_id,transition.from_version)
+                if blocking:
+                    blocked=replace(transition,status=PlanTransitionStatus.BLOCKED,blocked_reason=blocking,event_id=f"event_{uuid.uuid4().hex}")
+                    store.update_transition(blocked)
+                    self._durable(project,PLAN_TRANSITION_BLOCKED,blocked.event_id,goal_id,version_id,principal.principal_id,{"transition_id":blocked.transition_id,"reason":blocking})
+                    raise InvalidPlanTransition(blocking)
+            self._materialize(project,store,version,transition=transition)
+            if transition:
+                self._supersede_source(project,store,goal_id,transition.from_version)
+                self._invalidate_old_publish_records(store,goal_id,version_id)
             execution=replace(execution,status=PlanExecutionStatus.ACTIVE,activated_at=execution.activated_at or utc_now(),failure_reason=None)
             store.update_execution(execution); store.update_goal(replace(store.get_goal(goal_id),status=GoalStatus.ACTIVE))
-        self._audit(project,PLAN_ACTIVATED,f"event_{uuid.uuid4().hex}",goal_id,{"version_id":version_id,"principal_id":principal.principal_id})
+            if transition:
+                transition=store.update_transition(replace(transition,status=PlanTransitionStatus.ACTIVATED,activated_at=transition.activated_at or utc_now(),blocked_reason=None,event_id=f"event_{uuid.uuid4().hex}"))
+        if transition:
+            self._durable(project,PLAN_TRANSITION_ACTIVATED,transition.event_id,goal_id,version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version})
+        else:self._audit(project,PLAN_ACTIVATED,f"event_{uuid.uuid4().hex}",goal_id,{"version_id":version_id,"principal_id":principal.principal_id})
         return self.reconcile_version(project_name,goal_id,version_id)
     def reconcile_project(self,project_name):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); results=[]
@@ -164,7 +261,10 @@ class PlanService:
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
             version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
-            self._materialize(project,store,version); links={x.node_id:x for x in store.links(goal_id,version_id)[0]}; tasks=TaskStore(project)
+            if execution.status not in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:
+                return execution
+            transition,_=store.transition_for_version(goal_id,version_id)
+            self._materialize(project,store,version,transition=transition); links={x.node_id:x for x in store.links(goal_id,version_id)[0]}; tasks=TaskStore(project)
             states={node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state) for node in version.nodes}
             incoming={node.node_id:[] for node in version.nodes}
             for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
@@ -184,6 +284,8 @@ class PlanService:
             event_id=execution.terminal_event_id or (f"event_{uuid.uuid4().hex}" if terminal_changed else None)
             execution=replace(execution,status=new_status,completed_at=(utc_now() if new_status==PlanExecutionStatus.COMPLETED else execution.completed_at),failure_reason=reason,terminal_event_id=event_id)
             store.update_execution(execution)
+            if new_status==PlanExecutionStatus.COMPLETED and transition and transition.status==PlanTransitionStatus.ACTIVATED:
+                store.update_transition(replace(transition,status=PlanTransitionStatus.COMPLETED,completed_at=utc_now()))
             goal=store.get_goal(goal_id); goal_status=GoalStatus.COMPLETED if new_status==PlanExecutionStatus.COMPLETED else GoalStatus.BLOCKED if new_status==PlanExecutionStatus.BLOCKED else GoalStatus.ACTIVE
             store.update_goal(replace(goal,status=goal_status))
         if terminal_changed: self._durable(project,PLAN_COMPLETED if new_status==PlanExecutionStatus.COMPLETED else PLAN_BLOCKED,event_id,goal_id,version_id,"service:plan-scheduler",{"goal_id":goal_id,"version_id":version_id,"result":new_status.value,"reason":reason})
@@ -205,20 +307,40 @@ class PlanService:
         return tuple(snapshots),tuple(order)
     def details(self,project_name,goal_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
-        proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id); output=[]; issues=[*proposal_issues,*decision_issues,*version_issues]
+        proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id)
+        requests,request_issues=store.replan_requests(goal_id); comparisons,comparison_issues=store.comparisons(goal_id); transitions,transition_issues=store.transitions(goal_id)
+        transition_by_version={item.to_version:item for item in transitions}; output=[]; issues=[*proposal_issues,*decision_issues,*version_issues,*request_issues,*comparison_issues,*transition_issues]
         for version in versions:
-            links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x.task_id for x in links}; tasks=TaskStore(project); nodes=[]
+            links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x for x in links}; tasks=TaskStore(project); nodes=[]
+            transition=transition_by_version.get(version.version_id); action_by_node={item.node_id:item for item in transition.node_actions} if transition else {}
             for node in version.nodes:
-                state=tasks.get_task(mapping[node.node_id]).state if node.node_id in mapping else None
-                item=node.to_dict(); item.update({"task_id":mapping.get(node.node_id),"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id]}); nodes.append(item)
-            value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes}); output.append(value)
-        return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"versions":output,"issues":[item.error for item in issues]}
+                link=mapping.get(node.node_id); state=tasks.get_task(link.task_id).state if link else None; action=action_by_node.get(node.node_id)
+                reviews,_=ReviewStore(project).scan(link.task_id) if link else ([],[]); latest=max(reviews,key=lambda record:record.created_at,default=None)
+                item=node.to_dict(); item.update({"task_id":link.task_id if link else None,"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id],"migration_action":action.action.value if action else None,"migration_reason":action.reason if action else None,"reuse_provenance":link.to_dict() if link and link.reused_task_id else None,"blocked_reason":state.error if state and state.status==TaskStatus.BLOCKED else None,"implementer":(state.completed_by or state.selected_agent or state.agent) if state else None,"reviewer":latest.reviewer if latest else None,"human_review_status":latest.status.value if latest else "not_started"}); nodes.append(item)
+            value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
+        return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],"transitions":[x.to_dict() for x in transitions],"versions":output,"issues":[item.error for item in issues]}
     def _context(self,project,goal):
         policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.conventions_path.read_text(encoding="utf-8")[:16000]
         fingerprint=goal_fingerprint(goal.title,goal.description,policy.get("fingerprint"),1)
         return PlannerContext(goal.goal_id,project.project_name,goal.title,goal.description,policy,tuple(x.value for x in AgentTaskCapability),tuple(self.agent_registry.keys()),conventions,fingerprint,1)
-    def _materialize(self,project,store,version):
+    def _replan_context(self,project,goal,source,request):
+        base=self._context(project,goal); redactor=ConservativeContextRedactor(); details=self.details(project.project_name,goal.goal_id)
+        selected=next(item for item in details["versions"] if item["version_id"]==source.version_id)
+        nodes=[]
+        for item in selected["nodes"]:
+            nodes.append({"node_key":item["node_key"],"lineage_node_id":item.get("lineage_node_id") or item["node_id"],"title":redactor.redact_text(item["title"],max_chars=300),"description":redactor.redact_text(item["description"],max_chars=2000),"status":item["derived_status"],"accepted":item["derived_status"]=="accepted","required_capabilities":item.get("required_capabilities") or [],"preferred_capabilities":item.get("preferred_capabilities") or [],"requested_agent":item.get("requested_agent") or "auto","depends_on":item.get("depends_on") or []})
+        context={"source_version_id":source.version_id,"source_version":source.version,"summary":redactor.redact_text(source.summary,max_chars=4000),"nodes":nodes,"edges":[edge.to_dict() for edge in source.edges],"operator_reason":redactor.redact_text(request.reason,max_chars=2000)}
+        fingerprint="sha256:"+hashlib.sha256(f"{request.request_id}:{request.source_fingerprint}".encode()).hexdigest()
+        return replace(base,source_fingerprint=fingerprint,planner_context_version=2,replan_context=context)
+    def _materialize(self,project,store,version,transition=None):
         tasks=TaskStore(project); existing={x.node_id:x for x in store.links(version.goal_id,version.version_id)[0]}; goal=store.get_goal(version.goal_id)
+        actions={item.node_id:item for item in transition.node_actions} if transition else {}
+        if transition:
+            source=store.get_version(version.goal_id,transition.from_version)
+            fresh={item.node_id:item for item in build_node_actions(project,store,source,version.nodes,version.edges)}
+            for node_id,action in actions.items():
+                if action.action==PlanNodeActionType.REUSE and fresh.get(node_id)!=action:
+                    raise InvalidPlanTransition("reuse_provenance_stale")
         incoming = {node.node_id: [] for node in version.nodes}
         labels = {node.node_id: node.node_key for node in version.nodes}
         for edge in version.edges:
@@ -226,6 +348,11 @@ class PlanService:
         for node in version.nodes:
             digest=hashlib.sha256(f"{version.version_id}:{node.node_id}".encode()).hexdigest()[:24]; task_id=f"task_plan_{digest}"
             if node.node_id not in existing:
+                action=actions.get(node.node_id)
+                if action and action.action==PlanNodeActionType.REUSE:
+                    if not action.reused_task_id or not action.accepted_snapshot: raise InvalidPlanTransition("reuse_provenance_incomplete")
+                    store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,action.reused_task_id,utc_now(),action.reused_from_plan_version,action.reused_task_id,action.accepted_snapshot))
+                    continue
                 dependencies = ", ".join(
                     labels[item] for item in sorted(incoming[node.node_id])
                 ) or "none"
@@ -239,6 +366,34 @@ class PlanService:
                     state=tasks.get_task(task_id).state
                     if state.plan_version_id!=version.version_id or state.plan_node_id!=node.node_id: raise InvalidPlanTransition("plan_task_reconciliation_uncertain")
                 store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,task_id,utc_now()))
+    def _activation_blocker(self,project,store,goal_id,source_version_id):
+        source=store.get_version(goal_id,source_version_id)
+        # Resolve through links so running and human review-pending work fail closed.
+        links={item.node_id:item for item in store.links(goal_id,source_version_id)[0]}; tasks=TaskStore(project)
+        for node in source.nodes:
+            link=links.get(node.node_id)
+            if not link: continue
+            state=self._node_state(project,tasks.get_task(link.task_id).state)
+            if state in {"running","retry_wait","cancel_requested"}: return "source_plan_has_running_nodes"
+            if state=="review_pending": return "source_plan_has_review_pending_nodes"
+        return None
+    def _supersede_source(self,project,store,goal_id,source_version_id):
+        source=store.get_version(goal_id,source_version_id)
+        tasks=TaskStore(project); links,_=store.links(goal_id,source_version_id)
+        for link in links:
+            task=tasks.get_task(link.task_id).state
+            if task.status in {TaskStatus.QUEUED,TaskStatus.BLOCKED}: tasks.mark_dependency_blocked(task.id,"plan_superseded")
+        execution=store.get_execution(goal_id,source_version_id)
+        if execution.status!=PlanExecutionStatus.SUPERSEDED: store.update_execution(replace(execution,status=PlanExecutionStatus.SUPERSEDED))
+    def _invalidate_old_publish_records(self,store,goal_id,current_version_id):
+        publishes,_=store.publishes(goal_id); published_integrations={item.integration_id for item in publishes if item.status.value=="published"}
+        integrations,_=store.integrations(goal_id)
+        for record in integrations:
+            if record.plan_version_id!=current_version_id and record.integration_id not in published_integrations and record.status.value!="superseded":
+                store.update_integration(replace(record,status=record.status.__class__.SUPERSEDED))
+        for record in publishes:
+            if record.plan_version_id!=current_version_id and record.status.value not in {"published","cancelled","superseded"}:
+                store.update_publish(replace(record,status=record.status.__class__.SUPERSEDED,failure_reason="plan_version_superseded"))
     def _node_state(self,project,state):
         if state is None:return "unmaterialized"
         reviews,_=ReviewStore(project).scan(state.id); latest=max(reviews,key=lambda x:x.created_at,default=None)
