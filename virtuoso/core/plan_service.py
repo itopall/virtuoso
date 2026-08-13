@@ -37,7 +37,8 @@ from virtuoso.storage.task_store import TaskStore
 PLAN_GENERATED="plan.generated"; PLAN_FAILED="plan.failed"; PLAN_APPROVED="plan.approved"
 PLAN_MODIFIED="plan.modified"; PLAN_REJECTED="plan.rejected"; PLAN_ACTIVATED="plan.activated"
 PLAN_COMPLETED="plan.completed"; PLAN_BLOCKED="plan.blocked"
-PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED)
+PLAN_CANCELLED="plan.cancelled"
+PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED)
 
 class InvalidPlanTransition(ValueError): pass
 
@@ -49,7 +50,11 @@ class PlanService:
         self.dispatcher_factory=dispatcher_factory; self.event_retry_seconds=event_retry_seconds
     def planner_names(self): return self.planner_registry.keys()
     def list_goals(self,project_name):
-        project=ProjectStore.from_name(self.projects_root,project_name); return PlanStore(project).scan_goals()
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        goals,issues=store.scan_goals(); nested=store.scan_issues()
+        known={(str(item.path),item.record_type,item.error) for item in issues}
+        issues.extend(item for item in nested if (str(item.path),item.record_type,item.error) not in known)
+        return goals,issues
     def create_goal(self,project_name,title,description,*,principal):
         self.authorization.require(principal,Capability.PLAN_GENERATE,project_name)
         if not isinstance(title,str) or not title.strip() or len(title)>300: raise ValueError("Goal title is invalid")
@@ -102,6 +107,16 @@ class PlanService:
                     (current.version+1 if current else 1),(current.version_id if current else None),selected,summary,nodes,edges,
                     principal.principal_id,str(reason)[:2000],utc_now(),f"event_{uuid.uuid4().hex}")
                 store.create_version(version); store.update_goal(replace(goal,status=GoalStatus.OPEN))
+                if current:
+                    prior = store.get_execution(goal_id, current.version_id)
+                    if prior.status in {
+                        PlanExecutionStatus.COMPLETED,
+                        PlanExecutionStatus.BLOCKED,
+                        PlanExecutionStatus.CANCELLED,
+                    }:
+                        store.update_execution(replace(
+                            prior, status=PlanExecutionStatus.SUPERSEDED
+                        ))
             record=PlanDecision(1,f"decision_{uuid.uuid4().hex}",goal_id,plan_id,project_name,selected,principal.principal_id,utc_now(),str(reason)[:2000],version.version_id if version else None,f"event_{uuid.uuid4().hex}")
             store.create_decision(record)
         event={PlanDecisionStatus.APPROVED:PLAN_APPROVED,PlanDecisionStatus.MODIFIED:PLAN_MODIFIED,PlanDecisionStatus.REJECTED:PLAN_REJECTED}[selected]
@@ -128,6 +143,23 @@ class PlanService:
                 execution=store.get_execution(goal.goal_id,version.version_id)
                 if execution.status in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}: results.append(self.reconcile_version(project_name,goal.goal_id,version.version_id))
         return results
+    def cancel(self,project_name,goal_id,version_id,*,principal):
+        self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        with store.operation_lock(goal_id):
+            version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
+            if execution.status==PlanExecutionStatus.CANCELLED:return execution
+            if execution.status in {PlanExecutionStatus.COMPLETED,PlanExecutionStatus.SUPERSEDED}:raise InvalidPlanTransition("settled_plan_cannot_be_cancelled")
+            tasks=TaskStore(project); links,_=store.links(goal_id,version_id)
+            states=[tasks.get_task(item.task_id).state for item in links]
+            if any(item.status in {TaskStatus.RUNNING,TaskStatus.CANCEL_REQUESTED,TaskStatus.RETRY_WAIT} for item in states):raise InvalidPlanTransition("plan_has_active_nodes")
+            for item in states:
+                if item.status in {TaskStatus.QUEUED,TaskStatus.BLOCKED}:tasks.mark_dependency_blocked(item.id,"plan_cancelled")
+            event_id=execution.terminal_event_id or f"event_{uuid.uuid4().hex}"
+            cancelled=replace(execution,status=PlanExecutionStatus.CANCELLED,completed_at=utc_now(),failure_reason="plan_cancelled",terminal_event_id=event_id,cancelled_by=principal.principal_id,cancelled_at=utc_now())
+            store.update_execution(cancelled); store.update_goal(replace(store.get_goal(goal_id),status=GoalStatus.CANCELLED))
+        self._durable(project,PLAN_CANCELLED,event_id,goal_id,version_id,principal.principal_id,{"goal_id":goal_id,"version_id":version_id,"result":"cancelled","principal_id":principal.principal_id})
+        return cancelled
     def reconcile_version(self,project_name,goal_id,version_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
@@ -173,14 +205,14 @@ class PlanService:
         return tuple(snapshots),tuple(order)
     def details(self,project_name,goal_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
-        proposals,_=store.proposals(goal_id); decisions,_=store.decisions(goal_id); versions,_=store.versions(goal_id); output=[]
+        proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id); output=[]; issues=[*proposal_issues,*decision_issues,*version_issues]
         for version in versions:
-            links,_=store.links(goal_id,version.version_id); mapping={x.node_id:x.task_id for x in links}; tasks=TaskStore(project); nodes=[]
+            links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x.task_id for x in links}; tasks=TaskStore(project); nodes=[]
             for node in version.nodes:
                 state=tasks.get_task(mapping[node.node_id]).state if node.node_id in mapping else None
                 item=node.to_dict(); item.update({"task_id":mapping.get(node.node_id),"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id]}); nodes.append(item)
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes}); output.append(value)
-        return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"versions":output}
+        return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"versions":output,"issues":[item.error for item in issues]}
     def _context(self,project,goal):
         policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.conventions_path.read_text(encoding="utf-8")[:16000]
         fingerprint=goal_fingerprint(goal.title,goal.description,policy.get("fingerprint"),1)

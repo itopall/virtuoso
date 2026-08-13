@@ -310,18 +310,16 @@ class EventOutboxReconciler:
                 if not execution.terminal_event_id or execution.status.value not in {
                     "completed",
                     "blocked",
+                    "cancelled",
                 }:
                     continue
                 rebuilt += self._create_plan_outbox_if_missing(
                     execution.terminal_event_id,
-                    (
-                        "plan.completed"
-                        if execution.status.value == "completed"
-                        else "plan.blocked"
-                    ),
+                    {"completed": "plan.completed", "blocked": "plan.blocked",
+                     "cancelled": "plan.cancelled"}[execution.status.value],
                     goal.goal_id,
                     version.version_id,
-                    "service:plan-scheduler",
+                    execution.cancelled_by or "service:plan-scheduler",
                     execution.completed_at or version.approved_at,
                     {
                         "goal_id": goal.goal_id,
@@ -329,6 +327,54 @@ class EventOutboxReconciler:
                         "result": execution.status.value,
                         "reason": execution.failure_reason,
                     },
+                    issues,
+                )
+            integrations, integration_issues = store.integrations(goal.goal_id)
+            issues.extend(
+                OutboxIssue(item.project, item.path, item.record_type, item.error)
+                for item in integration_issues
+            )
+            for integration in integrations:
+                if not integration.event_id or integration.status.value not in {
+                    "composed", "ready", "failed", "conflicted", "validation_failed"
+                }:
+                    continue
+                failed = integration.status.value in {
+                    "failed", "conflicted", "validation_failed"
+                }
+                rebuilt += self._create_plan_outbox_if_missing(
+                    integration.event_id,
+                    "plan.integration_failed" if failed else "plan.integration_completed",
+                    goal.goal_id,
+                    integration.integration_id,
+                    "service:plan-integration",
+                    integration.completed_at or integration.created_at,
+                    {"integration_id": integration.integration_id,
+                     "integration_commit": integration.integration_commit,
+                     "result": integration.status.value,
+                     "reason": integration.failure_reason},
+                    issues,
+                )
+            publishes, publish_issues = store.publishes(goal.goal_id)
+            issues.extend(
+                OutboxIssue(item.project, item.path, item.record_type, item.error)
+                for item in publish_issues
+            )
+            for publish in publishes:
+                if not publish.event_id or publish.status.value not in {"published", "failed"}:
+                    continue
+                rebuilt += self._create_plan_outbox_if_missing(
+                    publish.event_id,
+                    "plan.publish_completed" if publish.status.value == "published" else "plan.publish_failed",
+                    goal.goal_id,
+                    publish.publish_id,
+                    publish.authorized_by or "service:plan-publish",
+                    publish.completed_at or publish.created_at,
+                    {"publish_id": publish.publish_id,
+                     "integration_id": publish.integration_id,
+                     "merge_commit": publish.merge_commit,
+                     "result": publish.status.value,
+                     "reason": publish.failure_reason},
                     issues,
                 )
         return rebuilt, issues

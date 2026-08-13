@@ -151,6 +151,7 @@ from .publish import PublishService
 from .cleanup import CleanupService
 from .models import RetentionPolicy
 from .plan_service import PlanService, PLAN_EVENTS, InvalidPlanTransition
+from .plan_publish import PlanPublishService, PLAN_PUBLISH_EVENTS
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -203,6 +204,7 @@ ALL_EVENTS = (
     REVIEW_ADVISORY_GENERATED,
     REVIEW_ADVISORY_FAILED,
     *PLAN_EVENTS,
+    *PLAN_PUBLISH_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -469,6 +471,20 @@ class CoordinationService:
             dispatcher_factory=self._dispatcher,
             event_retry_seconds=self.event_outbox_retry_seconds,
         )
+        self.plan_publish_service = (
+            PlanPublishService(
+                projects_root=self.projects_root,
+                integration_root=integration_root
+                or self.projects_root / ".virtuoso" / "integration",
+                vcs=publish_vcs,
+                validation_pipeline=validation_pipeline,
+                authorization=self.authorization,
+                dispatcher_factory=self._dispatcher,
+                allowed_publish_branches=allowed_publish_branches,
+            )
+            if publish_vcs is not None and validation_pipeline is not None
+            else None
+        )
 
     def can(
         self,
@@ -573,7 +589,36 @@ class CoordinationService:
 
     def get_plan_details(self, project_name, goal_id, *, principal=None):
         if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goal", resource_id=goal_id)
-        return self.plan_service.details(project_name, goal_id)
+        details = self.plan_service.details(project_name, goal_id)
+        if self.plan_publish_service is not None:
+            publish_details = self.plan_publish_service.details(project_name, goal_id)
+            details["integrations"] = publish_details["integrations"]
+            details["plan_publishes"] = publish_details["plan_publishes"]
+            details["issues"] = [*details.get("issues", []), *publish_details.get("issues", [])]
+        return details
+
+    def create_plan_integration(self, project_name, goal_id, version_id, target_branch=None, *, principal):
+        if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        return self.plan_publish_service.create_integration(project_name, goal_id, version_id, target_branch, principal=principal)
+
+    def validate_plan_integration(self, project_name, goal_id, integration_id, *, principal):
+        if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        return self.plan_publish_service.validate_integration(project_name, goal_id, integration_id, principal=principal)
+
+    def create_plan_publish_proposal(self, project_name, goal_id, integration_id, *, principal):
+        if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        return self.plan_publish_service.create_publish_proposal(project_name, goal_id, integration_id, principal=principal)
+
+    def preflight_plan_publish(self, project_name, goal_id, publish_id, *, principal):
+        if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        return self.plan_publish_service.preflight(project_name, goal_id, publish_id, principal=principal)
+
+    def publish_plan(self, project_name, goal_id, publish_id, *, principal):
+        if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        return self.plan_publish_service.publish(project_name, goal_id, publish_id, principal=principal)
+
+    def cancel_plan(self, project_name, goal_id, version_id, *, principal):
+        return self.plan_service.cancel(project_name, goal_id, version_id, principal=principal)
 
     def reconcile_plans(self, project_name=None):
         projects=[project_name] if project_name else self.list_projects(); output=[]
@@ -2555,6 +2600,8 @@ class CoordinationService:
                     self.publish_service.reconcile(name)
                 if self.cleanup_service is not None:
                     self.cleanup_service.reconcile(name)
+                if self.plan_publish_service is not None:
+                    self.plan_publish_service.reconcile(name)
                 result = EventOutboxReconciler(
                     tasks,
                     self._dispatcher(project),

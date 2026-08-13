@@ -36,7 +36,10 @@
       "publish.propose",
       "publish.preflight",
       "publish.execute",
-      "publish.cancel"
+      "publish.cancel",
+      "plan.publish.propose",
+      "plan.publish.preflight",
+      "plan.publish.execute"
     ],
     "coding-agent": [
       "code.execute",
