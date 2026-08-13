@@ -546,6 +546,8 @@ def _format_task(task) -> str:
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
     resolution = task.get("requirement_resolution") or {}
+    suggestions = task.get("requirement_suggestions") or []
+    latest_suggestion = suggestions[-1] if suggestions else {}
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -558,6 +560,9 @@ def _format_task(task) -> str:
         f"Requirements: {', '.join(resolution.get('required_capabilities') or []) or 'code.modify (default)'}\n"
         f"Preferred: {', '.join(resolution.get('preferred_capabilities') or []) or '-'}\n"
         f"Policy: {resolution.get('policy_fingerprint') or 'none'}\n"
+        f"Advisory suggestion: {latest_suggestion.get('status') or 'none'} · "
+        f"{latest_suggestion.get('suggested_task_kind') or '-'} · "
+        f"{float(latest_suggestion.get('confidence') or 0.0) * 100:.0f}%\n"
         f"Attempts/Retries: {task.get('attempt_count', 0)} / "
         f"{task.get('retry_count', 0)}\n"
         f"PID: {task.get('active_pid') or '-'}\n"

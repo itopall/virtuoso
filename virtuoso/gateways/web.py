@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
+from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
@@ -106,6 +107,19 @@ def create_app(
         )
         if not task_rows:
             task_rows = '<tr><td colspan="14">Henüz görev yok</td></tr>'
+        suggestion_rows = "".join(
+            _suggestion_rows(
+                item.to_dict(),
+                frozenset(
+                    capability.value for capability in Capability
+                    if coordination.can(principal, capability, item.state.project)
+                ),
+                coordination.analyzer_names(),
+            )
+            for item in visible_tasks
+        )
+        if not suggestion_rows:
+            suggestion_rows = '<tr><td colspan="9">No requirement suggestions</td></tr>'
         issue_rows = "".join(_issue_row(item) for item in issues[:50])
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
@@ -211,6 +225,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
 <th>Attempts / Retries</th><th>Validation</th><th>Review</th><th>Snapshot</th>
 <th>PID</th><th>Heartbeat</th><th>Updated</th><th>Last error</th><th>Actions</th>
 </tr></thead><tbody>{task_rows}</tbody></table></section>
+<section class="card"><h2>Requirement Suggestions</h2>
+<p>Advisory only; confidence never accepts or routes automatically.</p>
+<table><thead><tr><th>Task</th><th>Analyzer</th><th>Required</th><th>Preferred</th>
+<th>Kind</th><th>Confidence</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead>
+<tbody>{suggestion_rows}</tbody></table></section>
 <section class="card"><h2>Task Workspaces</h2><table><thead><tr>
 <th>Workspace</th><th>Task</th><th>Project</th><th>Status</th><th>Branch</th>
 <th>Base</th><th>Path</th><th>Changes</th>
@@ -446,6 +465,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         required_capabilities: str = Form(""),
         preferred_capabilities: str = Form(""),
         excluded_agents: str = Form(""),
+        task_description: Optional[str] = Form(None),
     ):
         try:
             return coordination.amend_task_requirements(
@@ -455,7 +475,87 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 required_capabilities=_csv(required_capabilities),
                 preferred_capabilities=_csv(preferred_capabilities),
                 excluded_agents=_csv(excluded_agents),
+                task_description=(
+                    task_description if isinstance(task_description, str) else None
+                ),
             ).state.to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidTaskTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/tasks/{project}/{task_id}/suggestions/analyze")
+    def analyze_requirements(
+        project: str,
+        task_id: str,
+        analyzer_name: Optional[str] = Form(None),
+    ):
+        try:
+            selected = analyzer_name.strip() if analyzer_name else None
+            return coordination.analyze_task_requirements(
+                project,
+                task_id,
+                principal=principal,
+                analyzer_name=selected,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidTaskTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
+        "/tasks/{project}/{task_id}/suggestions/{suggestion_id}/{decision}"
+    )
+    def decide_suggestion(
+        project: str,
+        task_id: str,
+        suggestion_id: str,
+        decision: str,
+        required_capabilities: list[str] = Form([]),
+        preferred_capabilities: list[str] = Form([]),
+        reason: str = Form(""),
+    ):
+        try:
+            return coordination.decide_requirement_suggestion(
+                project,
+                task_id,
+                suggestion_id,
+                decision,
+                principal=principal,
+                required_capabilities=(
+                    required_capabilities
+                    if decision == "modified" and isinstance(required_capabilities, list)
+                    else () if decision == "modified" else None
+                ),
+                preferred_capabilities=(
+                    preferred_capabilities
+                    if decision == "modified" and isinstance(preferred_capabilities, list)
+                    else () if decision == "modified" else None
+                ),
+                reason=reason if isinstance(reason, str) else "",
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except InvalidTaskTransition as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/suggestions/{suggestion_id}/preview"
+    )
+    def preview_suggestion(project: str, task_id: str, suggestion_id: str):
+        try:
+            return coordination.preview_requirement_suggestion(
+                project,
+                task_id,
+                suggestion_id,
+                principal=principal,
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidTaskTransition as error:
@@ -876,6 +976,77 @@ def _routing_policy_error_row(project, error):
         f"<tr><td>{html.escape(project)}</td><td colspan=\"4\">invalid policy: "
         f"{html.escape(error[:240])}</td><td>blocked</td></tr>"
     )
+
+
+def _suggestion_rows(task, permissions, analyzer_names):
+    project = html.escape(str(task["project"]))
+    task_id = html.escape(str(task["id"]))
+    rows = []
+    suggestions = task.get("requirement_suggestions") or []
+    if (
+        task.get("status") == TaskStatus.QUEUED.value
+        and not task.get("started_at")
+        and _has(permissions, Capability.REQUIREMENTS_ANALYZE)
+        and analyzer_names
+    ):
+        options = "".join(
+            f'<option value="{html.escape(name)}">{html.escape(name)}</option>'
+            for name in analyzer_names
+        )
+        rows.append(
+            f"<tr><td><code>{task_id}</code></td><td colspan=\"7\">"
+            "Generate a new immutable advisory suggestion</td>"
+            f'<td><form method="post" action="/tasks/{project}/{task_id}/suggestions/analyze">'
+            f'<select name="analyzer_name">{options}</select>'
+            '<button type="submit">Analyze Requirements</button></form></td></tr>'
+        )
+    capability_options = "".join(
+        f'<option value="{html.escape(item.value)}">{html.escape(item.value)}</option>'
+        for item in AgentTaskCapability
+    )
+    for suggestion in suggestions:
+        suggestion_id = html.escape(str(suggestion["suggestion_id"]))
+        status = str(suggestion.get("status") or "generated")
+        actions = ""
+        if (
+            status == "generated"
+            and suggestion.get("fresh")
+            and task.get("status") == TaskStatus.QUEUED.value
+            and not task.get("started_at")
+            and _has(permissions, Capability.REQUIREMENTS_DECIDE)
+        ):
+            base = f"/tasks/{project}/{task_id}/suggestions/{suggestion_id}"
+            actions += (
+                f'<a href="{base}/preview">If accepted: preview routing</a>'
+                f'<form method="post" action="{base}/accepted">'
+                '<button type="submit">Accept Exact</button></form>'
+                f'<form method="post" action="{base}/modified">'
+                '<label>Required</label><select multiple name="required_capabilities">'
+                f"{capability_options}</select>"
+                '<label>Preferred</label><select multiple name="preferred_capabilities">'
+                f"{capability_options}</select>"
+                '<input name="reason" maxlength="2000" placeholder="Modification reason">'
+                '<button type="submit">Modify &amp; Accept</button></form>'
+                f'<form method="post" action="{base}/rejected">'
+                '<input name="reason" maxlength="2000" placeholder="Rejection reason">'
+                '<button type="submit">Reject</button></form>'
+            )
+        decision = suggestion.get("decision") or {}
+        rows.append(
+            f"<tr><td><code>{task_id}</code><br><code>{suggestion_id}</code></td>"
+            f"<td>{html.escape(str(suggestion.get('analyzer') or '-'))}<br>"
+            f"{html.escape(str(suggestion.get('analyzer_version') or '-'))}</td>"
+            f"<td>{html.escape(', '.join(suggestion.get('suggested_required_capabilities') or []) or '-')}</td>"
+            f"<td>{html.escape(', '.join(suggestion.get('suggested_preferred_capabilities') or []) or '-')}</td>"
+            f"<td>{html.escape(str(suggestion.get('suggested_task_kind') or '-'))}</td>"
+            f"<td>{float(suggestion.get('confidence') or 0.0) * 100:.0f}%</td>"
+            f"<td>{html.escape(str(suggestion.get('reason') or '-')[:2000])}"
+            f"<br>{html.escape(str(suggestion.get('failure_reason') or '')[:500])}</td>"
+            f"<td>{html.escape(status)} · fresh={bool(suggestion.get('fresh'))}"
+            f"<br>by {html.escape(str(decision.get('decided_by') or '-'))}</td>"
+            f'<td class="actions">{actions or "No action"}</td></tr>'
+        )
+    return "".join(rows)
 
 
 def _csv(value):
