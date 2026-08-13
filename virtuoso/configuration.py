@@ -68,6 +68,9 @@ class Settings:
     max_delegations_per_task: int = 3
     max_delegated_tasks_per_plan: int = 10
     max_delegation_proposals_per_manifest: int = 3
+    cost_per_input_token: Optional[str] = None
+    cost_per_output_token: Optional[str] = None
+    usage_currency: str = "USD"
     publish_targets: Tuple[str, ...] = ()
     integration_root: Optional[Path] = None
     authorization_config: Optional[Path] = None
@@ -137,6 +140,13 @@ class Settings:
             raise ConfigurationError("Artifact limits must be positive")
         if self.max_delegation_depth<0 or min(self.max_delegations_per_task,self.max_delegated_tasks_per_plan,self.max_delegation_proposals_per_manifest)<=0:
             raise ConfigurationError("Delegation limits must be valid")
+        if bool(self.cost_per_input_token) != bool(self.cost_per_output_token):
+            raise ConfigurationError("Both usage token cost rates must be configured together")
+        try:
+            from .core.observability import UsageCostRates
+            UsageCostRates(self.cost_per_input_token,self.cost_per_output_token,self.usage_currency)
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from error
         if any(not item.strip() for item in self.publish_targets):
             raise ConfigurationError("Publish targets must not be empty")
         if self.integration_root is not None:
@@ -272,6 +282,9 @@ class Settings:
             max_delegations_per_task=int(values.get("VIRTUOSO_MAX_DELEGATIONS_PER_TASK","3")),
             max_delegated_tasks_per_plan=int(values.get("VIRTUOSO_MAX_DELEGATED_TASKS_PER_PLAN","10")),
             max_delegation_proposals_per_manifest=int(values.get("VIRTUOSO_MAX_DELEGATION_PROPOSALS_PER_MANIFEST","3")),
+            cost_per_input_token=values.get("VIRTUOSO_COST_PER_INPUT_TOKEN") or None,
+            cost_per_output_token=values.get("VIRTUOSO_COST_PER_OUTPUT_TOKEN") or None,
+            usage_currency=values.get("VIRTUOSO_USAGE_CURRENCY","USD"),
             publish_targets=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_PUBLISH_TARGETS", "").split(",")

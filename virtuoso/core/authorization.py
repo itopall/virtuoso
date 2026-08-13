@@ -75,6 +75,9 @@ class Capability(str, Enum):
     DELEGATION_CONTINUE = "delegation.continue"
     QUARANTINE_ACKNOWLEDGE = "quarantine.acknowledge"
     QUARANTINE_EXPORT = "quarantine.export"
+    OBSERVABILITY_READ = "observability.read"
+    OBSERVABILITY_EXPORT = "observability.export"
+    OBSERVABILITY_RETRY = "observability.retry"
 
 
 KNOWN_CAPABILITIES = frozenset(item.value for item in Capability)
@@ -102,6 +105,8 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.DELEGATION_CONTINUE,
         Capability.QUARANTINE_ACKNOWLEDGE,
         Capability.QUARANTINE_EXPORT,
+        Capability.OBSERVABILITY_EXPORT,
+        Capability.OBSERVABILITY_RETRY,
     }
 )
 

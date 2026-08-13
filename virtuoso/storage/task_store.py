@@ -300,6 +300,31 @@ class TaskStore:
             raise FileExistsError(f"Attempt already recorded: {task_id}/{attempt}")
         return attempt_path
 
+    def get_attempt(self, task_id: str, attempt: int) -> dict:
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            raise ValueError("Attempt must be a positive integer")
+        record = self.get_task(task_id)
+        path = record.state_path.parent / "attempts" / f"attempt_{attempt:03d}.json"
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict) or payload.get("attempt") != attempt:
+            raise ValueError("Attempt record identity mismatch")
+        return payload
+
+    def scan_attempts(self, task_id: str) -> Tuple[List[dict], List[StorageIssue]]:
+        record = self.get_task(task_id)
+        root = record.state_path.parent / "attempts"
+        values, issues = [], []
+        if not root.is_dir():
+            return values, issues
+        for path in sorted(root.glob("attempt_*.json")):
+            try:
+                number = int(path.stem.split("_", 1)[1])
+                values.append(self.get_attempt(task_id, number))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                issues.append(StorageIssue(self.project.project_name, path, "attempt_state", str(error)))
+        return values, issues
+
     def begin_attempt(self, task_id: str, agent: str) -> TaskRecord:
         with self._task_lock(task_id, f"begin-attempt:{agent}"):
             record = self.get_task(task_id)

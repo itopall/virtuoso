@@ -103,16 +103,21 @@ class DelegationService:
         for op in records:
             if op.status=="committed":continue
             try:
-                if op.operation_type=="delegation_materialization":
-                    v=op.intent
-                    p=DelegationProposal.from_dict(v["proposal"]);s=ApprovedDelegationSpec.from_dict(v["spec"]);d=DelegationDecision.from_dict(v["decision"]);store=DelegationStore(project);parent=TaskStore(project).get_task(p.parent_task_id).state;link=self._materialize(project,store,p,s,d,parent);self._emit_materialization_events(project,p,d,link);journal.commit(op.operation_id,utc_now());result.append(op.operation_id)
-                elif op.operation_type=="parent_continuation":
-                    record=TaskContinuationRequest.from_dict(op.intent["continuation"])
-                    self._resume_continuation(project,record);self._emit_continuation_event(project,record)
-                    journal.commit(op.operation_id,utc_now());result.append(op.operation_id)
-                else:raise DelegationTransitionError("filesystem_operation_type_unknown")
+                if self._reconcile_operation(project,op):result.append(op.operation_id)
             except Exception as e:issues.append((journal.root/op.operation_id,"filesystem_operation_ambiguous",str(e)))
         return result,issues
+    def reconcile_operation(self,project_name,operation_id):
+        project=ProjectStore.from_name(self.projects_root,project_name);operation=FilesystemOperationJournal(project).get(operation_id)
+        if operation.status=="committed":return False
+        return self._reconcile_operation(project,operation)
+    def _reconcile_operation(self,project,op):
+        journal=FilesystemOperationJournal(project)
+        if op.operation_type=="delegation_materialization":
+            v=op.intent;p=DelegationProposal.from_dict(v["proposal"]);s=ApprovedDelegationSpec.from_dict(v["spec"]);d=DelegationDecision.from_dict(v["decision"]);store=DelegationStore(project);parent=TaskStore(project).get_task(p.parent_task_id).state;link=self._materialize(project,store,p,s,d,parent);self._emit_materialization_events(project,p,d,link)
+        elif op.operation_type=="parent_continuation":
+            record=TaskContinuationRequest.from_dict(op.intent["continuation"]);self._resume_continuation(project,record);self._emit_continuation_event(project,record)
+        else:raise DelegationTransitionError("filesystem_operation_type_unknown")
+        journal.commit(op.operation_id,utc_now());return True
     def _emit_materialization_events(self,project,proposal,decision,link):
         self._event(project,DELEGATION_APPROVED,decision.event_id,proposal.parent_task_id,{"delegation_id":proposal.delegation_id,"spec_id":decision.approved_spec_id,"principal_id":decision.principal})
         event_id="event_"+hashlib.sha256((proposal.delegation_id+":materialized").encode()).hexdigest()[:24]

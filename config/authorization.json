@@ -13,7 +13,8 @@
       "issues.read",
       "plan.read",
       "artifact.read",
-      "delegation.read"
+      "delegation.read",
+      "observability.read"
     ],
     "operator": [
       "task.submit",
@@ -28,7 +29,9 @@
       "delegation.decide",
       "delegation.continue",
       "quarantine.acknowledge",
-      "quarantine.export"
+      "quarantine.export",
+      "observability.export",
+      "observability.retry"
     ],
     "reviewer": [
       "validation.run",

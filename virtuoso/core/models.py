@@ -538,6 +538,8 @@ class ExecutionResult:
     started_at: str = ""
     finished_at: str = ""
     duration_seconds: float = 0.0
+    provider_reported_usage: Optional[Dict[str, int]] = None
+    usage_source: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

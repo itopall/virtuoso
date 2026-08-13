@@ -13,6 +13,7 @@ from .core.validation import ValidationPipeline, ValidationProfile
 from .core.authorization import AuthorizationService
 from .core.artifacts import ArtifactLimits
 from .core.delegation import DelegationLimits
+from .core.observability import UsageCostRates
 from .storage.authorization_policy import (
     bootstrap_authorization_policy,
     load_authorization_policy,
@@ -122,6 +123,11 @@ def create_service(
             settings.max_delegations_per_task,
             settings.max_delegated_tasks_per_plan,
             settings.max_delegation_proposals_per_manifest,
+        ),
+        usage_cost_rates=UsageCostRates(
+            settings.cost_per_input_token,
+            settings.cost_per_output_token,
+            settings.usage_currency,
         ),
     )
 

@@ -263,6 +263,8 @@ class Orchestrator:
                             started_at=result.started_at,
                             finished_at=_utc_now(),
                             duration_seconds=result.duration_seconds,
+                            provider_reported_usage=result.provider_reported_usage,
+                            usage_source=result.usage_source,
                         )
                         attempts[-1] = result
                         return self._finish_failure(
@@ -285,6 +287,8 @@ class Orchestrator:
                             started_at=result.started_at,
                             finished_at=result.finished_at or _utc_now(),
                             duration_seconds=result.duration_seconds,
+                            provider_reported_usage=result.provider_reported_usage,
+                            usage_source=result.usage_source,
                         )
                         attempts[-1] = cancelled
                         return self._cancelled_outcome(
@@ -442,6 +446,8 @@ class Orchestrator:
             started_at=result.started_at,
             finished_at=result.finished_at or _utc_now(),
             duration_seconds=result.duration_seconds,
+            provider_reported_usage=result.provider_reported_usage,
+            usage_source=result.usage_source,
         )
         attempts[-1] = cancelled
         if tracked:
@@ -532,4 +538,6 @@ class Orchestrator:
             started_at=result.started_at,
             finished_at=_utc_now(),
             duration_seconds=result.duration_seconds,
+            provider_reported_usage=result.provider_reported_usage,
+            usage_source=result.usage_source,
         )

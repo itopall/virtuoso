@@ -169,6 +169,8 @@ from .artifact_service import ArtifactService, ARTIFACT_EVENTS
 from .artifacts import ArtifactLimits, ArtifactValidationError
 from .delegation import DelegationLimits, DelegationValidationError
 from .delegation_service import DelegationService, DELEGATION_EVENTS
+from .observability import UsageCostRates
+from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -226,6 +228,7 @@ ALL_EVENTS = (
     *PLAN_PUBLISH_EVENTS,
     *ARTIFACT_EVENTS,
     *DELEGATION_EVENTS,
+    *OBSERVABILITY_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -451,6 +454,7 @@ class CoordinationService:
         planner_registry: Optional[PlannerRegistry] = None,
         artifact_limits: Optional[ArtifactLimits] = None,
         delegation_limits: Optional[DelegationLimits] = None,
+        usage_cost_rates: Optional[UsageCostRates] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -540,6 +544,14 @@ class CoordinationService:
             dispatcher_factory=self._dispatcher,
             artifact_service=self.artifact_service,
             limits=delegation_limits or DelegationLimits(),
+        )
+        self.observability_service = ObservabilityService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            runtime=self.runtime,
+            delegation_service=self.delegation_service,
+            dispatcher_factory=self._dispatcher,
+            cost_rates=usage_cost_rates or UsageCostRates(),
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -975,6 +987,27 @@ class CoordinationService:
 
     def continue_parent_with_delegation(self,project_name,task_id,delegation_id,artifact_ids,*,principal):
         return self.delegation_service.continue_parent(project_name,task_id,delegation_id,artifact_ids,principal=principal)
+
+    def get_task_observability(self,project_name,task_id,*,principal,cursor=None,limit=50):
+        return self.observability_service.task_view(project_name,task_id,principal=principal,cursor=cursor,limit=limit)
+
+    def get_goal_observability(self,project_name,goal_id,*,principal,cursor=None,limit=50):
+        return self.observability_service.goal_view(project_name,goal_id,principal=principal,cursor=cursor,limit=limit)
+
+    def get_observability_analytics(self,project_name,*,principal):
+        return self.observability_service.analytics(project_name,principal=principal)
+
+    def get_operations_dashboard(self,*,principal):
+        return self.observability_service.operations(principal=principal)
+
+    def export_execution_replay(self,project_name,task_id,attempt,*,principal,format="json"):
+        return self.observability_service.export_replay(project_name,task_id,attempt,principal=principal,format=format)
+
+    def get_operation_journal(self,project_name,*,principal):
+        return self.observability_service.journal_view(project_name,principal=principal)
+
+    def retry_quarantined_operation(self,project_name,issue_id,operation_id,*,principal):
+        return self.observability_service.retry_quarantined_operation(project_name,issue_id,operation_id,principal=principal)
 
     def find_task(self, task_id: str) -> TaskDetails:
         for project_name in self.list_projects():

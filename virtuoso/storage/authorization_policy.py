@@ -158,6 +158,7 @@ def bootstrap_authorization_policy(
             Capability.PLAN_READ,
             Capability.ARTIFACT_READ,
             Capability.DELEGATION_READ,
+            Capability.OBSERVABILITY_READ,
         }
     )
     operator = frozenset(
@@ -175,6 +176,8 @@ def bootstrap_authorization_policy(
             Capability.DELEGATION_CONTINUE,
             Capability.QUARANTINE_ACKNOWLEDGE,
             Capability.QUARANTINE_EXPORT,
+            Capability.OBSERVABILITY_EXPORT,
+            Capability.OBSERVABILITY_RETRY,
         }
     )
     reviewer = frozenset(
