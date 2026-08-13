@@ -19,6 +19,11 @@ from virtuoso.core.models import (
     TaskStatus,
 )
 from virtuoso.agents.capabilities import parse_agent_capabilities
+from virtuoso.core.analyzer import (
+    RequirementSuggestionDecision,
+    SuggestionStatus,
+    task_source_fingerprint,
+)
 
 from .filesystem import (
     atomic_create_json,
@@ -365,6 +370,7 @@ class TaskStore:
         required_capabilities: Iterable[str] = (),
         preferred_capabilities: Iterable[str] = (),
         excluded_agents: Iterable[str] = (),
+        task_description: Optional[str] = None,
     ) -> TaskRecord:
         required = self._validated_capabilities(
             required_capabilities, "required_capabilities"
@@ -383,8 +389,65 @@ class TaskStore:
             state.required_capabilities = list(required)
             state.preferred_capabilities = list(preferred)
             state.excluded_agents = list(excluded)
+            state.accepted_requirement_suggestion_id = None
+            state.accepted_requirement_decision_id = None
             state.updated_at = _utc_now()
+            if task_description is not None:
+                description = task_description.strip()
+                if not description:
+                    raise ValueError("Task description must not be empty")
+                markdown = record.task_path.read_text(encoding="utf-8")
+                marker = "\n## Görev\n"
+                if marker not in markdown:
+                    raise ValueError("Task document has no editable description section")
+                prefix, _ = markdown.split(marker, 1)
+                atomic_write_text(record.task_path, f"{prefix}{marker}{description}\n")
             atomic_write_json(record.state_path, state.to_dict())
+            return TaskRecord(state, record.task_path, record.state_path)
+
+    def source_fingerprint(self, task_id: str) -> str:
+        record = self.get_task(task_id)
+        return task_source_fingerprint(
+            record.task_path.read_text(encoding="utf-8"), record.state
+        )
+
+    def commit_suggestion_decision(
+        self,
+        task_id: str,
+        *,
+        expected_fingerprint: str,
+        decision: RequirementSuggestionDecision,
+        suggestion_store,
+    ) -> TaskRecord:
+        """Persist a decision then link accepted metadata under the task lock.
+
+        A crash after append but before the state link leaves a harmless orphan
+        decision; only the task-state link makes accepted advisory data authoritative.
+        """
+        with self._task_lock(task_id, f"suggestion-decision:{decision.decision_id}"):
+            record = self.get_task(task_id)
+            state = record.state
+            if state.status != TaskStatus.QUEUED or state.started_at is not None:
+                raise InvalidTaskTransition(
+                    "Requirement suggestions can only be decided before the first claim"
+                )
+            current = task_source_fingerprint(
+                record.task_path.read_text(encoding="utf-8"), state
+            )
+            if current != expected_fingerprint:
+                raise InvalidTaskTransition("Requirement suggestion is stale")
+            suggestion_store.decide(decision)
+            if decision.status in {SuggestionStatus.ACCEPTED, SuggestionStatus.MODIFIED}:
+                state.required_capabilities = [
+                    item.value for item in decision.required_capabilities
+                ]
+                state.preferred_capabilities = [
+                    item.value for item in decision.preferred_capabilities
+                ]
+                state.accepted_requirement_suggestion_id = decision.suggestion_id
+                state.accepted_requirement_decision_id = decision.decision_id
+                state.updated_at = _utc_now()
+                atomic_write_json(record.state_path, state.to_dict())
             return TaskRecord(state, record.task_path, record.state_path)
 
     def reconcile_decision_links(

@@ -28,6 +28,7 @@ class TaskRequirementContext:
     required_capabilities: Tuple[AgentTaskCapability, ...] = ()
     preferred_capabilities: Tuple[AgentTaskCapability, ...] = ()
     excluded_agents: Tuple[str, ...] = ()
+    accepted_advisory_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class ResolvedTaskRequirements:
     sources: Tuple[RequirementSource, ...]
     policy_fingerprint: Optional[str]
     created_at: str
+    composition_version: int = 1
     event_id: str = field(default_factory=lambda: f"event_{uuid.uuid4().hex}")
 
     def to_dict(self) -> dict:
@@ -60,6 +62,7 @@ class ResolvedTaskRequirements:
     @classmethod
     def from_dict(cls, payload: dict) -> "ResolvedTaskRequirements":
         values = dict(payload)
+        values.setdefault("composition_version", 1)
         values["required_capabilities"] = tuple(
             AgentTaskCapability(item)
             for item in values.get("required_capabilities", ())
@@ -96,8 +99,13 @@ class CompositeTaskRequirementResolver(TaskRequirementResolver):
         sources = []
         for item in policy.required_capabilities:
             sources.append(RequirementSource("required_capabilities", item.value, "project_policy"))
+        task_source = (
+            f"accepted_advisory:{context.accepted_advisory_id}"
+            if context.accepted_advisory_id
+            else "task_metadata"
+        )
         for item in context.required_capabilities:
-            sources.append(RequirementSource("required_capabilities", item.value, "task_metadata"))
+            sources.append(RequirementSource("required_capabilities", item.value, task_source))
         if not required:
             required = (AgentTaskCapability.CODE_MODIFY,)
             sources.append(
@@ -109,7 +117,7 @@ class CompositeTaskRequirementResolver(TaskRequirementResolver):
         for item in policy.preferred_capabilities:
             sources.append(RequirementSource("preferred_capabilities", item.value, "project_policy"))
         for item in context.preferred_capabilities:
-            sources.append(RequirementSource("preferred_capabilities", item.value, "task_metadata"))
+            sources.append(RequirementSource("preferred_capabilities", item.value, task_source))
         excluded = _ordered_union(policy.excluded_agents, context.excluded_agents)
         for item in policy.excluded_agents:
             sources.append(RequirementSource("excluded_agents", item, "project_policy"))
@@ -117,6 +125,14 @@ class CompositeTaskRequirementResolver(TaskRequirementResolver):
             sources.append(RequirementSource("excluded_agents", item, "task_metadata"))
         for item in policy.preferred_agents:
             sources.append(RequirementSource("preferred_agents", item, "project_policy"))
+        if context.accepted_advisory_id:
+            sources.append(
+                RequirementSource(
+                    "accepted_advisory",
+                    context.accepted_advisory_id,
+                    f"accepted_advisory:{context.accepted_advisory_id}",
+                )
+            )
         return ResolvedTaskRequirements(
             schema_version=1,
             resolution_id=f"requirement_{uuid.uuid4().hex}",

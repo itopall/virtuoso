@@ -15,7 +15,9 @@
       "task.submit",
       "task.cancel",
       "task.retry",
-      "task.resume"
+      "task.resume",
+      "requirements.analyze",
+      "requirements.decide"
     ],
     "reviewer": [
       "validation.run",

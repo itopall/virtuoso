@@ -14,6 +14,7 @@ from virtuoso.agents.capabilities import (
     parse_agent_capabilities,
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
@@ -26,6 +27,7 @@ from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.outbox import OutboxRecord
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.requirement_store import RequirementStore
+from virtuoso.storage.suggestion_store import SuggestionStore
 from virtuoso.storage.routing_store import RoutingStore
 from virtuoso.storage.routing_policy import (
     ProjectRoutingPolicyError,
@@ -52,6 +54,11 @@ from .events import (
     REQUIREMENTS_FAILED,
     REQUIREMENTS_RESOLVED,
     TASK_REQUIREMENTS_AMENDED,
+    REQUIREMENT_SUGGESTION_GENERATED,
+    REQUIREMENT_SUGGESTION_FAILED,
+    REQUIREMENT_SUGGESTION_ACCEPTED,
+    REQUIREMENT_SUGGESTION_MODIFIED,
+    REQUIREMENT_SUGGESTION_REJECTED,
     CLEANUP_PLAN_CREATED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
@@ -113,6 +120,15 @@ from .requirements import (
     ResolvedTaskRequirements,
     TaskRequirementContext,
 )
+from .analyzer import (
+    AnalyzerContext,
+    AnalyzerExecutionError,
+    AnalyzerResultError,
+    RequirementSuggestion,
+    RequirementSuggestionDecision,
+    SuggestionStatus,
+    task_source_fingerprint,
+)
 from .outbox import EventOutboxReconciler
 from .supervisor import DurableRunTracker
 from .workspaces import TaskWorkspaceManager, WorkspaceError
@@ -163,6 +179,11 @@ ALL_EVENTS = (
     REQUIREMENTS_RESOLVED,
     REQUIREMENTS_FAILED,
     TASK_REQUIREMENTS_AMENDED,
+    REQUIREMENT_SUGGESTION_GENERATED,
+    REQUIREMENT_SUGGESTION_FAILED,
+    REQUIREMENT_SUGGESTION_ACCEPTED,
+    REQUIREMENT_SUGGESTION_MODIFIED,
+    REQUIREMENT_SUGGESTION_REJECTED,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -201,6 +222,9 @@ class TaskDetails:
     publishes: List[PublishRecord] = field(default_factory=list)
     routings: List[RoutingDecision] = field(default_factory=list)
     requirement_resolutions: List[ResolvedTaskRequirements] = field(default_factory=list)
+    suggestions: list = field(default_factory=list)
+    suggestion_decisions: list = field(default_factory=list)
+    current_source_fingerprint: Optional[str] = None
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -218,6 +242,39 @@ class TaskDetails:
         latest_publish = max(
             self.publishes, key=lambda item: item.created_at, default=None
         )
+        decisions_by_suggestion = {
+            item.suggestion_id: item for item in self.suggestion_decisions
+        }
+        suggestion_views = []
+        for suggestion in self.suggestions:
+            item = suggestion.to_dict()
+            decision = decisions_by_suggestion.get(suggestion.suggestion_id)
+            linked = bool(
+                decision
+                and self.state.accepted_requirement_decision_id == decision.decision_id
+            )
+            fresh = suggestion.source_task_fingerprint == self.current_source_fingerprint
+            effective_status = suggestion.status.value
+            if decision and (decision.status == SuggestionStatus.REJECTED or linked):
+                effective_status = decision.status.value
+            elif suggestion.status == SuggestionStatus.GENERATED and (
+                not fresh
+                or (
+                    self.state.accepted_requirement_suggestion_id
+                    and self.state.accepted_requirement_suggestion_id
+                    != suggestion.suggestion_id
+                )
+            ):
+                effective_status = SuggestionStatus.SUPERSEDED.value
+            item.update(
+                {
+                    "status": effective_status,
+                    "fresh": fresh,
+                    "decision": decision.to_dict() if decision else None,
+                    "authoritative": linked,
+                }
+            )
+            suggestion_views.append(item)
         payload.update(
             {
                 "requested_agent": self.state.requested_agent,
@@ -233,6 +290,13 @@ class TaskDetails:
                 "requirement_resolutions": [
                     item.to_dict() for item in self.requirement_resolutions
                 ],
+                "requirement_suggestions": suggestion_views,
+                "accepted_requirement_suggestion_id": (
+                    self.state.accepted_requirement_suggestion_id
+                ),
+                "accepted_requirement_decision_id": (
+                    self.state.accepted_requirement_decision_id
+                ),
                 "attempt_count": self.state.attempt,
                 "last_error": self.state.last_error_message or self.state.error,
                 "active_pid": self.active_run.pid if self.active_run else None,
@@ -292,12 +356,14 @@ class CoordinationService:
         allowed_publish_branches: Iterable[str] = (),
         authorization: Optional[AuthorizationService] = None,
         retention_policy: Optional[RetentionPolicy] = None,
+        analyzer_registry: Optional[AnalyzerRegistry] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
         self.projects_root.mkdir(parents=True, exist_ok=True)
         self.agent_registry = agent_registry
         self.agent_router = AgentRouter(agent_registry)
+        self.analyzer_registry = analyzer_registry or AnalyzerRegistry()
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
@@ -431,6 +497,9 @@ class CoordinationService:
 
     def agent_definitions(self) -> List[AgentDefinition]:
         return self.agent_registry.definitions()
+
+    def analyzer_names(self) -> tuple[str, ...]:
+        return self.analyzer_registry.keys()
 
     def agent_statuses(self) -> List[dict]:
         statuses = []
@@ -593,11 +662,18 @@ class CoordinationService:
         publishes, publish_issues = PublishStore(tasks.project).scan(task_id)
         routings, routing_issues = RoutingStore(tasks.project).scan(task_id)
         resolutions, requirement_issues = RequirementStore(tasks.project).scan(task_id)
+        suggestions, suggestion_decisions, suggestion_issues = SuggestionStore(
+            tasks.project
+        ).scan(task_id)
         self.record_storage_issues(validation_issues)
         self.record_storage_issues(review_issues)
         self.record_storage_issues(publish_issues)
         self.record_storage_issues(routing_issues)
         self.record_storage_issues(requirement_issues)
+        self.record_storage_issues(suggestion_issues)
+        fingerprint = task_source_fingerprint(
+            record.task_path.read_text(encoding="utf-8"), record.state
+        )
         return TaskDetails(
             record.state,
             runs,
@@ -608,6 +684,9 @@ class CoordinationService:
             publishes,
             routings,
             resolutions,
+            suggestions,
+            suggestion_decisions,
+            fingerprint,
         )
 
     def list_workspaces(self, project_name: Optional[str] = None):
@@ -1084,6 +1163,9 @@ class CoordinationService:
                         allow_empty=True,
                     ),
                     excluded_agents=tuple(claimed.state.excluded_agents),
+                    accepted_advisory_id=(
+                        claimed.state.accepted_requirement_suggestion_id
+                    ),
                 )
             )
         except (ProjectRoutingPolicyError, ValueError) as error:
@@ -1139,6 +1221,10 @@ class CoordinationService:
                     "excluded_agents": list(resolution.excluded_agents),
                     "preferred_agents": list(resolution.preferred_agents),
                     "policy_fingerprint": resolution.policy_fingerprint,
+                    "composition_version": resolution.composition_version,
+                    "accepted_advisory_id": (
+                        claimed.state.accepted_requirement_suggestion_id
+                    ),
                 },
             )
         )
@@ -1787,6 +1873,7 @@ class CoordinationService:
         required_capabilities: Iterable[str | AgentTaskCapability] = (),
         preferred_capabilities: Iterable[str | AgentTaskCapability] = (),
         excluded_agents: Iterable[str] = (),
+        task_description: Optional[str] = None,
     ):
         self.require_capability(
             principal,
@@ -1812,6 +1899,7 @@ class CoordinationService:
             required_capabilities=(item.value for item in required),
             preferred_capabilities=(item.value for item in preferred),
             excluded_agents=excluded,
+            task_description=task_description,
         )
         self._dispatcher(project).emit(
             Event(
@@ -1829,6 +1917,232 @@ class CoordinationService:
             )
         )
         return record
+
+    def analyze_task_requirements(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Principal,
+        analyzer_name: Optional[str] = None,
+    ) -> RequirementSuggestion:
+        self.require_capability(
+            principal,
+            Capability.REQUIREMENTS_ANALYZE,
+            project_name,
+            resource_type="requirement_analysis",
+            resource_id=task_id,
+        )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        task = tasks.get_task(task_id)
+        if task.state.status != TaskStatus.QUEUED or task.state.started_at is not None:
+            raise InvalidTaskTransition(
+                "Requirements can only be analyzed before the first claim"
+            )
+        task_text = task.task_path.read_text(encoding="utf-8")
+        fingerprint = task_source_fingerprint(task_text, task.state)
+        policy = ProjectRoutingPolicyLoader(project, self.agent_registry).load().to_dict()
+        context = AnalyzerContext(
+            task_id=task_id,
+            project=project_name,
+            task_text=task_text,
+            project_policy=policy,
+            known_capabilities=tuple(AgentTaskCapability),
+            source_task_fingerprint=fingerprint,
+        )
+        analyzer_label = analyzer_name or self.analyzer_registry.default_analyzer or "unconfigured"
+        analyzer_version = "unknown"
+        try:
+            analyzer = self.analyzer_registry.get(analyzer_name)
+            analyzer_label = analyzer.name
+            analyzer_version = analyzer.version
+            suggestion = analyzer.analyze(context)
+            if (
+                suggestion.task_id != task_id
+                or suggestion.project != project_name
+                or suggestion.source_task_fingerprint != fingerprint
+                or suggestion.status != SuggestionStatus.GENERATED
+            ):
+                raise AnalyzerResultError("Analyzer returned mismatched suggestion identity")
+            event_name = REQUIREMENT_SUGGESTION_GENERATED
+        except (
+            AnalyzerConfigError,
+            AnalyzerExecutionError,
+            AnalyzerResultError,
+            OSError,
+            ValueError,
+        ) as error:
+            suggestion = RequirementSuggestion.failed(
+                context,
+                analyzer=analyzer_label,
+                analyzer_version=analyzer_version,
+                reason=str(error),
+            )
+            event_name = REQUIREMENT_SUGGESTION_FAILED
+        SuggestionStore(project).create(suggestion)
+        self._dispatcher(project).emit(
+            Event(
+                event_name,
+                suggestion.created_at,
+                project_name,
+                task_id=task_id,
+                event_id=suggestion.event_id,
+                payload={
+                    "suggestion_id": suggestion.suggestion_id,
+                    "analyzer": suggestion.analyzer,
+                    "status": suggestion.status.value,
+                    "source_task_fingerprint": suggestion.source_task_fingerprint,
+                    "reason": (suggestion.failure_reason or suggestion.reason)[:200],
+                    **self._principal_payload(
+                        principal, Capability.REQUIREMENTS_ANALYZE
+                    ),
+                },
+            )
+        )
+        return suggestion
+
+    def decide_requirement_suggestion(
+        self,
+        project_name: str,
+        task_id: str,
+        suggestion_id: str,
+        decision: str,
+        *,
+        principal: Principal,
+        required_capabilities: Optional[
+            Iterable[str | AgentTaskCapability]
+        ] = None,
+        preferred_capabilities: Optional[
+            Iterable[str | AgentTaskCapability]
+        ] = None,
+        reason: str = "",
+    ) -> RequirementSuggestionDecision:
+        self.require_capability(
+            principal,
+            Capability.REQUIREMENTS_DECIDE,
+            project_name,
+            resource_type="requirement_suggestion",
+            resource_id=suggestion_id,
+        )
+        try:
+            status = SuggestionStatus(decision)
+        except ValueError as error:
+            raise ValueError(f"Invalid suggestion decision: {decision}") from error
+        if status not in {
+            SuggestionStatus.ACCEPTED,
+            SuggestionStatus.MODIFIED,
+            SuggestionStatus.REJECTED,
+        }:
+            raise ValueError(f"Invalid suggestion decision: {decision}")
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        store = SuggestionStore(project)
+        suggestion = store.get(task_id, suggestion_id)
+        if suggestion.status != SuggestionStatus.GENERATED:
+            raise InvalidTaskTransition("Only generated suggestions can be decided")
+        _, decisions, issues = store.scan(task_id)
+        self.record_storage_issues(issues)
+        if any(item.suggestion_id == suggestion_id for item in decisions):
+            raise InvalidTaskTransition("Requirement suggestion is already decided")
+        if status == SuggestionStatus.ACCEPTED:
+            if required_capabilities is not None or preferred_capabilities is not None:
+                raise ValueError("Accepted decision uses the exact suggestion values")
+            required = suggestion.suggested_required_capabilities
+            preferred = suggestion.suggested_preferred_capabilities
+        elif status == SuggestionStatus.MODIFIED:
+            required = parse_agent_capabilities(
+                required_capabilities if required_capabilities is not None else (),
+                field_name="required_capabilities",
+                allow_empty=True,
+            )
+            preferred = parse_agent_capabilities(
+                preferred_capabilities if preferred_capabilities is not None else (),
+                field_name="preferred_capabilities",
+                allow_empty=True,
+            )
+        else:
+            required, preferred = (), ()
+        if set(required).intersection(preferred):
+            raise ValueError("A capability cannot be both required and preferred")
+        if len(reason) > 2000:
+            raise ValueError("Suggestion decision reason exceeds 2000 characters")
+        record = RequirementSuggestionDecision(
+            schema_version=1,
+            decision_id=f"decision_{uuid.uuid4().hex}",
+            suggestion_id=suggestion_id,
+            task_id=task_id,
+            project=project_name,
+            status=status,
+            required_capabilities=required,
+            preferred_capabilities=preferred,
+            decided_by=principal.principal_id,
+            decided_at=_utc_now(),
+            reason=reason.strip(),
+            event_id=f"event_{uuid.uuid4().hex}",
+        )
+        TaskStore(project).commit_suggestion_decision(
+            task_id,
+            expected_fingerprint=suggestion.source_task_fingerprint,
+            decision=record,
+            suggestion_store=store,
+        )
+        event_name = {
+            SuggestionStatus.ACCEPTED: REQUIREMENT_SUGGESTION_ACCEPTED,
+            SuggestionStatus.MODIFIED: REQUIREMENT_SUGGESTION_MODIFIED,
+            SuggestionStatus.REJECTED: REQUIREMENT_SUGGESTION_REJECTED,
+        }[status]
+        self._dispatcher(project).emit(
+            Event(
+                event_name,
+                record.decided_at,
+                project_name,
+                task_id=task_id,
+                event_id=record.event_id,
+                payload={
+                    "suggestion_id": suggestion_id,
+                    "decision_id": record.decision_id,
+                    "status": status.value,
+                    "required_capabilities": [item.value for item in required],
+                    "preferred_capabilities": [item.value for item in preferred],
+                    **self._principal_payload(
+                        principal, Capability.REQUIREMENTS_DECIDE
+                    ),
+                },
+            )
+        )
+        return record
+
+    def preview_requirement_suggestion(
+        self,
+        project_name: str,
+        task_id: str,
+        suggestion_id: str,
+        *,
+        principal: Principal,
+    ) -> dict:
+        self.require_capability(
+            principal,
+            Capability.TASK_READ,
+            project_name,
+            resource_type="requirement_suggestion_preview",
+            resource_id=suggestion_id,
+        )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        task = TaskStore(project).get_task(task_id)
+        suggestion = SuggestionStore(project).get(task_id, suggestion_id)
+        current = task_source_fingerprint(
+            task.task_path.read_text(encoding="utf-8"), task.state
+        )
+        if suggestion.status != SuggestionStatus.GENERATED or current != suggestion.source_task_fingerprint:
+            raise InvalidTaskTransition("Requirement suggestion is stale or unavailable")
+        return self.preview_routing(
+            project_name,
+            principal=principal,
+            requested_agent=task.state.requested_agent or "auto",
+            required_capabilities=suggestion.suggested_required_capabilities,
+            preferred_capabilities=suggestion.suggested_preferred_capabilities,
+            excluded_agents=task.state.excluded_agents,
+        )
 
     def cancel_task(
         self,

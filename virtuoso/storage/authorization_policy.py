@@ -162,6 +162,8 @@ def bootstrap_authorization_policy(
             Capability.TASK_CANCEL,
             Capability.TASK_RETRY,
             Capability.TASK_RESUME,
+            Capability.REQUIREMENTS_ANALYZE,
+            Capability.REQUIREMENTS_DECIDE,
         }
     )
     reviewer = frozenset(

@@ -3,6 +3,7 @@
 from typing import Optional
 
 from .agents.registry import AgentRegistry
+from .analyzers.registry import AnalyzerRegistry
 from .configuration import Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
@@ -92,6 +93,11 @@ def create_service(
         allowed_publish_branches=settings.publish_targets,
         authorization=AuthorizationService(authorization_policy),
         retention_policy=retention_policy,
+        analyzer_registry=(
+            AnalyzerRegistry.from_file(settings.analyzer_config)
+            if settings.analyzer_config is not None
+            else AnalyzerRegistry()
+        ),
     )
 
 

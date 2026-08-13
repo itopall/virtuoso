@@ -103,6 +103,8 @@ class TaskState:
     excluded_agents: List[str] = field(default_factory=list)
     requirement_resolution_id: Optional[str] = None
     routing_decision_id: Optional[str] = None
+    accepted_requirement_suggestion_id: Optional[str] = None
+    accepted_requirement_decision_id: Optional[str] = None
     attempt: int = 0
     created_at: str = ""
     updated_at: str = ""

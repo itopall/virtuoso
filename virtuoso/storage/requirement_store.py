@@ -90,6 +90,8 @@ class RequirementStore:
             raise ValueError("Requirement project identity mismatch")
         if record.outer_attempt < 1:
             raise ValueError("Persisted requirement outer_attempt must be positive")
+        if record.composition_version != 1:
+            raise ValueError("Unsupported requirement composition version")
         if not record.required_capabilities:
             raise ValueError("Resolved required capabilities must not be empty")
         if record.policy_fingerprint is not None and not re.fullmatch(
