@@ -1614,6 +1614,105 @@ boundary. This release adds no keyword/regex classifier, embeddings,
 decomposition, DAG, reviewer agent, ensemble, learned router, or automatic
 acceptance.
 
+## Advisory reviewer
+
+`AdvisoryReviewer` is an optional, vendor-neutral port invoked only by an
+authorized operator after an explicit snapshot. It receives bounded evidence
+and returns an immutable `ReviewSuggestion`; it cannot mutate `ReviewRecord`,
+task lifecycle, routing, requirements, publish proposals, or target refs.
+
+## Review suggestion vs review decision
+
+An AI verdict is `looks_good`, `needs_changes`, `high_risk`, or `uncertain`—
+never accepted or rejected. Human `ReviewRecord` remains the sole source of
+Accept, Rework, and Reject. A human decision may optionally link the advisory
+suggestion it considered, but the decision principal and capability remain the
+authoritative audit identity. Confidence 1.0 still has no lifecycle effect.
+
+## Structured findings
+
+Reviewer schema v1 is strict JSON. Each bounded finding carries a unique ID,
+closed severity/category values, optional repository-relative file and complete
+line range, title, evidence message, and suggested action. Unknown fields,
+taxonomy values, duplicate IDs, unsafe paths, invalid ranges, excessive count,
+or oversized text fail the advisory run without changing human review state.
+
+## Reviewer evidence
+
+Evidence is the exact `base_revision..snapshot_commit` Git diff, changed-file
+names, bounded task Markdown, validation status/check summaries, and bounded
+project conventions. The live dirty workspace, authorization policy,
+environment, credentials, unrelated files, and full history are excluded.
+Validation remains authoritative and is not changed by reviewer interpretation.
+
+## Snapshot-bound review
+
+Review execution requires a durable snapshot and verifies that the workspace
+HEAD is that commit. Suggestions live under
+`.ai/tasks/<task-id>/review_suggestions/review_suggestion_<uuid>.json` and record
+workspace, snapshot, reviewer identity/version, evidence fingerprint, stable
+event ID, verdict, confidence, summary, and findings. Multiple runs append
+history; no voting or automatic combination occurs.
+
+## Reviewer freshness
+
+The source fingerprint covers snapshot commit, base revision, validation ID,
+task-source fingerprint, and conventions fingerprint. Human decision linking
+rebuilds and compares the current evidence identity. A new snapshot, validation,
+task source, conventions, review generation, or rework makes old advice stale.
+Stale evidence remains readable history but cannot be linked as current evidence.
+
+## Self-review prohibition
+
+Reviewer definitions map separately to an agent key. The implementing agent may
+not review its own snapshot; the check occurs before adapter invocation and has
+no override in this release. This prevents a coding identity from manufacturing
+its own independent-looking evidence.
+
+## Cross-agent review
+
+Operator selection is explicit. The configured reviewer must be enabled,
+available, declare agent task capability `review.suggest`, and differ from the
+implementing agent. Automatic reviewer routing, fallback, voting, and ensembles
+are deliberately absent.
+
+## Reviewer authorization
+
+Project-scoped `review.advisory.read` controls evidence visibility and
+`review.advisory.run` controls invocation. The latter is service-enforced and
+hard-denied to agent principals even if policy is misconfigured. It does not
+grant `review.decide`, `publish.execute`, or `cleanup.execute`; the authorization
+capability namespace remains separate from agent task capability
+`review.suggest`.
+
+## Context redaction
+
+Analyzer and reviewer adapters share a `ContextRedactor` port. The conservative
+implementation excludes known secret-bearing sources, redacts common secret-key
+assignments and mapping keys, and bounds all text. It is a defense-in-depth
+context boundary rather than a claim of perfect secret detection.
+
+## Reviewer failure isolation
+
+Unavailable executable, timeout, nonzero exit, invalid JSON/schema, and output
+overflow create bounded durable `failed` suggestions and audit events. They do
+not block manual Accept, Rework, or Reject and are retried only by another
+operator action. Orphan advisory links and append-before-link requirement
+decisions become operator-visible issues; history is never guessed or rewritten.
+
+`ProcessRunner` drains stdout and stderr concurrently into optional byte-bounded
+buffers. On overflow it terminates the subprocess and returns `output_limit`,
+preventing analyzer/reviewer output from accumulating unbounded memory while
+preserving compatibility for callers that omit limits.
+
+## Why advisory review cannot publish
+
+Advisory reviewer events use audit plus immutable records, not a business-
+terminal outbox. Only a human accepted `ReviewRecord` can make a snapshot
+publish-proposal eligible, and only the separate explicit publish authorization
+can mutate a target. Running or reading an AI review never proposes, authorizes,
+merges, or pushes anything.
+
 ## Gateways and configuration
 
 `server.py`, `telegram_bot.py`, and `orchestrator.py` remain compatibility
@@ -1631,6 +1730,8 @@ Important environment variables:
   override their repository defaults.
 - `VIRTUOSO_ANALYZER_CONFIG` selects the separate strict analyzer registry;
   shipped configuration is disabled and has no default analyzer.
+- `VIRTUOSO_REVIEWER_CONFIG` selects the separate strict advisory reviewer
+  registry; shipped configuration is disabled and has no default reviewer.
 - `VIRTUOSO_SUPERVISOR_ENABLED` defaults to `true`.
 - `VIRTUOSO_SUPERVISOR_POLL_SECONDS` defaults to `1`.
 - `VIRTUOSO_SUPERVISOR_LEASE_HEARTBEAT_SECONDS` defaults to `5`.
