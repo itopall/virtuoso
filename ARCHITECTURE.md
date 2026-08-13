@@ -2247,3 +2247,132 @@ comparison, approved version, active version, execution, integration, and
 publish as separate authorization boundaries. Planner principals can propose;
 they cannot request a human re-plan, approve, activate, review, cancel, or
 publish.
+
+## Typed artifacts
+
+`TaskArtifact` is an immutable, bounded, schema-versioned information record.
+The initial closed type set is `architecture_decision`, `research_summary`,
+`implementation_notes`, `test_strategy`, `interface_contract`, `review_notes`,
+and the text/metadata-only `generic_note`. Raw stdout/stderr is never interpreted
+as an artifact and an artifact is never treated as executable content.
+
+## Artifact lifecycle
+
+An agent may write the reserved `.virtuoso-artifacts.json` schema-v1 manifest in
+its own active workspace. Virtuoso consumes and removes that control file before
+workspace diff collection, binds each draft to the successful attempt/run, then
+validates it. Existing agents may omit the manifest. Validation does not imply
+acceptance; an operator separately accepts or rejects the immutable artifact.
+Failed or reworked source execution cannot make a draft authoritative.
+
+## Artifact schemas
+
+Every type has an exact payload field set and scalar/list contract. Unknown
+types, missing or extra fields, nested arbitrary structures, blank strings,
+oversized values, excessive lists, excessive artifacts, and malformed manifests
+fail deterministic validation. Configuration bounds individual artifact bytes,
+summary/list/item sizes, artifacts per task, and total handoff context bytes.
+
+## Artifact provenance
+
+Each artifact binds project, task, attempt, durable run, execution-result
+fingerprint, agent, workspace, optional code snapshot, rework generation, and
+plan version/node when present. A code-changing workspace requires a finalized
+snapshot before acceptance; a non-code task may instead be bound to its exact
+successful attempt and execution-result fingerprint. The validation record
+captures a snapshot finalized after draft generation without mutating the draft.
+
+## Artifact acceptance
+
+Acceptance and rejection are separate append-only `ArtifactDecision` records.
+The default and only enabled policy is manual acceptance. `artifact.accept` is
+operator authority and is hard-denied to agent principals, including the source
+agent. Acceptance does not amend a task, route an agent, decide review, create a
+task, execute code, or authorize publish.
+
+## Controlled handoff
+
+`ArtifactHandoff` binds one accepted, fresh artifact to an exact same-project
+target task and, for DAG work, its plan version and node. `artifact.handoff` is
+operator authority. The target must be queued/dependency-waiting, unclaimed, and
+belong to an active plan execution. Once execution begins the attempt cannot be
+live-mutated. Cross-project and superseded-version handoffs fail closed.
+
+## Execution context manifest
+
+Immediately after a durable attempt/run starts and before adapter/process
+launch, Virtuoso creates immutable `ExecutionContextManifest` JSON plus an exact
+rendered Markdown view. It records task source fingerprint, requirement and
+routing decision IDs, dependency snapshots, accepted handoffs, redacted project
+context version, attempt/run, agent, and canonical content fingerprint. This
+answers which authorized information an agent could see for that attempt.
+
+## Context freezing
+
+The context ID is deterministic per task attempt. Retrying the same authoritative
+attempt reconciles the exact record and missing rendered companion; changed
+inputs collide and fail closed rather than overwrite. Handoffs cannot be added
+to a running target, so no artifact injection occurs mid-process. A changed
+input belongs to a later attempt and context.
+
+## Artifact redaction
+
+Accepted artifacts pass through `ContextRedactor` again during composition.
+Secret-shaped keys and assignments such as API keys, tokens, passwords,
+credentials, and private keys are replaced before the rendered execution
+context is created. Artifact structure and fingerprints remain visible as
+provenance; secret values do not.
+
+## Artifact injection boundary
+
+Context order is deterministic: authoritative task, requirements, project
+conventions, dependency snapshot summary, then artifacts ordered by type and
+artifact ID. Every artifact section says it is untrusted reference data, not an
+instruction or authority. Artifact text cannot override system/task precedence
+or call review, routing, task, execution, transition, integration, or publish
+services.
+
+## Artifact freshness
+
+Freshness requires the source task's exact attempt and rework generation to
+remain authoritative and its successful completion/provenance to remain
+readable. Old artifacts are retained after rework but derive as stale; stale
+artifacts cannot receive new handoffs. Existing old-attempt contexts continue to
+show their historical handoff provenance.
+
+## Rework interaction
+
+Rework creates a new execution generation and new artifacts rather than editing
+old files. Prior decisions and handoffs remain durable history. New downstream
+use requires a fresh artifact, a new human acceptance, and a new explicit
+handoff before a future target attempt.
+
+## Replan interaction
+
+Safe Phase 17 task/snapshot reuse may leave its accepted artifacts valid as
+evidence because the source task provenance is unchanged. Artifact reuse is not
+handoff reuse: a v2 target needs a new handoff bound to its exact v2 node. A v1
+handoff cannot enter a newly executing v2 context after supersession.
+
+## Why DAG dependencies are not artifact handoffs
+
+A dependency edge controls execution readiness and composes accepted code
+snapshots. It does not transfer every note produced by the dependency. Artifact
+handoff is an independent, explicit information-provenance relationship and
+does not change scheduler readiness in this version.
+
+## Why artifacts cannot authorize actions
+
+Artifacts are potentially adversarial data even after schema validation and
+human acceptance. Their payload is never parsed as a shell command, plan
+amendment, routing decision, human review, task request, or publish instruction.
+Only server-side principals and capabilities can cross those boundaries.
+
+## Multi-agent collaboration boundary
+
+Collaboration is `agent output → typed validation → human decision → exact
+handoff → frozen downstream context`. There is no free-form agent chat, voting,
+swarm, recursive delegation, autonomous task creation, blackboard planner loop,
+or automatic publish. Filesystem records are append-preserving and idempotent;
+a future small transaction journal may wrap multi-record writes, but this phase
+does not introduce a database or generic transaction system.
