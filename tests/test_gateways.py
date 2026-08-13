@@ -88,6 +88,9 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/tasks/{project}/{task_id}/accept", paths)
             self.assertIn("/tasks/{project}/{task_id}/rework", paths)
             self.assertIn("/tasks/{project}/{task_id}/reject", paths)
+            self.assertIn("/routing/{project}/policy", paths)
+            self.assertIn("/routing/{project}/preview", paths)
+            self.assertIn("/tasks/{project}/{task_id}/requirements", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
                 ["claude-code", "antigravity", "codex"],
@@ -213,6 +216,7 @@ class GatewayTests(unittest.TestCase):
             self.assertIn('value="auto"', dashboard)
             self.assertIn("code.modify", dashboard)
             self.assertIn("Agents", dashboard)
+            self.assertIn("Project Routing Policies", dashboard)
             self.assertNotIn("<script>alert(1)</script>", dashboard)
             self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", dashboard)
 
