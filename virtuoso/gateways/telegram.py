@@ -51,6 +51,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🤖 Virtuoso AI Orchestrator Online [{platform.system()}]\n\n"
         "• /tasks - Son task durumları\n"
         "• /status <task_id> - Task detayı\n"
+        "• /observe <task_id> - Read-only timeline ve kullanım özeti\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
         "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
         "• /publishstatus <task_id> - Read-only publish durumu\n"
@@ -127,6 +128,44 @@ async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for item in items
     ]
     await update.message.reply_text("📋 Son task'lar:\n" + "\n".join(lines))
+
+
+async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    if not context.args:
+        await update.message.reply_text("Kullanım: /observe <task_id>")
+        return
+    task_id = context.args[0]
+    try:
+        detail = service.find_task(task_id).to_dict()
+        view = service.get_task_observability(
+            detail["project"], task_id,
+            principal=_principal(update, service), limit=5,
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    except (TaskNotFoundError, ValueError):
+        await update.message.reply_text("❌ Task observability kaydı bulunamadı.")
+        return
+    usage = view.get("usage_summary") or {}
+    lines = [
+        f"{item.get('timestamp') or 'unknown'} | {item.get('kind')} | "
+        f"{item.get('status')} | {item.get('title')}"
+        for item in (view.get("timeline") or {}).get("items") or []
+    ]
+    blocker = view.get("blocker") or {}
+    await update.message.reply_text(
+        f"Task trace: {view.get('trace', {}).get('trace_id') or '-'}\n"
+        f"Usage operations: {usage.get('count', 0)}\n"
+        f"Duration ms: {usage.get('duration_ms') if usage.get('duration_ms') is not None else 'unknown'}\n"
+        f"Known tokens: {usage.get('known_input_tokens') if usage.get('known_input_tokens') is not None else 'unknown'} / "
+        f"{usage.get('known_output_tokens') if usage.get('known_output_tokens') is not None else 'unknown'}\n"
+        f"Blocked: {blocker.get('code') or 'no'}\n"
+        "Timeline (bounded):\n" + ("\n".join(lines) or "No records")
+    )
 
 
 async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -599,6 +638,7 @@ def build_application(
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("tasks", tasks))
     application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("observe", observe_task))
     application.add_handler(CommandHandler("cancel", cancel_task))
     application.add_handler(CommandHandler("retry", retry_task))
     application.add_handler(CommandHandler("resume", resume_task))

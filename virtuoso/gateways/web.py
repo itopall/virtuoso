@@ -5,7 +5,7 @@ import json
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
@@ -271,6 +271,7 @@ button{{background:#38bdf8;border:0;border-radius:8px;font-weight:700}} li{{marg
 table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;border-bottom:1px solid #334155;text-align:left}}
 .actions form{{display:inline}} .actions button{{width:auto;margin:2px;padding:5px 8px}} code{{word-break:break-all}}
 </style></head><body><h1>🎼 Virtuoso Multi-Project Engine</h1><p>{identity_summary}</p>
+<p><a href="/operations">Operations: timelines, decision traces, usage, and replay evidence</a></p>
 <div class="grid"><section class="card"><h2>Aktif Projeler</h2><ul>{project_items}</ul></section>
 <section class="card"><h2>Görev / Proje Tetikleyici</h2>
 {submit_form}</section></div>
@@ -425,6 +426,22 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         try:
             details = coordination.get_plan_details(project, goal_id, principal=principal)
             return _plan_evolution_page(details, selected_version_id=version_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @application.get(
+        "/goals/{project}/{goal_id}/observability", response_class=HTMLResponse
+    )
+    def goal_observability(
+        project: str, goal_id: str, cursor: Optional[str] = None, limit: int = 50
+    ):
+        try:
+            details = coordination.get_goal_observability(
+                project, goal_id, principal=principal, cursor=cursor, limit=limit
+            )
+            return _goal_observability_page(project, goal_id, details)
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except (KeyError, ValueError, FileNotFoundError) as error:
@@ -761,6 +778,65 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=404, detail="Task not found") from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/observability", response_class=HTMLResponse
+    )
+    def task_observability(
+        project: str, task_id: str, cursor: Optional[str] = None, limit: int = 50
+    ):
+        try:
+            details = coordination.get_task_observability(
+                project, task_id, principal=principal, cursor=cursor, limit=limit
+            )
+            return _task_observability_page(
+                project, task_id, details,
+                coordination.can(
+                    principal, Capability.OBSERVABILITY_EXPORT, project
+                ),
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/attempts/{attempt}/replay.json"
+    )
+    def task_replay_json(project: str, task_id: str, attempt: int):
+        try:
+            payload = coordination.export_execution_replay(
+                project, task_id, attempt, principal=principal, format="json"
+            )
+            return JSONResponse(
+                payload,
+                headers={"Content-Disposition": f'attachment; filename="{task_id}-attempt-{attempt}-replay.json"'},
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (TaskNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/attempts/{attempt}/replay.md",
+        response_class=PlainTextResponse,
+    )
+    def task_replay_markdown(project: str, task_id: str, attempt: int):
+        try:
+            payload = coordination.export_execution_replay(
+                project, task_id, attempt, principal=principal, format="markdown"
+            )
+            return PlainTextResponse(
+                payload,
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{task_id}-attempt-{attempt}-replay.md"'},
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (TaskNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
 
     @application.get(
         "/tasks/{project}/{task_id}/artifacts", response_class=HTMLResponse
@@ -1208,6 +1284,55 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    @application.get("/operations", response_class=HTMLResponse)
+    def operations_dashboard():
+        try:
+            return _operations_page(
+                coordination.get_operations_dashboard(principal=principal)
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+
+    @application.get("/operations/{project}/analytics", response_class=HTMLResponse)
+    def operations_analytics(project: str):
+        try:
+            return _analytics_page(
+                project,
+                coordination.get_observability_analytics(
+                    project, principal=principal
+                ),
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/operations/{project}/journal", response_class=HTMLResponse)
+    def operations_journal(project: str):
+        try:
+            return _journal_page(
+                project,
+                coordination.get_operation_journal(project, principal=principal),
+                coordination.can(principal, Capability.OBSERVABILITY_RETRY, project),
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post("/operations/{project}/journal/{operation_id}/retry")
+    def retry_quarantined_operation(
+        project: str, operation_id: str, issue_id: str = Form(...)
+    ):
+        try:
+            return coordination.retry_quarantined_operation(
+                project, issue_id, operation_id, principal=principal
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     return application
 
 
@@ -1361,6 +1486,8 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
         f'<strong>{html.escape(str(goal["title"]))}</strong><br>'
         f'<code>{goal_id}</code><br>{html.escape(str(goal["status"]))}<br>'
         f'<a href="/goals/{project}/{goal_id}/visual">Version selector / DAG</a>'
+        + (f' · <a href="/goals/{project}/{goal_id}/observability">Timeline</a>'
+           if _has(permissions, Capability.OBSERVABILITY_READ) else "")
     )
     rows = []
     planners = "".join(
@@ -1626,6 +1753,11 @@ def _task_row(task, permissions=None):
             f'({int(task.get("delegation_proposal_count") or 0)} / active '
             f'{int(task.get("active_specialist_count") or 0)})</a>'
         )
+    if _has(permissions, Capability.OBSERVABILITY_READ):
+        buttons += (
+            f' <a href="/tasks/{project}/{task_id}/observability">'
+            'Timeline / Decision Trace / Usage</a>'
+        )
     if review.get("status") == "pending":
         if (
             not workspace.get("snapshot_commit")
@@ -1729,6 +1861,119 @@ def _task_row(task, permissions=None):
         f"<td>{html.escape(str(task.get('last_error') or '-')[:160])}</td>"
         f'<td class="actions">{buttons}</td></tr>'
     )
+
+
+def _observability_shell(title: str, body: str) -> str:
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{html.escape(title)}</title><style>body{{font-family:system-ui;max-width:1300px;margin:2rem auto;padding:0 1rem}}.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1rem}}.card,section{{border:1px solid #94a3b8;border-radius:.6rem;padding:1rem;margin:1rem 0}}table{{width:100%;border-collapse:collapse}}th,td{{border-bottom:1px solid #cbd5e1;padding:.55rem;text-align:left;vertical-align:top}}code,pre{{word-break:break-all}}pre{{white-space:pre-wrap;max-height:32rem;overflow:auto;background:#f8fafc;padding:1rem}}.unknown{{font-style:italic}}form{{margin:.2rem}}</style></head><body><p><a href="/">Control Center</a> · <a href="/operations">Operations</a></p><h1>{html.escape(title)}</h1>{body}</body></html>'''
+
+
+def _timeline_table(page: dict) -> str:
+    rows = "".join(
+        f'<tr><td>{html.escape(str(item.get("timestamp") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("kind") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("title") or ""))}<br><code>{html.escape(str(item.get("subject") or ""))}</code></td>'
+        f'<td>{html.escape(str(item.get("actor") or "system/unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("status") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("reason") or "-"))}</td>'
+        f'<td><code>{html.escape(str(item.get("record_reference") or "unresolved"))}</code></td></tr>'
+        for item in page.get("items") or []
+    ) or '<tr><td colspan="7">No timeline records</td></tr>'
+    next_link = ""
+    if page.get("next_cursor"):
+        next_link = f'<p>More records available; cursor <code>{html.escape(str(page["next_cursor"]))}</code>.</p>'
+    return f'<table><thead><tr><th>Timestamp</th><th>Kind</th><th>Event / subject</th><th>Actor</th><th>Status</th><th>Reason</th><th>Durable reference</th></tr></thead><tbody>{rows}</tbody></table>{next_link}<p>Showing up to {int(page.get("limit") or 0)} of {int(page.get("total") or 0)} records.</p>'
+
+
+def _usage_summary_html(summary: dict) -> str:
+    def known(name):
+        value = summary.get(name)
+        return '<span class="unknown">unknown</span>' if value is None else html.escape(str(value))
+    return (
+        f'<p>Operations: {int(summary.get("count") or 0)} · success {int(summary.get("success") or 0)} · '
+        f'failure {int(summary.get("failure") or 0)} · duration {known("duration_ms")} ms · '
+        f'input tokens {known("known_input_tokens")} · output tokens {known("known_output_tokens")} · '
+        f'estimated cost {known("known_estimated_cost")} {html.escape(str(summary.get("currency") or ""))}</p>'
+    )
+
+
+def _task_observability_page(project, task_id, details, can_export):
+    trace = details.get("trace") or {}
+    decision = details.get("decision_trace") or {}
+    blocker = details.get("blocker")
+    blocker_html = '<p>No normalized blocker.</p>' if not blocker else (
+        f'<p><strong>{html.escape(str(blocker.get("title")))}</strong>: '
+        f'{html.escape(str(blocker.get("reason")))}</p>'
+    )
+    attempts = int((decision.get("task") or {}).get("attempt") or trace.get("attempt") or 0)
+    exports = ""
+    if can_export and attempts:
+        exports = "".join(
+            f'<li>Attempt {attempt}: <a href="/tasks/{html.escape(project)}/{html.escape(task_id)}/attempts/{attempt}/replay.json">Export Replay JSON</a> · <a href="/tasks/{html.escape(project)}/{html.escape(task_id)}/attempts/{attempt}/replay.md">Export Replay Markdown</a></li>'
+            for attempt in range(1, attempts + 1)
+        )
+    body = (
+        '<p>Observability is a read-only projection. Replay exports evidence and never launches a process.</p>'
+        f'<section><h2>Trace correlation</h2><pre>{html.escape(json.dumps(trace, indent=2, sort_keys=True))}</pre></section>'
+        f'<section><h2>Why is this task blocked?</h2>{blocker_html}</section>'
+        f'<section><h2>Timeline</h2>{_timeline_table(details.get("timeline") or {})}</section>'
+        f'<section><h2>Usage</h2>{_usage_summary_html(details.get("usage_summary") or {})}<pre>{html.escape(json.dumps(details.get("usage_records") or [], indent=2, sort_keys=True))}</pre></section>'
+        f'<section><h2>Decision Trace</h2><p>Why-agent and why-reviewer explanations are copied from durable routing decisions.</p><pre>{html.escape(json.dumps(decision, indent=2, sort_keys=True, ensure_ascii=False))}</pre></section>'
+        f'<section><h2>Replay bundles</h2><ul>{exports or "<li>Export not authorized or no execution attempt exists.</li>"}</ul></section>'
+    )
+    return _observability_shell(f"Task observability: {task_id}", body)
+
+
+def _goal_observability_page(project, goal_id, details):
+    changes = details.get("plan_change_explanation") or {}
+    body = (
+        '<p>Goal timeline combines durable plan, re-plan, task, integration, and publish records.</p>'
+        f'<section><h2>Timeline</h2>{_timeline_table(details.get("timeline") or {})}</section>'
+        f'<section><h2>Usage</h2>{_usage_summary_html(details.get("usage_summary") or {})}</section>'
+        f'<section><h2>Why did this plan change?</h2><pre>{html.escape(json.dumps(changes, indent=2, sort_keys=True, ensure_ascii=False))}</pre></section>'
+    )
+    return _observability_shell(f"Goal observability: {goal_id}", body)
+
+
+def _operations_page(details):
+    labels = {
+        "active_tasks": "Active tasks", "queued": "Queued", "blocked": "Blocked",
+        "review_pending": "Review pending", "plan_blocked": "Plan blocked",
+        "pending_publish": "Pending publish", "quarantine_issues": "Quarantine issues",
+    }
+    cards = "".join(
+        f'<div class="card"><strong>{html.escape(labels[key])}</strong><p>{int((details.get("cards") or {}).get(key) or 0)}</p></div>'
+        for key in labels
+    )
+    projects = "".join(
+        f'<tr><td>{html.escape(str(item["project"]))}</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a></td></tr>'
+        for item in details.get("projects") or []
+    ) or '<tr><td colspan="4">No visible projects</td></tr>'
+    return _observability_shell("Operations", f'<p>Local, derived, read-oriented operational state.</p><div class="cards">{cards}</div><section><h2>Projects</h2><table><thead><tr><th>Project</th><th>Tasks</th><th>Goals</th><th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>')
+
+
+def _analytics_page(project, details):
+    agents = "".join(
+        f'<tr><td>{html.escape(str(item.get("agent")))}</td><td>{int(item.get("count") or 0)}</td><td>{int(item.get("success") or 0)}</td><td>{int(item.get("failure") or 0)}</td><td>{html.escape(str(item.get("avg_duration_ms") if item.get("avg_duration_ms") is not None else "unknown"))}</td><td>{html.escape(str(item.get("known_input_tokens") if item.get("known_input_tokens") is not None else "unknown"))} / {html.escape(str(item.get("known_output_tokens") if item.get("known_output_tokens") is not None else "unknown"))}</td><td>{html.escape(str(item.get("known_estimated_cost") if item.get("known_estimated_cost") is not None else "unknown"))}</td></tr>'
+        for item in details.get("agents") or []
+    ) or '<tr><td colspan="7">No execution usage</td></tr>'
+    reviewers = "".join(
+        f'<tr><td>{html.escape(str(item.get("reviewer")))}</td><td>{int(item.get("reviews") or 0)}</td><td>{html.escape(json.dumps(item.get("verdict_distribution") or {}, sort_keys=True))}</td><td>{html.escape(json.dumps(item.get("human_outcomes_afterward") or {}, sort_keys=True))}</td></tr>'
+        for item in details.get("reviewers") or []
+    ) or '<tr><td colspan="4">No advisory review records</td></tr>'
+    body = f'<p>{html.escape(str(details.get("accuracy_note") or ""))}</p><section><h2>Agent usage (not a leaderboard)</h2><table><thead><tr><th>Agent</th><th>Executions</th><th>Success</th><th>Fail</th><th>Avg ms</th><th>Known input/output tokens</th><th>Known estimated cost</th></tr></thead><tbody>{agents}</tbody></table></section><section><h2>Reviewer outcome correlation (not a quality score)</h2><table><thead><tr><th>Reviewer</th><th>Reviews</th><th>Verdicts</th><th>Human outcomes afterward</th></tr></thead><tbody>{reviewers}</tbody></table><pre>{html.escape(json.dumps(details.get("human_override_correlations") or {}, indent=2, sort_keys=True))}</pre></section><section><h2>Delegation analytics</h2><pre>{html.escape(json.dumps(details.get("delegations") or {}, indent=2, sort_keys=True))}</pre></section><section><h2>Failure counts</h2><pre>{html.escape(json.dumps(details.get("failures") or {}, indent=2, sort_keys=True))}</pre></section>'
+    return _observability_shell(f"Operational analytics: {project}", body)
+
+
+def _journal_page(project, details, can_retry):
+    rows = []
+    for item in details.get("operations") or []:
+        issue_id = item.get("quarantine_issue_id")
+        action = "read only"
+        if can_retry and issue_id:
+            action = f'<form method="post" action="/operations/{html.escape(project)}/journal/{html.escape(str(item["operation_id"]))}/retry"><input type="hidden" name="issue_id" value="{html.escape(str(issue_id))}"><button type="submit">Retry exact forward reconciliation</button></form>'
+        rows.append(f'<tr><td><code>{html.escape(str(item["operation_id"]))}</code></td><td>{html.escape(str(item["operation_type"]))}</td><td><code>{html.escape(str(item["subject_id"]))}</code></td><td>{html.escape(str(item.get("derived_status") or item.get("status")))}</td><td>{html.escape(str(item.get("started_at") or "unknown"))}</td><td>{html.escape(str(item.get("committed_at") or "unknown"))}</td><td>{action}</td></tr>')
+    body = "".join(rows) or '<tr><td colspan="7">No journal operations</td></tr>'
+    return _observability_shell(f"Filesystem operation journal: {project}", f'<p>Retry is authorized, forward-only, and available only for an exact quarantined operation after external repair. Source records are never edited here.</p><table><thead><tr><th>Operation</th><th>Type</th><th>Subject</th><th>Status</th><th>Started</th><th>Committed</th><th>Action</th></tr></thead><tbody>{body}</tbody></table>')
 
 
 def _artifact_page(project, task_id, details, targets, permissions):
