@@ -161,6 +161,7 @@ def bootstrap_authorization_policy(
             Capability.OBSERVABILITY_READ,
             Capability.REMOTE_READ,
             Capability.REMOTE_PR_READ,
+            Capability.POLICY_READ,
         }
     )
     operator = frozenset(
@@ -183,6 +184,8 @@ def bootstrap_authorization_policy(
             Capability.REMOTE_DELIVERY_PROPOSE,
             Capability.REMOTE_DELIVERY_PREFLIGHT,
             Capability.REMOTE_PR_PROPOSE,
+            Capability.POLICY_PROPOSE,
+            Capability.POLICY_ACTIVATE,
         }
     )
     reviewer = frozenset(

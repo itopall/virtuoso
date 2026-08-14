@@ -85,6 +85,9 @@ class Capability(str, Enum):
     REMOTE_PR_PROPOSE = "remote.pr.propose"
     REMOTE_PR_CREATE = "remote.pr.create"
     REMOTE_PR_READ = "remote.pr.read"
+    POLICY_READ = "policy.read"
+    POLICY_PROPOSE = "policy.propose"
+    POLICY_ACTIVATE = "policy.activate"
 
 
 KNOWN_CAPABILITIES = frozenset(item.value for item in Capability)
@@ -119,6 +122,8 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.REMOTE_DELIVERY_PUSH,
         Capability.REMOTE_PR_PROPOSE,
         Capability.REMOTE_PR_CREATE,
+        Capability.POLICY_PROPOSE,
+        Capability.POLICY_ACTIVATE,
     }
 )
 

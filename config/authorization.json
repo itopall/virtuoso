@@ -16,7 +16,8 @@
       "delegation.read",
       "observability.read",
       "remote.read",
-      "remote.pr.read"
+      "remote.pr.read",
+      "policy.read"
     ],
     "operator": [
       "task.submit",
@@ -36,7 +37,9 @@
       "observability.retry",
       "remote.delivery.propose",
       "remote.delivery.preflight",
-      "remote.pr.propose"
+      "remote.pr.propose",
+      "policy.propose",
+      "policy.activate"
     ],
     "reviewer": [
       "validation.run",

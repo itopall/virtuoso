@@ -11,6 +11,7 @@ class FilesystemOperationJournal:
     TYPES=frozenset({
         "delegation_materialization", "parent_continuation",
         "remote_delivery_push", "remote_pr_create",
+        "policy_activation",
     })
     def __init__(self,project):self.project=project;self.root=project.ai_dir/"operations"
     def start(self,v):
