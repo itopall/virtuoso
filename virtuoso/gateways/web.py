@@ -17,6 +17,7 @@ from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
 from virtuoso.core.delegation import DelegationTransitionError
 from virtuoso.core.remote_delivery_service import RemoteDeliveryError
+from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -45,6 +46,10 @@ def create_app(
         return JSONResponse(
             status_code=403, content={"detail": "Bu işlem için yetkiniz yok."}
         )
+
+    @application.exception_handler(PolicyDenied)
+    async def policy_denied_handler(_, error):
+        return JSONResponse(status_code=409,content={"detail":error.decision.reason,"policy":error.decision.to_dict()})
 
     @application.get("/", response_class=HTMLResponse)
     def dashboard():
@@ -1367,6 +1372,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             details = coordination.get_remote_delivery_records(
                 project, principal=principal
             )
+            details["uncertainty"] = coordination.get_remote_uncertainty(project,principal=principal)
             return _remote_delivery_page(
                 project, details,
                 frozenset(
@@ -1494,6 +1500,51 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise _forbidden(error) from error
         except (RemoteDeliveryError, ValueError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @application.post("/remote/{project}/deliveries/{delivery_id}/cancel")
+    def cancel_remote_delivery(project:str,delivery_id:str,reason:str=Form(...)):
+        try:return coordination.cancel_remote_delivery(project,delivery_id,reason,principal=principal).to_dict()
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (RemoteDeliveryError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.post("/remote/{project}/pull-requests/{pr_record_id}/cancel")
+    def cancel_remote_pr(project:str,pr_record_id:str,reason:str=Form(...)):
+        try:return coordination.cancel_remote_pull_request(project,pr_record_id,reason,principal=principal).to_dict()
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (RemoteDeliveryError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.get("/projects/{project}/policy",response_class=HTMLResponse)
+    def project_policy(project:str):
+        try:return _project_policy_page(project,coordination.get_project_policy(project,principal=principal),frozenset(item.value for item in Capability if coordination.can(principal,item,project)))
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (PolicyValidationError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.post("/projects/{project}/policy/drafts")
+    def create_policy_draft(project:str,profile:str=Form(...),overrides_json:str=Form("{}")):
+        try:
+            overrides=json.loads(overrides_json)
+            return coordination.create_project_policy_draft(project,profile,overrides,principal=principal).to_dict()
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (json.JSONDecodeError,PolicyValidationError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.post("/projects/{project}/policy/{policy_id}/activate")
+    def activate_policy(project:str,policy_id:str,confirm:str=Form(...)):
+        if confirm!="activate_policy_version":raise HTTPException(status_code=400,detail="Policy activation confirmation is required")
+        try:return coordination.activate_project_policy(project,policy_id,principal=principal).to_dict()
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (PolicyValidationError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.get("/projects/{project}/policy/{policy_id}/diff",response_class=HTMLResponse)
+    def policy_diff(project:str,policy_id:str):
+        try:return _project_policy_diff_page(project,policy_id,coordination.compare_project_policy(project,policy_id,principal=principal))
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (PolicyValidationError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
+
+    @application.get("/goals/{project}/{goal_id}/versions/{version_id}/replay.json")
+    def plan_replay(project:str,goal_id:str,version_id:str):
+        try:return JSONResponse(coordination.export_plan_replay(project,goal_id,version_id,principal=principal),headers={"Content-Disposition":f'attachment; filename="{goal_id}-{version_id}-replay.json"'})
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except (PolicyValidationError,ValueError) as error:raise HTTPException(status_code=409,detail=str(error)) from error
 
     return application
 
@@ -2109,10 +2160,10 @@ def _operations_page(details):
         for key in labels
     )
     projects = "".join(
-        f'<tr><td>{html.escape(str(item["project"]))}</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a> · <a href="/remote/{html.escape(str(item["project"]))}">Remote delivery</a></td></tr>'
+        f'<tr><td>{html.escape(str(item["project"]))}</td><td>{html.escape(str(item.get("workflow_profile") or "legacy"))} / v{html.escape(str(item.get("policy_version") if item.get("policy_version") is not None else "legacy"))}</td><td>{int(item.get("policy_stale_plans") or 0)} stale plan(s)</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/projects/{html.escape(str(item["project"]))}/policy">Policy</a> · <a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a> · <a href="/remote/{html.escape(str(item["project"]))}">Remote delivery</a></td></tr>'
         for item in details.get("projects") or []
-    ) or '<tr><td colspan="4">No visible projects</td></tr>'
-    return _observability_shell("Operations", f'<p>Local, derived, read-oriented operational state.</p><div class="cards">{cards}</div><section><h2>Projects</h2><table><thead><tr><th>Project</th><th>Tasks</th><th>Goals</th><th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>')
+    ) or '<tr><td colspan="6">No visible projects</td></tr>'
+    return _observability_shell("Operations", f'<p>Local, derived, read-oriented operational state.</p><div class="cards">{cards}</div><section><h2>Projects</h2><table><thead><tr><th>Project</th><th>Workflow policy</th><th>Policy warnings</th><th>Tasks</th><th>Goals</th><th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>')
 
 
 def _remote_delivery_page(project, details, capabilities):
@@ -2127,6 +2178,8 @@ def _remote_delivery_page(project, details, capabilities):
             actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/push"><input type="hidden" name="confirm" value="push_exact_commit"><button type="submit">Confirm: push exact commit</button></form>')
         if Capability.REMOTE_PR_PROPOSE.value in capabilities and status == "pushed":
             actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/pull-requests"><button type="submit">Create PR proposal</button></form>')
+        if Capability.REMOTE_DELIVERY_PROPOSE.value in capabilities and status in {"proposed","ready"}:
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/deliveries/{delivery_id}/cancel"><input required name="reason" placeholder="Cancellation reason"><button type="submit">Cancel local proposal</button></form>')
         preflight = item.get("preflight_result") or {}
         delivery_rows.append(
             f'<tr><td><code>{delivery_id}</code><br>{html.escape(str(item.get("subject_type")))}</td>'
@@ -2149,6 +2202,8 @@ def _remote_delivery_page(project, details, capabilities):
             actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/create"><input type="hidden" name="confirm" value="create_pull_request"><button type="submit">Confirm: create PR</button></form>')
         if Capability.REMOTE_PR_READ.value in capabilities and status == "created":
             actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/refresh"><button type="submit">Refresh remote status</button></form>')
+        if Capability.REMOTE_PR_PROPOSE.value in capabilities and status in {"proposed","ready"}:
+            actions.append(f'<form method="post" action="/remote/{html.escape(project)}/pull-requests/{pr_id}/cancel"><input required name="reason" placeholder="Cancellation reason"><button type="submit">Cancel local proposal</button></form>')
         url = item.get("remote_pr_url")
         link = f'<a rel="noopener noreferrer" href="{html.escape(str(url))}">PR #{int(item["remote_pr_number"])}</a>' if url and item.get("remote_pr_number") is not None else "-"
         pr_rows.append(
@@ -2164,6 +2219,8 @@ def _remote_delivery_page(project, details, capabilities):
     reconcile = ""
     if Capability.REMOTE_DELIVERY_PREFLIGHT.value in capabilities:
         reconcile = f'<section><h2>Crash reconciliation</h2><p>Forward-only: inspect exact remote branch/PR identity; never push, create, merge, or edit a remote object.</p><form method="post" action="/remote/{html.escape(project)}/reconcile"><input type="hidden" name="confirm" value="reconcile_forward_only"><button type="submit">Confirm: reconcile exact remote state</button></form></section>'
+    uncertainty_rows="".join(f'<tr><td><code>{html.escape(str(item.get("issue",{}).get("issue_id") or "unknown"))}</code></td><td>{html.escape(str(item.get("issue",{}).get("record_type") or "unknown"))}</td><td><pre>{html.escape(json.dumps(item.get("journal_intent"),sort_keys=True))}</pre></td><td><pre>{html.escape(json.dumps(item.get("last_normalized_provider_response"),sort_keys=True))}</pre></td></tr>' for item in details.get("uncertainty") or []) or '<tr><td colspan="4">No remote uncertainty records</td></tr>'
+    cancellations="".join(f'<tr><td>{html.escape(str(item.get("subject_type")))}</td><td><code>{html.escape(str(item.get("subject_id")))}</code></td><td>{html.escape(str(item.get("principal")))}</td><td>{html.escape(str(item.get("reason")))}</td><td>{html.escape(str(item.get("created_at")))}</td></tr>' for item in details.get("cancellations") or []) or '<tr><td colspan="5">No local cancellation records</td></tr>'
     body = (
         f'<p><strong>Remote mutation feature:</strong> {"enabled" if details.get("enabled") else "disabled"}. <strong>GitHub PR feature:</strong> {"enabled" if details.get("github_pr_enabled") else "disabled"}. Local publish never triggers either.</p>'
         + proposal + reconcile
@@ -2171,9 +2228,40 @@ def _remote_delivery_page(project, details, capabilities):
         + ("".join(delivery_rows) or '<tr><td colspan="8">No remote delivery proposals</td></tr>')
         + '</tbody></table></section><section><h2>Pull Requests</h2><p>Virtuoso can propose, create, and observe. It has no merge, approval, auto-merge, branch deletion, or CI mutation action.</p><table><thead><tr><th>Record</th><th>Title</th><th>Refs</th><th>State</th><th>Safe external link</th><th>Explicit actions</th></tr></thead><tbody>'
         + ("".join(pr_rows) or '<tr><td colspan="6">No PR records</td></tr>')
-        + '</tbody></table></section>'
+        + f'</tbody></table></section><section><h2>Remote uncertainty</h2><p>Read-only correlation of issue, exact journal intent, local record, and normalized provider evidence.</p><table><thead><tr><th>Issue</th><th>Type</th><th>Journal</th><th>Provider evidence</th></tr></thead><tbody>{uncertainty_rows}</tbody></table></section><section><h2>Local cancellations</h2><p>Cancellation never deletes or closes a remote branch or PR.</p><table><thead><tr><th>Kind</th><th>Subject</th><th>Principal</th><th>Reason</th><th>Time</th></tr></thead><tbody>{cancellations}</tbody></table></section>'
     )
     return _observability_shell(f"Remote Delivery — {project}", body)
+
+
+def _project_policy_page(project,details,capabilities):
+    effective=details["effective"];rules=effective["rules"];sources=effective.get("sources") or {};classifications=details.get("field_classification") or {}
+    rows=[]
+    for category in sorted(rules):
+        for name,value in sorted(rules[category].items()):
+            path=f"{category}.{name}";rows.append(f'<tr><td><code>{html.escape(path)}</code></td><td>{html.escape(json.dumps(value,sort_keys=True))}</td><td>{html.escape(str(sources.get(path,"unknown")))}</td><td>{html.escape(str(classifications.get(path,"unknown")))}</td></tr>')
+    history=[]
+    for item in details.get("history") or []:
+        actions=f'<a href="/projects/{html.escape(project)}/policy/{html.escape(str(item["policy_id"]))}/diff">Diff</a>'
+        if item.get("status")=="draft" and Capability.POLICY_ACTIVATE.value in capabilities:
+            actions+=f'<form method="post" action="/projects/{html.escape(project)}/policy/{html.escape(str(item["policy_id"]))}/activate"><input type="hidden" name="confirm" value="activate_policy_version"><button type="submit">Confirm activation</button></form>'
+        history.append(f'<tr><td>v{int(item["version"])}</td><td>{html.escape(str(item["profile"]))}</td><td>{html.escape(str(item["status"]))}</td><td><code>{html.escape(str(item["fingerprint"]))}</code></td><td>{actions}</td></tr>')
+    form=""
+    if Capability.POLICY_PROPOSE.value in capabilities:
+        form=f'''<section><h2>Create immutable draft</h2><p>A draft has no runtime effect. Unknown or hard-invariant overrides fail closed.</p><form method="post" action="/projects/{html.escape(project)}/policy/drafts"><label>Profile <select name="profile"><option>prototype</option><option selected>standard</option><option>strict</option></select></label><label>Typed overrides JSON <textarea name="overrides_json">{{}}</textarea></label><button type="submit">Create draft only</button></form></section>'''
+    comparison=html.escape(json.dumps(details.get("profile_comparison") or {},sort_keys=True,indent=2))
+    history_html="".join(history) or '<tr><td colspan="5">No explicit policy versions; legacy-safe behavior is effective.</td></tr>'
+    issues="".join(f'<li><code>{html.escape(str(item.get("record_type")))}</code>: {html.escape(str(item.get("error")))}</li>' for item in details.get("issues") or []) or '<li>None</li>'
+    body=f'<p><strong>Workflow profile:</strong> {html.escape(str(effective["profile"]))} · <strong>Version:</strong> {html.escape(str(effective["version"]))} · <strong>Legacy-compatible:</strong> {html.escape(str(effective.get("legacy",False)).lower())}</p><p><code>{html.escape(str(effective["fingerprint"]))}</code></p>{form}<section><h2>Effective policy and source</h2><table><thead><tr><th>Rule</th><th>Effective value</th><th>Source</th><th>Classification</th></tr></thead><tbody>{"".join(rows)}</tbody></table></section><section><h2>Policy history</h2><table><thead><tr><th>Version</th><th>Profile</th><th>Status</th><th>Fingerprint</th><th>Action</th></tr></thead><tbody>{history_html}</tbody></table></section><section><h2>Policy record issues</h2><ul>{issues}</ul></section><section><h2>Profile comparison</h2><p>Exact built-in values; profiles do not grant authorization.</p><pre>{comparison}</pre></section>'
+    return _observability_shell(f"Project Policy — {project}",body)
+
+
+def _project_policy_diff_page(project,policy_id,items):
+    rows="".join(
+        f'<tr><td><code>{html.escape(str(item.rule))}</code></td><td><pre>{html.escape(json.dumps(item.old,sort_keys=True))}</pre></td><td><pre>{html.escape(json.dumps(item.new,sort_keys=True))}</pre></td><td>{html.escape(str(item.source))}</td><td>{html.escape(item.impact.value)}</td></tr>'
+        for item in items
+    ) or '<tr><td colspan="5">No effective rule changes</td></tr>'
+    body=f'<p>Deterministic preview only. Viewing a diff does not activate policy.</p><p><a href="/projects/{html.escape(project)}/policy">Back to project policy</a></p><table><thead><tr><th>Rule</th><th>Old</th><th>New</th><th>Source</th><th>Impact</th></tr></thead><tbody>{rows}</tbody></table>'
+    return _observability_shell(f"Policy Diff — {project} / {policy_id}",body)
 
 
 def _analytics_page(project, details):
