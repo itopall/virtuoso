@@ -141,6 +141,9 @@ class ExecutionReplayBundle:
     routing: Optional[dict]
     selected_agent: Optional[str]
     execution_context: Optional[dict]
+    policy_id: Optional[str]
+    policy_version: Optional[int]
+    policy_fingerprint: Optional[str]
     dependency_snapshot_ids: Tuple[str, ...]
     artifact_handoffs: Tuple[dict, ...]
     workspace: Optional[dict]
@@ -161,6 +164,28 @@ class ExecutionReplayBundle:
             "reviewer_routing", "advisory_reviews", "human_reviews", "issues",
         ):
             value[name] = list(value[name])
+        return value
+
+
+@dataclass(frozen=True)
+class PlanReplayBundle:
+    schema_version: int
+    goal: dict
+    plan_version: dict
+    policy: dict
+    node_task_links: Tuple[dict, ...]
+    accepted_snapshots: Tuple[dict, ...]
+    integrations: Tuple[dict, ...]
+    local_publishes: Tuple[dict, ...]
+    remote_delivery_ids: Tuple[str, ...]
+    pull_request_record_ids: Tuple[str, ...]
+    issues: Tuple[str, ...]
+    content_fingerprint: str
+
+    def to_dict(self):
+        value=asdict(self)
+        for name in ("node_task_links","accepted_snapshots","integrations","local_publishes","remote_delivery_ids","pull_request_record_ids","issues"):
+            value[name]=list(value[name])
         return value
 
 

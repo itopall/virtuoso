@@ -9,7 +9,7 @@ from virtuoso.core.authorization import Capability, PrincipalType
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
 from virtuoso.core.observability import (
-    ExecutionReplayBundle, ExecutionSpan, SpanKind, TimelineItem, TraceContext,
+    ExecutionReplayBundle, PlanReplayBundle, ExecutionSpan, SpanKind, TimelineItem, TraceContext,
     UsageCostRates, UsageRecord, canonical_fingerprint, duration_ms, paginate,
     stable_id, validate_provider_usage,
 )
@@ -37,7 +37,7 @@ OBSERVABILITY_EVENTS = (REPLAY_EXPORTED,)
 
 class ObservabilityService:
     def __init__(self, *, projects_root, authorization, runtime, delegation_service,
-                 dispatcher_factory, cost_rates=UsageCostRates(), redactor=None):
+                 dispatcher_factory, cost_rates=UsageCostRates(), redactor=None,policy_service=None):
         self.projects_root = Path(projects_root)
         self.authorization = authorization
         self.runtime = runtime
@@ -45,6 +45,7 @@ class ObservabilityService:
         self.dispatcher_factory = dispatcher_factory
         self.cost_rates = cost_rates
         self.redactor = redactor or ConservativeContextRedactor()
+        self.policy_service=policy_service
 
     def task_view(self, project_name, task_id, *, principal, cursor=None, limit=50):
         self.authorization.require(principal, Capability.OBSERVABILITY_READ, project_name)
@@ -136,6 +137,8 @@ class ObservabilityService:
                 goals, _ = plans.scan_goals()
             except (OSError, ValueError):
                 continue
+            policy=self.policy_service.resolve(root.name) if self.policy_service else None
+            policy_stale_plans = 0
             for task in tasks:
                 status = task.state.status
                 if status == TaskStatus.RUNNING: cards["active_tasks"] += 1
@@ -147,6 +150,8 @@ class ObservabilityService:
             for goal in goals:
                 versions, _ = plans.versions(goal.goal_id)
                 for version in versions:
+                    if policy and version.policy_fingerprint and version.policy_fingerprint != policy.fingerprint:
+                        policy_stale_plans += 1
                     try:
                         if plans.get_execution(goal.goal_id, version.version_id).status.value == "blocked":
                             cards["plan_blocked"] += 1
@@ -154,7 +159,7 @@ class ObservabilityService:
                         pass
                 publishes, _ = plans.publishes(goal.goal_id)
                 cards["pending_publish"] += sum(item.status.value in {"proposed", "checking", "ready", "authorized"} for item in publishes)
-            projects.append({"project": root.name, "tasks": len(tasks), "goals": len(goals)})
+            projects.append({"project": root.name, "tasks": len(tasks), "goals": len(goals),"workflow_profile":policy.profile.value if policy else "legacy","policy_version":policy.version if policy else None,"policy_fingerprint":policy.fingerprint if policy else None,"policy_stale_plans":policy_stale_plans})
         cards["quarantine_issues"] = len(self.runtime.read_issues())
         return {"cards": {key: int(cards[key]) for key in ("active_tasks","queued","blocked","review_pending","plan_blocked","pending_publish","quarantine_issues")}, "projects": projects}
 
@@ -175,6 +180,23 @@ class ObservabilityService:
             return self._replay_markdown(bundle)
         raise ValueError("Replay format must be json or markdown")
 
+    def export_plan_replay(self,project_name,goal_id,version_id,*,principal):
+        self.authorization.require(principal,Capability.OBSERVABILITY_EXPORT,project_name)
+        if principal.principal_type==PrincipalType.AGENT:raise PermissionError("Agent replay export is forbidden")
+        if self.policy_service:self.policy_service.require(project_name,"observability.replay_export_enabled")
+        project=self._project(project_name);store=PlanStore(project);goal=store.get_goal(goal_id);version=store.get_version(goal_id,version_id)
+        links,li=store.links(goal_id,version_id);integrations,ii=store.integrations(goal_id);publishes,pi=store.publishes(goal_id)
+        integrations=[item for item in integrations if item.plan_version_id==version_id]
+        publishes=[item for item in publishes if item.plan_version_id==version_id]
+        publish_ids={item.publish_id for item in publishes};remote_store=RemoteDeliveryStore(project)
+        deliveries=[item for item in remote_store.deliveries()[0] if item.source_publish_id in publish_ids]
+        delivery_ids={item.delivery_id for item in deliveries};prs=[item for item in remote_store.pull_requests()[0] if item.delivery_id in delivery_ids]
+        accepted=[{"node_id":item.node_id,"task_id":item.task_id,"reused_from_plan_version":item.reused_from_plan_version,"reused_task_id":item.reused_task_id,"accepted_snapshot":item.accepted_snapshot} for item in links if item.accepted_snapshot]
+        policy={"policy_id":version.policy_id,"policy_version":version.policy_version,"policy_fingerprint":version.policy_fingerprint}
+        body={"schema_version":1,"goal":goal.to_dict(),"plan_version":version.to_dict(),"policy":policy,"node_task_links":[item.to_dict() for item in links],"accepted_snapshots":accepted,"integrations":[item.to_dict() for item in integrations],"local_publishes":[item.to_dict() for item in publishes],"remote_delivery_ids":sorted(delivery_ids),"pull_request_record_ids":sorted(item.pr_record_id for item in prs),"issues":[str(item.error) for item in (*li,*ii,*pi)]}
+        body=self._redact(body);fingerprint=canonical_fingerprint(body)
+        return PlanReplayBundle(1,body["goal"],body["plan_version"],body["policy"],tuple(body["node_task_links"]),tuple(body["accepted_snapshots"]),tuple(body["integrations"]),tuple(body["local_publishes"]),tuple(body["remote_delivery_ids"]),tuple(body["pull_request_record_ids"]),tuple(body["issues"]),fingerprint).to_dict()
+
     def journal_view(self, project_name, *, principal):
         self.authorization.require(principal, Capability.OBSERVABILITY_READ, project_name)
         project = self._project(project_name)
@@ -183,7 +205,7 @@ class ObservabilityService:
         retries = {item.get("payload", {}).get("operation_id"): item for item in self.runtime.read_events() if item.get("event") == "observability.quarantine_retry" and item.get("payload", {}).get("project") == project_name}
         output = []
         for record in records:
-            quarantined = next((item for item in runtime_issues if item.get("project") == project_name and item.get("record_type") == "filesystem_operation_ambiguous" and record.operation_id in str(item.get("path"))), None)
+            quarantined = next((item for item in runtime_issues if item.get("project") == project_name and item.get("record_type") in {"filesystem_operation_ambiguous", "policy_activation_ambiguous"} and record.operation_id in str(item.get("path"))), None)
             status = "reconciled" if record.operation_id in retries and retries[record.operation_id].get("payload", {}).get("result") == "reconciled" else "quarantined" if quarantined else record.status
             value = record.to_dict(); value.update({"derived_status": status, "quarantine_issue_id": quarantined.get("issue_id") if quarantined else None}); output.append(value)
         return {"operations": output, "issues": [{"path": str(path), "type": kind, "error": error} for path,kind,error in scan_issues]}
@@ -193,16 +215,19 @@ class ObservabilityService:
         if principal.principal_type == PrincipalType.AGENT:
             raise PermissionError("Agent operation retry is forbidden")
         issue = next((item for item in self.runtime.read_issues() if item.get("issue_id") == issue_id and item.get("project") == project_name), None)
-        if issue is None or issue.get("record_type") != "filesystem_operation_ambiguous" or operation_id not in str(issue.get("path")):
+        if issue is None or issue.get("record_type") not in {"filesystem_operation_ambiguous", "policy_activation_ambiguous"} or operation_id not in str(issue.get("path")):
             raise ValueError("Quarantined operation issue does not match")
         operation = FilesystemOperationJournal(self._project(project_name)).get(operation_id)
         if operation.status == "committed":
             result = "already_committed"
         else:
             try:
-                repaired = self.delegation_service.reconcile_operation(
-                    project_name, operation_id
-                )
+                if operation.operation_type == "policy_activation" and self.policy_service is not None:
+                    repaired = self.policy_service.reconcile_operation(project_name, operation_id)
+                else:
+                    repaired = self.delegation_service.reconcile_operation(
+                        project_name, operation_id
+                    )
             except Exception as error:
                 self.runtime.append_event(
                     "observability.quarantine_retry",
@@ -339,7 +364,10 @@ class ObservabilityService:
     def _decision_trace(self,project,task_id):
         d=self._records(project,task_id);artifact_details=self.delegation_service.artifact_service.details(project.project_name,task_id);delegations=self.delegation_service.details(project.project_name,task_id)
         publish_ids={x.publish_id for x in d["publishes"]};remote_store=RemoteDeliveryStore(project);remote=[x for x in remote_store.deliveries()[0] if x.source_publish_id in publish_ids];remote_ids={x.delivery_id for x in remote}
-        return {"task":d["task"].to_dict(),"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":artifact_details["execution_contexts"],"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
+        contexts=artifact_details["execution_contexts"]
+        latest_context=max(contexts,key=lambda item:(item.get("attempt",0),item.get("created_at", "")),default=None)
+        policy={"policy_id":latest_context.get("policy_id"),"policy_version":latest_context.get("policy_version"),"policy_fingerprint":latest_context.get("policy_fingerprint")} if latest_context else {"policy_id":None,"policy_version":None,"policy_fingerprint":None}
+        return {"task":d["task"].to_dict(),"policy":policy,"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":contexts,"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
 
     def _replay(self,project,task_id,attempt):
         if isinstance(attempt,bool) or not isinstance(attempt,int) or attempt<1:raise ValueError("Replay attempt must be positive")
@@ -355,9 +383,9 @@ class ObservabilityService:
         task_text=self.redactor.redact_text(task_record.task_path.read_text(encoding="utf-8"),max_chars=32000)
         run_result=None if run is None else {"run_id":run.run_id,"attempt":run.attempt,"agent":run.agent,"status":run.status.value,"started_at":run.started_at,"finished_at":run.finished_at,"exit_code":run.exit_code,"error_type":run.error_type,"error_excerpt":self.redactor.redact_text(str(attempt_data.get("stderr") or ""),max_chars=500),"stdout_bytes":len(str(attempt_data.get("stdout") or "").encode()),"stderr_bytes":len(str(attempt_data.get("stderr") or "").encode())}
         publish_ids={x.publish_id for x in d["publishes"]};remote_store=RemoteDeliveryStore(project);remote_ids=tuple(sorted(x.delivery_id for x in remote_store.deliveries()[0] if x.source_publish_id in publish_ids));pr_ids=tuple(sorted(x.pr_record_id for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids))
-        body={"schema_version":1,"trace":trace.to_dict(),"task":{"task_id":task_id,"attempt":attempt,"description":task_text,"source_fingerprint":task_store.source_fingerprint(task_id),"goal_id":task.goal_id,"plan_version_id":task.plan_version_id,"plan_node_id":task.plan_node_id},"requirements":requirements.to_dict() if requirements else None,"routing":routing.to_dict() if routing else None,"selected_agent":run.agent if run else routing.selected_agent if routing else None,"execution_context":context.to_dict() if context else None,"dependency_snapshot_ids":list(context.dependency_snapshots) if context else [],"artifact_handoffs":list(context.artifact_handoffs) if context else [],"workspace":{"workspace_id":workspace.workspace_id,"base_revision":workspace.base_revision,"snapshot_commit":workspace.snapshot_commit,"changed_files_count":len(workspace.changed_files),"insertions":workspace.insertions,"deletions":workspace.deletions} if workspace else None,"validations":[{"validation_id":x.validation_id,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"workspace_fingerprint":x.workspace_fingerprint} for x in validations],"reviewer_routing":[{"selection_id":x.selection_id,"selected_reviewer":x.selected_reviewer,"reason":x.reason,"snapshot_commit":x.snapshot_commit} for x in reviewer],"advisory_reviews":[{"suggestion_id":x.suggestion_id,"reviewer":x.reviewer,"verdict":x.verdict.value,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"source_fingerprint":x.source_fingerprint} for x in advisory],"human_reviews":[{"review_id":x.review_id,"status":x.status.value,"reviewer":x.reviewer,"decision":x.decision,"reason":self.redactor.redact_text(x.reason or "",max_chars=1000),"snapshot_commit":x.snapshot_commit} for x in reviews],"run_result":run_result,"usage":usage.to_dict() if usage else None,"record_references":{"task":str(task_record.state_path.relative_to(project.project_path)),"task_description":str(task_record.task_path.relative_to(project.project_path)),"attempt":f".ai/tasks/{task_id}/attempts/attempt_{attempt:03d}.json","run":f".ai/tasks/{task_id}/runs/{run.run_id}.json" if run else None,"context":f".ai/tasks/{task_id}/execution-context/{context.context_id}.json" if context else None,"local_publish_ids":sorted(publish_ids),"remote_delivery_ids":list(remote_ids),"pull_request_record_ids":list(pr_ids)},"issues":issues}
+        body={"schema_version":1,"trace":trace.to_dict(),"task":{"task_id":task_id,"attempt":attempt,"description":task_text,"source_fingerprint":task_store.source_fingerprint(task_id),"goal_id":task.goal_id,"plan_version_id":task.plan_version_id,"plan_node_id":task.plan_node_id},"requirements":requirements.to_dict() if requirements else None,"routing":routing.to_dict() if routing else None,"selected_agent":run.agent if run else routing.selected_agent if routing else None,"execution_context":context.to_dict() if context else None,"policy_id":context.policy_id if context else None,"policy_version":context.policy_version if context else None,"policy_fingerprint":context.policy_fingerprint if context else None,"dependency_snapshot_ids":list(context.dependency_snapshots) if context else [],"artifact_handoffs":list(context.artifact_handoffs) if context else [],"workspace":{"workspace_id":workspace.workspace_id,"base_revision":workspace.base_revision,"snapshot_commit":workspace.snapshot_commit,"changed_files_count":len(workspace.changed_files),"insertions":workspace.insertions,"deletions":workspace.deletions} if workspace else None,"validations":[{"validation_id":x.validation_id,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"workspace_fingerprint":x.workspace_fingerprint} for x in validations],"reviewer_routing":[{"selection_id":x.selection_id,"selected_reviewer":x.selected_reviewer,"reason":x.reason,"snapshot_commit":x.snapshot_commit} for x in reviewer],"advisory_reviews":[{"suggestion_id":x.suggestion_id,"reviewer":x.reviewer,"verdict":x.verdict.value,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"source_fingerprint":x.source_fingerprint} for x in advisory],"human_reviews":[{"review_id":x.review_id,"status":x.status.value,"reviewer":x.reviewer,"decision":x.decision,"reason":self.redactor.redact_text(x.reason or "",max_chars=1000),"snapshot_commit":x.snapshot_commit} for x in reviews],"run_result":run_result,"usage":usage.to_dict() if usage else None,"record_references":{"task":str(task_record.state_path.relative_to(project.project_path)),"task_description":str(task_record.task_path.relative_to(project.project_path)),"attempt":f".ai/tasks/{task_id}/attempts/attempt_{attempt:03d}.json","run":f".ai/tasks/{task_id}/runs/{run.run_id}.json" if run else None,"context":f".ai/tasks/{task_id}/execution-context/{context.context_id}.json" if context else None,"local_publish_ids":sorted(publish_ids),"remote_delivery_ids":list(remote_ids),"pull_request_record_ids":list(pr_ids)},"issues":issues}
         body=self._redact(body);fingerprint=canonical_fingerprint(body)
-        return ExecutionReplayBundle(1,body["trace"],body["task"],body["requirements"],body["routing"],body["selected_agent"],body["execution_context"],tuple(body["dependency_snapshot_ids"]),tuple(body["artifact_handoffs"]),body["workspace"],tuple(body["validations"]),tuple(body["reviewer_routing"]),tuple(body["advisory_reviews"]),tuple(body["human_reviews"]),body["run_result"],body["usage"],body["record_references"],tuple(body["issues"]),fingerprint)
+        return ExecutionReplayBundle(1,body["trace"],body["task"],body["requirements"],body["routing"],body["selected_agent"],body["execution_context"],body["policy_id"],body["policy_version"],body["policy_fingerprint"],tuple(body["dependency_snapshot_ids"]),tuple(body["artifact_handoffs"]),body["workspace"],tuple(body["validations"]),tuple(body["reviewer_routing"]),tuple(body["advisory_reviews"]),tuple(body["human_reviews"]),body["run_result"],body["usage"],body["record_references"],tuple(body["issues"]),fingerprint)
 
     def _records(self,project,task_id):
         task_store=TaskStore(project);task=task_store.get_task(task_id).state;runs,run_issues=task_store.scan_runs(task_id);requirements,ri=RequirementStore(project).scan(task_id);routing,roi=RoutingStore(project).scan(task_id);workspaces,wi=WorkspaceStore(project).scan(task_id);validations,vi=ValidationStore(project).scan(task_id);reviews,hri=ReviewStore(project).scan(task_id);reviewer,rri=ReviewerRoutingStore(project).scan(task_id);advisory,ari=AdvisoryReviewStore(project).scan(task_id);artifacts,ai=ArtifactStore(project).artifacts(task_id);delegations,di=DelegationStore(project).proposals(task_id);continuations,ci=DelegationStore(project).continuations(task_id);publishes,pi=PublishStore(project).scan(task_id)
