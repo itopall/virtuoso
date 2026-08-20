@@ -1,5 +1,7 @@
 import json
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ from virtuoso.pilot_operations import (
     settings_from_env_file,
 )
 from scripts.relocate_pilot_venv import relocate
+from scripts.normalize_pilot_venv_permissions import normalize_venv_permissions
 from scripts.write_deployment_identity import main as write_deployment_identity
 
 
@@ -59,6 +62,7 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         config = intent[str(self._layout().config_dir / "virtuoso.env")]
         runtime = intent[str(self._layout().projects_root / ".virtuoso")]
         application = intent[str(self._layout().prefix)]
+        venv = intent[str(self._layout().venv_root)]
         self.assertEqual(config, {
             "owner": "root", "group": "virtuoso", "mode": "0640",
             "service_writable": False, "purpose": "active service environment",
@@ -68,6 +72,10 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertTrue(runtime["service_writable"])
         self.assertEqual(application["owner"], "root")
         self.assertFalse(application["service_writable"])
+        self.assertEqual(venv["owner"], "root")
+        self.assertEqual(venv["group"], "virtuoso")
+        self.assertEqual(venv["mode"], "0750/0640")
+        self.assertFalse(venv["service_writable"])
         service_home = intent[str(self._layout().service_home)]
         self.assertEqual(service_home["mode"], "0700")
 
@@ -272,6 +280,8 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertIn('-o "$service_user" -g "$service_group" -m 0750', installer)
         self.assertIn('authorization.pilot.json', installer)
         self.assertIn('.virtuoso-install.', installer)
+        self.assertIn('normalize_pilot_venv_permissions.py', installer)
+        self.assertNotIn('chown -R root:root "$payload"', installer)
         self.assertNotIn("chmod 777", installer)
         self.assertNotIn("/home/", installer)
         self.assertIn("ProtectSystem=strict", unit)
@@ -306,6 +316,104 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertEqual(relocate(venv, venv, destination), 1)
         self.assertTrue(launcher.read_text(encoding="utf-8").startswith(f"#!{destination}"))
         self.assertEqual(oct(launcher.stat().st_mode & 0o777), "0o755")
+
+    def test_clean_staged_venv_commit_is_group_readable_and_symlink_safe(self):
+        stage_payload = self.root / ".install-stage" / "payload"
+        venv = stage_payload / "venv"
+        final_prefix = self.root / "opt" / "virtuoso"
+        final_venv = final_prefix / "venv"
+        subprocess.run(
+            ["python3", "-m", "venv", str(venv)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        pyvenv = venv / "pyvenv.cfg"
+        pyvenv.chmod(0o600)
+        package_file = next(
+            path for path in (venv / "lib").rglob("pip/__init__.py")
+            if path.is_file()
+        )
+        package_file.chmod(0o600)
+        entry_point = venv / "bin" / "pip"
+        entry_point.chmod(0o700)
+        world_writable = venv / "lib" / "world-writable-fixture.py"
+        world_writable.write_text("value = 1\n", encoding="utf-8")
+        world_writable.chmod(0o666)
+
+        python_link = next(
+            path for path in (venv / "bin").iterdir()
+            if path.name.startswith("python") and path.is_symlink()
+        )
+        pyvenv_relative = pyvenv.relative_to(venv)
+        package_relative = package_file.relative_to(venv)
+        entry_point_relative = entry_point.relative_to(venv)
+        world_writable_relative = world_writable.relative_to(venv)
+        python_link_relative = python_link.relative_to(venv)
+        external_python = python_link.resolve()
+        external_metadata = external_python.stat()
+        link_metadata = python_link.lstat()
+
+        relocate(venv, venv, final_venv)
+        result = normalize_venv_permissions(
+            venv, owner_uid=os.getuid(), group_gid=os.getgid()
+        )
+        self.assertFalse(final_prefix.exists())
+        final_prefix.parent.mkdir(parents=True)
+        stage_payload.rename(final_prefix)
+        venv = final_venv
+        pyvenv = venv / pyvenv_relative
+        package_file = venv / package_relative
+        entry_point = venv / entry_point_relative
+        world_writable = venv / world_writable_relative
+        python_link = venv / python_link_relative
+
+        self.assertGreater(result["files"], 0)
+        self.assertFalse(result["symlinks_followed"])
+        self.assertEqual(stat.S_IMODE(pyvenv.stat().st_mode), 0o640)
+        self.assertEqual(pyvenv.stat().st_gid, os.getgid())
+        self.assertEqual(stat.S_IMODE(package_file.stat().st_mode), 0o640)
+        self.assertEqual(package_file.stat().st_gid, os.getgid())
+        self.assertEqual(stat.S_IMODE(entry_point.stat().st_mode), 0o750)
+        self.assertTrue(entry_point.stat().st_mode & stat.S_IXGRP)
+        self.assertEqual(stat.S_IMODE(world_writable.stat().st_mode), 0o640)
+        external_metadata_after = external_python.stat()
+        self.assertEqual(
+            (
+                external_metadata_after.st_ino,
+                external_metadata_after.st_uid,
+                external_metadata_after.st_gid,
+                stat.S_IMODE(external_metadata_after.st_mode),
+            ),
+            (
+                external_metadata.st_ino,
+                external_metadata.st_uid,
+                external_metadata.st_gid,
+                stat.S_IMODE(external_metadata.st_mode),
+            ),
+        )
+        self.assertEqual(python_link.lstat().st_ino, link_metadata.st_ino)
+        self.assertEqual(python_link.lstat().st_mode, link_metadata.st_mode)
+
+        for directory, names, files in os.walk(venv, followlinks=False):
+            for name in [*names, *files]:
+                path = Path(directory) / name
+                metadata = path.lstat()
+                if stat.S_ISLNK(metadata.st_mode):
+                    continue
+                self.assertFalse(
+                    stat.S_IMODE(metadata.st_mode) & stat.S_IWOTH,
+                    f"world-writable venv entry: {path}",
+                )
+
+        completed = subprocess.run(
+            [str(venv / "bin" / "python"), "-c", "import pip; print('IMPORT OK')"],
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertIn("IMPORT OK", completed.stdout)
 
 
 if __name__ == "__main__":

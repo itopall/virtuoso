@@ -68,7 +68,7 @@ source repository (exact Git revision)
 installer: prerequisite probe + private staging
           |
           +--> immutable app        /opt/virtuoso/app       root:root
-          +--> Python runtime       /opt/virtuoso/venv      root:root
+          +--> Python runtime       /opt/virtuoso/venv      root:virtuoso
           +--> privileged config    /etc/virtuoso           root:virtuoso
           +--> mutable runtime      projects/.virtuoso      virtuoso:virtuoso
           +--> agent runtime        /opt/virtuoso-agent-runtime root:root
@@ -87,7 +87,7 @@ application prefixes and orphaned deployment identities fail closed.
 |---|---|---:|---:|---:|---|
 | `/opt/virtuoso` | root | root | 0755 dirs | no | completed immutable installation |
 | `/opt/virtuoso/app` | root | root | read/execute | no | exact source revision and BUILD identity |
-| `/opt/virtuoso/venv` | root | root | read/execute | no | Python runtime/dependencies |
+| `/opt/virtuoso/venv` | root | virtuoso | dirs 0750; files 0640/0750 | no | service-readable Python runtime/dependencies; executable intent preserved |
 | `/opt/virtuoso-agent-runtime` | root | root | 0755 dirs | no | external verified agent programs/runtimes |
 | `/etc/virtuoso` | root | virtuoso | 0750 | no | privileged configuration boundary |
 | `/etc/virtuoso/*.json` | root | virtuoso | 0640 | no | runtime-readable typed config |
@@ -157,12 +157,16 @@ world-writable permission was introduced.
 
 ## 9. Tests Added / Modified
 
-Twelve new focused tests cover canonical paths, Settings containment, safe
+Thirteen focused tests cover canonical paths, Settings containment, safe
 defaults, ownership/modes, privilege-root overlap, authorization example/active
 distinction, absolute agent executables, runtime minimum versions,
 service-safe agent templates, enabled-unavailable diagnostics, missing venv
 zero-state behavior, complete/incomplete prefix refusal, systemd environment,
-deployment identity persistence, and staged venv relocation.
+deployment identity persistence, staged venv relocation, and service-readable,
+executable-intent-preserving, symlink-safe venv normalization. The venv
+regression test creates a real venv and verifies metadata, site-packages,
+console entry points, world-write removal, a package import, and unchanged
+external Python target metadata.
 
 Existing pilot fixtures were made independent of the operator's working-tree
 authorization file and now exercise a real config-loadable adapter during
@@ -186,6 +190,8 @@ VIRTUOSO_AUTHORIZATION_CONFIG=/home/vest/virtuoso/config/authorization.json.pre-
 VIRTUOSO_AUTHORIZATION_CONFIG=/home/vest/virtuoso/config/authorization.json.pre-pilot python3 scripts/run_pilot_smokes.py
 bash -n scripts/install_pilot.sh
 python3 -m py_compile virtuoso/agents/registry.py virtuoso/pilot_operations.py virtuoso/pilot_installation.py scripts/render_pilot_install_config.py scripts/relocate_pilot_venv.py
+python3 -m py_compile scripts/normalize_pilot_venv_permissions.py
+VIRTUOSO_AUTHORIZATION_CONFIG=/home/vest/virtuoso/config/authorization.json.pre-pilot python3 -m unittest discover -s tests -p 'test_pilot_installation_hardening.py' -v
 scripts/install_pilot.sh --prefix /tmp/virtuoso-prereq-probe-prefix --config-dir /tmp/virtuoso-prereq-probe-config --projects-root /tmp/virtuoso-prereq-probe-projects --agent-runtime-root /tmp/virtuoso-prereq-probe-agents --check-prerequisites-only
 git diff --check
 git status --short
@@ -204,10 +210,11 @@ No command targeted `/opt/virtuoso`, `/etc/virtuoso`, or
 
 ## 11. Full Test Results
 
-- Full suite: **427 run, 426 passed, 1 skipped, 0 failures, 0 errors** in
-  170.680 seconds. The single skip is the expected sandbox loopback-socket test.
-- Curated invariant suite: **202/202 passed** in 108.869 seconds.
-- Focused pilot/deployment suite: **32/32 passed**.
+- Full suite: **428 run, 427 passed, 1 skipped, 0 failures, 0 errors** in
+  169.301 seconds. The single skip is the expected sandbox loopback-socket test.
+- Curated invariant suite: **202/202 passed** in 98.317 seconds.
+- Focused venv/installation-hardening suite: **13/13 passed**.
+- Focused pilot/deployment suite: **33/33 passed**.
 - Focused routing suite: **11/11 passed**.
 - Pilot smokes: **10/10 passed**, offline, no real LLM, no network, no remote
   mutation.
@@ -260,8 +267,24 @@ entries remain as the known dirty state.
 
 ## 15. Commit
 
-Subject: `fix: harden controlled pilot installation`
+Subject: `fix: make pilot venv service-readable`
 
 The commit hash is reported in the final handoff. A Git commit cannot embed its
 own final object hash without changing that hash. No push or pull request is
 performed.
+
+## Post-commit venv permission regression addendum
+
+A disposable clean install after commit `3a27f36` proved that the original
+payload normalization left the venv `root:root`: the install umask produced
+0640 metadata/package files, and removing write bits did not grant the service
+group read access. Python therefore failed at `pyvenv.cfg` before importing
+site-packages.
+
+The follow-up fix gives the venv its own `root:virtuoso` boundary. It derives
+0640 versus 0750 from each regular file's pre-existing execute intent, makes
+directories 0750, removes world access, and handles each entry through a
+no-follow file descriptor. Symlinks are skipped completely. Regression evidence
+uses a real temporary venv and proves readable `pyvenv.cfg`/pip packages,
+executable console entry points, no world-writable real entries, a working
+Python import, and unchanged external Python symlink target metadata.

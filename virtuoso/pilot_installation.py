@@ -77,6 +77,10 @@ class PilotInstallLayout:
                 "owner": "root", "group": "root", "mode": "0755",
                 "service_writable": False, "purpose": "immutable application and Python runtime",
             },
+            str(self.venv_root): {
+                "owner": "root", "group": service_group, "mode": "0750/0640",
+                "service_writable": False, "purpose": "service-readable Python runtime; executable intent preserved",
+            },
             str(self.config_dir): {
                 "owner": "root", "group": service_group, "mode": "0750",
                 "service_writable": False, "purpose": "privileged runtime-readable configuration",

@@ -30,7 +30,7 @@ is passed.
 | Path | Purpose | Ownership |
 |---|---|---|
 | `/opt/virtuoso/app` | immutable release tree | `root:root`, service-readable |
-| `/opt/virtuoso/venv` | isolated dependencies | `root:root`, service-readable |
+| `/opt/virtuoso/venv` | isolated dependencies; dirs 0750, files 0640/0750 by executable intent | `root:virtuoso`, service-readable, not writable |
 | `/opt/virtuoso-agent-runtime` | externally provisioned agent binaries/runtimes | `root:root`, service-readable |
 | `/etc/virtuoso` | privileged config directory, mode 0750 | `root:virtuoso` |
 | `/etc/virtuoso/*` | runtime-readable config, mode 0640 | `root:virtuoso` |
@@ -62,6 +62,14 @@ failure. It never overwrites an existing prefix. Config files are copied only
 when absent, while their secure `root:virtuoso`/0640 read contract is enforced.
 The `.virtuoso` runtime tree and deployment identity are deliberately owned by
 the service account; no project tree is recursively chowned.
+
+Before the atomic commit, venv permissions are normalized separately from the
+application payload. Real directories become `root:virtuoso` 0750. Real files
+become 0640, or 0750 when any original execute bit records executable intent.
+The normalizer opens entries with no-follow semantics, never traverses or
+chmods/chowns symlinks, and rejects unexpected sockets/devices/FIFOs. This keeps
+`pyvenv.cfg`, site-packages, native helpers, and console entry points usable by
+the service without changing `/usr/bin/python*` symlink targets.
 
 The installed authorization file has the active name
 `authorization.pilot.json`. It initially contains the example policy, so the

@@ -2948,11 +2948,13 @@ exact revision into an isolated venv and never enables or starts systemd unless
 requested. Liveness reports process response; readiness gates new work; health
 reports broader operator attention. These meanings are deliberately separate.
 
-The controlled-pilot install separates an immutable root-owned application and
-venv, root-owned/service-group-readable configuration, service-owned mutable
+The controlled-pilot install separates an immutable root-owned application,
+a root-owned/service-group-readable venv, root-owned/service-group-readable configuration, service-owned mutable
 project state, and a root-managed external agent runtime. Venv capability is
 probed before state creation and the application prefix is staged before an
-atomic commit. Worktree and integration roots remain inside `projects_root`.
+atomic commit. Venv permission normalization preserves file executable intent
+and never follows symlinks, so external Python targets are unchanged. Worktree
+and integration roots remain inside `projects_root`.
 Agent availability is config-driven: absolute executables, external/managed
 provisioning metadata, and typed runtime/version prerequisites are probed under
 the service environment. Executable presence never supplies authentication,

@@ -112,8 +112,12 @@ if [[ $check_prerequisites_only == 1 ]]; then
 fi
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "run the installer as root; the service itself remains non-root"
-getent passwd "$service_user" >/dev/null || fail "service user does not exist: $service_user"
-getent group "$service_group" >/dev/null || fail "service group does not exist: $service_group"
+service_user_record=$(getent passwd "$service_user") || fail "service user does not exist: $service_user"
+service_group_record=$(getent group "$service_group") || fail "service group does not exist: $service_group"
+IFS=: read -r _ _ service_uid _ <<< "$service_user_record"
+IFS=: read -r _ _ service_gid _ <<< "$service_group_record"
+[[ $service_uid != 0 ]] || fail "service user must be non-root"
+[[ $service_gid != 0 ]] || fail "service group must be dedicated and non-root"
 [[ -d $source_root/.git ]] || fail "source is not a Git working tree: $source_root"
 revision=$(git -C "$source_root" rev-parse HEAD)
 prefix_parent=$(dirname "$prefix")
@@ -150,6 +154,8 @@ install -m 0644 "$payload/app/BUILD.json" "$payload/INSTALLATION.json"
 # text launchers so their shebang/activation paths point at the committed prefix.
 "$python_executable" "$payload/app/scripts/relocate_pilot_venv.py" \
   --venv "$payload/venv" --from-prefix "$payload/venv" --to-prefix "$prefix/venv"
+"$python_executable" "$payload/app/scripts/normalize_pilot_venv_permissions.py" \
+  --venv "$payload/venv" --owner root --group "$service_group"
 
 # Privileged, runtime-readable configuration. Existing files are never
 # overwritten, but their deliberate root:service-group read contract is restored.
@@ -202,9 +208,11 @@ install -o "$service_user" -g "$service_group" -m 0600 \
 # service. The installer never searches developer homes or copies credentials.
 install -d -o root -g root -m 0755 "$agent_runtime_root" "$agent_runtime_root/bin"
 
-chown -R root:root "$payload"
-find "$payload" -type d -exec chmod 0755 {} +
-find "$payload" -type f -exec chmod go-w {} +
+chown root:root "$payload" "$payload/INSTALLATION.json"
+chmod 0755 "$payload"
+chmod 0644 "$payload/INSTALLATION.json"
+find "$payload/app" -type d -exec chown root:root {} + -exec chmod 0755 {} +
+find "$payload/app" -type f -exec chown root:root {} + -exec chmod go-w {} +
 mv "$payload" "$prefix"
 
 if [[ $install_systemd == 1 ]]; then
