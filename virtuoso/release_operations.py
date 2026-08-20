@@ -188,11 +188,13 @@ class PilotReleaseManager:
             ):
                 raise PilotReleaseError("release_build_identity_incompatible")
             checks.append("build_identity")
+            environment = self._release_environment(prefix)
             self._verify_venv_permissions(prefix / "venv")
             checks.append("venv_permissions")
             self._run_as_service(
                 (str(prefix / "venv" / "bin" / "python"), "--version"),
                 cwd=prefix / "app",
+                env=environment,
             )
             self._run_as_service(
                 (
@@ -201,9 +203,9 @@ class PilotReleaseManager:
                     "import fastapi, virtuoso; print('release-import-ok')",
                 ),
                 cwd=prefix / "app",
+                env=environment,
             )
             checks.extend(("python_runtime", "application_import"))
-            environment = self._release_environment(prefix)
             validation_env_file = self._validation_environment_file(prefix)
             config_result = self._run_as_service(
                 (
@@ -243,10 +245,13 @@ class PilotReleaseManager:
             if remote is None or remote.get("status") != "PASS":
                 raise PilotReleaseError("release_remote_gates_not_disabled")
             checks.extend(("agent_runtime", "remote_disabled"))
+            probe_path = prefix / "app" / "scripts" / "probe_pilot_release.py"
+            if probe_path.is_symlink() or not probe_path.is_file():
+                raise PilotReleaseError("release_compatibility_probe_missing")
             probe = self._run_as_service(
                 (
                     str(prefix / "venv" / "bin" / "python"),
-                    str(Path(__file__).resolve().parents[1] / "scripts" / "probe_pilot_release.py"),
+                    str(probe_path),
                     "--repository-root", str(prefix / "app"),
                     "--projects-root", str(self.projects_root),
                     "--deployment-id", deployment.deployment_id,

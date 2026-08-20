@@ -66,6 +66,7 @@ class PilotReleaseTests(unittest.TestCase):
         self.service_group = grp.getgrgid(os.getgid()).gr_name
         self.service_state = "inactive"
         self.runner_calls = []
+        self.runner_call_details = []
         self.manager = self._manager()
 
     def tearDown(self):
@@ -104,6 +105,9 @@ class PilotReleaseTests(unittest.TestCase):
         (app / "virtuoso" / "__init__.py").write_text("", encoding="utf-8")
         (app / "scripts" / "validate_pilot_config.py").write_text("", encoding="utf-8")
         (app / "scripts" / "pilot_preflight.py").write_text("", encoding="utf-8")
+        (app / "scripts" / "probe_pilot_release.py").write_text(
+            "# release-local compatibility probe\n", encoding="utf-8"
+        )
         (app / "scripts" / "run_pilot_service.py").write_text(
             "import subprocess\nsubprocess.Popen([], cwd='.', shell=False)\n",
             encoding="utf-8",
@@ -127,6 +131,7 @@ class PilotReleaseTests(unittest.TestCase):
 
     def _runner(self, argv, **kwargs):
         self.runner_calls.append(tuple(map(str, argv)))
+        self.runner_call_details.append((tuple(map(str, argv)), dict(kwargs)))
         joined = " ".join(map(str, argv))
         if "validate_pilot_config.py" in joined:
             return self._json_result(argv, {"status": "PASS", "checks": []})
@@ -219,6 +224,69 @@ class PilotReleaseTests(unittest.TestCase):
         (Path(bad.prefix) / "app" / "BUILD.json").write_text(json.dumps(raw))
         with self.assertRaises(PilotReleaseError):
             self.manager.validate(bad.release_id, bad.revision, principal=self.principal)
+
+    def test_validation_is_release_local_source_independent_and_read_only(self):
+        adopted = self._adopt()
+        record = self.manager.prepare(REVISION_B, principal=self.principal)
+        prefix = Path(record.prefix)
+        source = self.source
+        pointer_before = os.readlink(self.pointer)
+        pointer_record_before = self.manager.store.pointer_path.read_bytes()
+        deployment_before = self.state.deployment_path.read_bytes()
+        config_before = (self.config / "virtuoso.env").read_bytes()
+        history_before = self.history.read_bytes()
+        self.runner_calls.clear()
+        self.runner_call_details.clear()
+        os.chmod(source, 0)
+        try:
+            result = self.manager.validate(
+                record.release_id, record.revision, principal=self.principal
+            )
+        finally:
+            os.chmod(source, 0o700)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(
+            result["checks"],
+            [
+                "build_identity", "venv_permissions", "python_runtime",
+                "application_import", "configuration", "agent_runtime",
+                "remote_disabled", "record_readability", "policy_readability",
+                "launcher_contract",
+            ],
+        )
+        expected_python = str(prefix / "venv" / "bin" / "python")
+        scripts = []
+        for argv, kwargs in self.runner_call_details:
+            self.assertIn(expected_python, argv)
+            self.assertEqual(Path(kwargs["cwd"]), prefix / "app")
+            environment = kwargs.get("env")
+            self.assertIsNotNone(environment)
+            self.assertNotIn("PYTHONPATH", environment)
+            self.assertEqual(environment["HOME"], str(self.projects.parent / "service-home"))
+            scripts.extend(value for value in argv if value.endswith(".py"))
+            self.assertNotIn(str(source), " ".join(argv))
+            self.assertNotIn("/home/", " ".join(argv))
+        self.assertIn(str(prefix / "app" / "scripts" / "probe_pilot_release.py"), scripts)
+        self.assertTrue(all(value.startswith(str(prefix / "app")) for value in scripts))
+        self.assertEqual(os.readlink(self.pointer), pointer_before)
+        self.assertEqual(self.manager.store.pointer_path.read_bytes(), pointer_record_before)
+        self.assertEqual(self.state.deployment_path.read_bytes(), deployment_before)
+        self.assertEqual((self.config / "virtuoso.env").read_bytes(), config_before)
+        self.assertEqual(self.history.read_bytes(), history_before)
+        self.assertEqual(self.manager.store.pointer().active_release_id, adopted.active_release_id)
+
+    def test_missing_release_local_probe_fails_closed_without_pointer_change(self):
+        adopted = self._adopt()
+        record = self.manager.prepare(REVISION_B, principal=self.principal)
+        prefix = Path(record.prefix)
+        (prefix / "app" / "scripts" / "probe_pilot_release.py").unlink()
+        pointer_before = os.readlink(self.pointer)
+        with self.assertRaisesRegex(PilotReleaseError, "probe_missing"):
+            self.manager.validate(record.release_id, record.revision, principal=self.principal)
+        self.assertEqual(os.readlink(self.pointer), pointer_before)
+        self.assertEqual(self.manager.store.pointer().active_release_id, adopted.active_release_id)
+        failed = self.manager.store.get_release(record.release_id)
+        self.assertEqual(failed.compatibility_status, ReleaseCompatibilityStatus.FAIL)
 
     def test_activation_requires_all_controls_and_validation(self):
         self._adopt()

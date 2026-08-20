@@ -55,9 +55,12 @@ stages a Git archive and venv before atomic placement and does not change the cu
 pointer. Validation runs target Python as `virtuoso`, imports the application, loads
 active configuration through a temporary service-readable environment snapshot with
 the target root, probes agents and disabled remote gates, reads project/policy records,
-and checks the cwd-independent launcher. Its standalone probe supports a target that
-predates the release tool. Validation deletes the temporary snapshot and reports
-incompatibility instead of migrating.
+and checks the cwd-independent launcher. The compatibility probe is executed from the
+prepared release's own `app/scripts` directory with that release's venv; validation
+never reads a developer checkout or ambient `PYTHONPATH`. Validation deletes the
+temporary snapshot and reports incompatibility instead of migrating. A target that
+predates the release-local probe contract must be superseded by a compatible release
+rather than borrowing tooling from an operator source tree.
 
 ## Activate and reconcile
 

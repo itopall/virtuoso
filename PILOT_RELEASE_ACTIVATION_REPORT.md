@@ -69,8 +69,9 @@ typed configuration; project, task, workspace, plan, policy and execution-contex
 readability; agent/runtime probes; remote-disabled-first gates; and launcher
 `cwd`/`shell=False` behavior. It requires no migration. A temporary `0640`
 service-group-readable environment snapshot supplies the target application path and
-is deleted afterward; active configuration is not rewritten. A standalone probe can
-inspect a target revision that predates the release mechanism itself.
+is deleted afterward; active configuration is not rewritten. The probe is loaded
+from the prepared release and executed by its venv, so validation has no dependency
+on an operator or developer source checkout.
 
 ## 8. Current Pointer
 
@@ -219,11 +220,11 @@ The pre-existing user files `config/authorization.json` and
 - Release retention/deletion is manual; active releases are never automatically
   removed.
 - Backup verification has no configured maximum age in this mechanism.
-- The historical raw `d5252a9` target predates release-aware `pilot_version.py`.
-  Its application can be prepared/validated by the standalone probe, but that old
-  script reports the durable original install revision. To satisfy the requested
-  version output as well as carry all `d5252a9` execution fixes, the recommended
-  first controlled target is descendant release commit `434a28f`.
+- The historical raw `d5252a9` target predates both release-aware
+  `pilot_version.py` and the release-local probe contract, so it fails closed during
+  validation. To carry all `d5252a9` execution fixes without borrowing developer
+  files, the recommended first controlled target is descendant release commit
+  `434a28f`.
 
 ## 24. Exact Real-Host Update Procedure
 
