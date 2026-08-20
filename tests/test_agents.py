@@ -55,6 +55,7 @@ class AgentTests(unittest.TestCase):
                 "Read,Glob,Grep,Edit,Write,Bash",
                 "--allowedTools",
                 "Read,Glob,Grep,Edit,Write,Bash",
+                "--",
                 "work",
             ],
         )
@@ -98,6 +99,29 @@ class AgentTests(unittest.TestCase):
             self.assertNotIn("--add-dir", argv)
             self.assertFalse(any("/home/" in item for item in argv))
 
+    def test_claude_variadic_tool_options_cannot_consume_markdown_prompt(self):
+        root = Path("/project")
+        access = WorkspaceAccessPolicy.for_workspace(root, mutation_required=True)
+        prompt = (
+            "**Project:** pilot-project\n"
+            "**Required capabilities:** code.modify, test.write\n"
+            "Create calculator.py."
+        )
+        argv = ClaudeAdapter(
+            "claude-code", "Claude", "claude", 1
+        ).build_command("claude", prompt, root, access)
+
+        boundary = argv.index("--")
+        allowed_tools = argv.index("--allowedTools")
+        self.assertEqual(
+            argv[allowed_tools + 1 : boundary],
+            ["Read,Glob,Grep,Edit,Write,Bash"],
+        )
+        self.assertEqual(argv[boundary + 1 :], [prompt])
+        self.assertEqual(argv[-1], prompt)
+        self.assertIn("**Project:**", argv[-1])
+        self.assertIn("**Required capabilities:**", argv[-1])
+
     def test_read_only_policy_does_not_grant_write_permission(self):
         root = Path("/project")
         access = WorkspaceAccessPolicy.for_workspace(root, mutation_required=False)
@@ -111,6 +135,13 @@ class AgentTests(unittest.TestCase):
 
         self.assertIn("plan", claude_argv)
         self.assertNotIn("Edit", claude_argv)
+        claude_boundary = claude_argv.index("--")
+        claude_allowed = claude_argv.index("--allowedTools")
+        self.assertEqual(
+            claude_argv[claude_allowed + 1 : claude_boundary],
+            ["Read,Glob,Grep"],
+        )
+        self.assertEqual(claude_argv[claude_boundary + 1 :], ["inspect"])
         self.assertIn("read-only", codex_argv)
         self.assertIn("plan", agy_argv)
         self.assertNotIn("accept-edits", agy_argv)

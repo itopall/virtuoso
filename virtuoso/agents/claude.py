@@ -37,6 +37,7 @@ class ClaudeAdapter(BaseAgentAdapter):
             tools,
             "--allowedTools",
             tools,
+            "--",
             prompt,
         ]
 
