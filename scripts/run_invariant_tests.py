@@ -20,15 +20,35 @@ PATTERNS = (
     "test_observability.py",
     "test_requirements.py",
     "test_worktree_execution.py",
+    "test_pilot_deployment.py",
 )
 
 
 def suite(root: Path) -> unittest.TestSuite:
     loader = unittest.TestLoader()
     selected = unittest.TestSuite()
+    seen = set()
     for pattern in PATTERNS:
-        selected.addTests(loader.discover(str(root / "tests"), pattern=pattern))
+        discovered = loader.discover(str(root / "tests"), pattern=pattern)
+        expected_module = Path(pattern).stem
+        for test in _flatten(discovered):
+            # unittest also collects TestCase classes imported into a selected
+            # module. Their inherited coverage remains on the local subclass;
+            # do not count the imported class as a second test execution.
+            if test.__class__.__module__ != expected_module:
+                continue
+            if test.id() not in seen:
+                seen.add(test.id())
+                selected.addTest(test)
     return selected
+
+
+def _flatten(value):
+    for item in value:
+        if isinstance(item, unittest.TestSuite):
+            yield from _flatten(item)
+        else:
+            yield item
 
 
 def main() -> int:
