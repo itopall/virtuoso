@@ -162,13 +162,16 @@ class ExecutionContextManifest:
     project_context_version: str
     created_at: str
     content_fingerprint: str
+    policy_id: Optional[str] = None
+    policy_version: Optional[int] = None
+    policy_fingerprint: Optional[str] = None
 
     def to_dict(self):
         value=asdict(self); value["dependency_snapshots"]=list(self.dependency_snapshots); value["artifact_handoffs"]=[dict(item) for item in self.artifact_handoffs]; return value
 
     @classmethod
     def from_dict(cls,value):
-        value=dict(value); value["dependency_snapshots"]=tuple(value.get("dependency_snapshots",())); value["artifact_handoffs"]=tuple(dict(item) for item in value.get("artifact_handoffs",())); return cls(**value)
+        value=dict(value); value["dependency_snapshots"]=tuple(value.get("dependency_snapshots",())); value["artifact_handoffs"]=tuple(dict(item) for item in value.get("artifact_handoffs",())); value.setdefault("policy_id",None); value.setdefault("policy_version",None); value.setdefault("policy_fingerprint",None); return cls(**value)
 
 
 class ArtifactValidationError(ValueError): pass

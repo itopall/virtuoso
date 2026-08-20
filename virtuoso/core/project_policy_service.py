@@ -16,6 +16,7 @@ from virtuoso.core.project_policy import (
     PolicyDecision,
     PolicyDenied,
     PolicyValidationError,
+    POLICY_FIELD_CLASSIFICATION,
     ProjectPolicyStatus,
     SystemPolicyBounds,
     apply_system_bounds,
@@ -46,11 +47,13 @@ class ProjectPolicyService:
         authorization: AuthorizationService,
         dispatcher_factory,
         bounds: SystemPolicyBounds = SystemPolicyBounds(),
+        runtime=None,
     ) -> None:
         self.projects_root = Path(projects_root)
         self.authorization = authorization
         self.dispatcher_factory = dispatcher_factory
         self.bounds = bounds
+        self.runtime = runtime
 
     def resolve(self, project_name: str) -> EffectiveProjectPolicy:
         project = ProjectStore.from_name(self.projects_root, project_name)
@@ -68,20 +71,21 @@ class ProjectPolicyService:
         hard_principal_guard(principal, "policy_propose")
         project = ProjectStore.from_name(self.projects_root, project_name)
         store = ProjectPolicyStore(project)
-        policies, issues = store.policies()
-        if issues:
-            raise PolicyValidationError("policy_history_corrupt")
-        current = store.current_activation()
-        version = max((item.version for item in policies), default=0) + 1
-        record = build_policy(
-            project_name,
-            version,
-            profile,
-            overrides,
-            created_by=principal.principal_id,
-            supersedes_policy_id=current.policy_id if current else None,
-        )
-        store.create_policy(record)
+        with store.lock("create-draft"):
+            policies, issues = store.policies()
+            if issues:
+                raise PolicyValidationError("policy_history_corrupt")
+            current = store.current_activation()
+            version = max((item.version for item in policies), default=0) + 1
+            record = build_policy(
+                project_name,
+                version,
+                profile,
+                overrides,
+                created_by=principal.principal_id,
+                supersedes_policy_id=current.policy_id if current else None,
+            )
+            store.create_policy(record)
         self._emit(project, POLICY_DRAFT_CREATED, record.policy_id, principal.principal_id, {
             "policy_id": record.policy_id,
             "version": record.version,
@@ -95,39 +99,40 @@ class ProjectPolicyService:
         hard_principal_guard(principal, "policy_activate")
         project = ProjectStore.from_name(self.projects_root, project_name)
         store = ProjectPolicyStore(project)
-        record = store.get_policy(policy_id)
-        current = store.current_activation()
-        if current and current.policy_id == policy_id:
-            return self.resolve(project_name)
-        if current and record.version <= current.policy_version:
-            raise PolicyValidationError("policy_activation_not_forward")
-        if (current.policy_id if current else None) != record.supersedes_policy_id:
-            raise PolicyValidationError("policy_activation_stale")
-        activation_id = "activation_" + hashlib.sha256(policy_id.encode()).hexdigest()[:32]
-        operation_id = "operation_policy_" + hashlib.sha256(policy_id.encode()).hexdigest()[:24]
-        activation = PolicyActivation(
-            1, activation_id, project_name, policy_id, record.version, record.fingerprint,
-            current.policy_id if current else None, principal.principal_id, utc_now(),
-            f"event_{uuid.uuid4().hex}",
-        )
-        journal = FilesystemOperationJournal(project)
-        journal.start(FilesystemOperation(
-            1, operation_id, "policy_activation", policy_id,
-            {
-                "policy_id": policy_id,
-                "policy_version": record.version,
-                "policy_fingerprint": record.fingerprint,
-                "activation_id": activation_id,
-                "superseded_policy_id": activation.superseded_policy_id,
-                "activated_by": principal.principal_id,
-                "activated_at": activation.activated_at,
-                "event_id": activation.event_id,
-            },
-            activation.activated_at,
-        ))
-        store.create_activation(activation)
-        store.set_current(activation)
-        journal.commit(operation_id, utc_now())
+        with store.lock("activate"):
+            record = store.get_policy(policy_id)
+            current = store.current_activation()
+            if current and current.policy_id == policy_id:
+                return self.resolve(project_name)
+            if current and record.version <= current.policy_version:
+                raise PolicyValidationError("policy_activation_not_forward")
+            if (current.policy_id if current else None) != record.supersedes_policy_id:
+                raise PolicyValidationError("policy_activation_stale")
+            activation_id = "activation_" + hashlib.sha256(policy_id.encode()).hexdigest()[:32]
+            operation_id = "operation_policy_" + hashlib.sha256(policy_id.encode()).hexdigest()[:24]
+            activation = PolicyActivation(
+                1, activation_id, project_name, policy_id, record.version, record.fingerprint,
+                current.policy_id if current else None, principal.principal_id, utc_now(),
+                f"event_{uuid.uuid4().hex}",
+            )
+            journal = FilesystemOperationJournal(project)
+            journal.start(FilesystemOperation(
+                1, operation_id, "policy_activation", policy_id,
+                {
+                    "policy_id": policy_id,
+                    "policy_version": record.version,
+                    "policy_fingerprint": record.fingerprint,
+                    "activation_id": activation_id,
+                    "superseded_policy_id": activation.superseded_policy_id,
+                    "activated_by": principal.principal_id,
+                    "activated_at": activation.activated_at,
+                    "event_id": activation.event_id,
+                },
+                activation.activated_at,
+            ))
+            store.create_activation(activation)
+            store.set_current(activation)
+            journal.commit(operation_id, utc_now())
         if activation.superseded_policy_id:
             self._emit(project, POLICY_SUPERSEDED, activation.superseded_policy_id, principal.principal_id, {
                 "policy_id": activation.superseded_policy_id, "superseded_by": policy_id,
@@ -147,26 +152,59 @@ class ProjectPolicyService:
         for operation in operations:
             if operation.operation_type != "policy_activation" or operation.status == "committed":
                 continue
-            intent = operation.intent
             try:
-                record = store.get_policy(intent["policy_id"])
-                if record.version != intent["policy_version"] or record.fingerprint != intent["policy_fingerprint"]:
-                    raise PolicyValidationError("policy_activation_reconcile_ambiguous")
-                activation = PolicyActivation(
-                    1, intent["activation_id"], project_name, record.policy_id, record.version,
-                    record.fingerprint, intent.get("superseded_policy_id"), intent["activated_by"],
-                    intent["activated_at"], intent["event_id"],
-                )
-                current = store.current_activation()
-                if current and current.policy_id not in {record.policy_id, activation.superseded_policy_id}:
-                    raise PolicyValidationError("policy_activation_reconcile_pointer_ambiguous")
-                store.create_activation(activation)
-                store.set_current(activation)
-                journal.commit(operation.operation_id, utc_now())
-                repaired.append(record.policy_id)
+                repaired.append(self.reconcile_operation(project_name, operation.operation_id))
             except Exception as error:
-                issues.append((project.ai_dir / "operations" / operation.operation_id, "policy_activation", str(error)))
+                path = project.ai_dir / "operations" / operation.operation_id
+                issues.append((path, "policy_activation", str(error)))
+                if self.runtime is not None:
+                    self.runtime.record_issue(
+                        project=project_name,
+                        path=str(path.relative_to(project.project_path)),
+                        record_type="policy_activation_ambiguous",
+                        error=str(error),
+                    )
         return repaired, issues
+
+    def reconcile_operation(self, project_name: str, operation_id: str):
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        store = ProjectPolicyStore(project)
+        journal = FilesystemOperationJournal(project)
+        operation = journal.get(operation_id)
+        if operation.operation_type != "policy_activation":
+            raise PolicyValidationError("policy_activation_operation_required")
+        if operation.status == "committed":
+            return operation.subject_id
+        intent = operation.intent
+        expected = {
+            "policy_id", "policy_version", "policy_fingerprint", "activation_id",
+            "superseded_policy_id", "activated_by", "activated_at", "event_id",
+        }
+        if not isinstance(intent, Mapping) or set(intent) != expected or operation.subject_id != intent.get("policy_id"):
+            raise PolicyValidationError("policy_activation_reconcile_intent_invalid")
+        with store.lock("reconcile"):
+            record = store.get_policy(intent["policy_id"])
+            if record.version != intent["policy_version"] or record.fingerprint != intent["policy_fingerprint"]:
+                raise PolicyValidationError("policy_activation_reconcile_ambiguous")
+            activation = PolicyActivation.from_dict({
+                "schema_version": 1,
+                "activation_id": intent["activation_id"],
+                "project": project_name,
+                "policy_id": record.policy_id,
+                "policy_version": record.version,
+                "policy_fingerprint": record.fingerprint,
+                "superseded_policy_id": intent["superseded_policy_id"],
+                "activated_by": intent["activated_by"],
+                "activated_at": intent["activated_at"],
+                "event_id": intent["event_id"],
+            })
+            current = store.current_activation()
+            if current and current.policy_id not in {record.policy_id, activation.superseded_policy_id}:
+                raise PolicyValidationError("policy_activation_reconcile_pointer_ambiguous")
+            store.create_activation(activation)
+            store.set_current(activation)
+            journal.commit(operation.operation_id, utc_now())
+        return record.policy_id
 
     def history(self, project_name: str):
         project = ProjectStore.from_name(self.projects_root, project_name)
@@ -197,6 +235,10 @@ class ProjectPolicyService:
             "effective": effective.to_dict(),
             "history": [item.to_dict() for item in history],
             "profile_comparison": profile_comparison(),
+            "field_classification": {
+                path: classification.value
+                for path, classification in sorted(POLICY_FIELD_CLASSIFICATION.items())
+            },
             "issues": [{"path": str(path), "record_type": kind, "error": error} for path, kind, error in issues],
         }
 

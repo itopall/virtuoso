@@ -5,6 +5,7 @@ from pathlib import Path
 
 from virtuoso.core.project_policy import PolicyActivation, ProjectPolicy, PolicyValidationError
 from virtuoso.storage.filesystem import atomic_create_json, atomic_write_json
+from virtuoso.storage.locking import FileLock
 
 
 class ProjectPolicyStore:
@@ -77,3 +78,11 @@ class ProjectPolicyStore:
             "policy_id": activation.policy_id,
             "policy_fingerprint": activation.policy_fingerprint,
         })
+
+    def lock(self, operation: str):
+        return FileLock(
+            self.project.ai_dir / "locks" / "project-policy.lock",
+            owner=f"project-policy:{operation}",
+            timeout_seconds=5,
+            stale_after_seconds=300,
+        )

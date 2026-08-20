@@ -226,6 +226,9 @@ class ApprovedPlanVersion:
     decision_reason: str
     approved_at: str
     event_id: str
+    policy_id: Optional[str] = None
+    policy_version: Optional[int] = None
+    policy_fingerprint: Optional[str] = None
 
     def to_dict(self):
         value = asdict(self); value["decision"] = self.decision.value
@@ -238,6 +241,7 @@ class ApprovedPlanVersion:
         value = dict(value); value["decision"] = PlanDecisionStatus(value["decision"])
         value["nodes"] = tuple(PlanNode.from_dict(item) for item in value["nodes"])
         value["edges"] = tuple(PlanEdge(**item) for item in value["edges"])
+        value.setdefault("policy_id", None); value.setdefault("policy_version", None); value.setdefault("policy_fingerprint", None)
         return cls(**value)
 
 @dataclass(frozen=True)

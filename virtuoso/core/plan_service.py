@@ -60,10 +60,10 @@ class InvalidPlanTransition(ValueError): pass
 
 class PlanService:
     def __init__(self,*,projects_root:Path,agent_registry,planner_registry:PlannerRegistry,
-                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds=30):
+                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds=30,policy_service=None):
         self.projects_root=Path(projects_root); self.agent_registry=agent_registry
         self.planner_registry=planner_registry; self.authorization=authorization
-        self.dispatcher_factory=dispatcher_factory; self.event_retry_seconds=event_retry_seconds
+        self.dispatcher_factory=dispatcher_factory; self.event_retry_seconds=event_retry_seconds; self.policy_service=policy_service
     def planner_names(self): return self.planner_registry.keys()
     def list_goals(self,project_name):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
@@ -93,6 +93,9 @@ class PlanService:
         return proposal
     def request_replan(self,project_name,goal_id,source_version_id,reason,*,principal):
         self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
+        if self.policy_service:
+            self.policy_service.require(project_name,"planning.allow_replanning")
+            self.policy_service.require(project_name,"replan.replanning_enabled")
         if not isinstance(reason,str) or not reason.strip() or len(reason)>2000:
             raise ValueError("Re-plan reason is invalid")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
@@ -141,6 +144,7 @@ class PlanService:
         try: selected=PlanDecisionStatus(decision)
         except ValueError as error: raise ValueError("Plan decision is invalid") from error
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        policy=self.policy_service.resolve(project_name) if self.policy_service else None
         with store.operation_lock(goal_id):
             goal=store.get_goal(goal_id); proposal=store.get_proposal(goal_id,plan_id)
             if proposal.status!=PlanProposalStatus.GENERATED: raise InvalidPlanTransition("Only generated plans can be decided")
@@ -160,6 +164,7 @@ class PlanService:
                         parsed=align_proposal_to_source(parsed,store.get_version(goal_id,proposal.source_plan_version))
                     nodes,edges,summary=parsed.nodes,parsed.edges,parsed.summary
                 validate_dag(nodes,edges)
+                if policy and len(nodes)>policy.rules.planning.max_plan_nodes:raise InvalidPlanTransition("plan_node_limit_exceeded_by_project_policy")
                 versions,_=store.versions(goal_id); current=max(versions,key=lambda x:x.version,default=None)
                 if current and not proposal.source_plan_version:
                     raise InvalidPlanTransition("replan_request_required")
@@ -172,7 +177,8 @@ class PlanService:
                     final_proposal=replace(proposal,nodes=nodes,edges=edges,summary=summary)
                     comparison=compare_plans(current,final_proposal,accepted_lineages(project,store,current))
                     store.create_comparison(comparison)
-                    if comparison.accepted_node_changes and not high_impact_acknowledged:
+                    require_ack=policy.rules.replan.accepted_node_change_requires_ack if policy else True
+                    if comparison.accepted_node_changes and require_ack and not high_impact_acknowledged:
                         raise InvalidPlanTransition("accepted_node_change_acknowledgement_required")
                 elif current:
                     current_execution = store.get_execution(
@@ -185,7 +191,8 @@ class PlanService:
                         raise InvalidPlanTransition("active_plan_not_settled")
                 version=ApprovedPlanVersion(1,f"plan_version_{uuid.uuid4().hex}",goal_id,project_name,plan_id,
                     (current.version+1 if current else 1),(current.version_id if current else None),selected,summary,nodes,edges,
-                    principal.principal_id,str(reason)[:2000],utc_now(),f"event_{uuid.uuid4().hex}")
+                    principal.principal_id,str(reason)[:2000],utc_now(),f"event_{uuid.uuid4().hex}",
+                    policy.policy_id if policy else None,policy.version if policy else None,policy.fingerprint if policy else None)
                 store.create_version(version)
                 if current is None: store.update_goal(replace(goal,status=GoalStatus.OPEN))
                 if current:
@@ -354,12 +361,17 @@ class PlanService:
             incoming={node.node_id:[] for node in version.nodes}
             for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
             blocked_reason=None
+            allow_parallel = (
+                self.policy_service.resolve(project_name).rules.planning.allow_parallel_nodes
+                if self.policy_service else True
+            )
+            active_states = {"ready", "running", "retry_wait", "cancel_requested", "review_pending"}
             for node in sorted(version.nodes,key=lambda x:x.node_id):
                 task=tasks.get_task(links[node.node_id].task_id)
                 dependencies=incoming[node.node_id]
                 if any(states[item] in {"rejected","failed","blocked"} for item in dependencies):
                     tasks.mark_dependency_blocked(task.state.id,"dependency_blocked"); states[node.node_id]="blocked"; blocked_reason="dependency_blocked"; continue
-                if all(states[item]=="accepted" for item in dependencies) and task.state.status==TaskStatus.BLOCKED and task.state.dependency_state in {"waiting","blocked"}:
+                if all(states[item]=="accepted" for item in dependencies) and task.state.status==TaskStatus.BLOCKED and task.state.dependency_state in {"waiting","blocked"} and (allow_parallel or not any(value in active_states for value in states.values())):
                     tasks.release_dependency_task(task.state.id); states[node.node_id]="ready"
             states={node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state) for node in version.nodes}
             if all(value=="accepted" for value in states.values()): new_status=PlanExecutionStatus.COMPLETED; reason=None

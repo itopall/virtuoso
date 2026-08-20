@@ -501,6 +501,21 @@ class GitWorktreeManager(TaskWorkspaceManager):
             ),
         )
 
+    def workspace_is_clean(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> bool:
+        self.validate_workspace(project, workspace)
+        path = self.workspace_path(workspace)
+        status = self._git(
+            path, ["status", "--porcelain=v1", "--untracked-files=all"]
+        )
+        if not status.success:
+            raise WorkspaceError(
+                status.stderr or "Cannot inspect workspace cleanliness",
+                error_type="workspace_invalid",
+            )
+        return not status.stdout.strip()
+
     def inspect_for_cleanup(
         self, project: ProjectStore, workspace: WorkspaceState
     ) -> CleanupInspection:

@@ -23,7 +23,7 @@ from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.filesystem import atomic_write_bytes
-from virtuoso.storage.locking import LockManager, LockTimeoutError
+from virtuoso.storage.locking import FileLock, LockManager, LockTimeoutError
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
@@ -172,6 +172,8 @@ from .delegation_service import DelegationService, DELEGATION_EVENTS
 from .observability import UsageCostRates
 from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
 from .remote_delivery_service import RemoteDeliveryService, REMOTE_DELIVERY_EVENTS
+from .project_policy import SystemPolicyBounds
+from .project_policy_service import ProjectPolicyService, POLICY_EVENTS
 from virtuoso.remote.git import GitRemoteDeliveryProvider
 from virtuoso.remote.github import GhCliPullRequestProvider
 from virtuoso.storage.retention import preserve_all_retention_policy
@@ -233,6 +235,7 @@ ALL_EVENTS = (
     *DELEGATION_EVENTS,
     *OBSERVABILITY_EVENTS,
     *REMOTE_DELIVERY_EVENTS,
+    *POLICY_EVENTS,
 )
 LOGGER = logging.getLogger(__name__)
 
@@ -504,6 +507,24 @@ class CoordinationService:
         self.max_diff_bytes = max_diff_bytes
         self.runtime = RuntimeStore(self.projects_root)
         self.authorization = authorization or development_authorization()
+        limits_for_policy = artifact_limits or ArtifactLimits()
+        delegation_for_policy = delegation_limits or DelegationLimits()
+        self.policy_service = ProjectPolicyService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            dispatcher_factory=self._dispatcher,
+            runtime=self.runtime,
+            bounds=SystemPolicyBounds(
+                remote_delivery_enabled=remote_delivery_enabled,
+                github_pr_enabled=github_pr_enabled,
+                allowed_remotes=tuple(allowed_remotes),
+                max_delegation_depth=delegation_for_policy.max_delegation_depth,
+                max_delegations_per_task=delegation_for_policy.max_delegations_per_task,
+                max_delegated_tasks_per_plan=delegation_for_policy.max_delegated_tasks_per_plan,
+                max_artifacts_per_task=limits_for_policy.max_artifacts_per_task,
+                max_diff_bytes=max_diff_bytes,
+            ),
+        )
         self.publish_service = (
             PublishService(
                 projects_root=self.projects_root,
@@ -540,19 +561,22 @@ class CoordinationService:
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
             event_retry_seconds=self.event_outbox_retry_seconds,
+            policy_service=self.policy_service,
         )
         self.artifact_service = ArtifactService(
             projects_root=self.projects_root,
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
-            limits=artifact_limits or ArtifactLimits(),
+            limits=limits_for_policy,
+            policy_service=self.policy_service,
         )
         self.delegation_service = DelegationService(
             projects_root=self.projects_root,
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
             artifact_service=self.artifact_service,
-            limits=delegation_limits or DelegationLimits(),
+            limits=delegation_for_policy,
+            policy_service=self.policy_service,
         )
         self.remote_delivery_service = RemoteDeliveryService(
             projects_root=self.projects_root,
@@ -569,6 +593,7 @@ class CoordinationService:
             github_pr_enabled=github_pr_enabled,
             allowed_remotes=allowed_remotes,
             default_remote=default_remote,
+            policy_service=self.policy_service,
         )
         self.observability_service = ObservabilityService(
             projects_root=self.projects_root,
@@ -577,6 +602,7 @@ class CoordinationService:
             delegation_service=self.delegation_service,
             dispatcher_factory=self._dispatcher,
             cost_rates=usage_cost_rates or UsageCostRates(),
+            policy_service=self.policy_service,
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -754,6 +780,24 @@ class CoordinationService:
     def request_plan_replan(self, project_name, goal_id, source_version_id, reason, *, principal):
         return self.plan_service.request_replan(project_name, goal_id, source_version_id, reason, principal=principal)
 
+    def get_project_policy(self, project_name, *, principal):
+        self.require_capability(principal, Capability.POLICY_READ, project_name, resource_type="project_policy", resource_id=project_name)
+        return self.policy_service.details(project_name)
+
+    def create_project_policy_draft(self, project_name, profile, overrides, *, principal):
+        return self.policy_service.create_draft(project_name, profile, overrides, principal=principal)
+
+    def activate_project_policy(self, project_name, policy_id, *, principal):
+        return self.policy_service.activate(project_name, policy_id, principal=principal)
+
+    def compare_project_policy(self, project_name, policy_id, *, principal):
+        self.require_capability(principal, Capability.POLICY_READ, project_name, resource_type="project_policy", resource_id=policy_id)
+        return self.policy_service.diff(project_name, policy_id)
+
+    def explain_project_policy(self, project_name, rule, *, principal):
+        self.require_capability(principal, Capability.POLICY_READ, project_name, resource_type="project_policy", resource_id=rule)
+        return self.policy_service.explain(project_name, rule)
+
     def generate_replan(self, project_name, goal_id, request_id, *, principal, planner_name=None):
         return self.plan_service.generate_replan(project_name, goal_id, request_id, principal=principal, planner_name=planner_name)
 
@@ -769,6 +813,10 @@ class CoordinationService:
     def get_plan_details(self, project_name, goal_id, *, principal=None):
         if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goal", resource_id=goal_id)
         details = self.plan_service.details(project_name, goal_id)
+        current_policy=self.policy_service.resolve(project_name)
+        for version in details.get("versions",[]):
+            version["policy_stale"]=bool(version.get("policy_fingerprint") and version.get("policy_fingerprint")!=current_policy.fingerprint)
+            version["current_policy_fingerprint"]=current_policy.fingerprint
         if principal is None or self.can(principal, Capability.ARTIFACT_READ, project_name):
             for version in details.get("versions", []):
                 for node in version.get("nodes", []):
@@ -798,6 +846,7 @@ class CoordinationService:
 
     def create_plan_publish_proposal(self, project_name, goal_id, integration_id, *, principal):
         if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        self.policy_service.require(project_name,"publish.plan_publish_enabled")
         return self.plan_publish_service.create_publish_proposal(project_name, goal_id, integration_id, principal=principal)
 
     def preflight_plan_publish(self, project_name, goal_id, publish_id, *, principal):
@@ -806,6 +855,7 @@ class CoordinationService:
 
     def publish_plan(self, project_name, goal_id, publish_id, *, principal):
         if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
+        self.policy_service.require(project_name,"publish.plan_publish_enabled")
         return self.plan_publish_service.publish(project_name, goal_id, publish_id, principal=principal)
 
     def cancel_plan(self, project_name, goal_id, version_id, *, principal):
@@ -1026,7 +1076,12 @@ class CoordinationService:
         return self.observability_service.operations(principal=principal)
 
     def export_execution_replay(self,project_name,task_id,attempt,*,principal,format="json"):
+        self.policy_service.require(project_name,"observability.replay_export_enabled")
         return self.observability_service.export_replay(project_name,task_id,attempt,principal=principal,format=format)
+
+    def export_plan_replay(self,project_name,goal_id,version_id,*,principal):
+        self.policy_service.require(project_name,"observability.replay_export_enabled")
+        return self.observability_service.export_plan_replay(project_name,goal_id,version_id,principal=principal)
 
     def get_operation_journal(self,project_name,*,principal):
         return self.observability_service.journal_view(project_name,principal=principal)
@@ -1081,6 +1136,15 @@ class CoordinationService:
 
     def reconcile_remote_delivery(self, project_name, *, principal):
         return self.remote_delivery_service.reconcile(project_name, principal)
+
+    def cancel_remote_delivery(self,project_name,delivery_id,reason,*,principal):
+        return self.remote_delivery_service.cancel_delivery(project_name,delivery_id,principal,reason)
+
+    def cancel_remote_pull_request(self,project_name,pr_record_id,reason,*,principal):
+        return self.remote_delivery_service.cancel_pull_request(project_name,pr_record_id,principal,reason)
+
+    def get_remote_uncertainty(self,project_name,*,principal):
+        return self.remote_delivery_service.uncertainty_view(project_name,principal)
 
     def find_task(self, task_id: str) -> TaskDetails:
         for project_name in self.list_projects():
@@ -1542,6 +1606,14 @@ class CoordinationService:
         project = ProjectStore.from_name(self.projects_root, project_name)
         tasks = TaskStore(project)
         record = tasks.get_task(task_id)
+        execution_policy=self.policy_service.resolve(project_name).rules.execution
+        if record.state.attempt>=execution_policy.max_task_attempts:
+            if record.state.status==TaskStatus.QUEUED:tasks.mark_blocked(task_id,"project_policy_max_task_attempts")
+            return self._not_runnable_outcome(tasks,task_id,record.state.agent or "auto")
+        running=sum(item.state.status==TaskStatus.RUNNING for item in tasks.scan_tasks()[0])
+        if record.state.status==TaskStatus.QUEUED and running>=execution_policy.max_parallel_tasks:
+            result=ExecutionResult(False,record.state.agent or "auto",None,stderr="project_policy_parallel_task_limit",error_type="project_parallel_task_limit",started_at=_utc_now(),finished_at=_utc_now())
+            return OrchestrationOutcome(False,record.state.agent or "auto",None,result,[result])
         if record.state.task_category == "support_task":
             try:
                 parent = tasks.get_task(record.state.parent_task_id).state
@@ -1556,12 +1628,36 @@ class CoordinationService:
         requested_agent = agent or record.state.requested_agent or self.agent_registry.default_agent
         dispatcher = self._dispatcher(project)
         if self.workspace_mode == "worktree":
+            try:
+                with FileLock(
+                    project.ai_dir / "locks" / "policy-execution-admission.lock",
+                    owner=f"policy-admission:{task_id}",
+                    timeout_seconds=self.lock_timeout_seconds,
+                    stale_after_seconds=self.stale_lock_seconds,
+                ):
+                    current = tasks.get_task(task_id)
+                    execution_policy = self.policy_service.resolve(project_name).rules.execution
+                    if current.state.attempt >= execution_policy.max_task_attempts:
+                        if current.state.status == TaskStatus.QUEUED:
+                            tasks.mark_blocked(task_id, "project_policy_max_task_attempts")
+                        return self._not_runnable_outcome(tasks, task_id, current.state.agent or "auto")
+                    running = sum(item.state.status == TaskStatus.RUNNING for item in tasks.scan_tasks()[0])
+                    if current.state.status == TaskStatus.QUEUED and running >= execution_policy.max_parallel_tasks:
+                        result = ExecutionResult(False,current.state.agent or "auto",None,stderr="project_policy_parallel_task_limit",error_type="project_parallel_task_limit",started_at=_utc_now(),finished_at=_utc_now())
+                        return OrchestrationOutcome(False,current.state.agent or "auto",None,result,[result])
+                    claimed = tasks.claim_for_execution(task_id)
+            except InvalidTaskTransition:
+                return self._not_runnable_outcome(tasks, task_id, requested_agent)
+            except LockTimeoutError as error:
+                result = ExecutionResult(False,requested_agent,None,stderr=str(error),error_type="lock_timeout",started_at=_utc_now(),finished_at=_utc_now())
+                return OrchestrationOutcome(False,requested_agent,None,result,[result])
             return self._execute_worktree_task(
                 project,
                 tasks,
                 record,
                 requested_agent,
                 dispatcher,
+                claimed=claimed,
                 supervisor_id=supervisor_id,
                 on_run_started=on_run_started,
                 on_process_started=on_process_started,
@@ -1638,16 +1734,18 @@ class CoordinationService:
         agent_key: str,
         dispatcher: EventDispatcher,
         *,
+        claimed=None,
         supervisor_id: Optional[str],
         on_run_started: Optional[Callable[[str], None]],
         on_process_started: Optional[Callable[[str, int], None]],
     ) -> OrchestrationOutcome:
-        try:
-            claimed = tasks.claim_for_execution(record.state.id)
-        except InvalidTaskTransition:
-            return self._not_runnable_outcome(
-                tasks, record.state.id, agent_key
-            )
+        if claimed is None:
+            try:
+                claimed = tasks.claim_for_execution(record.state.id)
+            except InvalidTaskTransition:
+                return self._not_runnable_outcome(
+                    tasks, record.state.id, agent_key
+                )
         routed = self._route_claimed_task(
             project, tasks, claimed, agent_key, dispatcher
         )
@@ -1719,6 +1817,11 @@ class CoordinationService:
         dispatcher: EventDispatcher,
     ):
         outer_attempt = claimed.state.attempt + 1
+        governance = self.policy_service.resolve(project.project_name).rules.execution
+        known_agents = set(self.agent_registry.keys(enabled_only=False))
+        policy_excluded = set(governance.denied_agent_keys)
+        if governance.allowed_agent_keys:
+            policy_excluded.update(known_agents - set(governance.allowed_agent_keys))
         try:
             resolution = CompositeTaskRequirementResolver(
                 ProjectRoutingPolicyLoader(project, self.agent_registry)
@@ -1737,7 +1840,7 @@ class CoordinationService:
                         field_name="preferred_capabilities",
                         allow_empty=True,
                     ),
-                    excluded_agents=tuple(claimed.state.excluded_agents),
+                    excluded_agents=tuple(sorted(set(claimed.state.excluded_agents) | policy_excluded)),
                     accepted_advisory_id=(
                         claimed.state.accepted_requirement_suggestion_id
                     ),
@@ -2300,6 +2403,7 @@ class CoordinationService:
         preferred_reviewers: Iterable[str] = (),
         excluded_reviewers: Iterable[str] = (),
     ) -> ReviewSuggestion:
+        self.policy_service.require(project_name,"review.advisory_review_enabled")
         self.require_capability(
             principal,
             Capability.REVIEW_ADVISORY_RUN,
@@ -2331,6 +2435,20 @@ class CoordinationService:
             or details.state.selected_agent
             or "unknown"
         )
+        governance=self.policy_service.resolve(project_name).rules.review
+        existing_suggestions, suggestion_issues = AdvisoryReviewStore(project).scan(task_id)
+        if suggestion_issues:
+            raise InvalidReviewTransition("advisory_review_history_corrupt")
+        if not governance.second_opinion_allowed and any(
+            item.workspace_id == workspace.workspace_id
+            and item.snapshot_commit == workspace.snapshot_commit
+            and item.status == AdvisoryReviewStatus.GENERATED
+            for item in existing_suggestions
+        ):
+            raise InvalidReviewTransition("second_opinion_disabled_by_project_policy")
+        requested_preferred=tuple(dict.fromkeys((*governance.reviewer_preference,*requested_preferred)))
+        if governance.reviewer_allowlist:
+            requested_excluded=tuple(dict.fromkeys((*requested_excluded,*(known_reviewers-set(governance.reviewer_allowlist)))))
         request = ReviewerSelectionRequest(
             task_id=task_id,
             project=project_name,
@@ -2631,10 +2749,26 @@ class CoordinationService:
         if status in {ReviewStatus.REWORK_REQUESTED, ReviewStatus.REJECTED} and not clean_reason:
             raise ValueError("Review reason is required")
         if status == ReviewStatus.ACCEPTED:
+            governance=self.policy_service.resolve(project_name)
+            if governance.rules.review.advisory_review_required and not advisory_suggestion_id:
+                raise InvalidReviewTransition("advisory_review_required_by_project_policy")
             if validation.status != ValidationStatus.PASSED:
                 raise InvalidReviewTransition("Validation has not passed")
+            required_steps=set(governance.rules.validation.required_validation_steps)
+            passed_steps={item.name for item in validation.checks if item.status=="passed"}
+            if not required_steps<=passed_steps:
+                raise InvalidReviewTransition("required_validation_step_missing_by_project_policy")
+            if len(workspace.changed_files)>governance.rules.validation.max_changed_files:
+                raise InvalidReviewTransition("changed_file_limit_exceeded_by_project_policy")
             if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
                 raise InvalidReviewTransition("Snapshot commit is required before acceptance")
+            bounded_diff = self.workspace_manager.inspect_snapshot_diff(
+                project, workspace, governance.rules.validation.max_diff_bytes
+            )
+            if bounded_diff.truncated:
+                raise InvalidReviewTransition("diff_byte_limit_exceeded_by_project_policy")
+            if governance.rules.validation.require_clean_diff and not self.workspace_manager.workspace_is_clean(project, workspace):
+                raise InvalidReviewTransition("clean_diff_required_by_project_policy")
             current = self.workspace_manager.fingerprint_workspace(project, workspace)
             if current != validation.workspace_fingerprint:
                 raise InvalidReviewTransition("validation_stale")
@@ -2700,6 +2834,7 @@ class CoordinationService:
         *,
         principal: Principal,
     ):
+        self.policy_service.require(project_name,"publish.task_publish_enabled")
         return self._publishing().create_publish_proposal(
             project_name, task_id, target_branch, principal=principal
         )

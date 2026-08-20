@@ -21,9 +21,11 @@ from virtuoso.storage.task_store import TaskStore
 DELEGATION_PROPOSED="delegation.proposed";DELEGATION_APPROVED="delegation.approved";DELEGATION_REJECTED="delegation.rejected";DELEGATION_MATERIALIZED="delegation.materialized";DELEGATION_CONTINUATION_CREATED="delegation.continuation_created"
 DELEGATION_EVENTS=(DELEGATION_PROPOSED,DELEGATION_APPROVED,DELEGATION_REJECTED,DELEGATION_MATERIALIZED,DELEGATION_CONTINUATION_CREATED)
 class DelegationService:
-    def __init__(self,*,projects_root,authorization,dispatcher_factory,artifact_service,limits=DelegationLimits()):
-        self.projects_root=projects_root;self.authorization=authorization;self.dispatcher_factory=dispatcher_factory;self.artifact_service=artifact_service;self.limits=limits;self.validator=DelegationValidator(limits)
+    def __init__(self,*,projects_root,authorization,dispatcher_factory,artifact_service,limits=DelegationLimits(),policy_service=None):
+        self.projects_root=projects_root;self.authorization=authorization;self.dispatcher_factory=dispatcher_factory;self.artifact_service=artifact_service;self.limits=limits;self.validator=DelegationValidator(limits);self.policy_service=policy_service
     def create_from_manifest(self,project_name,parent_task_id,manifest,*,source_agent,internal=False):
+        policy=self.policy_service.resolve(project_name) if self.policy_service else None
+        if policy and not policy.rules.delegation.delegation_enabled:raise DelegationTransitionError("delegation_disabled_by_project_policy")
         project=ProjectStore.from_name(self.projects_root,project_name);tasks=TaskStore(project);state=tasks.get_task(parent_task_id).state
         if not internal:raise DelegationTransitionError("delegation_manifest_internal_only")
         if state.status!=TaskStatus.SUCCEEDED or state.completed_by!=source_agent:raise DelegationTransitionError("delegation_source_execution_not_successful")
@@ -33,7 +35,11 @@ class DelegationService:
         context=max(matches,key=lambda x:x.created_at);store=DelegationStore(project);existing,problems=store.proposals(parent_task_id)
         if problems:raise DelegationTransitionError("delegation_history_corrupt")
         proposals=self.validator.parse(manifest,project=project_name,parent_task_id=parent_task_id,parent_attempt=state.attempt,agent=source_agent,context_id=context.context_id,context_fingerprint=context.content_fingerprint,depth=state.delegation_depth)
-        if len(existing)+len(proposals)>self.limits.max_delegations_per_task:raise DelegationTransitionError("delegation_parent_budget_exceeded")
+        maximum=min(self.limits.max_delegations_per_task,policy.rules.delegation.max_delegations_per_task) if policy else self.limits.max_delegations_per_task
+        if len(existing)+len(proposals)>maximum:raise DelegationTransitionError("delegation_parent_budget_exceeded")
+        if policy:
+            for value in proposals:
+                if value.depth>policy.rules.delegation.max_depth or not set(value.preferred_roles)<=set(policy.rules.delegation.allowed_roles):raise DelegationTransitionError("delegation_denied_by_project_policy")
         for value in proposals:
             store.create_proposal(value);self._event(project,DELEGATION_PROPOSED,value.event_id,parent_task_id,{"delegation_id":value.delegation_id,"agent":source_agent,"depth":value.depth})
         return proposals
@@ -43,6 +49,8 @@ class DelegationService:
         try:selected=DelegationDecisionType(decision)
         except ValueError as e:raise DelegationTransitionError("delegation_decision_invalid") from e
         project=ProjectStore.from_name(self.projects_root,project_name);store=DelegationStore(project);proposal=store.get_proposal(parent_task_id,delegation_id);tasks=TaskStore(project);parent=tasks.get_task(parent_task_id).state
+        policy=self.policy_service.resolve(project_name) if self.policy_service else None
+        if selected==DelegationDecisionType.APPROVED and policy and not policy.rules.delegation.delegation_enabled:raise DelegationTransitionError("delegation_disabled_by_project_policy")
         existing,_=store.decisions(parent_task_id);found=next((x for x in existing if x.delegation_id==delegation_id),None)
         if found:
             if found.decision!=selected:raise DelegationTransitionError("delegation_already_decided")
@@ -54,7 +62,9 @@ class DelegationService:
         self._budget(project,proposal,parent)
         values=self._approved_values(proposal,modified)
         spec_id="spec_"+hashlib.sha256(delegation_id.encode()).hexdigest()[:24]
-        spec=ApprovedDelegationSpec(1,spec_id,delegation_id,*values,not allow_parent_agent,principal.principal_id,utc_now(),fingerprint({"proposal":proposal.to_dict(),"modified":modified or {}}))
+        if policy and (not set(values[5])<=set(policy.rules.delegation.allowed_roles) or proposal.depth>policy.rules.delegation.max_depth):raise DelegationTransitionError("delegation_denied_by_project_policy")
+        exclusion=(policy.rules.delegation.parent_agent_exclusion if policy else True) or not allow_parent_agent
+        spec=ApprovedDelegationSpec(1,spec_id,delegation_id,*values,exclusion,principal.principal_id,utc_now(),fingerprint({"proposal":proposal.to_dict(),"modified":modified or {}}))
         record=DelegationDecision(1,"decision_"+hashlib.sha256((delegation_id+":approved").encode()).hexdigest()[:24],delegation_id,selected,principal.principal_id,str(reason)[:2000],utc_now(),spec_id,"event_"+hashlib.sha256((delegation_id+":approved").encode()).hexdigest()[:24])
         task_id=self._task_id(delegation_id);intent={"parent_task_id":parent_task_id,"proposal":proposal.to_dict(),"spec":spec.to_dict(),"decision":record.to_dict(),"delegated_task_id":task_id}
         op=FilesystemOperation(1,"operation_"+hashlib.sha256((delegation_id+":materialize").encode()).hexdigest()[:24],"delegation_materialization",delegation_id,intent,utc_now())
@@ -187,10 +197,13 @@ class DelegationService:
         self._require_plan_active(project,parent)
     def _budget(self,project,p,parent):
         store=DelegationStore(project);links,_=store.links(parent.id)
-        if len(links)>=self.limits.max_delegations_per_task:raise DelegationTransitionError("delegation_parent_budget_exceeded")
+        policy=self.policy_service.resolve(project.project_name) if self.policy_service else None
+        per_task=min(self.limits.max_delegations_per_task,policy.rules.delegation.max_delegations_per_task) if policy else self.limits.max_delegations_per_task
+        per_plan=min(self.limits.max_delegated_tasks_per_plan,policy.rules.delegation.max_delegated_tasks_per_plan) if policy else self.limits.max_delegated_tasks_per_plan
+        if len(links)>=per_task:raise DelegationTransitionError("delegation_parent_budget_exceeded")
         if parent.plan_version_id:
             all_links,_=store.all_links();count=sum(1 for x in all_links if TaskStore(project).get_task(x.parent_task_id).state.plan_version_id==parent.plan_version_id)
-            if count>=self.limits.max_delegated_tasks_per_plan:raise DelegationTransitionError("delegation_plan_budget_exceeded")
+            if count>=per_plan:raise DelegationTransitionError("delegation_plan_budget_exceeded")
     def _require_parent_continuable(self,project,parent):
         if parent.status in {TaskStatus.RUNNING,TaskStatus.CANCEL_REQUESTED}:raise DelegationTransitionError("parent_running")
         if parent.status!=TaskStatus.SUCCEEDED:raise DelegationTransitionError("parent_not_continuable")

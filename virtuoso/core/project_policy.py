@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from typing import Any, Mapping, Optional, Tuple
 
 from virtuoso.core.artifacts import ArtifactType
 from virtuoso.core.authorization import PrincipalType
+from virtuoso.agents.roles import AgentRole
 
 
 def utc_now() -> str:
@@ -45,6 +47,12 @@ class PolicyImpact(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+class PolicyFieldClass(str, Enum):
+    HARD = "hard"
+    SYSTEM = "system"
+    PROJECT_OVERRIDABLE = "project_overridable"
 
 
 @dataclass(frozen=True)
@@ -229,9 +237,36 @@ class PolicyActivation:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "PolicyActivation":
-        if set(value) != {item.name for item in fields(cls)} or value.get("schema_version") != 1:
+        if not isinstance(value, Mapping) or set(value) != {item.name for item in fields(cls)} or value.get("schema_version") != 1:
             raise PolicyValidationError("policy_activation_schema_invalid")
-        return cls(**value)
+        record = cls(**value)
+        if (
+            type(record.schema_version) is not int
+            or not isinstance(record.activation_id, str)
+            or not re.fullmatch(r"activation_[0-9a-f]{32}", record.activation_id)
+            or not isinstance(record.project, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", record.project)
+            or not isinstance(record.policy_id, str)
+            or not re.fullmatch(r"policy_[0-9a-f]{32}", record.policy_id)
+            or type(record.policy_version) is not int
+            or record.policy_version <= 0
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", record.policy_fingerprint)
+            or (
+                record.superseded_policy_id is not None
+                and (
+                    not isinstance(record.superseded_policy_id, str)
+                    or not re.fullmatch(r"policy_[0-9a-f]{32}", record.superseded_policy_id)
+                )
+            )
+            or not isinstance(record.activated_by, str)
+            or not record.activated_by
+            or not isinstance(record.activated_at, str)
+            or not record.activated_at
+            or not isinstance(record.event_id, str)
+            or not record.event_id.startswith("event_")
+        ):
+            raise PolicyValidationError("policy_activation_record_invalid")
+        return record
 
 
 @dataclass(frozen=True)
@@ -316,6 +351,8 @@ HARD_FIELDS = frozenset({
     "replan.accepted_node_change_requires_ack",
     "replan.activation_requires_settled_work",
     "publish.automatic_publish",
+    "publish.required_review_state",
+    "publish.required_validation_state",
     "remote_delivery.require_remote_preflight",
     "remote_delivery.require_dedicated_branch",
     "remote_delivery.no_force",
@@ -323,6 +360,29 @@ HARD_FIELDS = frozenset({
     "remote_delivery.no_remote_merge",
     "observability.redaction_required",
 })
+
+SYSTEM_FIELDS = frozenset({
+    "execution.execution_timeout_ceiling",
+    "observability.usage_tracking_enabled",
+    "observability.timeline_retention",
+})
+
+ALL_POLICY_FIELDS = frozenset(
+    f"{category}.{item.name}"
+    for category, kind in RULE_TYPES.items()
+    for item in fields(kind)
+)
+PROJECT_OVERRIDABLE_FIELDS = ALL_POLICY_FIELDS - HARD_FIELDS - SYSTEM_FIELDS
+POLICY_FIELD_CLASSIFICATION = {
+    path: (
+        PolicyFieldClass.HARD
+        if path in HARD_FIELDS
+        else PolicyFieldClass.SYSTEM
+        if path in SYSTEM_FIELDS
+        else PolicyFieldClass.PROJECT_OVERRIDABLE
+    )
+    for path in ALL_POLICY_FIELDS
+}
 
 HIGH_IMPACT_FIELDS = frozenset({
     "review.advisory_review_required", "validation.require_clean_diff",
@@ -427,6 +487,8 @@ def apply_overrides(base: PolicyRules, overrides: Mapping[str, Any]) -> tuple[Po
             path = f"{category}.{name}"
             if path in HARD_FIELDS:
                 raise PolicyValidationError(f"hard_policy_override_forbidden:{path}")
+            if path in SYSTEM_FIELDS:
+                raise PolicyValidationError(f"system_policy_override_forbidden:{path}")
             old = getattr(current, name)
             if isinstance(old, tuple):
                 if not isinstance(value, (list, tuple)):
@@ -442,6 +504,18 @@ def apply_overrides(base: PolicyRules, overrides: Mapping[str, Any]) -> tuple[Po
 
 
 def validate_rules(rules: PolicyRules) -> None:
+    if not isinstance(rules, PolicyRules):
+        raise PolicyValidationError("policy_rules_type_invalid")
+    for category, kind in RULE_TYPES.items():
+        value = getattr(rules, category)
+        if type(value) is not kind:
+            raise PolicyValidationError(f"policy_{category}_type_invalid")
+        default = kind()
+        for item in fields(kind):
+            actual = getattr(value, item.name)
+            expected = getattr(default, item.name)
+            if type(actual) is not type(expected):
+                raise PolicyValidationError(f"policy_{category}_{item.name}_type_invalid")
     if not rules.planning.require_plan_approval:
         raise PolicyValidationError("hard_policy_invariant_plan_approval")
     if not rules.review.human_review_required:
@@ -454,6 +528,8 @@ def validate_rules(rules: PolicyRules) -> None:
         raise PolicyValidationError("hard_policy_invariant_replan_protection")
     if rules.publish.automatic_publish:
         raise PolicyValidationError("hard_policy_invariant_automatic_publish")
+    if rules.publish.required_review_state != "accepted" or rules.publish.required_validation_state != "passed":
+        raise PolicyValidationError("hard_policy_invariant_publish_prerequisites")
     remote = rules.remote_delivery
     if not remote.require_remote_preflight or not remote.require_dedicated_branch or not remote.no_force or not remote.no_direct_target_push or not remote.no_remote_merge:
         raise PolicyValidationError("hard_policy_invariant_remote_safety")
@@ -475,22 +551,54 @@ def validate_rules(rules: PolicyRules) -> None:
         raise PolicyValidationError("policy_artifact_type_unknown")
     if len(set(rules.execution.allowed_agent_keys)) != len(rules.execution.allowed_agent_keys) or set(rules.execution.allowed_agent_keys) & set(rules.execution.denied_agent_keys):
         raise PolicyValidationError("policy_agent_filter_invalid")
+    known_roles = {item.value for item in AgentRole}
+    if not set(rules.delegation.allowed_roles) <= known_roles:
+        raise PolicyValidationError("policy_delegation_role_unknown")
     for collection in (
         rules.execution.allowed_agent_keys, rules.execution.denied_agent_keys,
+        rules.validation.required_validation_steps,
         rules.review.reviewer_allowlist, rules.review.reviewer_preference,
         rules.artifact.allowed_artifact_types, rules.delegation.allowed_roles,
         rules.remote_delivery.allowed_remotes, rules.remote_delivery.allowed_targets,
     ):
         if any(not isinstance(item, str) or not item or len(item) > 128 for item in collection):
             raise PolicyValidationError("policy_list_value_invalid")
+        if len(collection) != len(set(collection)):
+            raise PolicyValidationError("policy_list_value_duplicate")
 
 
 def validate_policy_record(record: ProjectPolicy) -> None:
-    if record.schema_version != 1 or record.version <= 0 or not record.policy_id.startswith("policy_"):
+    if (
+        type(record.schema_version) is not int
+        or record.schema_version != 1
+        or type(record.version) is not int
+        or record.version <= 0
+        or not isinstance(record.policy_id, str)
+        or not re.fullmatch(r"policy_[0-9a-f]{32}", record.policy_id)
+        or not isinstance(record.project, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", record.project)
+        or not isinstance(record.created_by, str)
+        or not record.created_by
+        or not isinstance(record.created_at, str)
+        or not record.created_at
+        or not isinstance(record.fingerprint, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", record.fingerprint)
+        or not isinstance(record.override_fields, tuple)
+    ):
         raise PolicyValidationError("policy_record_invalid")
     if record.status != ProjectPolicyStatus.DRAFT or record.effective_from is not None:
         raise PolicyValidationError("policy_definition_must_be_immutable_draft")
     validate_rules(record.rules)
+    changed = []
+    profile = _profile_rules(record.profile)
+    for category, kind in RULE_TYPES.items():
+        for item in fields(kind):
+            if getattr(getattr(profile, category), item.name) != getattr(getattr(record.rules, category), item.name):
+                changed.append(f"{category}.{item.name}")
+    if tuple(sorted(changed)) != tuple(sorted(record.override_fields)):
+        raise PolicyValidationError("policy_override_metadata_mismatch")
+    if any(path not in PROJECT_OVERRIDABLE_FIELDS for path in record.override_fields):
+        raise PolicyValidationError("policy_override_classification_invalid")
     expected = policy_fingerprint(record.project, record.version, record.profile, record.rules)
     if record.fingerprint != expected:
         raise PolicyValidationError("policy_fingerprint_mismatch")
@@ -516,7 +624,15 @@ def effective_policy(record: ProjectPolicy, activation: PolicyActivation) -> Eff
     for category, kind in RULE_TYPES.items():
         for item in fields(kind):
             path = f"{category}.{item.name}"
-            sources[path] = "hard_invariant" if path in HARD_FIELDS else ("project_override" if path in record.override_fields else f"profile:{record.profile.value}")
+            sources[path] = (
+                "hard_invariant"
+                if path in HARD_FIELDS
+                else "system_safe_default"
+                if path in SYSTEM_FIELDS
+                else "project_override"
+                if path in record.override_fields
+                else f"profile:{record.profile.value}"
+            )
     return EffectiveProjectPolicy(1, record.policy_id, record.project, record.version, record.profile, record.rules, record.fingerprint, activation.activated_at, sources, False)
 
 
@@ -526,7 +642,17 @@ def legacy_effective_policy(project: str) -> EffectiveProjectPolicy:
         remote_delivery=replace(PolicyRules().remote_delivery, remote_delivery_enabled=True, github_pr_enabled=True),
     )
     fingerprint = _canonical({"schema_version": 1, "project": project, "legacy": True, "rules": _rules_dict(rules)})
-    sources = {f"{category}.{item.name}": ("hard_invariant" if f"{category}.{item.name}" in HARD_FIELDS else "legacy_safe_default") for category, kind in RULE_TYPES.items() for item in fields(kind)}
+    sources = {
+        f"{category}.{item.name}": (
+            "hard_invariant"
+            if f"{category}.{item.name}" in HARD_FIELDS
+            else "system_safe_default"
+            if f"{category}.{item.name}" in SYSTEM_FIELDS
+            else "legacy_safe_default"
+        )
+        for category, kind in RULE_TYPES.items()
+        for item in fields(kind)
+    }
     return EffectiveProjectPolicy(1, "policy_legacy", project, 0, WorkflowProfile.STANDARD, rules, fingerprint, None, sources, True)
 
 
@@ -543,16 +669,26 @@ def apply_system_bounds(policy: EffectiveProjectPolicy, bounds: SystemPolicyBoun
     configured_remotes = set(bounds.allowed_remotes)
     requested_remotes = set(rules.remote_delivery.allowed_remotes)
     allowed_remotes = tuple(sorted(configured_remotes & requested_remotes)) if requested_remotes else tuple(sorted(configured_remotes))
+    remote_enabled = bool(bounds.remote_delivery_enabled and rules.remote_delivery.remote_delivery_enabled)
+    if requested_remotes and not allowed_remotes:
+        remote_enabled = False
     remote = replace(
         rules.remote_delivery,
-        remote_delivery_enabled=bool(bounds.remote_delivery_enabled and rules.remote_delivery.remote_delivery_enabled),
-        github_pr_enabled=bool(bounds.github_pr_enabled and rules.remote_delivery.github_pr_enabled),
+        remote_delivery_enabled=remote_enabled,
+        github_pr_enabled=bool(bounds.github_pr_enabled and rules.remote_delivery.github_pr_enabled and remote_enabled),
         allowed_remotes=allowed_remotes,
     )
     resolved = replace(rules, delegation=delegation, artifact=artifact, validation=validation, remote_delivery=remote)
     sources = dict(policy.sources)
-    for path in ("remote_delivery.remote_delivery_enabled", "remote_delivery.github_pr_enabled", "remote_delivery.allowed_remotes"):
-        sources[path] = "system_upper_bound" if getattr(remote, path.split(".")[1]) != getattr(rules.remote_delivery, path.split(".")[1]) else sources[path]
+    for category, before, after in (
+        ("delegation", rules.delegation, delegation),
+        ("artifact", rules.artifact, artifact),
+        ("validation", rules.validation, validation),
+        ("remote_delivery", rules.remote_delivery, remote),
+    ):
+        for item in fields(type(before)):
+            if getattr(before, item.name) != getattr(after, item.name):
+                sources[f"{category}.{item.name}"] = "system_upper_bound"
     fingerprint = _canonical({"policy_fingerprint": policy.fingerprint, "system_bounds": asdict(bounds), "rules": _rules_dict(resolved)})
     return replace(policy, rules=resolved, fingerprint=fingerprint, sources=sources)
 
