@@ -25,10 +25,14 @@ sudo /opt/virtuoso/venv/bin/python /path/to/verified/virtuoso/scripts/release_pi
   adopt-current --legacy-prefix /opt/virtuoso
 ```
 
-Adoption requires matching `INSTALLATION.json`, application `BUILD.json`, and durable
-deployment identity. It copies the known immutable install, preserves the legacy
-directory, journals the exact adoption, and creates the current pointer. Ambiguity
-fails closed. Install the updated packaged unit explicitly and run
+Marker-era adoption requires matching `INSTALLATION.json`, application `BUILD.json`,
+and durable deployment identity. A pre-marker install may omit `INSTALLATION.json`
+only when its BUILD identity, application version, known application files and venv
+shape match the durable deployment. A present corrupt or mismatched marker never
+falls back to pre-marker recognition. Adoption copies the known immutable install,
+preserves the legacy directory, journals the exact adoption, and creates the current
+pointer. Existing release metadata or pointer ambiguity fails closed. Install the
+updated packaged unit explicitly and run
 `systemctl daemon-reload`; neither action enables or starts the service.
 
 For a legacy install, explicitly change only `VIRTUOSO_REPOSITORY_ROOT` in

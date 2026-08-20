@@ -27,6 +27,11 @@ class ReleaseCompatibilityStatus(str, Enum):
     FAIL = "fail"
 
 
+class LegacyInstallEvidenceKind(str, Enum):
+    MARKER_ERA = "marker-era"
+    PRE_MARKER = "pre-marker"
+
+
 @dataclass(frozen=True)
 class PilotReleaseRecord:
     schema_version: int

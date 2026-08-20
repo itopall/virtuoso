@@ -65,6 +65,7 @@ class PilotReleaseTests(unittest.TestCase):
         self.service_user = pwd.getpwuid(os.getuid()).pw_name
         self.service_group = grp.getgrgid(os.getgid()).gr_name
         self.service_state = "inactive"
+        self.runner_calls = []
         self.manager = self._manager()
 
     def tearDown(self):
@@ -125,6 +126,7 @@ class PilotReleaseTests(unittest.TestCase):
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
     def _runner(self, argv, **kwargs):
+        self.runner_calls.append(tuple(map(str, argv)))
         joined = " ".join(map(str, argv))
         if "validate_pilot_config.py" in joined:
             return self._json_result(argv, {"status": "PASS", "checks": []})
@@ -137,11 +139,23 @@ class PilotReleaseTests(unittest.TestCase):
             return self._json_result(argv, {"status": "PASS"})
         return subprocess.CompletedProcess(argv, 0, "Python test\n", "")
 
-    def _legacy(self):
+    def _legacy(self, *, marker=True):
         legacy = self.root / "legacy"
-        (legacy / "app").mkdir(parents=True)
+        app = legacy / "app"
+        (app / "scripts").mkdir(parents=True)
+        (app / "virtuoso").mkdir()
+        (legacy / "venv" / "bin").mkdir(parents=True)
+        (app / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+        (app / "server.py").write_text("# server\n", encoding="utf-8")
+        (app / "virtuoso" / "__init__.py").write_text("", encoding="utf-8")
+        (app / "scripts" / "run_pilot_service.py").write_text(
+            "# launcher\n", encoding="utf-8"
+        )
+        (legacy / "venv" / "pyvenv.cfg").write_text("home=test\n", encoding="utf-8")
+        os.symlink(sys.executable, legacy / "venv" / "bin" / "python")
         self._write_identity(legacy / "app" / "BUILD.json", self.identity)
-        self._write_identity(legacy / "INSTALLATION.json", self.identity)
+        if marker:
+            self._write_identity(legacy / "INSTALLATION.json", self.identity)
         return legacy
 
     def _adopt(self):
@@ -269,6 +283,104 @@ class PilotReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(PilotReleaseError, "ambiguous"):
             self.manager.adopt_current(legacy, principal=self.principal)
         self.assertFalse(self.pointer.exists())
+
+    def test_marker_era_valid_install_adopts_strictly(self):
+        legacy = self._legacy(marker=True)
+        pointer = self.manager.adopt_current(legacy, principal=self.principal)
+        record = self.manager.store.get_release(pointer.active_release_id)
+        self.assertEqual(
+            record.compatibility_reason,
+            "explicitly adopted verified marker-era release",
+        )
+        self.assertTrue((legacy / "INSTALLATION.json").is_file())
+
+    def test_verified_pre_marker_install_adopts_without_rewriting_evidence(self):
+        legacy = self._legacy(marker=False)
+        deployment_before = self.state.deployment_path.read_bytes()
+        history_before = self.history.read_bytes()
+        build_before = (legacy / "app" / "BUILD.json").read_bytes()
+        pointer = self.manager.adopt_current(legacy, principal=self.principal)
+        record = self.manager.store.get_release(pointer.active_release_id)
+        self.assertEqual(
+            record.compatibility_reason,
+            "explicitly adopted verified pre-marker legacy release",
+        )
+        self.assertEqual(self.state.deployment_path.read_bytes(), deployment_before)
+        self.assertEqual(self.history.read_bytes(), history_before)
+        self.assertEqual((legacy / "app" / "BUILD.json").read_bytes(), build_before)
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse((legacy / "INSTALLATION.json").exists())
+        self.assertEqual(self.runner_calls, [])
+
+    def test_pre_marker_missing_or_mismatched_build_fails_closed(self):
+        legacy = self._legacy(marker=False)
+        (legacy / "app" / "BUILD.json").unlink()
+        with self.assertRaisesRegex(PilotReleaseError, "build_identity_missing"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.assertFalse(self.pointer.exists())
+
+        shutil.rmtree(legacy)
+        legacy = self._legacy(marker=False)
+        raw = json.loads((legacy / "app" / "BUILD.json").read_text())
+        raw["build_revision"] = REVISION_B
+        (legacy / "app" / "BUILD.json").write_text(json.dumps(raw))
+        with self.assertRaisesRegex(PilotReleaseError, "identity_ambiguous"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+
+    def test_present_corrupt_or_mismatched_marker_never_falls_back(self):
+        legacy = self._legacy(marker=True)
+        (legacy / "INSTALLATION.json").write_text("not-json", encoding="utf-8")
+        with self.assertRaises(PilotReleaseError):
+            self.manager.adopt_current(legacy, principal=self.principal)
+
+        shutil.rmtree(legacy)
+        legacy = self._legacy(marker=True)
+        raw = json.loads((legacy / "INSTALLATION.json").read_text())
+        raw["build_revision"] = REVISION_B
+        (legacy / "INSTALLATION.json").write_text(json.dumps(raw))
+        with self.assertRaisesRegex(PilotReleaseError, "identity_ambiguous"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+
+    def test_pre_marker_shape_pointer_and_metadata_ambiguity_fail_closed(self):
+        legacy = self._legacy(marker=False)
+        (legacy / "app" / "server.py").unlink()
+        with self.assertRaisesRegex(PilotReleaseError, "shape_invalid"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+
+        shutil.rmtree(legacy)
+        legacy = self._legacy(marker=False)
+        other = self.root / "other-release"
+        other.mkdir()
+        os.symlink(other, self.pointer)
+        with self.assertRaisesRegex(PilotReleaseError, "pointer_ambiguous"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.pointer.unlink()
+
+        marker_legacy = self.root / "marker-legacy"
+        shutil.copytree(legacy, marker_legacy, symlinks=True)
+        self.manager.prepare(REVISION_B, principal=self.principal)
+        with self.assertRaisesRegex(PilotReleaseError, "metadata_ambiguous"):
+            self.manager.adopt_current(marker_legacy, principal=self.principal)
+
+    def test_pre_marker_adoption_retains_all_runtime_gates(self):
+        legacy = self._legacy(marker=False)
+        self.state.write_maintenance(MaintenanceState(
+            1, False, "now", "operator:local", "off", "event-off"
+        ))
+        with self.assertRaisesRegex(PilotReleaseError, "maintenance"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.state.write_maintenance(MaintenanceState(
+            1, True, "now", "operator:local", "on", "event-on"
+        ))
+        self.service_state = "active"
+        with self.assertRaisesRegex(PilotReleaseError, "service_stopped"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.service_state = "inactive"
+        self.state.latest_verification_path.unlink()
+        with self.assertRaisesRegex(PilotReleaseError, "verified_backup"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.assertFalse(self.pointer.exists())
+        self.assertEqual(self.runner_calls, [])
 
     def test_systemd_and_clean_install_use_pointer_and_keep_remote_disabled(self):
         unit = (ROOT / "deploy" / "systemd" / "virtuoso.service").read_text()

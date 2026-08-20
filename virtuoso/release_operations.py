@@ -25,6 +25,7 @@ from virtuoso.core.authorization import (
 )
 from virtuoso.core.pilot import DeploymentIdentity, canonical_fingerprint
 from virtuoso.core.pilot_release import (
+    LegacyInstallEvidenceKind,
     PilotReleaseOperation,
     PilotReleasePointer,
     PilotReleaseRecord,
@@ -361,27 +362,26 @@ class PilotReleaseManager:
 
     def adopt_current(self, legacy_prefix: Path, *, principal: Principal) -> PilotReleasePointer:
         self._require_mutation_controls(principal)
-        source = Path(legacy_prefix).resolve()
-        if source.is_symlink() or not source.is_dir():
+        requested_source = Path(legacy_prefix).absolute()
+        if requested_source.is_symlink() or not requested_source.is_dir():
             raise PilotReleaseError("legacy_release_prefix_invalid")
-        installation = self._read_build(source / "INSTALLATION.json")
-        build = self._read_build(source / "app" / "BUILD.json")
-        deployment = self._deployment_identity()
-        if installation != build or (
-            build.deployment_id != deployment.deployment_id
-            or build.build_revision != deployment.build_revision
-            or build.architecture_version != deployment.architecture_version
-        ):
-            raise PilotReleaseError("legacy_release_identity_ambiguous")
+        source = requested_source.resolve()
+        evidence_kind, build = self._classify_legacy_install(source)
         revision = build.build_revision
         if not REVISION_PATTERN.fullmatch(revision):
             raise PilotReleaseError("legacy_release_revision_invalid")
         release_id = f"release_{revision}"
         target = self._release_prefix(revision)
         with self.store.lock(f"adopt:{release_id}"):
+            releases, release_issues = self.store.releases()
+            operations, operation_issues = self.store.operations()
+            if release_issues or operation_issues or releases or operations:
+                raise PilotReleaseError("legacy_release_metadata_ambiguous")
             if self.store.pointer() is not None:
                 raise PilotReleaseError("legacy_release_already_adopted")
             current = self._pointer_target(allow_missing=True)
+            if evidence_kind == LegacyInstallEvidenceKind.PRE_MARKER and current is not None:
+                raise PilotReleaseError("legacy_current_pointer_ambiguous")
             if current not in {None, source}:
                 raise PilotReleaseError("legacy_current_pointer_ambiguous")
             if target.exists() or target.is_symlink():
@@ -405,7 +405,11 @@ class PilotReleaseManager:
                 build.application_version,
                 build.architecture_version,
                 ReleaseCompatibilityStatus.PASS,
-                "explicitly adopted known installed release",
+                (
+                    "explicitly adopted verified pre-marker legacy release"
+                    if evidence_kind == LegacyInstallEvidenceKind.PRE_MARKER
+                    else "explicitly adopted verified marker-era release"
+                ),
                 self._config_fingerprint(),
                 None,
                 None,
@@ -434,6 +438,69 @@ class PilotReleaseManager:
             if self.activation_hook:
                 self.activation_hook("pointer_switched")
             return self._finish_operation(operation)
+
+    def _classify_legacy_install(
+        self, source: Path
+    ) -> tuple[LegacyInstallEvidenceKind, DeploymentIdentity]:
+        app = source / "app"
+        if app.is_symlink() or not app.is_dir():
+            raise PilotReleaseError("legacy_release_shape_invalid")
+        build = self._read_build(app / "BUILD.json")
+        deployment = self._deployment_identity()
+        if not self._legacy_identity_matches(build, deployment):
+            raise PilotReleaseError("legacy_release_identity_ambiguous")
+        marker = source / "INSTALLATION.json"
+        if marker.exists() or marker.is_symlink():
+            installation = self._read_build(marker)
+            if installation != build:
+                raise PilotReleaseError("legacy_release_identity_ambiguous")
+            return LegacyInstallEvidenceKind.MARKER_ERA, build
+        self._verify_pre_marker_shape(source)
+        return LegacyInstallEvidenceKind.PRE_MARKER, build
+
+    @staticmethod
+    def _legacy_identity_matches(
+        build: DeploymentIdentity, deployment: DeploymentIdentity
+    ) -> bool:
+        return (
+            build.deployment_id == deployment.deployment_id
+            and build.build_revision == deployment.build_revision
+            and build.architecture_version == deployment.architecture_version
+            and build.application_version == deployment.application_version
+        )
+
+    @staticmethod
+    def _verify_pre_marker_shape(source: Path) -> None:
+        expected_directories = (
+            source / "app" / "scripts",
+            source / "app" / "virtuoso",
+            source / "venv",
+            source / "venv" / "bin",
+        )
+        if any(path.is_symlink() or not path.is_dir() for path in expected_directories):
+            raise PilotReleaseError("legacy_release_shape_invalid")
+        expected_files = (
+            source / "app" / "requirements.txt",
+            source / "app" / "server.py",
+            source / "app" / "virtuoso" / "__init__.py",
+            source / "app" / "scripts" / "run_pilot_service.py",
+            source / "venv" / "pyvenv.cfg",
+        )
+        if any(path.is_symlink() or not path.is_file() for path in expected_files):
+            raise PilotReleaseError("legacy_release_shape_invalid")
+        venv = source / "venv"
+        bin_root = venv / "bin"
+        python = bin_root / "python"
+        if (
+            venv.is_symlink()
+            or not venv.is_dir()
+            or bin_root.is_symlink()
+            or not bin_root.is_dir()
+            or not (python.is_symlink() or python.is_file())
+            or not python.exists()
+            or not os.access(python, os.X_OK)
+        ):
+            raise PilotReleaseError("legacy_release_venv_invalid")
 
     def rollback_plan(self, release_id: str, revision: str, *, principal: Principal):
         self._require_operator(principal, read_only=True)
@@ -617,7 +684,12 @@ class PilotReleaseManager:
     def _read_build(path: Path) -> DeploymentIdentity:
         if path.is_symlink() or not path.is_file():
             raise PilotReleaseError("release_build_identity_missing")
-        return DeploymentIdentity.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        try:
+            return DeploymentIdentity.from_dict(
+                json.loads(path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            raise PilotReleaseError("release_build_identity_invalid") from error
 
     def _config_fingerprint(self) -> str:
         if self.config_dir.is_symlink() or not self.config_dir.is_dir():

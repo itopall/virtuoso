@@ -30,8 +30,11 @@ new targets and never guesses. Activation never starts systemd.
 ## Legacy adoption
 
 An explicit one-time operation compares legacy `BUILD.json`, `INSTALLATION.json` and
-durable identity, copies the known immutable prefix, and creates the pointer. The
-legacy prefix remains; ambiguity is rejected.
+durable identity, copies the known immutable prefix, and creates the pointer. For a
+verified install that predates `INSTALLATION.json`, absence of the marker is accepted
+only when BUILD identity, application version, known app files and venv shape match
+the durable deployment. A present invalid marker always fails. The legacy prefix
+remains; pointer or release-metadata ambiguity is rejected.
 
 ## Rollback and schema compatibility
 
