@@ -39,7 +39,8 @@
       "remote.delivery.preflight",
       "remote.pr.propose",
       "policy.propose",
-      "policy.activate"
+      "policy.activate",
+      "operations.maintenance"
     ],
     "reviewer": [
       "validation.run",

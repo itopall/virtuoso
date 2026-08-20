@@ -1,5 +1,6 @@
 """Projects-root operational state, separate from project `.ai` history."""
 
+import hashlib
 import json
 import uuid
 from datetime import datetime, timezone
@@ -88,10 +89,15 @@ class RuntimeStore:
                         raise ValueError("runtime_event_schema_invalid")
                     records.append(value)
                 except (ValueError, TypeError) as error:
+                    digest = hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()[:16]
                     issues.append({
+                        "schema_version": 1,
+                        "issue_id": f"runtime_event_{line_number}_{digest}",
                         "record_type": "runtime_event",
+                        "path": self.audit_path.name,
                         "line": line_number,
                         "error": str(error)[:200],
+                        "source_record_mutated": False,
                     })
         return records, issues
 

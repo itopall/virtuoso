@@ -186,6 +186,7 @@ def bootstrap_authorization_policy(
             Capability.REMOTE_PR_PROPOSE,
             Capability.POLICY_PROPOSE,
             Capability.POLICY_ACTIVATE,
+            Capability.OPERATIONS_MAINTENANCE,
         }
     )
     reviewer = frozenset(

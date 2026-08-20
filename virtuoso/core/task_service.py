@@ -171,6 +171,7 @@ from .delegation import DelegationLimits, DelegationValidationError
 from .delegation_service import DelegationService, DELEGATION_EVENTS
 from .observability import UsageCostRates
 from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
+from .pilot_service import PilotOperationsService
 from .remote_delivery_service import RemoteDeliveryService, REMOTE_DELIVERY_EVENTS
 from .project_policy import SystemPolicyBounds
 from .project_policy_service import ProjectPolicyService, POLICY_EVENTS
@@ -619,6 +620,12 @@ class CoordinationService:
             cost_rates=usage_cost_rates or UsageCostRates(),
             policy_service=self.policy_service,
             system_config_summary=self.system_config_summary,
+        )
+        self.pilot_operations_service = PilotOperationsService(
+            projects_root=self.projects_root,
+            authorization=self.authorization,
+            runtime=self.runtime,
+            health_service=self.observability_service,
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -1094,6 +1101,25 @@ class CoordinationService:
 
     def get_system_health_report(self, *, principal):
         return self.observability_service.system_health(principal=principal).to_dict()
+
+    def get_maintenance_state(self, *, principal):
+        value = self.pilot_operations_service.maintenance(principal=principal)
+        return value.to_dict() if value else None
+
+    def set_maintenance_state(self, enabled, reason, *, principal):
+        return self.pilot_operations_service.set_maintenance(
+            enabled, reason, principal=principal
+        ).to_dict()
+
+    def get_pilot_readiness_report(
+        self, *, principal, preflight=None, configuration=None, smoke_results=None
+    ):
+        return self.pilot_operations_service.readiness(
+            principal=principal,
+            preflight=preflight,
+            configuration=configuration,
+            smoke_results=smoke_results,
+        ).to_dict()
 
     def export_support_bundle(self, *, principal, limit=50):
         return self.observability_service.export_support_bundle(
@@ -1628,6 +1654,19 @@ class CoordinationService:
         on_run_started: Optional[Callable[[str], None]] = None,
         on_process_started: Optional[Callable[[str, int], None]] = None,
     ) -> OrchestrationOutcome:
+        if not self.pilot_operations_service.admission_allowed():
+            selected = agent or self.agent_registry.default_agent
+            now = _utc_now()
+            result = ExecutionResult(
+                False,
+                selected,
+                None,
+                stderr="pilot_maintenance_mode",
+                error_type="maintenance_mode",
+                started_at=now,
+                finished_at=now,
+            )
+            return OrchestrationOutcome(False, selected, None, result, [result])
         project = ProjectStore.from_name(self.projects_root, project_name)
         tasks = TaskStore(project)
         record = tasks.get_task(task_id)

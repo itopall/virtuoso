@@ -1,0 +1,26 @@
+[Unit]
+Description=Virtuoso controlled pilot service
+After=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=virtuoso
+Group=virtuoso
+WorkingDirectory=/opt/virtuoso/app
+EnvironmentFile=/etc/virtuoso/virtuoso.env
+ExecStartPre=/opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/validate_pilot_config.py --env-file /etc/virtuoso/virtuoso.env
+ExecStart=/opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/run_pilot_service.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/virtuoso
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

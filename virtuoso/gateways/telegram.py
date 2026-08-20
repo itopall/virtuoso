@@ -61,6 +61,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /planpublishstatus <goal-id> - Read-only plan publish durumu\n"
         "• /rework, /reject <task_id> <reason> - Review kararı\n"
         "• /supervisor - Supervisor health\n"
+        "• /pilothealth - Read-only pilot health and maintenance summary\n"
         "• /issues - Data ve event delivery issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
@@ -227,6 +228,30 @@ async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Active tasks: {health.get('active_task_count', 0)} / "
         f"{health.get('max_parallel_tasks', 1)}\n"
         f"Queued: {health.get('queued_count', 0)}"
+    )
+
+
+async def pilot_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    try:
+        principal = _principal(update, service)
+        report = service.get_system_health_report(principal=principal)
+        maintenance = service.get_maintenance_state(principal=principal) or {"enabled": False}
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    attention = [
+        item["name"] for item in report.get("checks", [])
+        if item.get("status") == "attention"
+    ]
+    await update.message.reply_text(
+        f"Pilot health: {str(report.get('status') or 'unknown').upper()}\n"
+        f"Maintenance: {'ON' if maintenance.get('enabled') else 'OFF'}\n"
+        f"Warnings: {report.get('warning_count', 0)}\n"
+        f"Operator attention: {', '.join(attention) or 'none'}\n"
+        "Backup and restore remain CLI-only operator operations."
     )
 
 
@@ -691,6 +716,7 @@ def build_application(
     application.add_handler(CommandHandler("rework", rework_review))
     application.add_handler(CommandHandler("reject", reject_review))
     application.add_handler(CommandHandler("supervisor", supervisor_status))
+    application.add_handler(CommandHandler("pilothealth", pilot_health))
     application.add_handler(CommandHandler("issues", issues))
     application.add_handler(CommandHandler("project", set_project))
     application.add_handler(

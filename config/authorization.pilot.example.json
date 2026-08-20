@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "roles": {
+    "pilot-operator": [
+      "task.read",
+      "task.submit",
+      "task.cancel",
+      "task.retry",
+      "task.resume",
+      "workspace.read",
+      "workspace.diff",
+      "workspace.snapshot",
+      "validation.read",
+      "validation.run",
+      "review.read",
+      "review.decide",
+      "review.rework",
+      "review.reject",
+      "review.advisory.read",
+      "review.advisory.run",
+      "publish.read",
+      "publish.propose",
+      "publish.preflight",
+      "publish.execute",
+      "publish.cancel",
+      "issues.read",
+      "supervisor.read",
+      "cleanup.read",
+      "requirements.analyze",
+      "requirements.decide",
+      "plan.read",
+      "plan.generate",
+      "plan.decide",
+      "plan.execute",
+      "plan.publish.propose",
+      "plan.publish.preflight",
+      "plan.publish.execute",
+      "artifact.read",
+      "artifact.accept",
+      "artifact.handoff",
+      "delegation.read",
+      "delegation.decide",
+      "delegation.continue",
+      "quarantine.acknowledge",
+      "quarantine.export",
+      "observability.read",
+      "observability.export",
+      "observability.retry",
+      "remote.read",
+      "remote.pr.read",
+      "policy.read",
+      "policy.propose",
+      "policy.activate",
+      "operations.maintenance"
+    ],
+    "pilot-agent": [
+      "code.execute",
+      "review.suggest",
+      "artifact.create"
+    ]
+  },
+  "principals": {
+    "operator:pilot": {
+      "principal_type": "operator",
+      "source": "web",
+      "display_name": "Controlled Pilot Operator",
+      "roles": ["pilot-operator"],
+      "projects": ["pilot-project"]
+    },
+    "agent:pilot": {
+      "principal_type": "agent",
+      "source": "agent",
+      "display_name": "Configured Pilot Coding Agent",
+      "roles": ["pilot-agent"],
+      "projects": ["pilot-project"]
+    }
+  }
+}

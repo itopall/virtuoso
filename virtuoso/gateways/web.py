@@ -20,6 +20,7 @@ from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
+from virtuoso.pilot_operations import run_host_preflight, validate_pilot_configuration
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
@@ -1342,6 +1343,49 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/operations/pilot", response_class=HTMLResponse)
+    def pilot_operations():
+        _require(
+            coordination, principal, Capability.OBSERVABILITY_READ,
+            resource_type="pilot_operations", resource_id="pilot",
+        )
+        preflight = run_host_preflight(selected_settings)
+        configuration = validate_pilot_configuration(selected_settings)
+        report = coordination.get_pilot_readiness_report(
+            principal=principal,
+            preflight=preflight,
+            configuration=configuration,
+        )
+        maintenance = coordination.get_maintenance_state(principal=principal)
+        return _pilot_operations_page(
+            report,
+            maintenance,
+            can_maintain=coordination.can(
+                principal, Capability.OPERATIONS_MAINTENANCE
+            ),
+        )
+
+    @application.post("/operations/pilot/maintenance", response_class=HTMLResponse)
+    def pilot_maintenance(
+        enabled: bool = Form(...),
+        confirm: str = Form(...),
+        reason: str = Form(..., min_length=1, max_length=500),
+    ):
+        expected = "enter_maintenance" if enabled else "exit_maintenance"
+        if confirm != expected:
+            raise HTTPException(status_code=400, detail="Explicit maintenance confirmation is required")
+        coordination.set_maintenance_state(enabled, reason, principal=principal)
+        preflight = run_host_preflight(selected_settings)
+        configuration = validate_pilot_configuration(selected_settings)
+        report = coordination.get_pilot_readiness_report(
+            principal=principal, preflight=preflight, configuration=configuration
+        )
+        return _pilot_operations_page(
+            report,
+            coordination.get_maintenance_state(principal=principal),
+            can_maintain=True,
+        )
+
     @application.get("/operations/{project}/analytics", response_class=HTMLResponse)
     def operations_analytics(project: str):
         try:
@@ -2192,7 +2236,7 @@ def _operations_page(details, can_export=False):
     )
     return _observability_shell(
         "Operations",
-        f'<p>Local, derived, read-oriented operational state.</p>'
+        f'<p>Local, derived, read-oriented operational state. <a href="/operations/pilot">Pilot Operations</a></p>'
         f'<div class="cards">{cards}</div><section><h2>System health: '
         f'{html.escape(str(health.get("status") or "unknown"))}</h2>'
         f'<p>Warnings: {int(health.get("warning_count") or 0)} · Operator attention: '
@@ -2203,6 +2247,49 @@ def _operations_page(details, can_export=False):
         f'<th>Workflow policy</th><th>Policy warnings</th><th>Tasks</th><th>Goals</th>'
         f'<th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>'
     )
+
+
+def _pilot_operations_page(report, maintenance, can_maintain=False):
+    maintenance = maintenance or {"enabled": False, "changed_at": "not initialized", "changed_by": "-", "reason": "-"}
+    health = report.get("health") or {}
+    checks = "".join(
+        f'<tr><td>{html.escape(str(item.get("name") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("status") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("summary") or ""))}</td></tr>'
+        for item in health.get("checks") or []
+    ) or '<tr><td colspan="3">No health evidence</td></tr>'
+    warnings = "".join(f'<li>{html.escape(str(item))}</li>' for item in report.get("warnings") or []) or "<li>None</li>"
+    maintenance_form = ""
+    if can_maintain:
+        target = not bool(maintenance.get("enabled"))
+        confirmation = "enter_maintenance" if target else "exit_maintenance"
+        label = "Enter maintenance" if target else "Exit maintenance"
+        maintenance_form = (
+            '<form method="post" action="/operations/pilot/maintenance">'
+            f'<input type="hidden" name="enabled" value="{str(target).lower()}">'
+            f'<input type="hidden" name="confirm" value="{confirmation}">'
+            '<label>Operator reason <input required maxlength="500" name="reason"></label>'
+            f'<button type="submit">Confirm: {label}</button></form>'
+        )
+    backup = report.get("backup_verification")
+    backup_html = (
+        f'<pre>{html.escape(json.dumps(backup, indent=2, sort_keys=True))}</pre>'
+        if backup else "<p>No verified backup evidence recorded.</p>"
+    )
+    body = (
+        f'<p><strong>Readiness:</strong> {html.escape(str(report.get("status")))} · '
+        f'<strong>Liveness:</strong> {html.escape(str(report.get("liveness")).lower())} · '
+        f'<strong>Accept work:</strong> {html.escape(str(report.get("readiness")).lower())}</p>'
+        f'<section><h2>Maintenance: {html.escape(str(maintenance.get("enabled")).lower())}</h2>'
+        f'<p>{html.escape(str(maintenance.get("reason") or "-"))} — '
+        f'{html.escape(str(maintenance.get("changed_by") or "-"))}</p>{maintenance_form}</section>'
+        f'<section><h2>Warnings</h2><ul>{warnings}</ul></section>'
+        f'<section><h2>Backup / restore evidence</h2>{backup_html}'
+        '<p>Backup creation and all restore drills remain explicit CLI operations. No destructive restore action exists here.</p></section>'
+        f'<section><h2>Health checks</h2><table><thead><tr><th>Check</th><th>Status</th><th>Summary</th></tr></thead><tbody>{checks}</tbody></table></section>'
+        '<section><h2>Remote enablement</h2><p>Initial pilot policy is disabled-first. Configuration alone is not authority; use the documented checklist after local evidence is stable.</p></section>'
+    )
+    return _observability_shell("Pilot Operations", body)
 
 
 def _remote_delivery_page(project, details, capabilities):
