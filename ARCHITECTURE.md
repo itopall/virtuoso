@@ -2747,3 +2747,160 @@ local publish → delivery → PR links. Replay export adds only local publish,
 delivery, and PR record IDs to its durable references and performs no network
 request. Remote measurements do not influence routing, review, planning, or
 publish authority.
+
+## Project policy boundary
+
+`ProjectPolicyService` is the single project-scoped governance boundary. It
+loads immutable policy definitions, validates closed typed rules, resolves the
+effective policy, fingerprints it, explains individual decisions, and manages
+human activation. Domain services continue to own lifecycle, provenance,
+freshness, authorization, and state-machine validation; policy is an
+additional narrowing precondition, not a new runtime authority.
+
+## Policy vs authorization
+
+Authorization answers who may perform an action. Project policy answers
+whether that project permits an otherwise-authorized action under its current
+rules. Both must allow. A policy cannot add a capability, manufacture a human
+decision, or make an agent eligible when registry capabilities do not match.
+System feature flags are upper bounds, so project remote enablement cannot
+override a disabled system remote boundary.
+
+## Hard safety invariants
+
+`HardSafetyInvariants` documents controls no profile or override can relax:
+human plan/review/artifact authority, immutable accepted history and frozen
+running context, no agent publish/push/PR creation, no force/direct-target
+push, no remote merge, dependency-safe replan activation, bounded delegation
+depth, and mandatory context redaction. Hard fields are rejected by the draft
+validator even when an override attempts to restate a seemingly safe value.
+
+## Workflow profiles
+
+The closed profiles are `prototype`, `standard`, and `strict`. They are
+version-controlled typed defaults, never scripts. Prototype removes only
+optional friction (for example advisory review defaults and smaller delegation
+budgets); standard preserves normal explicit workflows; strict requires
+advisory evidence where applicable and narrows validation/delegation bounds.
+All three retain identical hard human and remote safety boundaries. Profile
+selection is always explicit operator input.
+
+## Effective policy
+
+`EffectiveProjectPolicy` contains the fully resolved typed category models for
+planning, execution, validation, review, artifacts, delegation, replanning,
+publish, remote delivery, and observability. Each value carries a source label:
+hard invariant, legacy/system safe default, selected profile, project override,
+or system upper bound. Canonical sorted JSON produces a deterministic SHA-256
+fingerprint.
+
+## Policy precedence
+
+Resolution proceeds from hard invariants to system safe defaults, selected
+profile, bounded project overrides, and finally system upper bounds. Project
+overrides exist only for declared typed fields; unknown schemas, profiles,
+categories, fields, enums, types, and out-of-range values fail closed. Bounds
+such as delegation depth, artifact count, and diff size can only narrow the
+system ceiling.
+
+`POLICY_FIELD_CLASSIFICATION` covers every typed path as `hard`, `system`, or
+`project_overridable`. Draft validation rejects both hard and system-owned
+paths; persisted definitions are revalidated for exact types and agreement
+between changed values and declared override metadata.
+
+## Policy versioning
+
+Definitions live under `.ai/policy/versions/` and are immutable draft facts.
+Activations live separately under `.ai/policy/activations/`; the replaceable
+`current.json` pointer selects one activation. Effective and superseded status
+is derived from those immutable facts, so activation never edits v1 to create
+v2. Existing projects without a pointer resolve an explicit legacy-compatible
+policy that preserves prior behavior.
+
+## Policy freezing
+
+Every new `ExecutionContextManifest` records effective policy ID, version, and
+fingerprint inside its own content fingerprint. A running attempt therefore
+continues under its frozen policy even if v2 activates. New attempts resolve
+the new policy. Approved plan versions record the policy triple used for the
+human decision; later policy changes expose `policy_stale` without rewriting or
+automatically invalidating the DAG.
+
+## Policy activation
+
+Activation is distinct from draft creation. It requires `policy.activate`, a
+human operator principal, a forward-only version/supersession check, and an
+exact `policy_activation` operation-journal intent. The service creates the
+immutable activation, updates the current pointer, and commits the journal.
+Recovery completes only the exact recorded ID/fingerprint chain and quarantines
+ambiguous pointers or definitions.
+Policy activation ambiguity uses the existing operation quarantine row and
+authorized exact-retry path; it never edits the quarantined definition or
+guesses a current pointer.
+
+## Policy explainability
+
+`PolicyDecision` reports allowed, rule, source, profile, effective value,
+hard-invariant flag, reason, and policy identity. Web policy history, exact
+profile comparison, effective values, sources, and deterministic diff make
+governance visible. Existing blocker paths return project-policy or
+system-upper-bound reasons rather than hiding them behind generic state errors.
+
+## Policy and execution
+
+Execution enforces project attempt/parallel ceilings and freezes policy before
+process launch. Routing intersects project agent allow/deny lists with registry
+capability eligibility; listing an incapable agent never grants its missing
+capability. Validation acceptance checks configured step and changed-file
+bounds, bounded snapshot-diff size, and strict clean-worktree state. Execution
+replay exposes the frozen policy triple explicitly. No policy mutates a live
+process or its context.
+
+## Policy and planning
+
+Plan approval remains human-only and the project node ceiling is checked before
+an immutable version is created. Replanning can be disabled for future
+requests, and a project may deterministically release only one otherwise-ready
+independent node at a time. Existing versions, comparisons, transitions, and
+published history remain readable. Accepted-node acknowledgement and
+settled-work activation are hard controls.
+
+## Policy and delegation
+
+Delegation enablement, count budgets, role set, and depth are intersected with
+system limits during proposal and approval. Parent-agent exclusion remains a
+hard default. Disabling delegation prevents new support work but does not erase
+proposal, task, artifact, handoff, or continuation history.
+
+## Policy and publish
+
+Task and plan publish entry points require the corresponding effective policy
+rule in addition to existing publish capabilities, passed validation, human
+review, freshness, and provenance. Profiles cannot authorize or automate
+publish, and published records remain immutable after policy changes.
+
+## Policy and remote delivery
+
+Remote delivery and GitHub PR enablement are intersections of system flags,
+project rules, explicit capabilities, operator identity, and remote state.
+Project remote/target lists only narrow configured transport choices. No-force,
+dedicated branch, preflight, direct-target prohibition, and no-merge are hard.
+Local cancellation records may close only proposed/ready local records and
+never delete, close, or roll back a pushed branch or created PR.
+
+## Policy and observability
+
+Timeline reads remain observational. Replay export may be disabled per project,
+but redaction cannot. `PlanReplayBundle` binds goal, immutable plan version,
+policy fingerprint, node/task links, accepted snapshots, integration, local
+publish, and remote record IDs without provider calls or repository blobs.
+The remote uncertainty view correlates issue, journal intent, local record, and
+normalized provider evidence without editing any source record.
+
+## Legacy project behavior
+
+A project with no explicit policy continues under a deterministic
+legacy-compatible effective policy. The legacy resolver preserves previously
+available artifact, delegation, replan, review, publish, and observability
+behavior while still respecting system remote flags and hard invariants. It is
+not silently converted to strict or assigned a persisted policy version.
