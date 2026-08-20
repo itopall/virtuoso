@@ -25,6 +25,11 @@ launcher. Active external-process behavior remains governed by the existing
 bounded process and supervisor lifecycle. Do not shorten the timeout without a
 shutdown drill.
 
+The launcher gives both the supervisor and Web child an explicit working
+directory equal to the configured installed application root. Package discovery
+therefore does not depend on the operator's launch directory, systemd's
+`WorkingDirectory`, or an ambient `PYTHONPATH`; `shell=False` remains mandatory.
+
 The unit retains `NoNewPrivileges=true`, `PrivateTmp=true`, and
 `ProtectSystem=strict`. Its deterministic `PATH` begins with
 `/opt/virtuoso-agent-runtime/bin` and contains only host-wide system paths; it

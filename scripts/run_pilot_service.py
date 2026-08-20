@@ -15,11 +15,15 @@ from virtuoso.configuration import Settings
 
 def main() -> int:
     settings = Settings.from_environment()
+    application_root = settings.repository_root.resolve()
     commands = []
     if settings.supervisor_enabled:
         commands.append((sys.executable, "-m", "virtuoso.supervisor"))
-    commands.append((sys.executable, str(settings.repository_root / "server.py")))
-    children = [subprocess.Popen(command, shell=False) for command in commands]
+    commands.append((sys.executable, str(application_root / "server.py")))
+    children = [
+        subprocess.Popen(command, cwd=application_root, shell=False)
+        for command in commands
+    ]
     stopping = False
 
     def request_stop(signum, frame):

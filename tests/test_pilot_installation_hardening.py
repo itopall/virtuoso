@@ -3,7 +3,9 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -276,6 +278,9 @@ class PilotInstallationHardeningTests(unittest.TestCase):
     def test_installer_and_systemd_encode_hardened_service_contract(self):
         installer = (ROOT / "scripts" / "install_pilot.sh").read_text(encoding="utf-8")
         unit = (ROOT / "deploy" / "systemd" / "virtuoso.service").read_text(encoding="utf-8")
+        launcher = (ROOT / "scripts" / "run_pilot_service.py").read_text(
+            encoding="utf-8"
+        )
         self.assertIn('install -d -o root -g "$service_group" -m 0750 "$config_dir"', installer)
         self.assertIn('-o "$service_user" -g "$service_group" -m 0750', installer)
         self.assertIn('authorization.pilot.json', installer)
@@ -288,7 +293,113 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertIn("User=virtuoso", unit)
         self.assertIn("/opt/virtuoso-agent-runtime/bin", unit)
         self.assertIn("HOME=/var/lib/virtuoso/service-home", unit)
+        self.assertIn("cwd=application_root", launcher)
+        self.assertIn("shell=False", launcher)
+        self.assertNotIn("PYTHONPATH", launcher)
         self.assertNotIn("/home/", unit)
+
+    def test_pilot_launcher_resolves_children_from_installed_root_without_pythonpath(self):
+        application_root = self.root / "installed" / "app"
+        scripts_root = application_root / "scripts"
+        package_root = application_root / "virtuoso"
+        markers_root = self.root / "markers"
+        unrelated_cwd = self.root / "unrelated-cwd"
+        scripts_root.mkdir(parents=True)
+        package_root.mkdir()
+        markers_root.mkdir()
+        unrelated_cwd.mkdir()
+        shutil.copy2(
+            ROOT / "scripts" / "run_pilot_service.py",
+            scripts_root / "run_pilot_service.py",
+        )
+        (package_root / "__init__.py").write_text("", encoding="utf-8")
+        (package_root / "configuration.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "class Settings:\n"
+            "    @classmethod\n"
+            "    def from_environment(cls):\n"
+            "        value = cls()\n"
+            "        value.repository_root = Path(os.environ['VIRTUOSO_REPOSITORY_ROOT'])\n"
+            "        value.supervisor_enabled = True\n"
+            "        value.supervisor_drain_seconds = 1\n"
+            "        return value\n",
+            encoding="utf-8",
+        )
+        child_source = (
+            "import json, os, signal, time\n"
+            "from pathlib import Path\n"
+            "running = True\n"
+            "def stop(signum, frame):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "marker = Path(os.environ['VIRTUOSO_TEST_MARKERS']) / MARKER_NAME\n"
+            "marker.write_text(json.dumps({\n"
+            "    'cwd': os.getcwd(),\n"
+            "    'source': str(Path(__file__).resolve()),\n"
+            "    'pythonpath': os.environ.get('PYTHONPATH'),\n"
+            "}), encoding='utf-8')\n"
+            "while running:\n"
+            "    time.sleep(0.02)\n"
+        )
+        (package_root / "supervisor.py").write_text(
+            "MARKER_NAME = 'supervisor.json'\n" + child_source,
+            encoding="utf-8",
+        )
+        (application_root / "server.py").write_text(
+            "MARKER_NAME = 'server.json'\n" + child_source,
+            encoding="utf-8",
+        )
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "VIRTUOSO_REPOSITORY_ROOT": str(application_root),
+            "VIRTUOSO_TEST_MARKERS": str(markers_root),
+        }
+        process = subprocess.Popen(
+            [sys.executable, str(scripts_root / "run_pilot_service.py")],
+            cwd=unrelated_cwd,
+            env=environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            marker_paths = [
+                markers_root / "supervisor.json",
+                markers_root / "server.json",
+            ]
+            deadline = time.monotonic() + 5
+            while (
+                not all(path.exists() for path in marker_paths)
+                and process.poll() is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            self.assertIsNone(process.poll())
+            self.assertTrue(all(path.exists() for path in marker_paths))
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+
+        supervisor = json.loads(
+            (markers_root / "supervisor.json").read_text(encoding="utf-8")
+        )
+        server = json.loads(
+            (markers_root / "server.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(supervisor["cwd"], str(application_root))
+        self.assertEqual(server["cwd"], str(application_root))
+        self.assertEqual(
+            supervisor["source"], str(package_root / "supervisor.py")
+        )
+        self.assertEqual(server["source"], str(application_root / "server.py"))
+        self.assertIsNone(supervisor["pythonpath"])
+        self.assertIsNone(server["pythonpath"])
 
     def test_deployment_identity_and_build_record_share_persistent_identity(self):
         projects = self.root / "projects"
