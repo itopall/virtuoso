@@ -18,6 +18,11 @@ from virtuoso.core.authorization import Principal
 from virtuoso.core.models import ExecutionResult, TaskStatus, WorkspaceStatus
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.validation import (
+    ValidationCheck,
+    ValidationPipeline,
+    ValidationProfile,
+)
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.lease import SupervisorLease
@@ -195,7 +200,13 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
         self.workspace_access_policies = []
 
     def detect(self):
-        return AgentCapability(True, sys.executable, "python", True)
+        return AgentCapability(
+            True,
+            sys.executable,
+            "python",
+            True,
+            workspace_write_supported=True,
+        )
 
     def execute(
         self,
@@ -260,7 +271,7 @@ class WorktreeExecutionTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def service(self, adapter, registry=None):
+    def service(self, adapter, registry=None, validation_pipeline=None):
         if registry is None:
             selected = definition()
             registry = AgentRegistry([selected], default_agent=selected.key)
@@ -271,6 +282,7 @@ class WorktreeExecutionTests(unittest.TestCase):
             agent_registry=registry,
             workspace_mode="worktree",
             workspace_manager=self.manager,
+            validation_pipeline=validation_pipeline,
             event_outbox_retry_seconds=0,
         )
 
@@ -447,10 +459,42 @@ class WorktreeExecutionTests(unittest.TestCase):
             "Preserve README.md.\n", encoding="utf-8"
         )
         adapter = ContextAwareWritingAdapter()
-        service = self.service(adapter)
+        selected = definition(
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            )
+        )
+        registry = AgentRegistry([selected], default_agent=selected.key)
+        registry.register_instance(selected, adapter)
+        validation = ValidationPipeline(
+            ValidationProfile(
+                "calculator-regression",
+                [
+                    ValidationCheck(
+                        "calculator-tests",
+                        [
+                            sys.executable,
+                            "-c",
+                            "from calculator import add, subtract; "
+                            "assert add(2, 3) == 5; assert subtract(5, 3) == 2",
+                        ],
+                        10,
+                        True,
+                        "task_workspace",
+                        {},
+                    )
+                ],
+            ),
+            self.manager,
+        )
+        service = self.service(
+            None, registry=registry, validation_pipeline=validation
+        )
         submission = service.submit_task(
             "Create calculator.py with add and subtract plus unit tests.",
             project_name="demo",
+            agent="auto",
             required_capabilities=["code.modify", "test.write"],
         )
 
@@ -480,6 +524,9 @@ class WorktreeExecutionTests(unittest.TestCase):
             service.artifact_service.limits.max_handoff_context_bytes,
         )
         details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.state.selected_agent, "worker")
+        self.assertEqual(details.validations[-1].status.value, "passed")
+        self.assertEqual(details.reviews[-1].status.value, "pending")
         workspace = details.workspaces[-1]
         workspace_path = self.manager.workspace_path(workspace)
         access = adapter.workspace_access_policies[0]

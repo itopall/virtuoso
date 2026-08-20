@@ -60,6 +60,7 @@ class DurableRunTracker:
         workspace_base_revision: Optional[str] = None,
         on_run_started: Optional[Callable[[str], None]] = None,
         on_process_started: Optional[Callable[[str, int], None]] = None,
+        is_shutdown_requested: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.heartbeat_seconds = heartbeat_seconds
         self.cancel_grace_seconds = cancel_grace_seconds
@@ -70,6 +71,7 @@ class DurableRunTracker:
         self.workspace_base_revision = workspace_base_revision
         self.on_run_started = on_run_started
         self.on_process_started = on_process_started
+        self.is_shutdown_requested = is_shutdown_requested
         owner_identity = get_process_identity(os.getpid())
         self.owner_process_start_identity = (
             owner_identity.start_token if owner_identity else None
@@ -122,6 +124,7 @@ class DurableRunTracker:
                 on_started=process_started,
                 on_heartbeat=heartbeat,
                 is_cancel_requested=cancel_requested,
+                is_shutdown_requested=self.is_shutdown_requested,
                 heartbeat_seconds=self.heartbeat_seconds,
                 cancel_grace_seconds=self.cancel_grace_seconds,
             ),
@@ -329,6 +332,7 @@ class TaskSupervisor:
                 on_process_started=lambda run_id, pid: self._on_process_started(
                     task_id, run_id, pid
                 ),
+                is_shutdown_requested=self._stop_event.is_set,
             )
             if not outcome.success:
                 self.coordination.schedule_automatic_retry(

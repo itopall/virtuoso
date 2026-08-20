@@ -17,8 +17,10 @@ from virtuoso.pilot_operations import (
     run_host_preflight,
     settings_from_env_file,
 )
+from virtuoso.storage.locking import process_is_alive
 from scripts.relocate_pilot_venv import relocate
 from scripts.normalize_pilot_venv_permissions import normalize_venv_permissions
+from scripts.run_pilot_service import _shutdown_children
 from scripts.write_deployment_identity import main as write_deployment_identity
 
 
@@ -324,6 +326,7 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             "        value.repository_root = Path(values['VIRTUOSO_REPOSITORY_ROOT'])\n"
             "        value.supervisor_enabled = True\n"
             "        value.supervisor_drain_seconds = 1\n"
+            "        value.cancel_grace_seconds = 1\n"
             "        return value\n",
             encoding="utf-8",
         )
@@ -337,6 +340,7 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             "signal.signal(signal.SIGTERM, stop)\n"
             "marker = Path(os.environ['VIRTUOSO_TEST_MARKERS']) / MARKER_NAME\n"
             "marker.write_text(json.dumps({\n"
+            "    'pid': os.getpid(),\n"
             "    'cwd': os.getcwd(),\n"
             "    'source': str(Path(__file__).resolve()),\n"
             "    'pythonpath': os.environ.get('PYTHONPATH'),\n"
@@ -401,6 +405,46 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertEqual(server["source"], str(application_root / "server.py"))
         self.assertIsNone(supervisor["pythonpath"])
         self.assertIsNone(server["pythonpath"])
+        self.assertFalse(process_is_alive(supervisor["pid"]))
+        self.assertFalse(process_is_alive(server["pid"]))
+
+    def test_launcher_shutdown_orders_supervisor_drain_before_web_stop(self):
+        events = []
+
+        class Child:
+            def __init__(self, name):
+                self.name = name
+                self.running = True
+
+            def poll(self):
+                return None if self.running else 0
+
+            def terminate(self):
+                events.append(f"terminate:{self.name}")
+
+            def wait(self, timeout):
+                events.append(f"wait:{self.name}:{timeout}")
+                self.running = False
+                return 0
+
+        settings = type(
+            "SettingsFixture",
+            (),
+            {"supervisor_drain_seconds": 3, "cancel_grace_seconds": 2},
+        )()
+
+        self.assertTrue(
+            _shutdown_children(Child("supervisor"), Child("server"), settings)
+        )
+        self.assertEqual(
+            events,
+            [
+                "terminate:supervisor",
+                "wait:supervisor:7",
+                "terminate:server",
+                "wait:server:5",
+            ],
+        )
 
     def test_deployment_identity_and_build_record_share_persistent_identity(self):
         projects = self.root / "projects"

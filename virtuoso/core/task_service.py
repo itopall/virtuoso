@@ -1657,6 +1657,7 @@ class CoordinationService:
         supervisor_id: Optional[str] = None,
         on_run_started: Optional[Callable[[str], None]] = None,
         on_process_started: Optional[Callable[[str, int], None]] = None,
+        is_shutdown_requested: Optional[Callable[[], bool]] = None,
     ) -> OrchestrationOutcome:
         if not self.pilot_operations_service.admission_allowed():
             selected = agent or self.agent_registry.default_agent
@@ -1729,6 +1730,7 @@ class CoordinationService:
                 supervisor_id=supervisor_id,
                 on_run_started=on_run_started,
                 on_process_started=on_process_started,
+                is_shutdown_requested=is_shutdown_requested,
             )
         lock_manager = LockManager(project.ai_dir)
         try:
@@ -1767,6 +1769,7 @@ class CoordinationService:
                     supervisor_id=supervisor_id,
                     on_run_started=on_run_started,
                     on_process_started=on_process_started,
+                    is_shutdown_requested=is_shutdown_requested,
                     required_capabilities=routed.required_capabilities,
                 )
         except LockTimeoutError as error:
@@ -1806,6 +1809,7 @@ class CoordinationService:
         supervisor_id: Optional[str],
         on_run_started: Optional[Callable[[str], None]],
         on_process_started: Optional[Callable[[str, int], None]],
+        is_shutdown_requested: Optional[Callable[[], bool]],
     ) -> OrchestrationOutcome:
         if claimed is None:
             try:
@@ -1872,6 +1876,7 @@ class CoordinationService:
             supervisor_id=supervisor_id,
             on_run_started=on_run_started,
             on_process_started=on_process_started,
+            is_shutdown_requested=is_shutdown_requested,
             workspace=workspace,
             required_capabilities=routed.required_capabilities,
         )
@@ -2027,6 +2032,7 @@ class CoordinationService:
         supervisor_id: Optional[str],
         on_run_started: Optional[Callable[[str], None]],
         on_process_started: Optional[Callable[[str, int], None]],
+        is_shutdown_requested: Optional[Callable[[], bool]],
         workspace: Optional[WorkspaceState] = None,
         required_capabilities: Iterable[str] = (),
     ) -> OrchestrationOutcome:
@@ -2055,6 +2061,7 @@ class CoordinationService:
             workspace_base_revision=workspace.base_revision if workspace else None,
             on_run_started=run_started,
             on_process_started=on_process_started,
+            is_shutdown_requested=is_shutdown_requested,
         )
         completed_workspace = None
         artifact_manifest = None

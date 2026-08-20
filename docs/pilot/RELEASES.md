@@ -95,7 +95,14 @@ sudo -u virtuoso /opt/virtuoso-current/venv/bin/python \
   /opt/virtuoso-current/app/scripts/pilot_preflight.py \
   --env-file /etc/virtuoso/virtuoso.env \
   --repository-root /opt/virtuoso-current/app --expected-user virtuoso
+sudo -u virtuoso /opt/virtuoso-current/venv/bin/python \
+  /opt/virtuoso-current/app/scripts/verify_pilot_host.py
 ```
+
+When the service is already active, preflight treats the configured Web port as
+expected-in-use instead of producing the stopped-service availability warning.
+The host verifier still performs the local HTTP check and correlates the
+supervisor PID with the service cgroup.
 
 ## Rollback
 

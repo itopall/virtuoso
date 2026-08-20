@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 
 RETRYABLE_ERROR_TYPES = frozenset(
-    {"timeout", "temporary_failure", "rate_limit", "quota"}
+    {"timeout", "temporary_failure", "rate_limit", "quota", "supervisor_shutdown"}
 )
 
 

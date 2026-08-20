@@ -1,0 +1,452 @@
+"""Read-only verification of an installed controlled-pilot host."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import grp
+import pwd
+import stat
+import subprocess
+import urllib.request
+from pathlib import Path
+from typing import Callable, Mapping, Optional
+
+from virtuoso.agents.registry import AgentRegistry
+from virtuoso.core.pilot import (
+    DeploymentIdentity,
+    HostPreflightReport,
+    PilotCheck,
+    PilotCheckStatus,
+)
+from virtuoso.pilot_operations import utc_now, validate_pilot_configuration
+from virtuoso.storage.locking import process_is_alive
+from virtuoso.storage.pilot_release_store import PilotReleaseStore
+from virtuoso.storage.pilot_store import PilotStateStore
+from virtuoso.storage.runtime import RuntimeStore
+
+
+def _check(name, passed, summary, details, *, warning=False):
+    return PilotCheck(
+        name,
+        PilotCheckStatus.PASS if passed else (
+            PilotCheckStatus.WARN if warning else PilotCheckStatus.FAIL
+        ),
+        summary,
+        details,
+    )
+
+
+def _service_snapshot(unit: str) -> Mapping[str, object]:
+    try:
+        result = subprocess.run(
+            (
+                "systemctl",
+                "show",
+                unit,
+                "--property=ActiveState,SubState,Result,MainPID,ControlGroup",
+            ),
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"state": "unknown", "error": str(error)[:200], "pids": []}
+    properties = {}
+    for line in result.stdout.splitlines():
+        name, separator, value = line.partition("=")
+        if separator:
+            properties[name] = value
+    active = properties.get("ActiveState", "")
+    sub = properties.get("SubState", "")
+    service_result = properties.get("Result", "")
+    raw_pid = properties.get("MainPID", "")
+    control_group = properties.get("ControlGroup", "")
+    try:
+        main_pid = int(raw_pid)
+    except ValueError:
+        main_pid = 0
+    pids = []
+    if control_group and Path("/proc").is_dir():
+        for child in Path("/proc").iterdir():
+            if not child.name.isdigit():
+                continue
+            try:
+                groups = (child / "cgroup").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if control_group in groups:
+                pids.append(int(child.name))
+    return {
+        "state": active or "unknown",
+        "sub_state": sub or "unknown",
+        "result": service_result or "unknown",
+        "main_pid": main_pid,
+        "control_group": control_group or None,
+        "pids": sorted(pids),
+        "error": (result.stderr or "")[:200] or None,
+    }
+
+
+def _http_probe(url: str) -> Mapping[str, object]:
+    try:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            return {"ok": response.status == 200, "status": response.status}
+    except Exception as error:  # bounded operator diagnostic
+        return {"ok": False, "error": str(error)[:200]}
+
+
+def _mode_allows(path: Path, uid: int, gid: int, *, write=False, execute=False):
+    metadata = path.stat()
+    mode = stat.S_IMODE(metadata.st_mode)
+    shift = 6 if metadata.st_uid == uid else 3 if metadata.st_gid == gid else 0
+    required = stat.S_IWUSR if write and shift == 6 else 0
+    required |= stat.S_IWGRP if write and shift == 3 else 0
+    required |= stat.S_IWOTH if write and shift == 0 else 0
+    required |= stat.S_IXUSR if execute and shift == 6 else 0
+    required |= stat.S_IXGRP if execute and shift == 3 else 0
+    required |= stat.S_IXOTH if execute and shift == 0 else 0
+    read_bit = (stat.S_IRUSR, stat.S_IRGRP, stat.S_IROTH)[{6: 0, 3: 1, 0: 2}[shift]]
+    return bool(mode & read_bit) and (not required or mode & required == required)
+
+
+def _is_supervisor_process(pid: object) -> bool:
+    if not process_is_alive(pid):
+        return False
+    if os.name != "posix" or not isinstance(pid, int):
+        return True
+    try:
+        command = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"virtuoso.supervisor" in command.replace(b"\x00", b" ")
+
+
+def _matching_processes(token: bytes) -> set[int]:
+    matches = set()
+    if os.name != "posix" or not Path("/proc").is_dir():
+        return matches
+    for child in Path("/proc").iterdir():
+        if not child.name.isdigit():
+            continue
+        try:
+            command = (child / "cmdline").read_bytes().replace(b"\x00", b" ")
+        except OSError:
+            continue
+        if token in command:
+            matches.add(int(child.name))
+    return matches
+
+
+def _descendant_processes(root_pid: object) -> set[int]:
+    if os.name != "posix" or not isinstance(root_pid, int) or root_pid <= 0:
+        return set()
+    parents = {}
+    for child in Path("/proc").iterdir():
+        if not child.name.isdigit():
+            continue
+        try:
+            status = (child / "status").read_text(encoding="utf-8")
+            parent_line = next(
+                line for line in status.splitlines() if line.startswith("PPid:")
+            )
+            parents[int(child.name)] = int(parent_line.split()[1])
+        except (OSError, StopIteration, ValueError):
+            continue
+    descendants = set()
+    frontier = {root_pid}
+    while frontier:
+        children = {
+            pid for pid, parent in parents.items()
+            if parent in frontier and pid not in descendants
+        }
+        descendants.update(children)
+        frontier = children
+    return descendants
+
+
+def verify_pilot_host(
+    settings,
+    *,
+    current_pointer: Path,
+    releases_root: Path,
+    agent_runtime_root: Path,
+    systemd_unit: Path,
+    service_user: str = "virtuoso",
+    service_group: str = "virtuoso",
+    service_probe: Callable[[str], Mapping[str, object]] = _service_snapshot,
+    http_probe: Callable[[str], Mapping[str, object]] = _http_probe,
+    service_name: str = "virtuoso.service",
+) -> HostPreflightReport:
+    """Inspect deployment evidence without changing authoritative project data."""
+
+    checks = []
+    pointer_path = Path(current_pointer).absolute()
+    release_root = Path(releases_root).resolve()
+    pointer_ok = pointer_path.is_symlink()
+    pointer_target = None
+    if pointer_ok:
+        try:
+            pointer_target = pointer_path.resolve(strict=True)
+            pointer_ok = pointer_target.parent == release_root
+        except OSError:
+            pointer_ok = False
+    checks.append(_check(
+        "current_release_pointer", pointer_ok,
+        "Current release pointer is atomic and contained in the release root."
+        if pointer_ok else "Current release pointer is missing, broken, or outside the release root.",
+        {"pointer": str(pointer_path), "target": str(pointer_target) if pointer_target else None},
+    ))
+
+    state = PilotStateStore(settings.projects_root)
+    try:
+        deployment = state.deployment()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        deployment = None
+    checks.append(_check(
+        "deployment_identity", deployment is not None,
+        "Durable deployment identity is readable." if deployment else "Durable deployment identity is missing or invalid.",
+        {"deployment_id": deployment.deployment_id if deployment else None},
+    ))
+
+    build = None
+    if pointer_target is not None:
+        try:
+            build = DeploymentIdentity.from_dict(json.loads(
+                (pointer_target / "app" / "BUILD.json").read_text(encoding="utf-8")
+            ))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            build = None
+    identity_ok = bool(
+        deployment and build
+        and deployment.deployment_id == build.deployment_id
+        and deployment.architecture_version == build.architecture_version
+        and build.build_revision == pointer_target.name
+    )
+    checks.append(_check(
+        "release_identity_agreement", identity_ok,
+        "Release BUILD identity agrees with durable deployment evidence."
+        if identity_ok else "Release BUILD identity does not agree with durable deployment evidence.",
+        {"revision": build.build_revision if build else None},
+    ))
+
+    release_store = PilotReleaseStore(settings.projects_root)
+    try:
+        durable_pointer = release_store.pointer()
+        releases, release_issues = release_store.releases()
+        operations, operation_issues = release_store.operations()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        durable_pointer, releases, operations = None, [], []
+        release_issues, operation_issues = [error], []
+    active_record = next(
+        (item for item in releases if durable_pointer and item.release_id == durable_pointer.active_release_id),
+        None,
+    )
+    release_ok = bool(
+        durable_pointer and active_record and pointer_target
+        and Path(durable_pointer.active_prefix).resolve() == pointer_target
+        and not release_issues and not operation_issues
+    )
+    checks.append(_check(
+        "release_status", release_ok,
+        "Durable release metadata agrees with the filesystem pointer."
+        if release_ok else "Release metadata is missing, corrupt, or disagrees with the filesystem pointer.",
+        {"active_release_id": durable_pointer.active_release_id if durable_pointer else None,
+         "release_issue_count": len(release_issues), "operation_issue_count": len(operation_issues)},
+    ))
+    unfinished = [item.operation_id for item in operations if item.status == "started"]
+    checks.append(_check(
+        "unfinished_release_operations", not unfinished,
+        "No unfinished release activation operation exists."
+        if not unfinished else "An unfinished release activation operation requires reconciliation.",
+        {"operation_ids": unfinished[:20]},
+    ))
+
+    try:
+        maintenance = state.maintenance()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        maintenance = None
+    checks.append(_check(
+        "maintenance_state", maintenance is not None,
+        "Maintenance state is readable." if maintenance else "Maintenance state is absent or invalid.",
+        {"enabled": maintenance.enabled if maintenance else None}, warning=maintenance is None,
+    ))
+
+    service = dict(service_probe(service_name))
+    service_state = str(service.get("state", "unknown"))
+    service_ok = service_state in {"active", "inactive"}
+    checks.append(_check(
+        "service_state", service_ok and service.get("result") != "failed",
+        "Systemd service state is controlled." if service_ok else "Systemd service is failed or cannot be inspected.",
+        service,
+    ))
+
+    config_report = validate_pilot_configuration(settings)
+    checks.append(PilotCheck(
+        "configuration", config_report.status,
+        "Pilot configuration validation completed.",
+        {"status": config_report.status.value},
+    ))
+
+    unit_text = ""
+    try:
+        unit_text = Path(systemd_unit).read_text(encoding="utf-8")
+    except OSError:
+        pass
+    expected_home = "HOME=/var/lib/virtuoso/service-home"
+    expected_path = f"PATH={Path(agent_runtime_root).resolve() / 'bin'}:"
+    unit_ok = expected_home in unit_text and expected_path in unit_text and "KillMode=mixed" in unit_text
+    checks.append(_check(
+        "service_environment", unit_ok,
+        "Systemd HOME, PATH, and process ownership settings are explicit."
+        if unit_ok else "Systemd HOME, PATH, or graceful process ownership settings are incomplete.",
+        {"home": expected_home, "agent_path": expected_path.rstrip(":")},
+    ))
+
+    unavailable = []
+    agents = []
+    try:
+        registry = AgentRegistry.from_file(settings.agent_config)
+        for definition in registry.definitions():
+            capability, runtime = registry.inspect(definition.key)
+            available = bool(capability.available and capability.supported)
+            if not available:
+                unavailable.append(definition.key)
+            agents.append({"key": definition.key, "version": capability.version,
+                           "available": available, "runtime_count": len(runtime)})
+    except (OSError, ValueError) as error:
+        unavailable.append("configuration")
+        agents.append({"error": str(error)[:200]})
+    checks.append(_check(
+        "agent_runtime", not unavailable,
+        "Enabled agent executables passed safe version probes."
+        if not unavailable else "One or more enabled agent runtimes are unavailable.",
+        {"unavailable": unavailable, "agents": agents[:20]},
+    ))
+    checks.append(PilotCheck(
+        "agent_authentication", PilotCheckStatus.WARN,
+        "Authentication is intentionally not inferred from executable availability; operator verification is required.",
+        {"network_probe_performed": False, "credential_values_read": False},
+    ))
+
+    try:
+        uid = pwd.getpwnam(service_user).pw_uid
+        gid = grp.getgrnam(service_group).gr_gid
+        projects = Path(settings.projects_root)
+        runtime_root = projects / ".virtuoso"
+        permissions_ok = (
+            projects.is_dir() and runtime_root.is_dir()
+            and _mode_allows(projects, uid, gid, write=True, execute=True)
+            and _mode_allows(runtime_root, uid, gid, write=True, execute=True)
+            and not stat.S_IMODE(runtime_root.stat().st_mode) & stat.S_IWOTH
+        )
+    except (KeyError, OSError):
+        permissions_ok = False
+    checks.append(_check(
+        "runtime_permissions", permissions_ok,
+        "Projects and mutable .virtuoso state are service-writable without world write."
+        if permissions_ok else "Projects or mutable .virtuoso state permissions violate the service-user contract.",
+        {"projects_root": str(settings.projects_root), "service_user": service_user},
+    ))
+
+    venv_ok = False
+    if pointer_target is not None:
+        try:
+            venv = pointer_target / "venv"
+            venv_ok = (
+                _mode_allows(venv / "pyvenv.cfg", uid, gid)
+                and _mode_allows(venv / "bin" / "python", uid, gid, execute=True)
+            )
+        except (NameError, OSError):
+            venv_ok = False
+    checks.append(_check(
+        "venv_service_readability", venv_ok,
+        "Release Python metadata and launcher are service-readable."
+        if venv_ok else "Release venv is not readable/executable by the service account.",
+        {"release": str(pointer_target) if pointer_target else None},
+    ))
+
+    launcher_ok = False
+    if pointer_target is not None:
+        try:
+            launcher = pointer_target / "app" / "scripts" / "run_pilot_service.py"
+            tree = ast.parse(launcher.read_text(encoding="utf-8"))
+            popen_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                           and getattr(node.func, "attr", None) == "Popen"]
+            launcher_ok = bool(popen_calls) and all(
+                any(item.arg == "cwd" for item in call.keywords)
+                and any(item.arg == "shell" and isinstance(item.value, ast.Constant)
+                        and item.value.value is False for item in call.keywords)
+                for call in popen_calls
+            )
+        except (OSError, SyntaxError):
+            launcher_ok = False
+    checks.append(_check(
+        "launcher_contract", launcher_ok,
+        "Launcher child imports are cwd-independent and shell-free."
+        if launcher_ok else "Launcher subprocess contract is invalid.",
+        {"release": str(pointer_target) if pointer_target else None},
+    ))
+
+    try:
+        backup = state.latest_verification()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        backup = None
+    backup_ok = bool(backup and backup.result in {"verified", "restore_verified"})
+    checks.append(_check(
+        "backup_verification", backup_ok,
+        "A verified backup record is present." if backup_ok else "No valid verified backup record is present.",
+        {"backup_id": backup.backup_id if backup else None,
+         "result": backup.result if backup else None},
+    ))
+
+    remote_safe = not settings.remote_delivery_enabled and not settings.github_pr_enabled
+    checks.append(_check(
+        "remote_disabled_first", remote_safe,
+        "Remote delivery and GitHub PR creation remain disabled."
+        if remote_safe else "A remote mutation feature is enabled.",
+        {"remote_delivery_enabled": settings.remote_delivery_enabled,
+         "github_pr_enabled": settings.github_pr_enabled},
+    ))
+
+    http = {"skipped": service_state != "active"}
+    if service_state == "active":
+        http = dict(http_probe(f"http://{settings.web_host}:{settings.web_port}/"))
+    checks.append(_check(
+        "http_health", service_state != "active" or bool(http.get("ok")),
+        "HTTP health is responsive or not required while stopped."
+        if service_state != "active" or http.get("ok") else "Running service did not answer HTTP health.",
+        http,
+    ))
+
+    health = RuntimeStore(settings.projects_root).read_health()
+    supervisor_pid = health.get("pid")
+    supervisor_alive = _is_supervisor_process(supervisor_pid)
+    supervisor_pids = _matching_processes(b"virtuoso.supervisor")
+    cgroup_pids = set(service.get("pids") or [])
+    stale_pids = supervisor_pids if service_state != "active" else set()
+    descendants = _descendant_processes(supervisor_pid) if supervisor_alive else set()
+    escaped_pids = (
+        ({supervisor_pid} | descendants) - cgroup_pids
+        if service_state == "active" and supervisor_alive
+        else set()
+    )
+    stale = bool(stale_pids)
+    escaped = bool(escaped_pids)
+    checks.append(_check(
+        "process_tree", not stale and not escaped,
+        "Supervisor process ownership agrees with systemd state and cgroup."
+        if not stale and not escaped else "A stale or escaped supervisor process requires operator attention.",
+        {"supervisor_pid": supervisor_pid, "supervisor_alive": supervisor_alive,
+         "stale": stale, "escaped": escaped,
+         "stale_pids": sorted(stale_pids)[:20],
+         "escaped_pids": sorted(escaped_pids)[:20],
+         "tracked_descendant_count": len(descendants),
+         "cgroup_pid_count": len(cgroup_pids)},
+    ))
+
+    return HostPreflightReport.create(utc_now(), "controlled-pilot-host", checks)

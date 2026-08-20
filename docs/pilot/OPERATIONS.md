@@ -7,7 +7,10 @@ sudo systemctl enable virtuoso
 sudo systemctl start virtuoso
 systemctl status virtuoso
 journalctl -u virtuoso --since today
-sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/pilot_healthcheck.py --mode readiness
+sudo -u virtuoso /opt/virtuoso-current/venv/bin/python \
+  /opt/virtuoso-current/app/scripts/pilot_healthcheck.py --mode readiness
+sudo -u virtuoso /opt/virtuoso-current/venv/bin/python \
+  /opt/virtuoso-current/app/scripts/verify_pilot_host.py
 ```
 
 Liveness means the supervisor process reports a responsive local state.
@@ -19,11 +22,22 @@ unreadable stores, critical quarantine, unfinished authoritative operations,
 invalid policy state, missing Git, unavailable projects root, offline configured
 supervisor, or maintenance mode.
 
-The systemd unit sends SIGTERM, permits the durable supervisor to drain, uses a
-45-second stop timeout, and does not call a force-kill path in the Virtuoso
-launcher. Active external-process behavior remains governed by the existing
-bounded process and supervisor lifecycle. Do not shorten the timeout without a
+The systemd unit uses `KillMode=mixed`: normal SIGTERM is delivered to the
+launcher, which stops the supervisor first and the Web child after the supervisor
+drains. The supervisor stops claims and passes shutdown into its tracked agent
+process runner; that runner terminates the exact POSIX process group, waits the
+configured cancellation grace, and uses a final kill only for a child that ignores
+termination. The 45-second service timeout remains a final cgroup safety bound,
+not the routine shutdown path. Configuration validation rejects a drain/cancel
+budget that cannot fit inside this bound. Do not shorten the timeout without a
 shutdown drill.
+
+`verify_pilot_host.py` is a read-only correlation check across the active release,
+durable deployment identity, release journal, maintenance and backup evidence,
+service state/cgroup, configuration, HOME/PATH, agent probes, state permissions,
+venv readability, launcher contract, disabled remote gates and local HTTP status.
+It performs no network authentication probe and reports agent authentication as an
+operator warning rather than reading credentials.
 
 The launcher gives both the supervisor and Web child an explicit working
 directory equal to the configured installed application root. Package discovery

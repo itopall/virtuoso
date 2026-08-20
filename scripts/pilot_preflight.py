@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +12,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from virtuoso.configuration import Settings
 from virtuoso.pilot_operations import parse_env_file, run_host_preflight
+
+
+def _service_is_active(unit="virtuoso.service"):
+    try:
+        result = subprocess.run(
+            ("systemctl", "is-active", "--quiet", unit),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def main(argv=None) -> int:
@@ -35,6 +51,7 @@ def main(argv=None) -> int:
             hard_fail_free_gb=args.hard_fail_free_gb,
             expected_user=args.expected_user,
             probe_web_port=True,
+            web_service_running=_service_is_active(),
         )
     except (OSError, ValueError) as error:
         print(f"Pilot preflight configuration failed: {error}", file=sys.stderr)

@@ -121,6 +121,30 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertEqual(result.error_type, "cancelled")
         self.assertEqual(result.exit_code, -9)
 
+    @unittest.skipUnless(sys.platform != "win32", "POSIX signal behavior")
+    def test_supervisor_shutdown_terminates_tracked_process_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            script = (
+                "import pathlib, signal, time; "
+                "running=True; "
+                "signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__('running', False)); "
+                f"pathlib.Path({str(ready)!r}).write_text('ready'); "
+                "\nwhile running: time.sleep(0.02)"
+            )
+            result = ProcessRunner().run(
+                [sys.executable, "-c", script],
+                actor="supervisor-stop",
+                timeout_seconds=5,
+                control=ProcessControl(
+                    is_shutdown_requested=ready.exists,
+                    cancel_grace_seconds=1,
+                ),
+            )
+
+        self.assertEqual(result.error_type, "supervisor_shutdown")
+        self.assertEqual(result.exit_code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

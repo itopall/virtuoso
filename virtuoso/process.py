@@ -2,6 +2,7 @@
 
 import os
 import queue
+import signal
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ class ProcessControl:
     on_started: Optional[Callable[[int], None]] = None
     on_heartbeat: Optional[Callable[[], None]] = None
     is_cancel_requested: Optional[Callable[[], bool]] = None
+    is_shutdown_requested: Optional[Callable[[], bool]] = None
     heartbeat_seconds: float = 30.0
     cancel_grace_seconds: float = 5.0
 
@@ -56,6 +58,7 @@ class ProcessRunner:
                 cwd=Path(cwd).resolve() if cwd else None,
                 env=env,
                 shell=False,
+                start_new_session=os.name == "posix",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -140,6 +143,23 @@ class ProcessRunner:
                                 duration_seconds=monotonic() - started,
                             )
                         if (
+                            control.is_shutdown_requested
+                            and control.is_shutdown_requested()
+                        ):
+                            _stop_process(process, control.cancel_grace_seconds)
+                            stdout, stderr = capture.finish()
+                            return ExecutionResult(
+                                success=False,
+                                agent=actor,
+                                exit_code=process.returncode,
+                                stdout=stdout,
+                                stderr=stderr,
+                                error_type="supervisor_shutdown",
+                                started_at=started_at,
+                                finished_at=_utc_now(),
+                                duration_seconds=monotonic() - started,
+                            )
+                        if (
                             control.on_heartbeat
                             and monotonic() - last_heartbeat
                             >= max(0.1, control.heartbeat_seconds)
@@ -195,13 +215,41 @@ def _terminate(process: subprocess.Popen, grace_seconds: float) -> tuple[str, st
 
 
 def _stop_process(process: subprocess.Popen, grace_seconds: float) -> None:
-    if process.poll() is None:
-        process.terminate()
+    deadline = monotonic() + max(0.0, grace_seconds)
+    _signal_process_tree(process, signal.SIGTERM)
+    while _process_tree_alive(process) and monotonic() < deadline:
+        process.poll()
+        threading.Event().wait(0.05)
+    if _process_tree_alive(process):
+        _signal_process_tree(process, signal.SIGKILL)
     try:
-        process.wait(timeout=max(0.0, grace_seconds))
+        process.wait(timeout=max(1.0, grace_seconds))
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+def _signal_process_tree(process: subprocess.Popen, signum: int) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signum)
+        elif process.poll() is None:
+            process.send_signal(signum)
+    except ProcessLookupError:
+        return
+
+
+def _process_tree_alive(process: subprocess.Popen) -> bool:
+    root_alive = process.poll() is None
+    if os.name != "posix":
+        return root_alive
+    try:
+        os.killpg(process.pid, 0)
+        return True
+    except ProcessLookupError:
+        return root_alive
+    except PermissionError:
+        return True
 
 
 class _BoundedCapture:

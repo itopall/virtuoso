@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import time
 import tempfile
@@ -16,6 +17,7 @@ from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.task_store import InvalidTaskTransition
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.lease import SupervisorLease
+from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.process_identity import get_process_identity
 
 
@@ -656,6 +658,60 @@ class TaskSupervisorTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(supervisor.is_running)
         self.assertEqual(supervisor.state, "stopped")
+
+    def test_shutdown_stops_tracked_agent_and_drains_without_orphan(self):
+        definition = AgentDefinition(
+            key="script",
+            adapter_path="tests.fakes:ScriptAdapter",
+            display_name="Script",
+            enabled=True,
+            executable=sys.executable,
+            timeout_seconds=30,
+        )
+        registry = AgentRegistry([definition], default_agent="script")
+        registry.register_instance(
+            definition,
+            ScriptAdapter("script", "import time; time.sleep(30)", 30),
+        )
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=registry,
+            max_retries=1,
+        )
+        submission = service.submit_task("modify code", project_name="demo")
+        supervisor = TaskSupervisor(
+            service,
+            poll_interval_seconds=0.01,
+            lease_heartbeat_seconds=0.02,
+            lease_timeout_seconds=0.3,
+            drain_seconds=2,
+        )
+        supervisor.start()
+        project = ProjectStore.from_name(service.projects_root, "demo")
+        tasks = TaskStore(project)
+        deadline = time.monotonic() + 3
+        run = None
+        while time.monotonic() < deadline:
+            runs = list(tasks.iter_runs(submission.task_id))
+            if runs and runs[-1].state.pid:
+                run = runs[-1].state
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(run)
+        agent_pid = run.pid
+
+        self.assertTrue(supervisor.stop())
+
+        self.assertFalse(supervisor.is_running)
+        self.assertEqual(supervisor.state, "stopped")
+        self.assertFalse(process_is_alive(agent_pid))
+        finished = list(tasks.iter_runs(submission.task_id))[-1].state
+        self.assertEqual(finished.error_type, "supervisor_shutdown")
+        self.assertIn(
+            tasks.get_task(submission.task_id).state.status,
+            {TaskStatus.FAILED, TaskStatus.RETRY_WAIT},
+        )
 
     def test_cancel_after_success_is_rejected_without_corruption(self):
         service = self.service(ExecutionResult(True, "fake", 0))

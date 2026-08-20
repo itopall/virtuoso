@@ -9,13 +9,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from virtuoso.core.authorization import Principal, development_authorization
 from virtuoso.core.pilot import (
     BackupVerificationRecord,
+    ConfigValidationReport,
     DeploymentIdentity,
     MaintenanceState,
+    PilotCheck,
+    PilotCheckStatus,
 )
+from virtuoso.pilot_host_verification import verify_pilot_host
 from virtuoso.core.pilot_release import ReleaseCompatibilityStatus
 from virtuoso.release_operations import PilotReleaseError, PilotReleaseManager
 from virtuoso.storage.pilot_store import PilotStateStore
@@ -183,6 +189,70 @@ class PilotReleaseTests(unittest.TestCase):
         self.assertEqual(self.history.read_bytes(), history_before)
         self.assertFalse(self.pointer.exists())
         self.assertTrue((Path(record.prefix) / "venv" / "pyvenv.cfg").stat().st_mode & stat.S_IRGRP)
+
+    def test_read_only_host_verification_correlates_release_without_mutation(self):
+        adopted = self._adopt()
+        active = Path(adopted.active_prefix)
+        (active / "app" / "scripts" / "run_pilot_service.py").write_text(
+            "import subprocess\n"
+            "subprocess.Popen([], cwd='.', shell=False)\n",
+            encoding="utf-8",
+        )
+        unit = self.root / "virtuoso.service"
+        unit.write_text(
+            "Environment=HOME=/var/lib/virtuoso/service-home\n"
+            f"Environment=PATH={self.agent_runtime.resolve()}/bin:/usr/bin\n"
+            "KillMode=mixed\n",
+            encoding="utf-8",
+        )
+        settings = SimpleNamespace(
+            projects_root=self.projects,
+            agent_config=self.config / "agents.json",
+            remote_delivery_enabled=False,
+            github_pr_enabled=False,
+            web_host="127.0.0.1",
+            web_port=8000,
+        )
+        passed = PilotCheck("configuration", PilotCheckStatus.PASS, "pass", {})
+        registry = Mock()
+        registry.definitions.return_value = []
+        snapshots = {
+            "deployment": self.state.deployment_path.read_bytes(),
+            "history": self.history.read_bytes(),
+            "config": (self.config / "virtuoso.env").read_bytes(),
+            "release_pointer": self.manager.store.pointer_path.read_bytes(),
+        }
+
+        with patch(
+            "virtuoso.pilot_host_verification.validate_pilot_configuration",
+            return_value=ConfigValidationReport.create("now", [passed]),
+        ), patch(
+            "virtuoso.pilot_host_verification.AgentRegistry.from_file",
+            return_value=registry,
+        ):
+            report = verify_pilot_host(
+                settings,
+                current_pointer=self.pointer,
+                releases_root=self.releases,
+                agent_runtime_root=self.agent_runtime,
+                systemd_unit=unit,
+                service_user=self.service_user,
+                service_group=self.service_group,
+                service_probe=lambda _unit: {
+                    "state": "inactive", "sub_state": "dead", "result": "success",
+                    "main_pid": 0, "control_group": None, "pids": [],
+                },
+            )
+
+        failures = [item.name for item in report.checks if item.status == PilotCheckStatus.FAIL]
+        self.assertEqual(failures, [])
+        self.assertEqual(report.status, PilotCheckStatus.WARN)
+        self.assertEqual(self.state.deployment_path.read_bytes(), snapshots["deployment"])
+        self.assertEqual(self.history.read_bytes(), snapshots["history"])
+        self.assertEqual((self.config / "virtuoso.env").read_bytes(), snapshots["config"])
+        self.assertEqual(
+            self.manager.store.pointer_path.read_bytes(), snapshots["release_pointer"]
+        )
 
     def test_prepare_failure_leaves_no_release_or_partial_directory(self):
         def fail_builder(*args):

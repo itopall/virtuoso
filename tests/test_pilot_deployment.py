@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
@@ -157,10 +158,36 @@ class PilotDeploymentTests(unittest.TestCase):
         settings.authorization_config.write_text("not-json", encoding="utf-8")
         self.assertEqual(validate_pilot_configuration(settings).status, PilotCheckStatus.FAIL)
 
+    def test_pilot_configuration_rejects_shutdown_budget_beyond_systemd_timeout(self):
+        settings = self._settings()
+        object.__setattr__(settings, "supervisor_drain_seconds", 40)
+        object.__setattr__(settings, "cancel_grace_seconds", 5)
+
+        report = validate_pilot_configuration(settings)
+
+        check = next(
+            item for item in report.checks
+            if item.name == "graceful_shutdown_budget"
+        )
+        self.assertEqual(check.status, PilotCheckStatus.FAIL)
+
     def test_pilot_remote_provider_absence_is_irrelevant_while_remote_disabled(self):
         report = run_host_preflight(self._settings(), minimum_free_gb=0, hard_fail_free_gb=0)
         remote = next(item for item in report.checks if item.name == "remote_disabled_first")
         self.assertEqual(remote.status, PilotCheckStatus.PASS)
+
+    def test_pilot_preflight_accepts_bound_port_owned_by_running_service(self):
+        with patch("virtuoso.pilot_operations.socket.socket") as socket_type:
+            socket_type.return_value.__enter__.return_value.bind.side_effect = OSError(
+                "address already in use"
+            )
+            report = run_host_preflight(
+                self._settings(), minimum_free_gb=0, hard_fail_free_gb=0,
+                probe_web_port=True, web_service_running=True,
+            )
+        check = next(item for item in report.checks if item.name == "web_bind_port")
+        self.assertEqual(check.status, PilotCheckStatus.PASS)
+        self.assertTrue(check.details["expected_in_use"])
 
     def test_pilot_maintenance_blocks_new_claim_but_leaves_reads_available(self):
         service = CoordinationService(
@@ -322,7 +349,7 @@ class PilotDeploymentTests(unittest.TestCase):
         for expected in (
             "User=virtuoso", "Restart=on-failure", "RestartSec=5",
             "KillSignal=SIGTERM", "NoNewPrivileges=true", "PrivateTmp=true",
-            "ProtectSystem=strict", "TimeoutStopSec=45",
+            "KillMode=mixed", "ProtectSystem=strict", "TimeoutStopSec=45",
         ):
             self.assertIn(expected, unit)
         self.assertNotIn("User=root", unit)

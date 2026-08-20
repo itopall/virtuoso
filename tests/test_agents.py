@@ -146,6 +146,26 @@ class AgentTests(unittest.TestCase):
         self.assertIn("plan", agy_argv)
         self.assertNotIn("accept-edits", agy_argv)
 
+    def test_codex_and_antigravity_deliver_markdown_prompt_as_one_argument(self):
+        root = Path("/project")
+        access = WorkspaceAccessPolicy.for_workspace(root, mutation_required=True)
+        prompt = (
+            "**Project:** pilot-project\n"
+            "**Required capabilities:** code.modify, test.write\n"
+            "Create calculator.py."
+        )
+        codex = CodexAdapter("codex", "Codex", "codex", 1)
+        antigravity = AntigravityAdapter("agy", "Agy", "agy", 1)
+
+        codex_argv = codex.build_command("codex", prompt, root, access)
+        antigravity_argv = antigravity.build_command("agy", prompt, root, access)
+
+        self.assertEqual(codex_argv[-1], prompt)
+        self.assertEqual(antigravity_argv[-1], prompt)
+        self.assertEqual(codex_argv[codex_argv.index("--cd") + 1], "/project")
+        self.assertEqual(codex_argv.count(prompt), 1)
+        self.assertEqual(antigravity_argv.count(prompt), 1)
+
     def test_workspace_access_policy_rejects_any_write_root_outside_worktree(self):
         from virtuoso.core.models import (
             InteractiveApprovalMode,

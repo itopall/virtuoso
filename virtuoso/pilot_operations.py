@@ -129,6 +129,7 @@ def run_host_preflight(
     expected_user: Optional[str] = None,
     git_executable: Optional[str] = None,
     probe_web_port: bool = False,
+    web_service_running: bool = False,
 ) -> HostPreflightReport:
     checks = []
     system = platform.system()
@@ -296,11 +297,30 @@ def run_host_preflight(
         except OSError as error:
             port_available = False
             port_error = str(error)[:160]
+    port_expected_in_use = bool(
+        probe_web_port and not port_available and web_service_running
+    )
     checks.append(PilotCheck(
         "web_bind_port",
-        PilotCheckStatus.PASS if port_available else PilotCheckStatus.WARN,
-        "Configured Web bind/port is syntactically valid and available." if probe_web_port and port_available else "Configured Web bind/port is already in use or cannot be probed." if probe_web_port else "Configured Web bind/port is syntactically valid; availability probe was not requested.",
-        {"host": settings.web_host, "port": settings.web_port, "availability_probe_performed": probe_web_port, "available": port_available if probe_web_port else None, "error": port_error},
+        PilotCheckStatus.PASS
+        if port_available or port_expected_in_use
+        else PilotCheckStatus.WARN,
+        "Configured Web bind/port is syntactically valid and available."
+        if probe_web_port and port_available
+        else "Configured Web bind/port is in use by the already-running service."
+        if port_expected_in_use
+        else "Configured Web bind/port is already in use or cannot be probed."
+        if probe_web_port
+        else "Configured Web bind/port is syntactically valid; availability probe was not requested.",
+        {
+            "host": settings.web_host,
+            "port": settings.web_port,
+            "availability_probe_performed": probe_web_port,
+            "available": port_available if probe_web_port else None,
+            "service_running": web_service_running,
+            "expected_in_use": port_expected_in_use,
+            "error": port_error,
+        },
     ))
     return HostPreflightReport.create(utc_now(), system, checks)
 
@@ -388,6 +408,26 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
             "github_pr_enabled": settings.github_pr_enabled,
             "external_web_enabled": settings.allow_external_web,
             "review_mode": settings.review_mode,
+        },
+    ))
+    stop_timeout_seconds = 45.0
+    shutdown_budget_seconds = (
+        settings.supervisor_drain_seconds
+        + settings.cancel_grace_seconds
+        + 7.0
+    )
+    shutdown_budget_ok = shutdown_budget_seconds < stop_timeout_seconds
+    checks.append(PilotCheck(
+        "graceful_shutdown_budget",
+        PilotCheckStatus.PASS if shutdown_budget_ok else PilotCheckStatus.FAIL,
+        "Configured drain and cancellation bounds fit inside systemd TimeoutStopSec."
+        if shutdown_budget_ok
+        else "Configured drain and cancellation bounds exceed the pilot systemd stop timeout.",
+        {
+            "supervisor_drain_seconds": settings.supervisor_drain_seconds,
+            "cancel_grace_seconds": settings.cancel_grace_seconds,
+            "launcher_overhead_seconds": 7.0,
+            "systemd_timeout_stop_seconds": stop_timeout_seconds,
         },
     ))
     auth_example, auth_example_reason = _authorization_example_state(settings)
