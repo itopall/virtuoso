@@ -1,0 +1,56 @@
+# Pilot operations
+
+## Service and health
+
+```bash
+sudo systemctl enable virtuoso
+sudo systemctl start virtuoso
+systemctl status virtuoso
+journalctl -u virtuoso --since today
+sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/pilot_healthcheck.py --mode readiness
+```
+
+Liveness means the supervisor process reports a responsive local state.
+Readiness means authoritative stores, policy pointers, projects root, Git,
+supervisor, and critical journals are safe enough to accept new work. Health
+indicates operator attention across the larger system. A remote provider warning
+does not block local readiness when remote is disabled. Readiness fails for
+unreadable stores, critical quarantine, unfinished authoritative operations,
+invalid policy state, missing Git, unavailable projects root, offline configured
+supervisor, or maintenance mode.
+
+The systemd unit sends SIGTERM, permits the durable supervisor to drain, uses a
+45-second stop timeout, and does not call a force-kill path in the Virtuoso
+launcher. Active external-process behavior remains governed by the existing
+bounded process and supervisor lifecycle. Do not shorten the timeout without a
+shutdown drill.
+
+## Maintenance
+
+```bash
+python3 scripts/pilot_maintenance.py enter --reason "quiescent backup"
+python3 scripts/pilot_maintenance.py status
+python3 scripts/pilot_maintenance.py exit --reason "backup and verification complete"
+```
+
+Maintenance requires `operations.maintenance` and a human operator. Agents are
+hard-denied. It prevents new execution claims but does not kill running work;
+therefore backup still verifies full quiescence. Reads, health, replay, and
+support evidence remain available. The Web page requires a POST confirmation;
+Telegram is read-only.
+
+## Monitoring and logging
+
+Virtuoso logs to stdout/stderr for systemd journal collection. Configure host
+journal retention externally. Monitor systemd active state, readiness exit code,
+disk bytes, free inodes, verified-backup age, and backup destination capacity.
+Virtuoso does not deploy Prometheus or remediate alerts.
+
+Logs and support evidence should use IDs (task, goal, run, trace, operation)
+where available. They must not persist full prompts, artifacts, tokens,
+credentials, or unbounded provider stderr.
+
+The Pilot Operations Web page is minimal and local-only initially. It displays
+readiness, health, maintenance, backup/restore evidence, and warnings; it has no
+restore button. Never expose the unauthenticated Web gateway to the public
+internet.

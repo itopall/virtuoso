@@ -27,3 +27,7 @@ domain state.
 | Replay export | Enabled unless narrowed | Export authorization | Hard denied | No | Yes | Audited | Evidence only |
 | System health | Enabled, local-only | Read authorization | Read if granted | No network probe | No mutation | N/A | Support evidence |
 | Support bundle | On-demand | Export authorization | Hard denied | No | Redaction invariant | Export event/state | Fingerprinted |
+| Pilot preflight/readiness | On-demand, read-only | Read authorization | Read only if granted | No | System configuration only | Local evidence | Fingerprinted reports |
+| Maintenance | Off | Explicit operator capability | Hard denied | No | No profile grants it | Immutable runtime event | Status evidence |
+| Pilot backup/restore | Operator CLI only | Trusted OS operator + maintenance | Denied through application authority | No provider call | Quiescence narrows execution | Verification record | Restore drill evidence |
+| Pilot soak | Quick fake mode | Operator invocation | No decision authority | Disabled by default | Existing policies remain authoritative | Machine report | Existing replay/support tests |

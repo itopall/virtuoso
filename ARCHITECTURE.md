@@ -12,8 +12,8 @@ they do not redefine ownership.
 
 | Layer / category | Authoritative components | Owns | Must not own |
 |---|---|---|---|
-| Core domain contracts | `core/models.py`, `planning.py`, `artifacts.py`, `delegation.py`, `project_policy.py`, `remote_delivery.py`, `observability.py`, `invariants.py` | Typed records, enums, validation, state-transition vocabulary and invariant inventory | Filesystem layout, vendor commands, HTTP/Telegram behavior |
-| Application services | `CoordinationService`, `PlanService`, `PublishService`, `PlanPublishService`, `ArtifactService`, `DelegationService`, `RemoteDeliveryService`, `ProjectPolicyService`, `ObservabilityService`, `CleanupService` | Use-case ordering; authorization + policy + domain-state intersection; audit/outbox/journal orchestration | Principal fabrication, provider-specific command construction, UI-only enforcement |
+| Core domain contracts | `core/models.py`, `planning.py`, `artifacts.py`, `delegation.py`, `project_policy.py`, `remote_delivery.py`, `observability.py`, `pilot.py`, `invariants.py` | Typed records, enums, validation, state-transition vocabulary and invariant inventory | Filesystem layout, vendor commands, HTTP/Telegram behavior |
+| Application services | `CoordinationService`, `PlanService`, `PublishService`, `PlanPublishService`, `ArtifactService`, `DelegationService`, `RemoteDeliveryService`, `ProjectPolicyService`, `ObservabilityService`, `PilotOperationsService`, `CleanupService` | Use-case ordering; authorization + policy + domain-state intersection; audit/outbox/journal orchestration | Principal fabrication, provider-specific command construction, UI-only enforcement |
 | Stores | `storage/*_store.py`, `RuntimeStore`, `FilesystemOperationJournal` | Project-scoped durable JSON/JSONL records, atomic replacement/create, scans and corruption isolation | Authorization decisions, project-policy decisions, remote side effects |
 | VCS | `vcs/base.py`, `GitAdapter`, `GitWorktreeManager`, `GitPublishManager` | Repository containment, exact Git argv, worktree/snapshot/integration/local-publish mechanics | Human approval, agent selection, remote PR lifecycle |
 | Agents | `agents/base.py`, adapters, capability/role registry | Bounded process invocation and normalized execution results | Review, publish, policy, remote or artifact authority |
@@ -23,6 +23,7 @@ they do not redefine ownership.
 | Project policy | `core/project_policy.py`, `ProjectPolicyService`, `ProjectPolicyStore` | Versioned profiles, bounded overrides, effective fingerprints and explanations | Capability grants, automatic approval, runtime authority |
 | Observability / readiness | `core/observability.py`, `ObservabilityService`, `RuntimeStore` | Read-only timelines/replay/health, bounded sanitized support export | Routing feedback, execution, reconciliation without explicit operator action |
 | Gateways | `gateways/web.py`, `gateways/telegram.py`, legacy CLI | Input parsing, identity resolution, presentation and transport-specific errors | Business state machines or the only authorization/policy check |
+| Pilot operations | `pilot_operations.py`, `PilotStateStore`, `scripts/pilot_*`, `scripts/*_pilot.py` | Host/config evidence, maintenance pointer, quiescent backup, verification and empty-target restore | Domain approval, live overwrite, credential backup, automatic repair |
 | Composition root | `configuration.py`, `bootstrap.py` | Safe system defaults and concrete registry/VCS/provider wiring | Project-specific policy mutation or action approval |
 
 The historical `core` package contains both pure domain contracts and
@@ -2937,6 +2938,40 @@ policy fingerprint, node/task links, accepted snapshots, integration, local
 publish, and remote record IDs without provider calls or repository blobs.
 The remote uncertainty view correlates issue, journal intent, local record, and
 normalized provider evidence without editing any source record.
+
+## Deployment and operations boundary
+
+The controlled pilot is a single-Linux-host operator contract, not a new domain
+feature. `scripts/pilot_preflight.py` and `validate_pilot_config.py` derive
+PASS/WARN/FAIL evidence without remote calls or repair. Installation exports an
+exact revision into an isolated venv and never enables or starts systemd unless
+requested. Liveness reports process response; readiness gates new work; health
+reports broader operator attention. These meanings are deliberately separate.
+
+## Maintenance and backup evidence
+
+Maintenance is a typed local state requiring `operations.maintenance` and a
+human operator. Agents are hard-denied. It prevents new execution claims while
+preserving reads and never kills active work. A backup additionally fails closed
+unless tasks, publish/integration/remote operations and journals are quiescent,
+all inspected records are readable, and canonical/recorded workspaces are clean.
+
+The transparent backup format contains a versioned `BackupManifest`, Git bundles
+for all refs, symlink-safe project `.ai`, optional reviewed non-secret JSON
+configuration, exact file SHA-256 checksums, and warnings. Locks/temp files and
+physical clean worktrees are reconstructable/ephemeral; dirty worktrees block the
+backup. Verification checks the exact file set and bundles. Restore always uses
+a new empty non-symlink root, verifies before copying, runs Git fsck and typed
+record scans, and never resumes work or overwrites live state.
+
+## Pilot readiness
+
+`PilotReadinessReport` combines local health, preflight, configuration, latest
+`BackupVerificationRecord`, restore-drill evidence, smoke results, and explicit
+warnings into `not_ready`, `ready_with_warnings`, or `ready`. It has no score and
+does not constitute human acceptance. Fake offline smoke/soak can support
+`READY FOR CONTROLLED PILOT`; only real operator-run workload, restore and soak
+evidence can support `PILOT VALIDATED`. Remote delivery remains disabled-first.
 
 ## Legacy project behavior
 

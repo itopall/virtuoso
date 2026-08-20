@@ -32,3 +32,4 @@ older decisions.
 | [0024](0024-observability-replay-accounting.md) | Observability and replay | Derive read-only traces, bounded replay and usage accounting. | observability, replay |
 | [0025](0025-remote-delivery-github-pr.md) | Remote delivery and GitHub PR | Separate no-force branch push, PR creation and remote observation. | remote service/providers |
 | [0026](0026-project-policy-workflow-profiles.md) | Project policy and profiles | Add typed versioned project governance that only narrows authority. | project policy service/store |
+| [0027](0027-controlled-pilot-deployment.md) | Controlled pilot deployment | Make install, health, backup/restore and soak explicit operator evidence. | pilot operations, deployment, backup/restore |
