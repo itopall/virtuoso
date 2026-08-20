@@ -88,6 +88,32 @@ class Settings:
     allowed_user_id: int = 0
     telegram_default_agent: Optional[str] = None
 
+    def sanitized_summary(self) -> dict:
+        """Return bounded non-secret settings suitable for operator support data."""
+        return {
+            "schema_version": 1,
+            "supervisor_enabled": self.supervisor_enabled,
+            "max_parallel_tasks": self.max_parallel_tasks,
+            "workspace_mode": self.workspace_mode,
+            "review_mode": self.review_mode,
+            "max_upload_bytes": self.max_upload_bytes,
+            "max_diff_bytes": self.max_diff_bytes,
+            "max_artifact_bytes": self.max_artifact_bytes,
+            "max_artifacts_per_task": self.max_artifacts_per_task,
+            "max_delegation_depth": self.max_delegation_depth,
+            "max_delegations_per_task": self.max_delegations_per_task,
+            "remote_delivery_enabled": self.remote_delivery_enabled,
+            "github_pr_enabled": self.github_pr_enabled,
+            "allowed_remote_count": len(self.allowed_remotes),
+            "publish_target_count": len(self.publish_targets),
+            "external_web_enabled": self.allow_external_web,
+            "authorization_configured": self.authorization_config is not None,
+            "retention_configured": self.retention_config is not None,
+            "analyzer_configured": self.analyzer_config is not None,
+            "reviewer_configured": self.reviewer_config is not None,
+            "planner_configured": self.planner_config is not None,
+        }
+
     def __post_init__(self) -> None:
         if self.web_port <= 0 or self.web_port > 65535:
             raise ConfigurationError("Web port must be between 1 and 65535")

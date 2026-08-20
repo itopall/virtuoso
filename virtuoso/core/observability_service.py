@@ -1,6 +1,8 @@
 """Read-only projections over Virtuoso's authoritative durable records."""
 
 import json
+import os
+import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
@@ -10,6 +12,7 @@ from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
 from virtuoso.core.observability import (
     ExecutionReplayBundle, PlanReplayBundle, ExecutionSpan, SpanKind, TimelineItem, TraceContext,
+    HealthCheck, SupportBundle, SystemHealthReport, SystemHealthStatus,
     UsageCostRates, UsageRecord, canonical_fingerprint, duration_ms, paginate,
     stable_id, validate_provider_usage,
 )
@@ -37,7 +40,8 @@ OBSERVABILITY_EVENTS = (REPLAY_EXPORTED,)
 
 class ObservabilityService:
     def __init__(self, *, projects_root, authorization, runtime, delegation_service,
-                 dispatcher_factory, cost_rates=UsageCostRates(), redactor=None,policy_service=None):
+                 dispatcher_factory, cost_rates=UsageCostRates(), redactor=None,
+                 policy_service=None, system_config_summary=None):
         self.projects_root = Path(projects_root)
         self.authorization = authorization
         self.runtime = runtime
@@ -46,6 +50,7 @@ class ObservabilityService:
         self.cost_rates = cost_rates
         self.redactor = redactor or ConservativeContextRedactor()
         self.policy_service=policy_service
+        self.system_config_summary = dict(system_config_summary or {"schema_version": 1})
 
     def task_view(self, project_name, task_id, *, principal, cursor=None, limit=50):
         self.authorization.require(principal, Capability.OBSERVABILITY_READ, project_name)
@@ -162,6 +167,218 @@ class ObservabilityService:
             projects.append({"project": root.name, "tasks": len(tasks), "goals": len(goals),"workflow_profile":policy.profile.value if policy else "legacy","policy_version":policy.version if policy else None,"policy_fingerprint":policy.fingerprint if policy else None,"policy_stale_plans":policy_stale_plans})
         cards["quarantine_issues"] = len(self.runtime.read_issues())
         return {"cards": {key: int(cards[key]) for key in ("active_tasks","queued","blocked","review_pending","plan_blocked","pending_publish","quarantine_issues")}, "projects": projects}
+
+    def system_health(self, *, principal):
+        """Derive bounded local health without provider network calls or repairs."""
+        self.authorization.require(principal, Capability.OBSERVABILITY_READ)
+        checks = []
+        root_available = (
+            self.projects_root.is_dir()
+            and os.access(self.projects_root, os.R_OK)
+            and os.access(self.projects_root, os.W_OK)
+        )
+        checks.append(HealthCheck(
+            "storage_path", "pass" if root_available else "attention",
+            "Projects root is locally readable and writable."
+            if root_available else "Projects root is unavailable or not writable.",
+            {"available": root_available},
+        ))
+
+        visible = self._visible_project_names(principal)
+        corrupt_records = 0
+        unfinished = 0
+        journal_scan_issues = 0
+        for name in visible:
+            try:
+                project = self._project(name)
+                _, task_issues = TaskStore(project).scan_tasks()
+                corrupt_records += len(task_issues)
+                operations, operation_issues = FilesystemOperationJournal(project).scan()
+                unfinished += sum(item.status == "started" for item in operations)
+                journal_scan_issues += len(operation_issues)
+            except (OSError, ValueError):
+                corrupt_records += 1
+        store_status = "attention" if corrupt_records or journal_scan_issues else "pass"
+        checks.append(HealthCheck(
+            "store_readability", store_status,
+            "Visible project records are readable."
+            if store_status == "pass" else "One or more visible records failed closed during scan.",
+            {
+                "visible_projects": len(visible),
+                "corrupt_record_count": corrupt_records,
+                "journal_scan_issue_count": journal_scan_issues,
+            },
+        ))
+
+        issues = [
+            item for item in self.runtime.read_issues()
+            if item.get("project") in visible
+        ]
+        checks.append(HealthCheck(
+            "quarantine", "attention" if issues else "pass",
+            "No visible quarantine issues." if not issues else "Quarantine requires operator inspection.",
+            {"count": len(issues)},
+        ))
+        checks.append(HealthCheck(
+            "unfinished_operations", "attention" if unfinished else "pass",
+            "No unfinished journal intents." if not unfinished else "Forward reconciliation may be required.",
+            {"count": unfinished},
+        ))
+
+        remote_uncertainty = sum(
+            str(item.get("record_type") or "").startswith("remote_")
+            and "uncertain" in str(item.get("record_type"))
+            for item in issues
+        )
+        checks.append(HealthCheck(
+            "remote_uncertainty", "attention" if remote_uncertainty else "pass",
+            "No recorded remote uncertainty." if not remote_uncertainty else "Remote state requires read-only inspection before retry.",
+            {"count": remote_uncertainty},
+        ))
+
+        runtime_health = self.runtime.read_health()
+        supervisor_enabled = bool(self.system_config_summary.get("supervisor_enabled", True))
+        supervisor_online = runtime_health.get("state") in {"active", "standby", "draining"}
+        supervisor_status = "pass" if not supervisor_enabled or supervisor_online else "warning"
+        checks.append(HealthCheck(
+            "supervisor", supervisor_status,
+            "Supervisor is disabled by configuration."
+            if not supervisor_enabled else "Supervisor reports local activity."
+            if supervisor_online else "Supervisor is configured but does not report activity.",
+            {"enabled": supervisor_enabled, "state": str(runtime_health.get("state") or "offline")[:40]},
+        ))
+
+        git_available = shutil.which("git") is not None
+        checks.append(HealthCheck(
+            "git_executable", "pass" if git_available else "warning",
+            "Git executable is available." if git_available else "Git executable is unavailable.",
+            {"available": git_available},
+        ))
+        remote_enabled = bool(self.system_config_summary.get("remote_delivery_enabled", False))
+        github_enabled = bool(self.system_config_summary.get("github_pr_enabled", False))
+        git_provider_configured = bool(
+            self.system_config_summary.get("remote_git_provider_configured", False)
+        )
+        pr_provider_configured = bool(
+            self.system_config_summary.get("remote_pr_provider_configured", False)
+        )
+        provider_warning = (
+            (remote_enabled and not git_provider_configured)
+            or (github_enabled and not pr_provider_configured)
+        )
+        checks.append(HealthCheck(
+            "providers", "warning" if provider_warning else "pass",
+            "An enabled provider is not configured."
+            if provider_warning else "Provider status is configuration-only; no network probe was performed.",
+            {
+                "remote_delivery_enabled": remote_enabled,
+                "github_pr_enabled": github_enabled,
+                "remote_git_provider_configured": git_provider_configured,
+                "remote_pr_provider_configured": pr_provider_configured,
+                "network_probe_performed": False,
+            },
+        ))
+
+        _, event_issues = self.runtime.scan_events()
+        checks.append(HealthCheck(
+            "runtime_event_log", "attention" if event_issues else "pass",
+            "Runtime event log is readable." if not event_issues else "Malformed runtime event lines were isolated.",
+            {"corrupt_line_count": len(event_issues)},
+        ))
+        warning_count = sum(item.status == "warning" for item in checks)
+        attention_count = sum(item.status == "attention" for item in checks)
+        status = (
+            SystemHealthStatus.OPERATOR_ATTENTION if attention_count
+            else SystemHealthStatus.DEGRADED if warning_count
+            else SystemHealthStatus.HEALTHY
+        )
+        return SystemHealthReport(
+            1, status, self._now(), tuple(checks), warning_count, attention_count
+        )
+
+    def export_support_bundle(self, *, principal, limit=50):
+        """Export bounded sanitized evidence; never source, blobs, or provider calls."""
+        self.authorization.require(principal, Capability.OBSERVABILITY_EXPORT)
+        if principal.principal_type == PrincipalType.AGENT:
+            raise PermissionError("Agent support export is forbidden")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("support_bundle_limit_invalid")
+        health = self.system_health(principal=principal)
+        visible = self._visible_project_names(principal)
+        all_issues = [
+            item for item in self.runtime.read_issues()
+            if item.get("project") in visible
+        ]
+        issue_summaries = tuple({
+            "issue_id": str(item.get("issue_id") or "unknown")[:96],
+            "project": str(item.get("project") or "unknown")[:128],
+            "record_type": str(item.get("record_type") or "unknown")[:96],
+            "error": self.redactor.redact_text(str(item.get("error") or ""), max_chars=300),
+            "last_seen_at": item.get("last_seen_at"),
+        } for item in all_issues[:limit])
+        journal = []
+        total_journal = 0
+        for name in visible:
+            try:
+                operations, _ = FilesystemOperationJournal(self._project(name)).scan()
+            except (OSError, ValueError):
+                continue
+            total_journal += len(operations)
+            for item in operations:
+                if len(journal) >= limit:
+                    continue
+                journal.append({
+                    "project": name,
+                    "operation_id": item.operation_id,
+                    "operation_type": item.operation_type,
+                    "subject_id": item.subject_id,
+                    "status": item.status,
+                    "started_at": item.started_at,
+                    "committed_at": item.committed_at,
+                })
+        runtime_events, event_issues = self.runtime.scan_events()
+        recent = []
+        for item in runtime_events[-limit:]:
+            recent.append({
+                "event_id": str(item.get("event_id") or "unknown")[:96],
+                "timestamp": item.get("timestamp"),
+                "event": str(item.get("event") or "unknown")[:96],
+                "owner_id": str(item.get("owner_id") or "")[:160] or None,
+                "payload": self.redactor.redact_mapping(
+                    item.get("payload") if isinstance(item.get("payload"), dict) else {},
+                    max_chars=2000,
+                ),
+            })
+        from virtuoso import __version__
+        generated_at = self._now()
+        body = {
+            "schema_version": 1,
+            "generated_at": generated_at,
+            "generated_by": principal.principal_id,
+            "sanitized_config": self._redact(self.system_config_summary),
+            "health": health.to_dict(),
+            "architecture_versions": {
+                "virtuoso": __version__, "support_bundle_schema": 1,
+                "project_policy_schema": 1, "replay_schema": 1,
+                "operation_journal_schema": 1,
+            },
+            "issue_summaries": list(issue_summaries),
+            "journal_summaries": journal,
+            "recent_events": recent,
+            "truncation": {
+                "limit_per_category": limit,
+                "issues_total": len(all_issues),
+                "journal_total": total_journal,
+                "events_total": len(runtime_events),
+                "event_scan_issue_count": len(event_issues),
+            },
+        }
+        fingerprint = canonical_fingerprint(body)
+        return SupportBundle(
+            1, generated_at, principal.principal_id, body["sanitized_config"],
+            body["health"], body["architecture_versions"], issue_summaries,
+            tuple(journal), tuple(recent), body["truncation"], fingerprint,
+        )
 
     def export_replay(self, project_name, task_id, attempt, *, principal, format="json"):
         self.authorization.require(principal, Capability.OBSERVABILITY_EXPORT, project_name)
@@ -476,6 +693,17 @@ class ObservabilityService:
         return Decimal(value)
 
     def _project(self,name):return ProjectStore.from_name(self.projects_root,name)
+
+    def _visible_project_names(self, principal):
+        if not self.projects_root.is_dir():
+            return ()
+        return tuple(
+            path.name for path in sorted(self.projects_root.iterdir())
+            if path.is_dir() and not path.name.startswith(".")
+            and self.authorization.authorize(
+                principal, Capability.OBSERVABILITY_READ, path.name
+            ).allowed
+        )
 
     @staticmethod
     def _now():

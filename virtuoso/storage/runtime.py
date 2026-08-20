@@ -71,14 +71,29 @@ class RuntimeStore:
         return record
 
     def read_events(self) -> List[Dict[str, Any]]:
+        return self.scan_events()[0]
+
+    def scan_events(self):
         if not self.audit_path.exists():
-            return []
+            return [], []
         records = []
+        issues = []
         with self.audit_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    records.append(json.loads(line))
-        return records
+            for line_number, line in enumerate(handle, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                    if not isinstance(value, dict) or value.get("schema_version") != 1:
+                        raise ValueError("runtime_event_schema_invalid")
+                    records.append(value)
+                except (ValueError, TypeError) as error:
+                    issues.append({
+                        "record_type": "runtime_event",
+                        "line": line_number,
+                        "error": str(error)[:200],
+                    })
+        return records, issues
 
     def record_issue(
         self,

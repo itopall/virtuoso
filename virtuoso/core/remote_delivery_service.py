@@ -99,7 +99,7 @@ class RemoteDeliveryService:
         project = self._project(project_name)
         self.authorization.require(principal, Capability.REMOTE_READ, project_name)
         return tuple(
-            item for item in self.git_provider.discover_remotes(project.project_path)
+            item for item in self._git().discover_remotes(project.project_path)
             if item["name"] in self.allowed_remotes
         )
 
@@ -150,7 +150,7 @@ class RemoteDeliveryService:
                 raise RemoteDeliveryError("remote_delivery_terminal")
             self._allowed(record.remote_name)
             store.update_delivery_locked(replace(record, status=RemoteDeliveryStatus.CHECKING))
-            result = self.git_provider.inspect(
+            result = self._git().inspect(
                 project.project_path, record.remote_name, record.remote_branch,
                 record.target_branch, record.source_commit, record.local_target_head,
             )
@@ -216,7 +216,7 @@ class RemoteDeliveryService:
                 or inspected.target_head != record.expected_remote_target_head
             ):
                 return self._fail_delivery(project, store, record, principal, "remote_state_stale", locked=True)
-            pushed = self.git_provider.push_branch(
+            pushed = self._git().push_branch(
                 project.project_path, record.remote_name, record.remote_branch,
                 record.source_commit,
             )
@@ -250,7 +250,7 @@ class RemoteDeliveryService:
         })
         now = _utc_now()
         record = PullRequestRecord(
-            1, pr_id, delivery_id, self.pr_provider.name,
+            1, pr_id, delivery_id, self._pr().name,
             delivery.remote_repository, delivery.remote_branch,
             delivery.target_branch, final_title, final_body,
             PullRequestStatus.PROPOSED, principal.principal_id, now,
@@ -275,8 +275,8 @@ class RemoteDeliveryService:
             delivery = store.get_delivery(record.delivery_id)
             final_title, final_body = self._pr_text(delivery, title or record.title, body if body is not None else record.body_summary)
             inspected = self._inspect(project, delivery)
-            contract = self.pr_provider.verify_contract(record.repository.split("/", 1)[0])
-            found = self.pr_provider.find_pull_requests(
+            contract = self._pr().verify_contract(record.repository.split("/", 1)[0])
+            found = self._pr().find_pull_requests(
                 record.repository, record.source_branch, record.target_branch
             ) if contract.success and inspected.branch_head == delivery.source_commit else contract
             reason = None
@@ -348,7 +348,7 @@ class RemoteDeliveryService:
                 or inspected.target_head != record.expected_remote_target_head
             ):
                 return self._fail_pr(project, store, record, principal, "remote_state_stale", locked=True)
-            found = self.pr_provider.find_pull_requests(
+            found = self._pr().find_pull_requests(
                 record.repository, record.source_branch, record.target_branch
             )
             if not found.success:
@@ -359,7 +359,7 @@ class RemoteDeliveryService:
             if found.pull_requests:
                 remote_pr = found.pull_requests[0]
             else:
-                created = self.pr_provider.create_pull_request(
+                created = self._pr().create_pull_request(
                     record.repository, record.source_branch, record.target_branch,
                     record.title, record.body_summary,
                 )
@@ -383,7 +383,7 @@ class RemoteDeliveryService:
         record = store.get_pr(pr_record_id)
         if record.status != PullRequestStatus.CREATED or record.remote_pr_number is None:
             raise RemoteDeliveryError("remote_pr_not_created")
-        result = self.pr_provider.get_pull_request_status(
+        result = self._pr().get_pull_request_status(
             record.repository, record.remote_pr_number
         )
         if not result.success or len(result.pull_requests) != 1:
@@ -553,7 +553,7 @@ class RemoteDeliveryService:
                 self._issue(project, record.pr_record_id, "remote_pr_uncertain")
                 uncertain.append(record.pr_record_id)
                 continue
-            found = self.pr_provider.find_pull_requests(
+            found = self._pr().find_pull_requests(
                 record.repository, record.source_branch, record.target_branch
             )
             if found.success and len(found.pull_requests) == 1:
@@ -610,7 +610,7 @@ class RemoteDeliveryService:
         if not name:
             raise RemoteDeliveryError("remote_selection_required")
         self._allowed(validate_remote_name(name))
-        values = {item["name"]: item for item in self.git_provider.discover_remotes(project.project_path)}
+        values = {item["name"]: item for item in self._git().discover_remotes(project.project_path)}
         if name not in values:
             raise RemoteDeliveryError("remote_not_configured")
         return values[name]
@@ -621,7 +621,7 @@ class RemoteDeliveryService:
 
     def _inspect(self, project, record):
         self._allowed(record.remote_name)
-        return self.git_provider.inspect(
+        return self._git().inspect(
             project.project_path, record.remote_name, record.remote_branch,
             record.target_branch, record.source_commit, record.local_target_head,
         )
@@ -774,6 +774,16 @@ class RemoteDeliveryService:
 
     def _project(self, project_name):
         return ProjectStore.from_name(self.projects_root, project_name)
+
+    def _git(self):
+        if self.git_provider is None:
+            raise RemoteDeliveryError("remote_git_provider_unavailable")
+        return self.git_provider
+
+    def _pr(self):
+        if self.pr_provider is None:
+            raise RemoteDeliveryError("remote_pr_provider_unavailable")
+        return self.pr_provider
 
     @staticmethod
     def _cancel_reason(reason):

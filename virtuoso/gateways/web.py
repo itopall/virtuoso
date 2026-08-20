@@ -1320,11 +1320,27 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.get("/operations", response_class=HTMLResponse)
     def operations_dashboard():
         try:
+            details = coordination.get_operations_dashboard(principal=principal)
+            details["health"] = coordination.get_system_health_report(
+                principal=principal
+            )
             return _operations_page(
-                coordination.get_operations_dashboard(principal=principal)
+                details,
+                coordination.can(principal, Capability.OBSERVABILITY_EXPORT),
             )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
+
+    @application.get("/operations/support-bundle.json")
+    def operations_support_bundle(limit: int = 50):
+        try:
+            return coordination.export_support_bundle(
+                principal=principal, limit=limit
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/operations/{project}/analytics", response_class=HTMLResponse)
     def operations_analytics(project: str):
@@ -2149,7 +2165,7 @@ def _goal_observability_page(project, goal_id, details):
     return _observability_shell(f"Goal observability: {goal_id}", body)
 
 
-def _operations_page(details):
+def _operations_page(details, can_export=False):
     labels = {
         "active_tasks": "Active tasks", "queued": "Queued", "blocked": "Blocked",
         "review_pending": "Review pending", "plan_blocked": "Plan blocked",
@@ -2163,7 +2179,30 @@ def _operations_page(details):
         f'<tr><td>{html.escape(str(item["project"]))}</td><td>{html.escape(str(item.get("workflow_profile") or "legacy"))} / v{html.escape(str(item.get("policy_version") if item.get("policy_version") is not None else "legacy"))}</td><td>{int(item.get("policy_stale_plans") or 0)} stale plan(s)</td><td>{int(item["tasks"])}</td><td>{int(item["goals"])}</td><td><a href="/projects/{html.escape(str(item["project"]))}/policy">Policy</a> · <a href="/operations/{html.escape(str(item["project"]))}/analytics">Analytics</a> · <a href="/operations/{html.escape(str(item["project"]))}/journal">Operation journal</a> · <a href="/remote/{html.escape(str(item["project"]))}">Remote delivery</a></td></tr>'
         for item in details.get("projects") or []
     ) or '<tr><td colspan="6">No visible projects</td></tr>'
-    return _observability_shell("Operations", f'<p>Local, derived, read-oriented operational state.</p><div class="cards">{cards}</div><section><h2>Projects</h2><table><thead><tr><th>Project</th><th>Workflow policy</th><th>Policy warnings</th><th>Tasks</th><th>Goals</th><th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>')
+    health = details.get("health") or {}
+    health_rows = "".join(
+        f'<tr><td>{html.escape(str(item.get("name") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("status") or "unknown"))}</td>'
+        f'<td>{html.escape(str(item.get("summary") or ""))}</td></tr>'
+        for item in health.get("checks") or []
+    ) or '<tr><td colspan="3">Health unavailable</td></tr>'
+    export = (
+        '<p><a href="/operations/support-bundle.json">Export bounded sanitized support bundle</a></p>'
+        if can_export else ""
+    )
+    return _observability_shell(
+        "Operations",
+        f'<p>Local, derived, read-oriented operational state.</p>'
+        f'<div class="cards">{cards}</div><section><h2>System health: '
+        f'{html.escape(str(health.get("status") or "unknown"))}</h2>'
+        f'<p>Warnings: {int(health.get("warning_count") or 0)} · Operator attention: '
+        f'{int(health.get("attention_count") or 0)}</p>{export}'
+        f'<table><thead><tr><th>Check</th><th>Status</th><th>Summary</th></tr></thead>'
+        f'<tbody>{health_rows}</tbody></table></section>'
+        f'<section><h2>Projects</h2><table><thead><tr><th>Project</th>'
+        f'<th>Workflow policy</th><th>Policy warnings</th><th>Tasks</th><th>Goals</th>'
+        f'<th>Views</th></tr></thead><tbody>{projects}</tbody></table></section>'
+    )
 
 
 def _remote_delivery_page(project, details, capabilities):

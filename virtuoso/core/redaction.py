@@ -13,6 +13,11 @@ SECRET_ASSIGNMENT = re.compile(
     r"(?im)\b(api[_-]?key|token|password|passwd|secret|credential|private[_-]?key)"
     r"\s*[:=]\s*([^\s,;]+)"
 )
+BEARER_TOKEN = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2}")
+URL_USERINFO = re.compile(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]*)?@")
+KNOWN_TOKEN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+)
 
 
 class ContextRedactor(ABC):
@@ -30,7 +35,12 @@ class ConservativeContextRedactor(ContextRedactor):
         if max_chars <= 0:
             raise ValueError("Redaction bound must be positive")
         bounded = str(value)[:max_chars]
-        return SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=[REDACTED]", bounded)
+        bounded = SECRET_ASSIGNMENT.sub(
+            lambda match: f"{match.group(1)}=[REDACTED]", bounded
+        )
+        bounded = BEARER_TOKEN.sub(lambda match: f"{match.group(1)} [REDACTED]", bounded)
+        bounded = URL_USERINFO.sub(r"\1[REDACTED]@", bounded)
+        return KNOWN_TOKEN.sub("[REDACTED]", bounded)
 
     def redact_mapping(self, value: Mapping[str, Any], *, max_chars: int) -> dict:
         result = {}

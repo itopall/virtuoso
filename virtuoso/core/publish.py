@@ -70,6 +70,7 @@ class PublishService:
         allowed_publish_branches: Iterable[str] = (),
         dispatcher_factory: Optional[Callable[[ProjectStore], EventDispatcher]] = None,
         authorization: AuthorizationService,
+        policy_service=None,
     ) -> None:
         self.projects_root = Path(projects_root).resolve()
         self.integration_root = Path(integration_root).resolve()
@@ -79,6 +80,7 @@ class PublishService:
         self.allowed_publish_branches = tuple(allowed_publish_branches)
         self.dispatcher_factory = dispatcher_factory
         self.authorization = authorization
+        self.policy_service = policy_service
 
     def create_publish_proposal(
         self,
@@ -88,6 +90,8 @@ class PublishService:
         *,
         principal: Principal,
     ) -> PublishRecord:
+        if self.policy_service is not None:
+            self.policy_service.require(project_name, "publish.task_publish_enabled")
         project = ProjectStore.from_name(self.projects_root, project_name)
         self._require(
             project,
@@ -341,6 +345,8 @@ class PublishService:
         *,
         principal: Principal,
     ) -> PublishRecord:
+        if self.policy_service is not None:
+            self.policy_service.require(project_name, "publish.task_publish_enabled")
         project = ProjectStore.from_name(self.projects_root, project_name)
         self._require(
             project,

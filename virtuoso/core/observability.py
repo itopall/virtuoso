@@ -25,6 +25,74 @@ class SpanKind(str, Enum):
     PUBLISH = "publish"
 
 
+class SystemHealthStatus(str, Enum):
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    OPERATOR_ATTENTION = "operator_attention"
+
+
+@dataclass(frozen=True)
+class HealthCheck:
+    name: str
+    status: str
+    summary: str
+    details: dict
+
+    def __post_init__(self) -> None:
+        if self.status not in {"pass", "warning", "attention"}:
+            raise ValueError("health_check_status_invalid")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SystemHealthReport:
+    schema_version: int
+    status: SystemHealthStatus
+    generated_at: str
+    checks: Tuple[HealthCheck, ...]
+    warning_count: int
+    attention_count: int
+
+    def __post_init__(self) -> None:
+        if self.schema_version != 1:
+            raise ValueError("system_health_schema_invalid")
+
+    def to_dict(self) -> dict:
+        value = asdict(self)
+        value["status"] = self.status.value
+        value["checks"] = [item.to_dict() for item in self.checks]
+        return value
+
+
+@dataclass(frozen=True)
+class SupportBundle:
+    schema_version: int
+    generated_at: str
+    generated_by: str
+    sanitized_config: dict
+    health: dict
+    architecture_versions: dict
+    issue_summaries: Tuple[dict, ...]
+    journal_summaries: Tuple[dict, ...]
+    recent_events: Tuple[dict, ...]
+    truncation: dict
+    content_fingerprint: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != 1:
+            raise ValueError("support_bundle_schema_invalid")
+        if not self.content_fingerprint.startswith("sha256:"):
+            raise ValueError("support_bundle_fingerprint_invalid")
+
+    def to_dict(self) -> dict:
+        value = asdict(self)
+        for name in ("issue_summaries", "journal_summaries", "recent_events"):
+            value[name] = list(value[name])
+        return value
+
+
 @dataclass(frozen=True)
 class TraceContext:
     trace_id: str

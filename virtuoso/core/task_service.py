@@ -174,8 +174,6 @@ from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
 from .remote_delivery_service import RemoteDeliveryService, REMOTE_DELIVERY_EVENTS
 from .project_policy import SystemPolicyBounds
 from .project_policy_service import ProjectPolicyService, POLICY_EVENTS
-from virtuoso.remote.git import GitRemoteDeliveryProvider
-from virtuoso.remote.github import GhCliPullRequestProvider
 from virtuoso.storage.retention import preserve_all_retention_policy
 
 
@@ -467,6 +465,9 @@ class CoordinationService:
         allowed_remotes=(),
         default_remote: Optional[str] = None,
         remote_operation_timeout_seconds: int = 30,
+        remote_git_provider=None,
+        remote_pr_provider=None,
+        system_config_summary: Optional[dict] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.projects_root = Path(projects_root).resolve()
@@ -505,6 +506,23 @@ class CoordinationService:
             raise ValueError("Diff limit must be positive")
         self.review_mode = review_mode
         self.max_diff_bytes = max_diff_bytes
+        self.system_config_summary = dict(system_config_summary or {
+            "schema_version": 1,
+            "supervisor_enabled": True,
+            "max_parallel_tasks": 1,
+            "workspace_mode": workspace_mode,
+            "review_mode": review_mode,
+            "remote_delivery_enabled": bool(remote_delivery_enabled),
+            "github_pr_enabled": bool(github_pr_enabled),
+            "allowed_remote_count": len(tuple(allowed_remotes)),
+            "publish_target_count": len(tuple(allowed_publish_branches)),
+        })
+        self.system_config_summary.setdefault(
+            "remote_git_provider_configured", remote_git_provider is not None
+        )
+        self.system_config_summary.setdefault(
+            "remote_pr_provider_configured", remote_pr_provider is not None
+        )
         self.runtime = RuntimeStore(self.projects_root)
         self.authorization = authorization or development_authorization()
         limits_for_policy = artifact_limits or ArtifactLimits()
@@ -536,6 +554,7 @@ class CoordinationService:
                 allowed_publish_branches=allowed_publish_branches,
                 dispatcher_factory=self._dispatcher,
                 authorization=self.authorization,
+                policy_service=self.policy_service,
             )
             if publish_vcs is not None
             and validation_pipeline is not None
@@ -581,12 +600,8 @@ class CoordinationService:
         self.remote_delivery_service = RemoteDeliveryService(
             projects_root=self.projects_root,
             authorization=self.authorization,
-            git_provider=GitRemoteDeliveryProvider(
-                timeout_seconds=remote_operation_timeout_seconds
-            ),
-            pr_provider=GhCliPullRequestProvider(
-                timeout_seconds=remote_operation_timeout_seconds
-            ),
+            git_provider=remote_git_provider,
+            pr_provider=remote_pr_provider,
             dispatcher_factory=self._dispatcher,
             runtime=self.runtime,
             enabled=remote_delivery_enabled,
@@ -603,6 +618,7 @@ class CoordinationService:
             dispatcher_factory=self._dispatcher,
             cost_rates=usage_cost_rates or UsageCostRates(),
             policy_service=self.policy_service,
+            system_config_summary=self.system_config_summary,
         )
         self.plan_publish_service = (
             PlanPublishService(
@@ -614,6 +630,7 @@ class CoordinationService:
                 authorization=self.authorization,
                 dispatcher_factory=self._dispatcher,
                 allowed_publish_branches=allowed_publish_branches,
+                policy_service=self.policy_service,
             )
             if publish_vcs is not None and validation_pipeline is not None
             else None
@@ -1074,6 +1091,14 @@ class CoordinationService:
 
     def get_operations_dashboard(self,*,principal):
         return self.observability_service.operations(principal=principal)
+
+    def get_system_health_report(self, *, principal):
+        return self.observability_service.system_health(principal=principal).to_dict()
+
+    def export_support_bundle(self, *, principal, limit=50):
+        return self.observability_service.export_support_bundle(
+            principal=principal, limit=limit
+        ).to_dict()
 
     def export_execution_replay(self,project_name,task_id,attempt,*,principal,format="json"):
         self.policy_service.require(project_name,"observability.replay_export_enabled")

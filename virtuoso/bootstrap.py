@@ -23,6 +23,8 @@ from .vcs.base import VCSAdapter
 from .vcs.git import GitAdapter
 from .vcs.worktree import GitWorktreeManager
 from .vcs.publish import GitPublishManager
+from .remote.git import GitRemoteDeliveryProvider
+from .remote.github import GhCliPullRequestProvider
 
 
 def create_service(
@@ -134,6 +136,13 @@ def create_service(
         allowed_remotes=settings.allowed_remotes,
         default_remote=settings.default_remote,
         remote_operation_timeout_seconds=settings.remote_operation_timeout_seconds,
+        remote_git_provider=GitRemoteDeliveryProvider(
+            timeout_seconds=settings.remote_operation_timeout_seconds
+        ),
+        remote_pr_provider=GhCliPullRequestProvider(
+            timeout_seconds=settings.remote_operation_timeout_seconds
+        ),
+        system_config_summary=settings.sanitized_summary(),
     )
 
 

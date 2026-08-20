@@ -55,6 +55,7 @@ class PlanPublishService:
         authorization: AuthorizationService,
         dispatcher_factory,
         allowed_publish_branches=(),
+        policy_service=None,
     ):
         self.projects_root = Path(projects_root).resolve()
         self.integration_root = Path(integration_root).resolve()
@@ -63,6 +64,7 @@ class PlanPublishService:
         self.authorization = authorization
         self.dispatcher_factory = dispatcher_factory
         self.allowed_publish_branches = tuple(allowed_publish_branches)
+        self.policy_service = policy_service
 
     def create_integration(self, project_name, goal_id, version_id, target_branch=None, *, principal):
         project = ProjectStore.from_name(self.projects_root, project_name)
@@ -241,6 +243,8 @@ class PlanPublishService:
         )
 
     def create_publish_proposal(self, project_name, goal_id, integration_id, *, principal):
+        if self.policy_service is not None:
+            self.policy_service.require(project_name, "publish.plan_publish_enabled")
         project = ProjectStore.from_name(self.projects_root, project_name)
         self.authorization.require(principal, Capability.PLAN_PUBLISH_PROPOSE, project_name)
         store = PlanStore(project)
@@ -340,6 +344,8 @@ class PlanPublishService:
         ))
 
     def publish(self, project_name, goal_id, publish_id, *, principal):
+        if self.policy_service is not None:
+            self.policy_service.require(project_name, "publish.plan_publish_enabled")
         project = ProjectStore.from_name(self.projects_root, project_name)
         self.authorization.require(principal, Capability.PLAN_PUBLISH_EXECUTE, project_name)
         store = PlanStore(project)
