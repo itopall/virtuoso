@@ -20,6 +20,31 @@ class AgentTaskCapability(str, Enum):
 
 DEFAULT_TASK_CAPABILITIES = (AgentTaskCapability.CODE_MODIFY,)
 
+MUTATION_REQUIRED_CAPABILITIES = frozenset(
+    {
+        AgentTaskCapability.CODE_GENERATE,
+        AgentTaskCapability.CODE_MODIFY,
+        AgentTaskCapability.CODE_REFACTOR,
+        AgentTaskCapability.CODE_DEBUG,
+        AgentTaskCapability.TEST_WRITE,
+        AgentTaskCapability.TEST_FIX,
+        AgentTaskCapability.DOCUMENTATION_WRITE,
+    }
+)
+
+
+def requires_workspace_mutation(values: Iterable[str | AgentTaskCapability]) -> bool:
+    return bool(
+        set(
+            parse_agent_capabilities(
+                values,
+                field_name="completion_required_capabilities",
+                allow_empty=True,
+            )
+        )
+        & MUTATION_REQUIRED_CAPABILITIES
+    )
+
 
 def parse_agent_capabilities(
     values: Iterable[str | AgentTaskCapability],

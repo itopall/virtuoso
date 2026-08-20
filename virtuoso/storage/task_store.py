@@ -736,6 +736,12 @@ class TaskStore:
 
             run.state.exit_code = execution.exit_code
             run.state.error_type = execution.error_type
+            run.state.process_success = execution.process_success
+            run.state.completion_evidence = (
+                execution.completion_evidence.to_dict()
+                if execution.completion_evidence is not None
+                else None
+            )
             run.state.finished_at = execution.finished_at or now
             run.state.heartbeat_at = now
             if resolved_status == TaskStatus.CANCELLED or execution.error_type == "cancelled":
@@ -900,6 +906,8 @@ class TaskStore:
                 "workspace_path": run.workspace_path,
                 "branch": run.workspace_branch,
                 "base_revision": run.workspace_base_revision,
+                "process_success": run.process_success,
+                "completion_evidence": run.completion_evidence,
             },
             delivery_status="delivered" if delivered else "pending",
             delivery_attempts=0,

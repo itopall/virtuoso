@@ -139,7 +139,9 @@ def agent_registry(*, writing=False):
     registry.register_instance(codex, adapter)
     registry.register_instance(
         claude,
-        AvailableAdapter("claude", [ExecutionResult(True, "claude", 0, stdout="done")] * 4),
+        WritingAdapter("claude") if writing else AvailableAdapter(
+            "claude", [ExecutionResult(True, "claude", 0, stdout="done")] * 4
+        ),
     )
     return registry
 

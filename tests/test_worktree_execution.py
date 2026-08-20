@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -7,7 +8,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fakes import ScriptAdapter
+from virtuoso.agents.antigravity import AntigravityAdapter
+from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
+from virtuoso.agents.capabilities import AgentTaskCapability
+from virtuoso.agents.claude import ClaudeAdapter
+from virtuoso.agents.codex import CodexAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.authorization import Principal
 from virtuoso.core.models import ExecutionResult, TaskStatus, WorkspaceStatus
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
@@ -15,6 +22,7 @@ from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.vcs.worktree import GitWorktreeManager
@@ -106,6 +114,7 @@ class RetryWorkspaceAdapter:
                 stderr="retry reused dirty workspace",
                 error_type="workspace_invalid",
             )
+        (workspace / "retry-success.txt").write_text("done\n", encoding="utf-8")
         return ExecutionResult(True, "worker", 0, stdout="retry succeeded")
 
 
@@ -142,6 +151,60 @@ class SecondaryFallbackAdapter:
                 error_type="workspace_invalid",
             )
         return ExecutionResult(True, "secondary", 0, stdout="continued")
+
+
+class NoEffectThenWriteAdapter:
+    def __init__(self, write_on_call=None):
+        self.calls = 0
+        self.write_on_call = write_on_call
+
+    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+        self.calls += 1
+        if self.calls == self.write_on_call:
+            (Path(execution_path) / "effect.txt").write_text(
+                "required effect\n", encoding="utf-8"
+            )
+        return ExecutionResult(True, "worker", 0, stdout="process completed")
+
+
+class ContextAwareWritingAdapter(BaseAgentAdapter):
+    def __init__(self, key="worker"):
+        super().__init__(key, key, sys.executable, 5)
+        self.prompts = []
+        self.deliveries = []
+
+    def detect(self):
+        return AgentCapability(True, sys.executable, "python", True)
+
+    def execute(
+        self,
+        task_path,
+        project_path,
+        *,
+        control=None,
+        execution_path=None,
+        execution_context=None,
+    ):
+        self.deliveries.append(execution_context)
+        return super().execute(
+            task_path,
+            project_path,
+            control=control,
+            execution_path=execution_path,
+            execution_context=execution_context,
+        )
+
+    def build_command(self, executable, prompt, project_path):
+        self.prompts.append(prompt)
+        script = (
+            "from pathlib import Path; "
+            "Path('calculator.py').write_text('def add(a, b):\\n    return a + b\\n\\n'"
+            "+ 'def subtract(a, b):\\n    return a - b\\n'); "
+            "Path('test_calculator.py').write_text('from calculator import add, subtract\\n'"
+            "+ 'def test_add(): assert add(2, 3) == 5\\n'"
+            "+ 'def test_subtract(): assert subtract(5, 3) == 2\\n')"
+        )
+        return [executable, "-c", script]
 
 
 class WorktreeExecutionTests(unittest.TestCase):
@@ -349,6 +412,156 @@ class WorktreeExecutionTests(unittest.TestCase):
             len(list(TaskStore(self.project).iter_runs(submission.task_id))), 2
         )
 
+    def test_frozen_context_is_delivered_inline_without_canonical_ai_access(self):
+        self.project.context_path.write_text(
+            "Pilot calculator project. API_TOKEN=super-secret\n", encoding="utf-8"
+        )
+        self.project.conventions_path.write_text(
+            "Use small tested Python functions.\n", encoding="utf-8"
+        )
+        self.project.handoff_path.write_text(
+            "Preserve README.md.\n", encoding="utf-8"
+        )
+        adapter = ContextAwareWritingAdapter()
+        service = self.service(adapter)
+        submission = service.submit_task(
+            "Create calculator.py with add and subtract plus unit tests.",
+            project_name="demo",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        first = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(first.success, first.result.stderr)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertEqual(len(adapter.deliveries), 1)
+        delivery = adapter.deliveries[0]
+        prompt = adapter.prompts[0]
+        self.assertIsNotNone(delivery)
+        self.assertIn("Create calculator.py", prompt)
+        self.assertIn("Pilot calculator project", prompt)
+        self.assertIn("Use small tested Python functions", prompt)
+        self.assertIn("Preserve README.md", prompt)
+        self.assertIn("API_TOKEN=[REDACTED]", prompt)
+        self.assertNotIn("super-secret", prompt)
+        self.assertNotIn(str(self.project.ai_dir), prompt)
+        self.assertNotIn("/.ai/", prompt)
+        self.assertLessEqual(
+            len(delivery.rendered.encode("utf-8")),
+            service.artifact_service.limits.max_handoff_context_bytes,
+        )
+        details = service.get_task("demo", submission.task_id)
+        workspace = details.workspaces[-1]
+        workspace_path = self.manager.workspace_path(workspace)
+        self.assertEqual(
+            set(workspace.changed_files), {"calculator.py", "test_calculator.py"}
+        )
+        self.assertFalse((workspace_path / ".virtuoso-context").exists())
+        first_context_path = (
+            self.project.tasks_dir
+            / submission.task_id
+            / "execution-context"
+            / "attempt_001.md"
+        )
+        frozen_first = first_context_path.read_bytes()
+
+        TaskStore(self.project).requeue_for_review(
+            submission.task_id, "Add explicit boundary cases"
+        )
+        second = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(second.success, second.result.stderr)
+        self.assertIn("Add explicit boundary cases", adapter.prompts[-1])
+        self.assertEqual(first_context_path.read_bytes(), frozen_first)
+        for adapter_type in (ClaudeAdapter, CodexAdapter, AntigravityAdapter):
+            candidate = adapter_type("vendor", "Vendor", "vendor", 1)
+            vendor_prompt = candidate.build_prompt(
+                Path(".ai/tasks/task/task.md"),
+                execution_root=workspace_path,
+                execution_context=delivery,
+            )
+            self.assertIn(delivery.delivery_fingerprint, vendor_prompt)
+            self.assertIn("Create calculator.py", vendor_prompt)
+            self.assertNotIn(str(self.project.ai_dir), vendor_prompt)
+
+    def test_code_modify_exit_zero_without_diff_is_incomplete_and_retry_is_new(self):
+        adapter = NoEffectThenWriteAdapter(write_on_call=2)
+        service = self.service(adapter)
+        submission = service.submit_task("modify code", project_name="demo")
+
+        first = service.execute_task("demo", submission.task_id)
+
+        self.assertFalse(first.success)
+        self.assertEqual(first.result.exit_code, 0)
+        self.assertTrue(first.result.process_success)
+        self.assertEqual(first.result.error_type, "no_required_changes")
+        self.assertEqual(
+            first.result.completion_evidence.effective_outcome.value, "incomplete"
+        )
+        task_store = TaskStore(self.project)
+        self.assertEqual(
+            task_store.get_task(submission.task_id).state.status, TaskStatus.FAILED
+        )
+        attempt_path = (
+            self.project.tasks_dir
+            / submission.task_id
+            / "attempts"
+            / "attempt_001.json"
+        )
+        historical = attempt_path.read_bytes()
+        attempt = task_store.get_attempt(submission.task_id, 1)
+        self.assertTrue(attempt["process_success"])
+        self.assertEqual(
+            attempt["completion_evidence"]["workspace_effect"], "no_changes"
+        )
+        details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.validations, [])
+        self.assertEqual(details.reviews, [])
+        workspace = details.workspaces[-1]
+        with self.assertRaisesRegex(InvalidReviewTransition, "no_required_changes"):
+            service.snapshot_workspace(
+                "demo", workspace.workspace_id, principal=Principal.local_operator()
+            )
+        with self.assertRaisesRegex(
+            InvalidReviewTransition, "Workspace has not been validated/reviewed"
+        ):
+            service.review_task(
+                "demo",
+                submission.task_id,
+                "accepted",
+                principal=Principal.local_operator(),
+            )
+        self.assertEqual(service.get_task("demo", submission.task_id).publishes, [])
+
+        service.retry_task("demo", submission.task_id)
+        second = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(second.success, second.result.stderr)
+        self.assertEqual(second.result.completion_evidence.workspace_effect.value, "changes_present")
+        self.assertEqual(attempt_path.read_bytes(), historical)
+        self.assertEqual(task_store.get_task(submission.task_id).state.attempt, 2)
+
+    def test_read_only_requirement_can_complete_with_zero_workspace_diff(self):
+        selected = definition(
+            capabilities=(AgentTaskCapability.RESEARCH_PERFORM,)
+        )
+        registry = AgentRegistry([selected], default_agent="worker")
+        registry.register_instance(selected, NoEffectThenWriteAdapter())
+        service = self.service(None, registry=registry)
+        submission = service.submit_task(
+            "inspect existing behavior",
+            project_name="demo",
+            required_capabilities=["research.perform"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        evidence = outcome.result.completion_evidence
+        self.assertFalse(evidence.mutation_required)
+        self.assertEqual(evidence.workspace_effect.value, "no_changes")
+        self.assertEqual(evidence.effective_outcome.value, "completed")
+
     def test_cancel_one_parallel_process_preserves_both_workspaces(self):
         selected = definition(
             "script",
@@ -358,7 +571,13 @@ class WorktreeExecutionTests(unittest.TestCase):
         )
         registry = AgentRegistry([selected], default_agent="script")
         registry.register_instance(
-            selected, ScriptAdapter("script", "import time; time.sleep(1)", 5)
+            selected,
+            ScriptAdapter(
+                "script",
+                "from pathlib import Path; Path('result.txt').write_text('done\\n'); "
+                "import time; time.sleep(1)",
+                5,
+            ),
         )
         service = self.service(None, registry=registry)
         first = service.submit_task("cancel", project_name="demo")

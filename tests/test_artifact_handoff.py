@@ -62,15 +62,24 @@ class ArtifactProducingAdapter(dag_tests.DagAdapter):
         super().__init__(key, [])
         self.contexts = []
 
-    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+    def execute(
+        self,
+        task_path,
+        project_path,
+        *,
+        control=None,
+        execution_path=None,
+        execution_context=None,
+    ):
         task_text = Path(task_path).read_text(encoding="utf-8")
-        task_root = Path(task_path).parent
-        state = json.loads((task_root / "state.json").read_text(encoding="utf-8"))
-        context_path = task_root / "execution-context" / f"attempt_{state['attempt']:03d}.md"
-        self.contexts.append(context_path.read_text(encoding="utf-8"))
+        self.contexts.append(execution_context.rendered)
         result = super().execute(
             task_path, project_path, control=control, execution_path=execution_path
         )
+        if result.success and "# Testing" in task_text:
+            (Path(execution_path) / "artifact_handoff_test.py").write_text(
+                "def test_reference_available():\n    assert True\n", encoding="utf-8"
+            )
         if result.success and "# Architecture" in task_text:
             (Path(execution_path) / ".virtuoso-artifacts.json").write_text(
                 json.dumps(artifact_manifest()), encoding="utf-8"

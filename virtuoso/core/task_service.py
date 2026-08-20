@@ -13,6 +13,7 @@ from typing import Callable, Iterable, List, Optional
 from virtuoso.agents.capabilities import (
     AgentTaskCapability,
     parse_agent_capabilities,
+    requires_workspace_mutation,
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.agents.roles import parse_agent_roles
@@ -114,6 +115,8 @@ from .authorization import (
     development_authorization,
 )
 from .models import (
+    CompletionEvidence,
+    EffectiveExecutionOutcome,
     RETRYABLE_ERROR_TYPES,
     Event,
     ExecutionResult,
@@ -123,6 +126,7 @@ from .models import (
     TaskState,
     TaskStatus,
     WorkspaceState,
+    WorkspaceEffect,
     ValidationResult,
     ValidationStatus,
     PublishRecord,
@@ -2056,13 +2060,73 @@ class CoordinationService:
         artifact_manifest = None
         delegation_manifest = None
         def create_execution_context(attempt: int, run_id: str, selected_agent: str):
-            return self.artifact_service.create_execution_context(
+            return self.artifact_service.create_execution_context_delivery(
                 project,
                 record.state.id,
                 attempt,
                 run_id,
                 selected_agent,
                 workspace=workspace,
+            )
+
+        def collect_completion_evidence(result: ExecutionResult):
+            nonlocal artifact_manifest, delegation_manifest, completed_workspace
+            if execution_path is None or workspace is None or manager is None:
+                return CompletionEvidence(
+                    1,
+                    bool(result.process_success),
+                    False,
+                    WorkspaceEffect.NOT_EVALUATED,
+                    EffectiveExecutionOutcome.COMPLETED,
+                    (),
+                    "workspace_effect_not_applicable",
+                )
+            artifact_manifest = self._take_artifact_manifest(project, execution_path)
+            delegation_manifest = self._take_delegation_manifest(project, execution_path)
+            completed_workspace = manager.complete_workspace(
+                project, record.state.id, workspace.workspace_id
+            )
+            if completed_workspace.status.value != "completed":
+                self.runtime.record_issue(
+                    project=project.project_name,
+                    path=completed_workspace.path,
+                    record_type="workspace_state",
+                    error=(
+                        completed_workspace.last_error
+                        or "Workspace diff collection failed"
+                    ),
+                )
+                raise ValueError(
+                    completed_workspace.last_error or "workspace_completion_failed"
+                )
+            changed_files = tuple(sorted(completed_workspace.changed_files))
+            mutation_required = requires_workspace_mutation(required_capabilities)
+            if mutation_required and not changed_files:
+                return CompletionEvidence(
+                    1,
+                    bool(result.process_success),
+                    True,
+                    WorkspaceEffect.NO_CHANGES,
+                    EffectiveExecutionOutcome.INCOMPLETE,
+                    (),
+                    "required code modification produced no workspace changes",
+                )
+            return CompletionEvidence(
+                1,
+                bool(result.process_success),
+                mutation_required,
+                (
+                    WorkspaceEffect.CHANGES_PRESENT
+                    if changed_files
+                    else WorkspaceEffect.NO_CHANGES
+                ),
+                EffectiveExecutionOutcome.COMPLETED,
+                changed_files,
+                (
+                    "required workspace changes are present"
+                    if mutation_required
+                    else "workspace mutation was not required"
+                ),
             )
 
         try:
@@ -2077,16 +2141,25 @@ class CoordinationService:
                 execution_path=execution_path,
                 required_capabilities=required_capabilities,
                 execution_context_factory=create_execution_context,
+                completion_evidence_factory=(
+                    collect_completion_evidence if workspace is not None else None
+                ),
             )
             if execution_path is not None:
-                artifact_manifest = self._take_artifact_manifest(
-                    project, execution_path
-                )
-                delegation_manifest = self._take_delegation_manifest(
-                    project, execution_path
-                )
+                if artifact_manifest is None:
+                    artifact_manifest = self._take_artifact_manifest(
+                        project, execution_path
+                    )
+                if delegation_manifest is None:
+                    delegation_manifest = self._take_delegation_manifest(
+                        project, execution_path
+                    )
         finally:
-            if workspace is not None and manager is not None:
+            if (
+                workspace is not None
+                and manager is not None
+                and completed_workspace is None
+            ):
                 try:
                     completed_workspace = manager.complete_workspace(
                         project, record.state.id, workspace.workspace_id
@@ -2257,6 +2330,16 @@ class CoordinationService:
             raise ValueError(f"Workspace not found: {workspace_id}")
         return matches[0]
 
+    @staticmethod
+    def _task_requires_workspace_mutation(project: ProjectStore, task: TaskState) -> bool:
+        capabilities = task.required_capabilities
+        if task.requirement_resolution_id:
+            resolution = RequirementStore(project).get(
+                task.id, task.requirement_resolution_id
+            )
+            capabilities = resolution.required_capabilities
+        return requires_workspace_mutation(capabilities)
+
     def validate_workspace(self, project_name: str, workspace_id: str):
         if self.validation_pipeline is None:
             raise ValueError("Validation pipeline is unavailable")
@@ -2264,6 +2347,9 @@ class CoordinationService:
         workspace = self._workspace(project, workspace_id)
         if workspace.status.value != "completed":
             raise ValueError("Only completed workspaces can be validated")
+        task = TaskStore(project).get_task(workspace.task_id).state
+        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+            raise ValueError("no_required_changes")
         dispatcher = self._dispatcher(project)
         dispatcher.emit(
             Event(
@@ -2347,6 +2433,9 @@ class CoordinationService:
         workspace = self._workspace(project, workspace_id)
         if workspace.status.value != "completed":
             raise ValueError("Only completed workspaces can be revalidated")
+        task = TaskStore(project).get_task(workspace.task_id).state
+        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+            raise InvalidReviewTransition("no_required_changes")
         _, review = self._review_context(project, workspace)
         if review.status not in {ReviewStatus.PENDING, ReviewStatus.IN_REVIEW}:
             raise InvalidReviewTransition("Only pending review can be revalidated")
@@ -2425,6 +2514,9 @@ class CoordinationService:
         workspace = self._workspace(project, workspace_id)
         if self.workspace_manager is None:
             raise ValueError("Workspace manager is unavailable")
+        task = TaskStore(project).get_task(workspace.task_id).state
+        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+            raise InvalidReviewTransition("no_required_changes")
         validation, review = self._review_context(project, workspace)
         if validation.status != ValidationStatus.PASSED:
             raise InvalidReviewTransition("Validation has not passed")

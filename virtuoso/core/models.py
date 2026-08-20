@@ -32,6 +32,18 @@ class RunStatus(str, Enum):
     ORPHANED = "orphaned"
 
 
+class WorkspaceEffect(str, Enum):
+    CHANGES_PRESENT = "changes_present"
+    NO_CHANGES = "no_changes"
+    NOT_EVALUATED = "not_evaluated"
+
+
+class EffectiveExecutionOutcome(str, Enum):
+    COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
+    PROCESS_FAILED = "process_failed"
+
+
 class WorkspaceStatus(str, Enum):
     CREATING = "creating"
     READY = "ready"
@@ -170,6 +182,8 @@ class RunState:
     finished_at: Optional[str] = None
     exit_code: Optional[int] = None
     error_type: Optional[str] = None
+    process_success: Optional[bool] = None
+    completion_evidence: Optional[Dict[str, Any]] = None
     requested_outcome: Optional[str] = None
     effective_outcome: Optional[str] = None
     finalization_reason: Optional[str] = None
@@ -527,6 +541,28 @@ class CleanupResult:
     reason: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class CompletionEvidence:
+    schema_version: int
+    process_success: bool
+    mutation_required: bool
+    workspace_effect: WorkspaceEffect
+    effective_outcome: EffectiveExecutionOutcome
+    changed_files: tuple[str, ...] = ()
+    reason: str = ""
+
+    @property
+    def allows_completion(self) -> bool:
+        return self.effective_outcome == EffectiveExecutionOutcome.COMPLETED
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = asdict(self)
+        payload["workspace_effect"] = self.workspace_effect.value
+        payload["effective_outcome"] = self.effective_outcome.value
+        payload["changed_files"] = list(self.changed_files)
+        return payload
+
+
 @dataclass
 class ExecutionResult:
     success: bool
@@ -540,9 +576,14 @@ class ExecutionResult:
     duration_seconds: float = 0.0
     provider_reported_usage: Optional[Dict[str, int]] = None
     usage_source: Optional[str] = None
+    process_success: Optional[bool] = None
+    completion_evidence: Optional[CompletionEvidence] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.completion_evidence is not None:
+            payload["completion_evidence"] = self.completion_evidence.to_dict()
+        return payload
 
 
 @dataclass

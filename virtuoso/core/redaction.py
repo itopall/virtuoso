@@ -6,11 +6,11 @@ from typing import Any, Mapping
 
 
 SECRET_KEY = re.compile(
-    r"(?:api[_-]?key|token|password|passwd|secret|credential|private[_-]?key)",
+    r"(?:api[_-]?(?:key|token)|token|password|passwd|secret|credential|private[_-]?key)",
     re.IGNORECASE,
 )
 SECRET_ASSIGNMENT = re.compile(
-    r"(?im)\b(api[_-]?key|token|password|passwd|secret|credential|private[_-]?key)"
+    r"(?im)\b(api[_-]?(?:key|token)|token|password|passwd|secret|credential|private[_-]?key)"
     r"\s*[:=]\s*([^\s,;]+)"
 )
 BEARER_TOKEN = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2}")

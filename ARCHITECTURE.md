@@ -173,9 +173,12 @@ state. Each workspace is validated against its canonical repository's Git
 common directory, expected branch, configured root, and real path.
 
 If `.ai` files are tracked by the repository, per-worktree sparse checkout
-excludes `/.ai/`. No independent coordination snapshot is materialized inside
-the workspace. Agents receive the canonical absolute task and `.ai` context
-paths in their prompt while their file-edit CWD remains the worktree.
+excludes `/.ai/`. Canonical coordination metadata remains outside the sandbox.
+Before process launch, the application composes a bounded, redacted, immutable
+`ExecutionContextDelivery` from the frozen attempt manifest and passes its
+rendered content inline to every context-aware adapter. The agent prompt contains
+no canonical `.ai` path and requires all file access to remain inside the task
+worktree. No derived context file is added to the worktree or product diff.
 
 ## Workspace lifecycle
 
@@ -810,6 +813,12 @@ scale; no database or secondary index was introduced.
 validation, prompt construction, vendor argv construction, execution, and result
 normalization. `ProcessRunner` provides argv execution, cwd, environment overlay,
 stdout/stderr capture, and timeout without `shell=True`.
+
+An isolated execution requires a typed `ExecutionContextDelivery`. Context
+composition is application-level and vendor-neutral; Claude, Codex, Antigravity,
+and future adapters receive the same bounded snapshot. Vendor adapters do not
+read canonical coordination files. Process success is recorded separately from
+task completion evidence.
 
 Agents are configured in `config/agents.json` with a dynamic class import path.
 The Web agent list, CLI validation, fallback, and Telegram default all use the
@@ -2349,6 +2358,12 @@ routing decision IDs, dependency snapshots, accepted handoffs, redacted project
 context version, attempt/run, agent, and canonical content fingerprint. This
 answers which authorized information an agent could see for that attempt.
 
+The rendered view includes the bounded task description, resolved requirements,
+project context, conventions, handoff, rework feedback, dependency snapshots,
+and accepted artifact handoffs. `ExecutionContextDelivery` binds that exact view
+to the context and attempt fingerprints and delivers it inline; canonical `.ai`
+remains the authoritative record and is not exposed to the agent sandbox.
+
 ## Context freezing
 
 The context ID is deterministic per task attempt. Retrying the same authoritative
@@ -2356,6 +2371,19 @@ attempt reconciles the exact record and missing rendered companion; changed
 inputs collide and fail closed rather than overwrite. Handoffs cannot be added
 to a running target, so no artifact injection occurs mid-process. A changed
 input belongs to a later attempt and context.
+
+## Completion evidence
+
+An agent process exit code is process evidence, not task completion. For
+capabilities that require repository mutation (`code.*`, `test.write`,
+`test.fix`, and `documentation.write`), Virtuoso completes and inspects the
+worktree before finalizing the run. Exit zero with no product changes records a
+typed `CompletionEvidence` with `workspace_effect=no_changes` and
+`effective_outcome=incomplete`, then fails the task as `no_required_changes`.
+Read-only/research requirements may complete with an empty diff. Internal
+artifact/delegation proposal manifests are removed before diff collection and
+never count as product effect. Validation, snapshot, review, and publish cannot
+promote a mutation-required empty workspace.
 
 ## Artifact redaction
 

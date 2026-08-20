@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import inspect
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
 
@@ -18,7 +19,7 @@ from .events import (
     TASK_FAILED,
     TASK_STARTED,
 )
-from .models import Event, ExecutionResult, TaskStatus
+from .models import CompletionEvidence, Event, ExecutionResult, TaskStatus
 from .outbox import EventOutboxReconciler
 
 
@@ -55,6 +56,9 @@ class Orchestrator:
         execution_path: Optional[Path] = None,
         required_capabilities: Iterable[str | AgentTaskCapability] = (),
         execution_context_factory: Optional[Callable[[int, str, str], Any]] = None,
+        completion_evidence_factory: Optional[
+            Callable[[ExecutionResult], CompletionEvidence]
+        ] = None,
     ) -> OrchestrationOutcome:
         record = task_store.get_task(task_id)
         return self._execute(
@@ -70,6 +74,7 @@ class Orchestrator:
                 allow_empty=True,
             ),
             execution_context_factory=execution_context_factory,
+            completion_evidence_factory=completion_evidence_factory,
         )
 
     def execute_path(
@@ -84,6 +89,7 @@ class Orchestrator:
             execution_path=None,
             required_capabilities=(),
             execution_context_factory=None,
+            completion_evidence_factory=None,
         )
 
     def _execute(
@@ -97,6 +103,9 @@ class Orchestrator:
         execution_path: Optional[Path],
         required_capabilities: Iterable[AgentTaskCapability],
         execution_context_factory: Optional[Callable[[int, str, str], Any]],
+        completion_evidence_factory: Optional[
+            Callable[[ExecutionResult], CompletionEvidence]
+        ],
     ) -> OrchestrationOutcome:
         pending = [requested_agent]
         visited = set()
@@ -131,14 +140,15 @@ class Orchestrator:
                     },
                 )
             )
+            execution_context = None
             if execution_context_factory is not None:
                 try:
-                    execution_context_factory(
+                    execution_context = execution_context_factory(
                         attempt_number,
                         tracked.run_id if tracked else f"attempt_{attempt_number}",
                         agent_key,
                     )
-                except (OSError, ValueError) as error:
+                except (OSError, RuntimeError, ValueError) as error:
                     result = ExecutionResult(
                         success=False,
                         agent=agent_key,
@@ -203,22 +213,28 @@ class Orchestrator:
             }
             if execution_path is not None:
                 execution_options["execution_path"] = execution_path
+            if (
+                execution_context is not None
+                and self._accepts_execution_context(adapter)
+            ):
+                execution_options["execution_context"] = execution_context
             result = adapter.execute(
                 task_path, project.project_path, **execution_options
             )
+            if result.process_success is None:
+                result.process_success = bool(result.success and result.exit_code == 0)
             attempts.append(result)
-            if task_store:
-                task_store.record_attempt(
-                    task_id,
-                    attempt_number,
-                    {"attempt": attempt_number, **result.to_dict()},
-                    )
 
             if task_store and (
                 result.error_type == "cancelled"
                 or task_store.get_task(task_id).state.status
                 == TaskStatus.CANCEL_REQUESTED
             ):
+                task_store.record_attempt(
+                    task_id,
+                    attempt_number,
+                    {"attempt": attempt_number, **result.to_dict()},
+                )
                 return self._finish_cancelled(
                     project,
                     task_id,
@@ -227,6 +243,26 @@ class Orchestrator:
                     attempts,
                     task_store,
                     tracked,
+                )
+
+            if result.success and completion_evidence_factory is not None:
+                try:
+                    evidence = completion_evidence_factory(result)
+                    result.completion_evidence = evidence
+                    if not evidence.allows_completion:
+                        result.success = False
+                        result.error_type = "no_required_changes"
+                        result.stderr = evidence.reason or "Required workspace changes were not produced"
+                except (OSError, ValueError) as error:
+                    result.success = False
+                    result.error_type = "completion_evidence_failed"
+                    result.stderr = str(error) or error.__class__.__name__
+
+            if task_store:
+                task_store.record_attempt(
+                    task_id,
+                    attempt_number,
+                    {"attempt": attempt_number, **result.to_dict()},
                 )
 
             if result.success:
@@ -240,6 +276,11 @@ class Orchestrator:
                         "attempt": attempt_number,
                         "exit_code": result.exit_code,
                         "run_id": tracked.run_id if tracked else None,
+                        "process_success": result.process_success,
+                        "completion_evidence": (
+                            result.completion_evidence.to_dict()
+                            if result.completion_evidence else None
+                        ),
                     },
                 )
                 if task_store and tracked:
@@ -265,6 +306,8 @@ class Orchestrator:
                             duration_seconds=result.duration_seconds,
                             provider_reported_usage=result.provider_reported_usage,
                             usage_source=result.usage_source,
+                            process_success=result.process_success,
+                            completion_evidence=result.completion_evidence,
                         )
                         attempts[-1] = result
                         return self._finish_failure(
@@ -289,6 +332,8 @@ class Orchestrator:
                             duration_seconds=result.duration_seconds,
                             provider_reported_usage=result.provider_reported_usage,
                             usage_source=result.usage_source,
+                            process_success=result.process_success,
+                            completion_evidence=result.completion_evidence,
                         )
                         attempts[-1] = cancelled
                         return self._cancelled_outcome(
@@ -417,6 +462,11 @@ class Orchestrator:
                     "error_type": result.error_type,
                     "exit_code": result.exit_code,
                     "run_id": tracked.run_id if tracked else None,
+                    "process_success": result.process_success,
+                    "completion_evidence": (
+                        result.completion_evidence.to_dict()
+                        if result.completion_evidence else None
+                    ),
                 },
             ),
             task_store=task_store,
@@ -448,6 +498,8 @@ class Orchestrator:
             duration_seconds=result.duration_seconds,
             provider_reported_usage=result.provider_reported_usage,
             usage_source=result.usage_source,
+            process_success=result.process_success,
+            completion_evidence=result.completion_evidence,
         )
         attempts[-1] = cancelled
         if tracked:
@@ -525,6 +577,15 @@ class Orchestrator:
         self.events.emit_noncritical(event)
 
     @staticmethod
+    def _accepts_execution_context(adapter: Any) -> bool:
+        parameters = inspect.signature(adapter.execute).parameters.values()
+        return any(
+            item.name == "execution_context"
+            or item.kind == inspect.Parameter.VAR_KEYWORD
+            for item in parameters
+        )
+
+    @staticmethod
     def _event_handler_failure(
         result: ExecutionResult, error: EventDispatchError
     ) -> ExecutionResult:
@@ -540,4 +601,6 @@ class Orchestrator:
             duration_seconds=result.duration_seconds,
             provider_reported_usage=result.provider_reported_usage,
             usage_source=result.usage_source,
+            process_success=result.process_success,
+            completion_evidence=result.completion_evidence,
         )

@@ -174,6 +174,22 @@ class ExecutionContextManifest:
         value=dict(value); value["dependency_snapshots"]=tuple(value.get("dependency_snapshots",())); value["artifact_handoffs"]=tuple(dict(item) for item in value.get("artifact_handoffs",())); value.setdefault("policy_id",None); value.setdefault("policy_version",None); value.setdefault("policy_fingerprint",None); return cls(**value)
 
 
+@dataclass(frozen=True)
+class ExecutionContextDelivery:
+    """Bounded immutable context passed to an agent without canonical path access."""
+
+    schema_version: int
+    context_id: str
+    task_id: str
+    attempt: int
+    content_fingerprint: str
+    delivery_fingerprint: str
+    rendered: str
+
+    def to_dict(self):
+        return asdict(self)
+
+
 class ArtifactValidationError(ValueError): pass
 class ArtifactTransitionError(ValueError): pass
 
