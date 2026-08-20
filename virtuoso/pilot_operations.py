@@ -197,12 +197,44 @@ def run_host_preflight(
     ))
     try:
         registry = AgentRegistry.from_file(settings.agent_config)
-        missing = [item.executable for item in registry.definitions() if shutil.which(item.executable) is None]
+        agents = []
+        unavailable = []
+        for definition in registry.definitions():
+            capability, runtime = registry.inspect(definition.key)
+            available = bool(capability.available and capability.supported)
+            if not available:
+                unavailable.append(definition.key)
+            agents.append({
+                "key": definition.key,
+                "configured_executable": definition.executable,
+                "resolved_executable": capability.executable,
+                "version": capability.version,
+                "available": available,
+                "provisioning_mode": definition.provisioning_mode,
+                "reason": capability.reason,
+                "runtime_requirements": [
+                    {
+                        "name": item.name,
+                        "available": item.available,
+                        "executable": item.executable,
+                        "version": item.version,
+                        "supported": item.supported,
+                        "reason": item.reason,
+                    }
+                    for item in runtime
+                ],
+            })
         checks.append(PilotCheck(
             "agent_executables",
-            PilotCheckStatus.FAIL if missing else PilotCheckStatus.PASS,
-            "Enabled agent executables are available." if not missing else "One or more enabled agent executables are unavailable.",
-            {"enabled_count": len(registry.definitions()), "missing": sorted(set(missing))[:20]},
+            PilotCheckStatus.FAIL if unavailable else PilotCheckStatus.PASS,
+            "Enabled agent executables and runtimes passed version probes."
+            if not unavailable
+            else "One or more enabled agents failed executable or runtime probes.",
+            {
+                "enabled_count": len(registry.definitions()),
+                "unavailable": unavailable[:20],
+                "agents": agents[:20],
+            },
         ))
     except (OSError, ValueError) as error:
         checks.append(PilotCheck("agent_executables", PilotCheckStatus.FAIL, "Agent configuration is unreadable.", {"error": str(error)[:200]}))
@@ -324,14 +356,17 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
             "review_mode": settings.review_mode,
         },
     ))
-    auth_example = settings.authorization_config and Path(settings.authorization_config).name in {
-        "authorization.json", "authorization.pilot.example.json"
-    }
+    auth_example, auth_example_reason = _authorization_example_state(settings)
     checks.append(PilotCheck(
         "example_configuration",
         PilotCheckStatus.WARN if auth_example else PilotCheckStatus.PASS,
         "Example/default authorization configuration is still selected." if auth_example else "A non-example authorization configuration is selected.",
-        {"example_authorization": bool(auth_example)},
+        {
+            "example_authorization": auth_example,
+            "detection": auth_example_reason,
+            "active_path": str(settings.authorization_config)
+            if settings.authorization_config else None,
+        },
     ))
     policy_issues = []
     root = Path(settings.projects_root)
@@ -353,6 +388,33 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
         {"issue_count": len(policy_issues), "issues": policy_issues[:20]},
     ))
     return ConfigValidationReport.create(utc_now(), checks)
+
+
+def _authorization_example_state(settings: Settings) -> Tuple[bool, str]:
+    """Distinguish a template from a customized active policy without name heuristics."""
+    if settings.authorization_config is None:
+        return True, "missing"
+    active = Path(settings.authorization_config)
+    if ".example." in active.name or active.name.endswith(".example.json"):
+        return True, "example_filename"
+    reference = Path(settings.repository_root) / "config" / "authorization.pilot.example.json"
+    try:
+        active_payload = json.loads(active.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        # Schema/read errors are reported by the authoritative authorization check.
+        return False, "active_content_unavailable"
+    try:
+        reference_payload = json.loads(reference.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        # Without the installed reference, production readiness cannot prove that
+        # the active file differs from the example.
+        return True, "reference_content_unavailable"
+    canonical = lambda value: json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    if canonical(active_payload) == canonical(reference_payload):
+        return True, "example_content"
+    return False, "customized_active_content"
 
 
 def settings_from_env_file(path: Path) -> Settings:

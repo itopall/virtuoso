@@ -25,6 +25,16 @@ launcher. Active external-process behavior remains governed by the existing
 bounded process and supervisor lifecycle. Do not shorten the timeout without a
 shutdown drill.
 
+The unit retains `NoNewPrivileges=true`, `PrivateTmp=true`, and
+`ProtectSystem=strict`. Its deterministic `PATH` begins with
+`/opt/virtuoso-agent-runtime/bin` and contains only host-wide system paths; it
+does not inherit a developer login shell or home. The agent runtime is read-only
+under `ProtectSystem=strict`; only `/var/lib/virtuoso` is writable. Do not add a
+developer home to `ReadWritePaths`, do not use `safe.directory=*`, and do not
+relax the unit merely to expose an agent installed for another account.
+`HOME=/var/lib/virtuoso/service-home` is explicit and mode 0700 for supported
+service-user CLI state. It is not part of the default Virtuoso backup scope.
+
 ## Maintenance
 
 ```bash

@@ -1,0 +1,86 @@
+# Pilot agent runtime provisioning
+
+Agent executable availability, runtime dependencies, vendor authentication,
+Virtuoso authorization, and routing capability are separate contracts. Passing
+one never implies another.
+
+## Service-safe layout
+
+The packaged pilot configuration uses:
+
+```text
+/opt/virtuoso-agent-runtime/
+  bin/
+    claude
+    agy
+    codex
+  node/bin/node
+```
+
+This tree is `root:root`, directories are 0755, and executable files are 0755.
+It is readable/executable but not writable by `virtuoso`. It is outside the
+developer's home and outside mutable project data. The systemd unit gives it no
+write exception; `ProtectSystem=strict` keeps it read-only.
+
+The unit sets `HOME=/var/lib/virtuoso/service-home`, a mode-0700 directory owned
+by `virtuoso`. Vendor-supported service authentication may store private CLI
+state there. It is separate from agent binaries and excluded from pilot backup
+by default.
+
+The installer creates only the empty root and `bin` directory. It deliberately
+does not download vendor programs, inspect `/home`, copy an NVM tree, copy CLI
+configuration, or copy credentials. Acquire supported vendor artifacts through
+the operator's approved release/package process and verify them before install.
+For a standalone staged executable, the installation shape is:
+
+```bash
+sudo install -o root -g root -m 0755 /operator/staging/claude /opt/virtuoso-agent-runtime/bin/claude
+sudo install -o root -g root -m 0755 /operator/staging/agy /opt/virtuoso-agent-runtime/bin/agy
+```
+
+Do not substitute paths below a developer account. `/operator/staging/...` is a
+placeholder for a reviewed, non-home release staging location.
+
+Codex is commonly a JavaScript package. Install a supported Node runtime (the
+pilot template requires Node 16 or newer) at
+`/opt/virtuoso-agent-runtime/node/bin/node`, install the reviewed Codex package
+under the same root, and place a root-owned launcher named `codex` in `bin` that
+execs those two absolute paths. The configuration-driven runtime probe catches
+the Ubuntu 22.04 system Node 12 mismatch even if a wrapper happens to exist.
+
+## Extensible configuration contract
+
+Each enabled `agents.json` entry declares its adapter, executable, routing
+capabilities and roles, `provisioning_mode`, and zero or more
+`runtime_requirements`. A requirement supplies a name, executable, version argv,
+and optional minimum version. There is no Claude/Codex/Antigravity branch in the
+installer or preflight. A future CLI agent is added through an adapter and one
+typed config entry; an externally provisioned standalone binary needs no
+installer rewrite.
+
+Absolute executable paths are recommended for pilot service configuration.
+`external` means the operator/package system owns the executable. `managed`
+means the deployment release process owns a verified artifact under the agent
+runtime root; Phase 24 does not download or update either mode automatically.
+
+Run the probes in the exact service identity and environment:
+
+```bash
+sudo -u virtuoso env PATH=/opt/virtuoso-agent-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin \
+  /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/pilot_preflight.py \
+  --env-file /etc/virtuoso/virtuoso.env --expected-user virtuoso --json
+```
+
+An enabled agent that is missing, returns a non-zero version probe, or fails a
+runtime minimum makes preflight FAIL. Disable an optional agent explicitly in
+`/etc/virtuoso/agents.json`; never fake availability.
+
+## Authentication boundary
+
+CLI authentication is vendor-specific and belongs to the `virtuoso` service
+account or an external credential helper/agent. Follow the vendor's supported
+non-interactive service-account procedure. Do not copy developer dotfiles,
+tokens, SSH private keys, NVM state, or credential databases. Authentication is
+not included in pilot backup by default and is not granted by the agent registry.
+After authentication, Virtuoso authorization, project policy, hard invariants,
+domain state, and explicit human action still apply.

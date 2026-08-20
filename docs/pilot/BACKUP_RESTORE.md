@@ -21,7 +21,7 @@ other mutation entry point remains live, then create:
 python3 scripts/pilot_maintenance.py enter --reason "backup"
 sudo systemctl stop virtuoso
 python3 scripts/backup_pilot.py create --destination /backup/virtuoso --project pilot-project \
-  --include-config /etc/virtuoso/authorization.json
+  --include-config /etc/virtuoso/authorization.pilot.json
 ```
 
 The command refuses an active/standby/draining supervisor as well as

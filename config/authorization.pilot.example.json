@@ -67,10 +67,24 @@
       "roles": ["pilot-operator"],
       "projects": ["pilot-project"]
     },
-    "agent:pilot": {
+    "agent:claude-code": {
       "principal_type": "agent",
       "source": "agent",
-      "display_name": "Configured Pilot Coding Agent",
+      "display_name": "Claude Code Agent",
+      "roles": ["pilot-agent"],
+      "projects": ["pilot-project"]
+    },
+    "agent:antigravity": {
+      "principal_type": "agent",
+      "source": "agent",
+      "display_name": "Antigravity Agent",
+      "roles": ["pilot-agent"],
+      "projects": ["pilot-project"]
+    },
+    "agent:codex": {
+      "principal_type": "agent",
+      "source": "agent",
+      "display_name": "Codex Agent",
       "roles": ["pilot-agent"],
       "projects": ["pilot-project"]
     }

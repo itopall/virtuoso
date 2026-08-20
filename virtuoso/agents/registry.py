@@ -2,9 +2,11 @@
 
 import importlib
 import json
+import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple, Type
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 from .base import AgentCapability, BaseAgentAdapter
 from .capabilities import (
@@ -13,10 +15,31 @@ from .capabilities import (
     parse_agent_capabilities,
 )
 from .roles import AgentRole, parse_agent_roles
+from ..process import ProcessRunner
 
 
 class AgentConfigError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class AgentRuntimeRequirement:
+    """A config-driven executable prerequisite for an agent adapter."""
+
+    name: str
+    executable: str
+    version_arguments: Tuple[str, ...] = ("--version",)
+    minimum_version: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AgentRuntimeProbe:
+    name: str
+    available: bool
+    executable: Optional[str]
+    version: Optional[str]
+    supported: bool
+    reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +55,8 @@ class AgentDefinition:
     capabilities: Tuple[AgentTaskCapability, ...] = DEFAULT_TASK_CAPABILITIES
     priority: int = 50
     roles: Tuple[AgentRole, ...] = ()
+    provisioning_mode: str = "external"
+    runtime_requirements: Tuple[AgentRuntimeRequirement, ...] = ()
 
 
 class AgentRegistry:
@@ -79,6 +104,15 @@ class AgentRegistry:
         for key, values in raw_agents.items():
             if not isinstance(values, dict):
                 raise AgentConfigError(f"Agent {key} config must be an object")
+            unknown = set(values) - {
+                "adapter", "display_name", "enabled", "executable",
+                "timeout_seconds", "fallback", "fallback_on", "capabilities",
+                "priority", "roles", "provisioning_mode", "runtime_requirements",
+            }
+            if unknown:
+                raise AgentConfigError(
+                    f"Agent {key} has unknown fields: {', '.join(sorted(unknown))}"
+                )
             try:
                 definition = AgentDefinition(
                     key=key,
@@ -101,6 +135,10 @@ class AgentRegistry:
                     priority=values.get("priority", 50),
                     roles=parse_agent_roles(
                         values.get("roles", ()), field_name=f"agent {key} roles"
+                    ),
+                    provisioning_mode=values.get("provisioning_mode", "external"),
+                    runtime_requirements=_runtime_requirements(
+                        values.get("runtime_requirements", ()), key
                     ),
                 )
             except (TypeError, ValueError) as error:
@@ -145,19 +183,46 @@ class AgentRegistry:
 
     def detect(self, key: str):
         """Return the adapter's existing normalized executable probe result."""
+        return self.inspect(key)[0]
+
+    def inspect(self, key: str):
+        """Probe runtime prerequisites and the adapter exactly once."""
+        runtime_probes = self.probe_runtime_requirements(key)
+        failed = next(
+            (item for item in runtime_probes if not item.available or not item.supported),
+            None,
+        )
+        if failed is not None:
+            return (
+                AgentCapability(
+                    available=False,
+                    executable=None,
+                    version=None,
+                    supported=False,
+                    reason=f"Runtime requirement {failed.name} failed: {failed.reason}",
+                ),
+                runtime_probes,
+            )
         adapter = self.get(key)
         detect = getattr(adapter, "detect", None)
         if detect is None:
             # Backward compatibility for explicitly injected legacy adapters.
             # Config-loaded adapters must still satisfy BaseAgentAdapter.
-            return AgentCapability(
-                available=True,
-                executable="configured-instance",
-                version=None,
-                supported=True,
-                reason="legacy configured adapter instance",
+            return (
+                AgentCapability(
+                    available=True,
+                    executable="configured-instance",
+                    version=None,
+                    supported=True,
+                    reason="legacy configured adapter instance",
+                ),
+                runtime_probes,
             )
-        return detect()
+        return detect(), runtime_probes
+
+    def probe_runtime_requirements(self, key: str) -> Tuple[AgentRuntimeProbe, ...]:
+        definition = self.get_definition(key)
+        return tuple(_probe_runtime_requirement(item) for item in definition.runtime_requirements)
 
     def supports(
         self, key: str, required: Iterable[AgentTaskCapability]
@@ -194,6 +259,15 @@ class AgentRegistry:
             raise AgentConfigError(
                 f"Agent {definition.key} priority must be an integer from 0 to 100"
             )
+        if definition.provisioning_mode not in {"external", "managed"}:
+            raise AgentConfigError(
+                f"Agent {definition.key} provisioning_mode must be external or managed"
+            )
+        names = [item.name for item in definition.runtime_requirements]
+        if len(names) != len(set(names)):
+            raise AgentConfigError(
+                f"Agent {definition.key} runtime requirement names must be unique"
+            )
 
 
 def _load_adapter(path: str) -> Type[BaseAgentAdapter]:
@@ -221,6 +295,102 @@ def _string_list(value, field_name: str, key: str) -> List[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise AgentConfigError(f"Agent {key} {field_name} must be a string list")
     return list(value)
+
+
+def _runtime_requirements(value, key: str) -> Tuple[AgentRuntimeRequirement, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise AgentConfigError(
+            f"Agent {key} runtime_requirements must be a list"
+        )
+    result = []
+    for index, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            raise AgentConfigError(
+                f"Agent {key} runtime requirement {index} must be an object"
+            )
+        unknown = set(raw) - {
+            "name", "executable", "version_arguments", "minimum_version"
+        }
+        if unknown:
+            raise AgentConfigError(
+                f"Agent {key} runtime requirement {index} has unknown fields: "
+                f"{', '.join(sorted(unknown))}"
+            )
+        name = _required_string(raw, "name", key)
+        executable = _required_string(raw, "executable", key)
+        version_arguments = _string_list(
+            raw.get("version_arguments", ["--version"]),
+            "runtime version_arguments",
+            key,
+        )
+        if not version_arguments or any(not item for item in version_arguments):
+            raise AgentConfigError(
+                f"Agent {key} runtime version_arguments must not be empty"
+            )
+        minimum = raw.get("minimum_version")
+        if minimum is not None and (
+            not isinstance(minimum, str) or not _version_tuple(minimum)
+        ):
+            raise AgentConfigError(
+                f"Agent {key} runtime minimum_version must contain a numeric version"
+            )
+        result.append(AgentRuntimeRequirement(
+            name=name,
+            executable=executable,
+            version_arguments=tuple(version_arguments),
+            minimum_version=minimum,
+        ))
+    return tuple(result)
+
+
+def _probe_runtime_requirement(
+    requirement: AgentRuntimeRequirement,
+) -> AgentRuntimeProbe:
+    executable = shutil.which(requirement.executable)
+    if not executable:
+        return AgentRuntimeProbe(
+            requirement.name, False, None, None, False,
+            f"Executable not found: {requirement.executable}",
+        )
+    completed = ProcessRunner().run(
+        [executable, *requirement.version_arguments],
+        actor=f"runtime-probe:{requirement.name}",
+        timeout_seconds=10,
+        max_stdout_bytes=8192,
+        max_stderr_bytes=8192,
+    )
+    output = (completed.stdout or completed.stderr).strip()
+    version = output.splitlines()[0][:160] if output else None
+    supported = completed.success
+    reason = None if supported else (
+        "Version probe returned non-zero"
+        if completed.error_type not in {"timeout", "output_limit"}
+        else f"Version probe failed: {completed.error_type}"
+    )
+    if supported and requirement.minimum_version:
+        detected = _version_tuple(version or "")
+        minimum = _version_tuple(requirement.minimum_version)
+        supported = bool(detected) and _version_at_least(detected, minimum)
+        if not supported:
+            reason = (
+                f"Detected version does not satisfy minimum "
+                f"{requirement.minimum_version}"
+            )
+    return AgentRuntimeProbe(
+        requirement.name, True, executable, version, supported, reason
+    )
+
+
+def _version_tuple(value: str) -> Tuple[int, ...]:
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)+|\d+)(?!\d)", value)
+    return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+
+def _version_at_least(actual: Sequence[int], minimum: Sequence[int]) -> bool:
+    width = max(len(actual), len(minimum))
+    left = tuple(actual) + (0,) * (width - len(actual))
+    right = tuple(minimum) + (0,) * (width - len(minimum))
+    return left >= right
 
 
 def default_agent_config_path() -> Path:

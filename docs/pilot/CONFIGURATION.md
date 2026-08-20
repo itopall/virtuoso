@@ -10,6 +10,24 @@ typed schemas, scans current project-policy pointers, checks upper-bound gates,
 and warns when an example authorization file is still selected. It never prints
 secret environment values.
 
+The canonical active authorization path is
+`/etc/virtuoso/authorization.pilot.json`; the checked-in
+`authorization.pilot.example.json` is only a template. The validator uses both
+the explicit `.example.` filename convention and canonical JSON content. A
+customized active file can therefore pass under its canonical installed name,
+while an unchanged renamed template remains a warning.
+
+Worktree and integration roots must remain contained by the projects root:
+
+```text
+VIRTUOSO_PROJECTS_ROOT=/var/lib/virtuoso/projects
+VIRTUOSO_WORKTREE_ROOT=/var/lib/virtuoso/projects/.virtuoso/worktrees
+VIRTUOSO_INTEGRATION_ROOT=/var/lib/virtuoso/projects/.virtuoso/integration
+```
+
+Do not weaken the `Settings` containment check or point either mutable root at
+`/var/lib/virtuoso/runtime`.
+
 Initial safe values are:
 
 ```text

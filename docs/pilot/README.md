@@ -13,7 +13,8 @@ retention preserves records, and no cleanup, publish, policy activation, backup,
 restore, or maintenance transition happens automatically.
 
 Start with a disposable repository. Follow [INSTALL.md](INSTALL.md),
-[CONFIGURATION.md](CONFIGURATION.md), and [ACCEPTANCE_CHECKLIST.md](ACCEPTANCE_CHECKLIST.md).
+[CONFIGURATION.md](CONFIGURATION.md), [AGENT_RUNTIME.md](AGENT_RUNTIME.md), and
+[ACCEPTANCE_CHECKLIST.md](ACCEPTANCE_CHECKLIST.md).
 Backup is not accepted until the restore drill in [BACKUP_RESTORE.md](BACKUP_RESTORE.md)
 passes.
 

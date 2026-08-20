@@ -1,24 +1,56 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+umask 0027
+
 prefix=/opt/virtuoso
 config_dir=/etc/virtuoso
 projects_root=/var/lib/virtuoso/projects
+agent_runtime_root=/opt/virtuoso-agent-runtime
+service_user=virtuoso
+service_group=virtuoso
+python_executable=python3
 source_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 install_systemd=0
 enable_service=0
 start_service=0
+check_prerequisites_only=0
+stage_root=
+venv_probe_root=
 
 usage() {
-  echo "Usage: install_pilot.sh [--prefix PATH] [--config-dir PATH] [--projects-root PATH] [--source PATH] [--install-systemd] [--enable] [--start]"
+  echo "Usage: install_pilot.sh [--prefix PATH] [--config-dir PATH] [--projects-root PATH] [--agent-runtime-root PATH] [--service-user USER] [--service-group GROUP] [--python PATH] [--source PATH] [--check-prerequisites-only] [--install-systemd] [--enable] [--start]"
 }
+
+fail() {
+  echo "Pilot installation refused: $*" >&2
+  exit 2
+}
+
+cleanup() {
+  if [[ -n $venv_probe_root && -d $venv_probe_root ]]; then
+    rm -rf -- "$venv_probe_root"
+  fi
+  if [[ -n $stage_root && -d $stage_root ]]; then
+    case "$stage_root" in
+      */.virtuoso-install.*) rm -rf -- "$stage_root" ;;
+      *) echo "Refusing to remove unexpected staging path: $stage_root" >&2 ;;
+    esac
+  fi
+}
+trap cleanup EXIT
 
 while (($#)); do
   case "$1" in
     --prefix) prefix=$2; shift 2 ;;
     --config-dir) config_dir=$2; shift 2 ;;
     --projects-root) projects_root=$2; shift 2 ;;
+    --agent-runtime-root) agent_runtime_root=$2; shift 2 ;;
+    --service-user) service_user=$2; shift 2 ;;
+    --service-group) service_group=$2; shift 2 ;;
+    --python) python_executable=$2; shift 2 ;;
     --source) source_root=$2; shift 2 ;;
+    --check-prerequisites-only) check_prerequisites_only=1; shift ;;
     --install-systemd) install_systemd=1; shift ;;
     --enable) enable_service=1; shift ;;
     --start) start_service=1; shift ;;
@@ -28,42 +60,162 @@ while (($#)); do
 done
 
 if [[ $enable_service == 1 || $start_service == 1 ]] && [[ $install_systemd != 1 ]]; then
-  echo "--enable/--start require --install-systemd" >&2
-  exit 2
+  fail "--enable/--start require --install-systemd"
 fi
-if [[ -e $prefix ]] && [[ -n $(find "$prefix" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
-  echo "Install prefix must not contain an existing installation: $prefix" >&2
-  exit 2
+for path in "$prefix" "$config_dir" "$projects_root" "$agent_runtime_root"; do
+  [[ $path = /* && $path != / ]] || fail "installation roots must be non-root absolute paths: $path"
+done
+for path in "$config_dir" "$projects_root" "$agent_runtime_root"; do
+  [[ ! -L $path ]] || fail "installation root symlink is not allowed: $path"
+done
+if [[ $install_systemd == 1 ]] && {
+  [[ $prefix != /opt/virtuoso ]] || [[ $config_dir != /etc/virtuoso ]];
+}; then
+  fail "the packaged systemd unit supports only --prefix /opt/virtuoso and --config-dir /etc/virtuoso"
+fi
+if [[ -e $prefix || -L $prefix ]]; then
+  if [[ -f $prefix/INSTALLATION.json ]]; then
+    fail "an installed Virtuoso already exists at $prefix; reinstall and upgrade are explicit future workflows"
+  fi
+  fail "an incomplete or unmanaged prefix exists at $prefix; inspect it and move it aside or remove it explicitly before retrying"
+fi
+if [[ -e $projects_root/.virtuoso/pilot/deployment.json ]]; then
+  fail "deployment identity exists without an installed prefix; inspect this incomplete installation before retrying"
+fi
+for command in git tar install mktemp mkdir mv rm chown chmod find getent; do
+  command -v "$command" >/dev/null 2>&1 || fail "required executable is missing: $command"
+done
+if [[ $install_systemd == 1 ]]; then
+  command -v systemctl >/dev/null 2>&1 || fail "required executable is missing: systemctl"
+fi
+command -v "$python_executable" >/dev/null 2>&1 || fail "Python executable is missing: $python_executable"
+"$python_executable" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
+  || fail "Python 3.10 or newer is required"
+
+# Ubuntu can ship Python without ensurepip-backed venv support. Probe the exact
+# operation before creating the prefix, configuration, or runtime directories.
+venv_probe_root=$(mktemp -d "${TMPDIR:-/tmp}/virtuoso-venv-probe.XXXXXX")
+if ! "$python_executable" -m venv "$venv_probe_root/venv" >/dev/null 2>&1; then
+  version=$("$python_executable" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo 3)
+  echo "Python venv creation failed before any installation state was committed." >&2
+  echo "On Ubuntu, install the matching package (for example: sudo apt-get install python${version}-venv) and retry." >&2
+  exit 3
+fi
+"$venv_probe_root/venv/bin/python" -m pip --version >/dev/null 2>&1 \
+  || fail "the probed virtual environment has no usable pip"
+rm -rf -- "$venv_probe_root"
+venv_probe_root=
+
+if [[ $check_prerequisites_only == 1 ]]; then
+  echo "Pilot installation prerequisites: PASS"
+  exit 0
 fi
 
+[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "run the installer as root; the service itself remains non-root"
+getent passwd "$service_user" >/dev/null || fail "service user does not exist: $service_user"
+getent group "$service_group" >/dev/null || fail "service group does not exist: $service_group"
+[[ -d $source_root/.git ]] || fail "source is not a Git working tree: $source_root"
 revision=$(git -C "$source_root" rev-parse HEAD)
-mkdir -p "$prefix" "$config_dir" "$projects_root" "$(dirname "$projects_root")/runtime"
-archive=$(mktemp "${TMPDIR:-/tmp}/virtuoso-pilot.XXXXXX.tar")
-trap 'rm -f "$archive"' EXIT
-git -C "$source_root" archive --format=tar --output="$archive" "$revision"
-mkdir -p "$prefix/app"
-tar -xf "$archive" -C "$prefix/app"
-python3 -m venv "$prefix/venv"
-"$prefix/venv/bin/python" -m pip install --disable-pip-version-check --requirement "$prefix/app/requirements.txt"
+prefix_parent=$(dirname "$prefix")
+[[ -d $prefix_parent ]] || fail "install prefix parent does not exist: $prefix_parent"
 
-for name in agents.json analyzers.json planners.json retention.json reviewers.json validation.json; do
-  if [[ ! -e "$config_dir/$name" ]]; then
-    install -m 0600 "$prefix/app/config/$name" "$config_dir/$name"
+stage_root=$(mktemp -d "$prefix_parent/.virtuoso-install.XXXXXX")
+payload=$stage_root/payload
+mkdir -p "$payload/app"
+archive=$stage_root/source.tar
+git -C "$source_root" archive --format=tar --output="$archive" "$revision"
+tar -xf "$archive" -C "$payload/app"
+"$python_executable" -m venv "$payload/venv"
+"$payload/venv/bin/python" -m pip install \
+  --disable-pip-version-check \
+  --requirement "$payload/app/requirements.txt"
+
+mkdir -p "$stage_root/rendered" "$stage_root/identity"
+"$payload/venv/bin/python" "$payload/app/scripts/render_pilot_install_config.py" \
+  --prefix "$prefix" \
+  --config-dir "$config_dir" \
+  --projects-root "$projects_root" \
+  --agent-runtime-root "$agent_runtime_root" \
+  --env-template "$payload/app/config/pilot.env.example" \
+  --agent-template "$payload/app/config/agents.pilot.example.json" \
+  --env-output "$stage_root/rendered/virtuoso.env" \
+  --agent-output "$stage_root/rendered/agents.json"
+"$payload/venv/bin/python" "$payload/app/scripts/write_deployment_identity.py" \
+  --projects-root "$stage_root/identity" \
+  --revision "$revision" \
+  --build-file "$payload/app/BUILD.json"
+install -m 0644 "$payload/app/BUILD.json" "$payload/INSTALLATION.json"
+
+# venv Python resolves its moved prefix correctly. Rewrite only generated bin
+# text launchers so their shebang/activation paths point at the committed prefix.
+"$python_executable" "$payload/app/scripts/relocate_pilot_venv.py" \
+  --venv "$payload/venv" --from-prefix "$payload/venv" --to-prefix "$prefix/venv"
+
+# Privileged, runtime-readable configuration. Existing files are never
+# overwritten, but their deliberate root:service-group read contract is restored.
+install -d -o root -g "$service_group" -m 0750 "$config_dir"
+for name in analyzers.json planners.json retention.json reviewers.json validation.json; do
+  target=$config_dir/$name
+  [[ ! -L $target ]] || fail "configuration symlink is not allowed: $target"
+  if [[ ! -e $target ]]; then
+    install -o root -g "$service_group" -m 0640 "$payload/app/config/$name" "$target"
+  else
+    chown root:"$service_group" "$target"
+    chmod 0640 "$target"
   fi
 done
-if [[ ! -e "$config_dir/authorization.json" ]]; then
-  install -m 0600 "$prefix/app/config/authorization.pilot.example.json" "$config_dir/authorization.json"
+for rendered_name in agents.json virtuoso.env; do
+  target=$config_dir/$rendered_name
+  [[ ! -L $target ]] || fail "configuration symlink is not allowed: $target"
+  if [[ ! -e $target ]]; then
+    install -o root -g "$service_group" -m 0640 "$stage_root/rendered/$rendered_name" "$target"
+  else
+    chown root:"$service_group" "$target"
+    chmod 0640 "$target"
+  fi
+done
+active_authorization=$config_dir/authorization.pilot.json
+[[ ! -L $active_authorization ]] || fail "configuration symlink is not allowed: $active_authorization"
+if [[ ! -e $active_authorization ]]; then
+  install -o root -g "$service_group" -m 0640 \
+    "$payload/app/config/authorization.pilot.example.json" "$active_authorization"
+else
+  chown root:"$service_group" "$active_authorization"
+  chmod 0640 "$active_authorization"
 fi
-if [[ ! -e "$config_dir/virtuoso.env" ]]; then
-  install -m 0600 "$prefix/app/config/pilot.env.example" "$config_dir/virtuoso.env"
-fi
-"$prefix/venv/bin/python" "$prefix/app/scripts/write_deployment_identity.py" \
-  --projects-root "$projects_root" --revision "$revision" --build-file "$prefix/app/BUILD.json"
+
+# Mutable state belongs only to the service account. Do not recursively chown
+# project repositories or unrelated host trees.
+install -d -o "$service_user" -g "$service_group" -m 0750 "$projects_root"
+install -d -o "$service_user" -g "$service_group" -m 0700 \
+  "$(dirname "$projects_root")/service-home"
+install -d -o "$service_user" -g "$service_group" -m 0750 \
+  "$projects_root/.virtuoso" \
+  "$projects_root/.virtuoso/pilot" \
+  "$projects_root/.virtuoso/worktrees" \
+  "$projects_root/.virtuoso/integration"
+install -o "$service_user" -g "$service_group" -m 0600 \
+  "$stage_root/identity/.virtuoso/pilot/deployment.json" \
+  "$projects_root/.virtuoso/pilot/deployment.json"
+
+# Agent binaries are externally provisioned, root-managed and read-only to the
+# service. The installer never searches developer homes or copies credentials.
+install -d -o root -g root -m 0755 "$agent_runtime_root" "$agent_runtime_root/bin"
+
+chown -R root:root "$payload"
+find "$payload" -type d -exec chmod 0755 {} +
+find "$payload" -type f -exec chmod go-w {} +
+mv "$payload" "$prefix"
 
 if [[ $install_systemd == 1 ]]; then
-  install -m 0644 "$prefix/app/deploy/systemd/virtuoso.service" /etc/systemd/system/virtuoso.service
+  install -o root -g root -m 0644 \
+    "$prefix/app/deploy/systemd/virtuoso.service" \
+    /etc/systemd/system/virtuoso.service
   systemctl daemon-reload
 fi
 if [[ $enable_service == 1 ]]; then systemctl enable virtuoso.service; fi
 if [[ $start_service == 1 ]]; then systemctl start virtuoso.service; fi
-echo "Installed Virtuoso revision $revision. Service was not enabled or started unless explicitly requested."
+
+echo "Installed Virtuoso revision $revision."
+echo "Customize $active_authorization and provision or disable agents before running service-user preflight."
+echo "The service was not enabled or started unless explicitly requested."

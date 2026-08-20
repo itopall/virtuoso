@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "default_agent": "claude-code",
+  "agents": {
+    "claude-code": {
+      "adapter": "virtuoso.agents.claude:ClaudeAdapter",
+      "display_name": "Claude Code",
+      "enabled": true,
+      "executable": "/opt/virtuoso-agent-runtime/bin/claude",
+      "provisioning_mode": "external",
+      "runtime_requirements": [],
+      "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.refactor",
+        "code.debug",
+        "test.write",
+        "test.fix",
+        "architecture.analyze",
+        "research.perform",
+        "documentation.write",
+        "review.suggest",
+        "shell.execute"
+      ],
+      "priority": 60,
+      "roles": ["architect", "researcher", "reviewer", "generalist"],
+      "fallback": ["antigravity"],
+      "fallback_on": ["quota", "unavailable"]
+    },
+    "antigravity": {
+      "adapter": "virtuoso.agents.antigravity:AntigravityAdapter",
+      "display_name": "Antigravity",
+      "enabled": true,
+      "executable": "/opt/virtuoso-agent-runtime/bin/agy",
+      "provisioning_mode": "external",
+      "runtime_requirements": [],
+      "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.debug",
+        "test.write",
+        "shell.execute"
+      ],
+      "priority": 40,
+      "roles": ["implementer"],
+      "fallback": [],
+      "fallback_on": []
+    },
+    "codex": {
+      "adapter": "virtuoso.agents.codex:CodexAdapter",
+      "display_name": "Codex",
+      "enabled": true,
+      "executable": "/opt/virtuoso-agent-runtime/bin/codex",
+      "provisioning_mode": "external",
+      "runtime_requirements": [
+        {
+          "name": "node",
+          "executable": "/opt/virtuoso-agent-runtime/node/bin/node",
+          "version_arguments": ["--version"],
+          "minimum_version": "16.0.0"
+        }
+      ],
+      "timeout_seconds": 900,
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.refactor",
+        "code.debug",
+        "test.write",
+        "test.fix",
+        "documentation.write",
+        "review.suggest",
+        "shell.execute"
+      ],
+      "priority": 50,
+      "roles": ["implementer", "tester"],
+      "fallback": [],
+      "fallback_on": []
+    }
+  }
+}

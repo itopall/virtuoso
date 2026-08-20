@@ -3,27 +3,40 @@
 ## Host contract
 
 - Linux host; Ubuntu 22.04 or 24.04 LTS is recommended.
-- Python 3.10 or newer, Git, venv support, and enough local disk/inodes.
+- Python 3.10 or newer, Git, the matching Python venv package, and enough local disk/inodes.
 - A dedicated non-root `virtuoso` service account.
 - Local filesystem semantics; NFS, CIFS, SMB, and SSHFS are outside the pilot contract.
 - Operator-owned project repositories, backup destination, process monitoring,
   disk/inode monitoring, and reviewed authorization/policy configuration.
 
-The installer does not create users, change ownership, configure SSH, alter a
+On Ubuntu 22.04, install prerequisites and create the dedicated account before
+running the installer:
+
+```bash
+sudo apt-get update
+sudo apt-get install git python3 python3-venv
+sudo adduser --system --group --home /var/lib/virtuoso --no-create-home virtuoso
+```
+
+If an explicit interpreter such as Python 3.10 is selected, its matching
+`python3.10-venv` package must be installed. The installer probes a real
+temporary venv before creating any installation state and prints the matching
+package hint on failure. It does not create users, configure SSH, alter a
 firewall, enable a service, or start it unless the corresponding explicit flag
-is passed. Create the account and directories using the host's normal
-configuration-management process, granting ownership only for the application,
-`/var/lib/virtuoso`, and any intentionally local logs.
+is passed.
 
 ## Layout
 
 | Path | Purpose | Ownership |
 |---|---|---|
-| `/opt/virtuoso/app` | immutable release tree | root-managed, service-readable |
-| `/opt/virtuoso/venv` | isolated dependencies | root-managed, service-readable |
-| `/etc/virtuoso` | non-secret config; env permissions 0600 | root/service controlled |
+| `/opt/virtuoso/app` | immutable release tree | `root:root`, service-readable |
+| `/opt/virtuoso/venv` | isolated dependencies | `root:root`, service-readable |
+| `/opt/virtuoso-agent-runtime` | externally provisioned agent binaries/runtimes | `root:root`, service-readable |
+| `/etc/virtuoso` | privileged config directory, mode 0750 | `root:virtuoso` |
+| `/etc/virtuoso/*` | runtime-readable config, mode 0640 | `root:virtuoso` |
 | `/var/lib/virtuoso/projects` | canonical repos and authoritative project `.ai` | service user |
-| `/var/lib/virtuoso/runtime` | worktrees/integration scratch | service user |
+| `/var/lib/virtuoso/projects/.virtuoso` | mutable deployment, locks, worktree and integration state | `virtuoso:virtuoso`, mode 0750 |
+| `/var/lib/virtuoso/service-home` | private service CLI state, excluded from pilot backup | `virtuoso:virtuoso`, mode 0700 |
 | systemd journal | stdout/stderr logs | host rotation policy |
 
 Authoritative `.ai` metadata stays beside each project. Phase 24 does not move
@@ -31,22 +44,53 @@ the data model.
 
 ## Install and validate
 
-From a clean, known revision:
+From a clean, known revision, first run the non-mutating prerequisite probe:
 
 ```bash
-sudo -u virtuoso python3 scripts/pilot_preflight.py --json --expected-user virtuoso
+scripts/install_pilot.sh --check-prerequisites-only
 sudo scripts/install_pilot.sh
 sudoedit /etc/virtuoso/virtuoso.env
-sudoedit /etc/virtuoso/authorization.json
+sudoedit /etc/virtuoso/authorization.pilot.json
+sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/pilot_preflight.py --env-file /etc/virtuoso/virtuoso.env --expected-user virtuoso
 sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/validate_pilot_config.py --env-file /etc/virtuoso/virtuoso.env
 ```
 
-The installer exports the exact Git revision, creates a venv, installs bounded
-requirements, copies examples only when targets do not exist, and writes a
-random deployment ID plus build identity. The current dependency metadata uses
-bounded ranges, not a fully hashed wheel lock; preserve a tested wheelhouse or
-release artifact for stronger byte-for-byte reproducibility.
+The installer exports the exact Git revision into a prefix-adjacent staging
+directory, builds and relocates the venv launchers, renders the canonical
+contained paths, then atomically commits the prefix. Staging is removed on
+failure. It never overwrites an existing prefix. Config files are copied only
+when absent, while their secure `root:virtuoso`/0640 read contract is enforced.
+The `.virtuoso` runtime tree and deployment identity are deliberately owned by
+the service account; no project tree is recursively chowned.
+
+The installed authorization file has the active name
+`authorization.pilot.json`. It initially contains the example policy, so the
+validator reports WARN until an operator customizes and reviews it. Merely
+renaming the example does not make it production-ready: detection compares
+canonical content to the installed template.
+
+Agent executables are not copied from the invoking user's home. Provision them
+using [AGENT_RUNTIME.md](AGENT_RUNTIME.md), or disable optional unavailable
+agents in `/etc/virtuoso/agents.json`. At least the configured default agent
+must remain enabled and pass its real version/runtime probes.
 
 To install the unit explicitly, use `--install-systemd`. `--enable` and
 `--start` are separate opt-ins. Inspect `systemctl status virtuoso` and
 `journalctl -u virtuoso` after start.
+
+## Failure, reinstall, upgrade, and uninstall boundary
+
+- A venv/prerequisite failure happens before persistent paths are created.
+- A later build failure removes only the uniquely generated staging directory.
+- `INSTALLATION.json` identifies a completed prefix. The installer refuses an
+  already-installed prefix and does not implement reinstall or upgrade.
+- A prefix without `INSTALLATION.json`, or a deployment identity without a
+  prefix, is treated as incomplete/ambiguous and refused. Inspect it first;
+  preserve it by moving it to an operator-chosen quarantine path before retry.
+- Secure pre-created config is preserved and not overwritten. Validate its
+  contents after retry.
+- There is no automatic uninstall. Before any operator removal, stop the unit,
+  take and restore-verify a backup, preserve `/var/lib/virtuoso/projects` and
+  `/etc/virtuoso`, and distinguish immutable app files from authoritative data.
+- Future upgrades require an explicit release workflow; the clean installer
+  must not be used to overwrite an installed prefix.

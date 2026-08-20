@@ -21,3 +21,10 @@ the support bundle, and recover forward with operator review.
 A failed update is not permission to delete journals, `.ai`, worktrees, or
 unknown records. Use the general recovery runbook and exact reconciliation
 paths.
+
+The Phase 24 installer intentionally implements clean install only. It refuses
+`INSTALLATION.json`-marked prefixes, unknown non-empty prefixes, and orphaned
+deployment identities. Reinstall/upgrade must not be simulated by deleting an
+active prefix. A future release mechanism must preserve the immutable app,
+privileged config, mutable project state, and external agent-runtime boundaries
+and prove schema compatibility before pointer switching.

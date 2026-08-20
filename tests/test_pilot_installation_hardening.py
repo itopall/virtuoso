@@ -1,0 +1,312 @@
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from virtuoso.agents.registry import AgentRegistry
+from virtuoso.configuration import Settings
+from virtuoso.pilot_installation import PilotInstallLayout, PilotInstallationError
+from virtuoso.pilot_operations import (
+    _authorization_example_state,
+    run_host_preflight,
+    settings_from_env_file,
+)
+from scripts.relocate_pilot_venv import relocate
+from scripts.write_deployment_identity import main as write_deployment_identity
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PilotInstallationHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _layout(self):
+        return PilotInstallLayout(
+            self.root / "opt" / "virtuoso",
+            self.root / "etc" / "virtuoso",
+            self.root / "var" / "lib" / "virtuoso" / "projects",
+            self.root / "opt" / "virtuoso-agent-runtime",
+        )
+
+    def test_canonical_installed_layout_satisfies_workspace_containment(self):
+        layout = self._layout()
+        rendered = layout.render_environment(
+            (ROOT / "config" / "pilot.env.example").read_text(encoding="utf-8")
+        )
+        env_path = self.root / "pilot.env"
+        env_path.write_text(rendered, encoding="utf-8")
+        settings = settings_from_env_file(env_path)
+        self.assertTrue(settings.worktree_root.is_relative_to(settings.projects_root))
+        self.assertTrue(settings.integration_root.is_relative_to(settings.projects_root))
+        self.assertEqual(
+            settings.authorization_config,
+            layout.config_dir / "authorization.pilot.json",
+        )
+        self.assertFalse(settings.remote_delivery_enabled)
+        self.assertFalse(settings.github_pr_enabled)
+        self.assertEqual(settings.max_parallel_tasks, 1)
+
+    def test_install_ownership_intent_is_service_readable_but_not_world_readable(self):
+        intent = self._layout().ownership_intent("virtuoso", "virtuoso")
+        config = intent[str(self._layout().config_dir / "virtuoso.env")]
+        runtime = intent[str(self._layout().projects_root / ".virtuoso")]
+        application = intent[str(self._layout().prefix)]
+        self.assertEqual(config, {
+            "owner": "root", "group": "virtuoso", "mode": "0640",
+            "service_writable": False, "purpose": "active service environment",
+        })
+        self.assertEqual(runtime["owner"], "virtuoso")
+        self.assertEqual(runtime["mode"], "0750")
+        self.assertTrue(runtime["service_writable"])
+        self.assertEqual(application["owner"], "root")
+        self.assertFalse(application["service_writable"])
+        service_home = intent[str(self._layout().service_home)]
+        self.assertEqual(service_home["mode"], "0700")
+
+    def test_install_layout_rejects_overlapping_privilege_boundaries(self):
+        with self.assertRaisesRegex(PilotInstallationError, "must not be nested"):
+            PilotInstallLayout(
+                Path("/opt/virtuoso"), Path("/etc/virtuoso"),
+                Path("/var/lib/virtuoso/projects"), Path("/opt/virtuoso/runtime"),
+            )
+
+    def test_active_authorization_name_and_example_content_are_distinct(self):
+        layout = self._layout()
+        active = layout.active_authorization
+        active.parent.mkdir(parents=True)
+        template = ROOT / "config" / "authorization.pilot.example.json"
+        active.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+        installed_template = layout.app_root / "config" / template.name
+        installed_template.parent.mkdir(parents=True)
+        installed_template.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+        env = layout.render_environment(
+            (ROOT / "config" / "pilot.env.example").read_text(encoding="utf-8")
+        )
+        env_path = self.root / "pilot.env"
+        env_path.write_text(env, encoding="utf-8")
+        settings = settings_from_env_file(env_path)
+        example, reason = _authorization_example_state(settings)
+        self.assertTrue(example)
+        self.assertEqual(reason, "example_content")
+
+        payload = json.loads(active.read_text(encoding="utf-8"))
+        payload["principals"]["operator:pilot"]["display_name"] = "Site Operator"
+        active.write_text(json.dumps(payload), encoding="utf-8")
+        example, reason = _authorization_example_state(settings)
+        self.assertFalse(example)
+        self.assertEqual(reason, "customized_active_content")
+        installed_template.unlink()
+        example, reason = _authorization_example_state(settings)
+        self.assertTrue(example)
+        self.assertEqual(reason, "reference_content_unavailable")
+
+    def test_agent_absolute_executable_and_runtime_minimum_are_enforced(self):
+        agent = self.root / "agent"
+        node = self.root / "node"
+        agent.write_text("#!/bin/sh\necho agent-cli-1.2.3\n", encoding="utf-8")
+        node.write_text("#!/bin/sh\necho v22.23.2\n", encoding="utf-8")
+        agent.chmod(0o755)
+        node.chmod(0o755)
+        config = self.root / "agents.json"
+        config.write_text(json.dumps({
+            "schema_version": 1,
+            "default_agent": "future-agent",
+            "agents": {
+                "future-agent": {
+                    "adapter": "virtuoso.agents.codex:CodexAdapter",
+                    "enabled": True,
+                    "executable": str(agent),
+                    "provisioning_mode": "external",
+                    "runtime_requirements": [{
+                        "name": "node",
+                        "executable": str(node),
+                        "version_arguments": ["--version"],
+                        "minimum_version": "16.0.0",
+                    }],
+                }
+            },
+        }), encoding="utf-8")
+        registry = AgentRegistry.from_file(config)
+        available = registry.detect("future-agent")
+        self.assertTrue(available.available)
+        self.assertEqual(Path(available.executable), agent)
+        self.assertIn("1.2.3", available.version)
+
+        node.write_text("#!/bin/sh\necho v12.22.9\n", encoding="utf-8")
+        denied = registry.detect("future-agent")
+        self.assertFalse(denied.available)
+        self.assertIn("minimum 16.0.0", denied.reason)
+
+    def test_pilot_agent_template_is_service_safe_and_data_driven(self):
+        layout = self._layout()
+        rendered = layout.render_agent_configuration(
+            (ROOT / "config" / "agents.pilot.example.json").read_text(encoding="utf-8")
+        )
+        path = self.root / "agents.json"
+        path.write_text(rendered, encoding="utf-8")
+        registry = AgentRegistry.from_file(path)
+        self.assertEqual(set(registry.keys()), {"claude-code", "antigravity", "codex"})
+        for definition in registry.definitions():
+            self.assertTrue(Path(definition.executable).is_absolute())
+            self.assertTrue(str(definition.executable).startswith(str(layout.agent_runtime_root)))
+            self.assertNotIn("/home/", definition.executable)
+        codex = registry.get_definition("codex")
+        self.assertEqual(codex.runtime_requirements[0].minimum_version, "16.0.0")
+
+    def test_preflight_fails_enabled_but_unavailable_agent_with_diagnostics(self):
+        config_root = self.root / "config"
+        config_root.mkdir()
+        agent_config = config_root / "agents.json"
+        missing = self.root / "agent-runtime" / "bin" / "missing-agent"
+        agent_config.write_text(json.dumps({
+            "schema_version": 1,
+            "default_agent": "missing",
+            "agents": {
+                "missing": {
+                    "adapter": "virtuoso.agents.codex:CodexAdapter",
+                    "enabled": True,
+                    "executable": str(missing),
+                    "provisioning_mode": "external",
+                }
+            },
+        }), encoding="utf-8")
+        for name in (
+            "validation.json", "retention.json", "analyzers.json",
+            "reviewers.json", "planners.json",
+        ):
+            shutil.copy2(ROOT / "config" / name, config_root / name)
+        auth = json.loads(
+            (ROOT / "config" / "authorization.pilot.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        auth["principals"]["operator:pilot"]["display_name"] = "Site Operator"
+        (config_root / "authorization.pilot.json").write_text(
+            json.dumps(auth), encoding="utf-8"
+        )
+        projects = self.root / "projects"
+        projects.mkdir()
+        settings = Settings.from_environment({
+            "VIRTUOSO_REPOSITORY_ROOT": str(ROOT),
+            "VIRTUOSO_PROJECTS_ROOT": str(projects),
+            "VIRTUOSO_AGENT_CONFIG": str(agent_config),
+            "VIRTUOSO_AUTHORIZATION_CONFIG": str(config_root / "authorization.pilot.json"),
+            "VIRTUOSO_VALIDATION_CONFIG": str(config_root / "validation.json"),
+            "VIRTUOSO_RETENTION_CONFIG": str(config_root / "retention.json"),
+            "VIRTUOSO_ANALYZER_CONFIG": str(config_root / "analyzers.json"),
+            "VIRTUOSO_REVIEWER_CONFIG": str(config_root / "reviewers.json"),
+            "VIRTUOSO_PLANNER_CONFIG": str(config_root / "planners.json"),
+        })
+        report = run_host_preflight(
+            settings, minimum_free_gb=0, hard_fail_free_gb=0
+        )
+        check = next(item for item in report.checks if item.name == "agent_executables")
+        self.assertEqual(check.status.value, "FAIL")
+        self.assertEqual(check.details["unavailable"], ["missing"])
+        self.assertFalse(check.details["agents"][0]["available"])
+        self.assertIn("Executable not found", check.details["agents"][0]["reason"])
+
+    def test_missing_venv_prerequisite_leaves_no_installation_state(self):
+        fake_python = self.root / "python-without-venv"
+        fake_python.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"-c\" ]; then exec python3 \"$@\"; fi\n"
+            "if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"venv\" ]; then exit 1; fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_python.chmod(0o755)
+        prefix = self.root / "opt" / "virtuoso"
+        config = self.root / "etc" / "virtuoso"
+        projects = self.root / "var" / "projects"
+        runtime = self.root / "opt" / "agent-runtime"
+        result = subprocess.run(
+            [
+                "bash", str(ROOT / "scripts" / "install_pilot.sh"),
+                "--python", str(fake_python),
+                "--prefix", str(prefix),
+                "--config-dir", str(config),
+                "--projects-root", str(projects),
+                "--agent-runtime-root", str(runtime),
+                "--check-prerequisites-only",
+            ],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("python", result.stderr.lower())
+        self.assertIn("venv", result.stderr.lower())
+        self.assertIn("before any installation state", result.stderr)
+        for path in (prefix, config, projects, runtime):
+            self.assertFalse(path.exists())
+
+    def test_existing_incomplete_and_complete_prefixes_are_never_overwritten(self):
+        script = ROOT / "scripts" / "install_pilot.sh"
+        for complete, phrase in ((False, "incomplete or unmanaged"), (True, "already exists")):
+            prefix = self.root / ("complete" if complete else "partial")
+            prefix.mkdir()
+            if complete:
+                (prefix / "INSTALLATION.json").write_text("{}", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", str(script), "--prefix", str(prefix)],
+                check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(phrase, result.stderr)
+            self.assertTrue(prefix.exists())
+
+    def test_installer_and_systemd_encode_hardened_service_contract(self):
+        installer = (ROOT / "scripts" / "install_pilot.sh").read_text(encoding="utf-8")
+        unit = (ROOT / "deploy" / "systemd" / "virtuoso.service").read_text(encoding="utf-8")
+        self.assertIn('install -d -o root -g "$service_group" -m 0750 "$config_dir"', installer)
+        self.assertIn('-o "$service_user" -g "$service_group" -m 0750', installer)
+        self.assertIn('authorization.pilot.json', installer)
+        self.assertIn('.virtuoso-install.', installer)
+        self.assertNotIn("chmod 777", installer)
+        self.assertNotIn("/home/", installer)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("User=virtuoso", unit)
+        self.assertIn("/opt/virtuoso-agent-runtime/bin", unit)
+        self.assertIn("HOME=/var/lib/virtuoso/service-home", unit)
+        self.assertNotIn("/home/", unit)
+
+    def test_deployment_identity_and_build_record_share_persistent_identity(self):
+        projects = self.root / "projects"
+        build = self.root / "BUILD.json"
+        result = write_deployment_identity([
+            "--projects-root", str(projects),
+            "--revision", "a" * 40,
+            "--build-file", str(build),
+        ])
+        self.assertEqual(result, 0)
+        state = json.loads(
+            (projects / ".virtuoso" / "pilot" / "deployment.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(json.loads(build.read_text(encoding="utf-8")), state)
+        self.assertTrue(state["deployment_id"].startswith("deployment-"))
+
+    def test_staged_venv_launcher_is_relocated_to_committed_prefix(self):
+        venv = self.root / "stage" / "payload" / "venv"
+        bin_root = venv / "bin"
+        bin_root.mkdir(parents=True)
+        launcher = bin_root / "pip"
+        launcher.write_text(f"#!{venv}/bin/python\nprint('ok')\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        destination = self.root / "opt" / "virtuoso" / "venv"
+        self.assertEqual(relocate(venv, venv, destination), 1)
+        self.assertTrue(launcher.read_text(encoding="utf-8").startswith(f"#!{destination}"))
+        self.assertEqual(oct(launcher.stat().st_mode & 0o777), "0o755")
+
+
+if __name__ == "__main__":
+    unittest.main()

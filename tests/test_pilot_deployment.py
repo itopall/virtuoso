@@ -87,7 +87,7 @@ class PilotDeploymentTests(unittest.TestCase):
             "default_agent": "fake",
             "agents": {
                 "fake": {
-                    "adapter": "tests.fakes:FakeAdapter",
+                    "adapter": "virtuoso.agents.codex:CodexAdapter",
                     "display_name": "Fake",
                     "enabled": True,
                     "executable": "true",
@@ -96,7 +96,19 @@ class PilotDeploymentTests(unittest.TestCase):
             },
         }
         (config / "agents.json").write_text(json.dumps(agents), encoding="utf-8")
-        shutil.copy2(ROOT / "config" / "authorization.json", config / "pilot-auth.json")
+        authorization = json.loads(
+            (ROOT / "config" / "authorization.pilot.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        authorization["principals"]["operator:pilot"]["display_name"] = "Test Operator"
+        (config / "pilot-auth.json").write_text(
+            json.dumps(authorization), encoding="utf-8"
+        )
+        shutil.copy2(
+            ROOT / "config" / "authorization.pilot.example.json",
+            config / "authorization.pilot.example.json",
+        )
         for name in ("validation.json", "retention.json", "analyzers.json", "reviewers.json", "planners.json"):
             shutil.copy2(ROOT / "config" / name, config / name)
         return Settings.from_environment({
