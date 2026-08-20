@@ -4,6 +4,47 @@ Virtuoso is a local-first coordination platform for multiple coding agents. It
 keeps the existing root commands and project-local `.ai` history while moving
 reusable behavior behind small standard-library interfaces.
 
+## Architecture inventory
+
+This table is the source of truth for the major runtime boundaries. The focused
+documents under [`docs/architecture/`](docs/architecture/) explain behavior;
+they do not redefine ownership.
+
+| Layer / category | Authoritative components | Owns | Must not own |
+|---|---|---|---|
+| Core domain contracts | `core/models.py`, `planning.py`, `artifacts.py`, `delegation.py`, `project_policy.py`, `remote_delivery.py`, `observability.py`, `invariants.py` | Typed records, enums, validation, state-transition vocabulary and invariant inventory | Filesystem layout, vendor commands, HTTP/Telegram behavior |
+| Application services | `CoordinationService`, `PlanService`, `PublishService`, `PlanPublishService`, `ArtifactService`, `DelegationService`, `RemoteDeliveryService`, `ProjectPolicyService`, `ObservabilityService`, `CleanupService` | Use-case ordering; authorization + policy + domain-state intersection; audit/outbox/journal orchestration | Principal fabrication, provider-specific command construction, UI-only enforcement |
+| Stores | `storage/*_store.py`, `RuntimeStore`, `FilesystemOperationJournal` | Project-scoped durable JSON/JSONL records, atomic replacement/create, scans and corruption isolation | Authorization decisions, project-policy decisions, remote side effects |
+| VCS | `vcs/base.py`, `GitAdapter`, `GitWorktreeManager`, `GitPublishManager` | Repository containment, exact Git argv, worktree/snapshot/integration/local-publish mechanics | Human approval, agent selection, remote PR lifecycle |
+| Agents | `agents/base.py`, adapters, capability/role registry | Bounded process invocation and normalized execution results | Review, publish, policy, remote or artifact authority |
+| Planners / analyzers / reviewers | `planners/`, `analyzers/`, `reviewers/` | Strict provider contracts and advisory outputs | Plan approval, requirement mutation, human review decisions |
+| Remote providers | `remote/base.py`, `GitRemoteDeliveryProvider`, `GhCliPullRequestProvider` | No-force dedicated-branch push, normalized provider observations, PR create/read | Target-branch push, force, remote merge, domain state transitions |
+| Authorization | `core/authorization.py`, `storage/authorization_policy.py`, gateway identity resolvers | Typed principals, capabilities, project scopes and hard agent denials | Project workflow configuration or approval |
+| Project policy | `core/project_policy.py`, `ProjectPolicyService`, `ProjectPolicyStore` | Versioned profiles, bounded overrides, effective fingerprints and explanations | Capability grants, automatic approval, runtime authority |
+| Observability / readiness | `core/observability.py`, `ObservabilityService`, `RuntimeStore` | Read-only timelines/replay/health, bounded sanitized support export | Routing feedback, execution, reconciliation without explicit operator action |
+| Gateways | `gateways/web.py`, `gateways/telegram.py`, legacy CLI | Input parsing, identity resolution, presentation and transport-specific errors | Business state machines or the only authorization/policy check |
+| Composition root | `configuration.py`, `bootstrap.py` | Safe system defaults and concrete registry/VCS/provider wiring | Project-specific policy mutation or action approval |
+
+The historical `core` package contains both pure domain contracts and
+application services. Application services intentionally depend on store and
+port interfaces in the current single-process architecture; pure domain
+contract modules do not import gateways or concrete provider implementations.
+Concrete remote provider selection belongs to `bootstrap.py`.
+
+## Focused architecture documents
+
+- [Overview](docs/architecture/overview.md)
+- [Execution](docs/architecture/execution.md)
+- [Review](docs/architecture/review.md)
+- [Planning](docs/architecture/planning.md)
+- [Collaboration](docs/architecture/collaboration.md)
+- [Publish](docs/architecture/publish.md)
+- [Remote delivery](docs/architecture/remote.md)
+- [Project policy](docs/architecture/policy.md)
+- [Recovery](docs/architecture/recovery.md)
+- [Security](docs/architecture/security.md)
+- [Observability and readiness](docs/architecture/observability.md)
+
 ## Dependency direction
 
 ```text
