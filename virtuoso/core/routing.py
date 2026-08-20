@@ -206,13 +206,25 @@ class AgentRouter:
         matched_roles=tuple(sorted(item.value for item in set(definition.roles)&set(request.preferred_roles)))
         available = False
         probe_reason = None
+        workspace_access_supported = True
         if definition.enabled and evaluate:
+            workspace_access_supported = self.registry.supports_workspace_access(
+                definition.key, request.required_capabilities
+            )
             probe = self.registry.detect(definition.key)
             available = bool(probe.available and probe.supported)
             probe_reason = "unsupported" if probe.available else "unavailable"
+            if available and not workspace_access_supported:
+                available = False
+                probe_reason = "workspace_write_unavailable"
         excluded = definition.key in request.excluded_agents
         explicit = mode == RoutingMode.EXPLICIT and definition.key == request.requested_agent
-        eligible = definition.enabled and available and not excluded
+        eligible = (
+            definition.enabled
+            and available
+            and workspace_access_supported
+            and not excluded
+        )
         if not explicit:
             eligible = eligible and not missing_required
         elif missing_required and eligible:

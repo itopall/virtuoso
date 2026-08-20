@@ -6,7 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-from virtuoso.core.models import ExecutionResult
+from virtuoso.core.models import (
+    ExecutionResult,
+    WorkspaceAccessEvidence,
+    WorkspaceAccessPolicy,
+)
 from virtuoso.core.artifacts import ExecutionContextDelivery
 from virtuoso.process import ProcessControl, ProcessRunner
 
@@ -18,10 +22,13 @@ class AgentCapability:
     version: Optional[str]
     supported: bool
     reason: Optional[str] = None
+    workspace_write_supported: bool = False
 
 
 class BaseAgentAdapter(ABC):
     version_arguments: Sequence[str] = ("--version",)
+    bounded_workspace_write_supported = False
+    workspace_access_contract = "read-only"
 
     def __init__(
         self,
@@ -46,6 +53,7 @@ class BaseAgentAdapter(ABC):
                 version=None,
                 supported=False,
                 reason=f"Executable not found: {self.executable_name}",
+                workspace_write_supported=self.bounded_workspace_write_supported,
             )
         result = self.process_runner.run(
             [executable, *self.version_arguments],
@@ -60,6 +68,7 @@ class BaseAgentAdapter(ABC):
             version=version,
             supported=result.success,
             reason=None if result.success else "Version probe returned non-zero",
+            workspace_write_supported=self.bounded_workspace_write_supported,
         )
 
     def execute(
@@ -70,6 +79,7 @@ class BaseAgentAdapter(ABC):
         control: Optional[ProcessControl] = None,
         execution_path: Optional[Path] = None,
         execution_context: Optional[ExecutionContextDelivery] = None,
+        workspace_access: Optional[WorkspaceAccessPolicy] = None,
     ) -> ExecutionResult:
         project = Path(project_path).resolve()
         execution = Path(execution_path).resolve() if execution_path else project
@@ -114,6 +124,37 @@ class BaseAgentAdapter(ABC):
                 error_type="execution_context_missing",
             )
 
+        access_policy = workspace_access or WorkspaceAccessPolicy.for_workspace(
+            execution, mutation_required=False
+        )
+        if access_policy.read_root != str(execution):
+            return ExecutionResult(
+                success=False,
+                agent=self.key,
+                exit_code=None,
+                stderr="Workspace access policy does not match execution workspace",
+                error_type="workspace_access_invalid",
+                workspace_access=WorkspaceAccessEvidence(
+                    1, access_policy, False, self.workspace_access_contract
+                ),
+            )
+        access_accepted = self.supports_workspace_access(access_policy)
+        access_evidence = WorkspaceAccessEvidence(
+            1, access_policy, access_accepted, self.workspace_access_contract
+        )
+        if not access_accepted:
+            return ExecutionResult(
+                success=False,
+                agent=self.key,
+                exit_code=None,
+                stderr=(
+                    "Agent adapter cannot grant bounded non-interactive write "
+                    "access to the execution workspace"
+                ),
+                error_type="workspace_write_unavailable",
+                workspace_access=access_evidence,
+            )
+
         capability = self.detect()
         if (
             not capability.available
@@ -131,8 +172,11 @@ class BaseAgentAdapter(ABC):
             relative_task,
             execution_root=execution,
             execution_context=execution_context,
+            workspace_access=access_policy,
         )
-        argv = self.build_command(capability.executable, prompt, execution)
+        argv = self.build_command(
+            capability.executable, prompt, execution, access_policy
+        )
         result = self.process_runner.run(
             argv,
             actor=self.key,
@@ -141,11 +185,15 @@ class BaseAgentAdapter(ABC):
             control=control,
         )
         result.process_success = result.success
+        result.workspace_access = access_evidence
         combined = f"{result.stdout}\n{result.stderr}".lower()
         if "rate limit" in combined or "quota" in combined:
             result.success = False
             result.error_type = "quota"
         return result
+
+    def supports_workspace_access(self, policy: WorkspaceAccessPolicy) -> bool:
+        return not policy.mutation_required or self.bounded_workspace_write_supported
 
     def build_prompt(
         self,
@@ -153,15 +201,24 @@ class BaseAgentAdapter(ABC):
         *,
         execution_root: Optional[Path] = None,
         execution_context: Optional[ExecutionContextDelivery] = None,
+        workspace_access: Optional[WorkspaceAccessPolicy] = None,
     ) -> str:
         task_reference = relative_task.as_posix()
         if execution_context is not None:
             workspace = Path(execution_root or ".").resolve()
+            access_instruction = (
+                "Non-interactive write access is granted only for this exact "
+                "workspace root. "
+                if workspace_access is not None
+                and workspace_access.mutation_required
+                else "This is a read-only execution; do not modify workspace files. "
+            )
             return (
                 "All authoritative task context required for this attempt is "
                 "provided inline below as a bounded immutable snapshot. Do not "
                 "access files outside the workspace. Modify only project files "
                 f"required by the task. Allowed workspace root: {workspace}. "
+                f"{access_instruction}"
                 "Canonical coordination metadata is not part of the workspace and "
                 "must not be read or written. "
                 f"Context ID: {execution_context.context_id}. Delivery fingerprint: "
@@ -186,6 +243,10 @@ class BaseAgentAdapter(ABC):
 
     @abstractmethod
     def build_command(
-        self, executable: str, prompt: str, project_path: Path
+        self,
+        executable: str,
+        prompt: str,
+        project_path: Path,
+        workspace_access: WorkspaceAccessPolicy,
     ) -> List[str]:
         raise NotImplementedError

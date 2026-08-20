@@ -6,7 +6,11 @@ import inspect
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
 
-from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
+from virtuoso.agents.capabilities import (
+    AgentTaskCapability,
+    parse_agent_capabilities,
+    requires_workspace_mutation,
+)
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
@@ -19,7 +23,13 @@ from .events import (
     TASK_FAILED,
     TASK_STARTED,
 )
-from .models import CompletionEvidence, Event, ExecutionResult, TaskStatus
+from .models import (
+    CompletionEvidence,
+    Event,
+    ExecutionResult,
+    TaskStatus,
+    WorkspaceAccessPolicy,
+)
 from .outbox import EventOutboxReconciler
 
 
@@ -218,6 +228,12 @@ class Orchestrator:
                 and self._accepts_execution_context(adapter)
             ):
                 execution_options["execution_context"] = execution_context
+            workspace_access = WorkspaceAccessPolicy.for_workspace(
+                execution_path or project.project_path,
+                mutation_required=requires_workspace_mutation(required_capabilities),
+            )
+            if self._accepts_workspace_access(adapter):
+                execution_options["workspace_access"] = workspace_access
             result = adapter.execute(
                 task_path, project.project_path, **execution_options
             )
@@ -586,6 +602,15 @@ class Orchestrator:
         )
 
     @staticmethod
+    def _accepts_workspace_access(adapter: Any) -> bool:
+        parameters = inspect.signature(adapter.execute).parameters.values()
+        return any(
+            item.name == "workspace_access"
+            or item.kind == inspect.Parameter.VAR_KEYWORD
+            for item in parameters
+        )
+
+    @staticmethod
     def _event_handler_failure(
         result: ExecutionResult, error: EventDispatchError
     ) -> ExecutionResult:
@@ -603,4 +628,5 @@ class Orchestrator:
             usage_source=result.usage_source,
             process_success=result.process_success,
             completion_evidence=result.completion_evidence,
+            workspace_access=result.workspace_access,
         )

@@ -3,6 +3,7 @@
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
@@ -42,6 +43,15 @@ class EffectiveExecutionOutcome(str, Enum):
     COMPLETED = "completed"
     INCOMPLETE = "incomplete"
     PROCESS_FAILED = "process_failed"
+
+
+class WorkspaceAccessMode(str, Enum):
+    READ_ONLY = "read_only"
+    WORKSPACE_WRITE = "workspace_write"
+
+
+class InteractiveApprovalMode(str, Enum):
+    NEVER = "never"
 
 
 class WorkspaceStatus(str, Enum):
@@ -563,6 +573,100 @@ class CompletionEvidence:
         return payload
 
 
+@dataclass(frozen=True)
+class WorkspaceAccessPolicy:
+    """Resolved, vendor-neutral permissions for one isolated execution."""
+
+    schema_version: int
+    read_root: str
+    write_roots: tuple[str, ...]
+    mutation_required: bool
+    access_mode: WorkspaceAccessMode
+    interactive_approval_mode: InteractiveApprovalMode
+
+    def __post_init__(self) -> None:
+        if self.schema_version != 1:
+            raise ValueError("Workspace access policy schema_version must be 1")
+        read_root = Path(self.read_root)
+        if not read_root.is_absolute():
+            raise ValueError("Workspace access read_root must be absolute")
+        normalized_read_root = str(read_root.resolve())
+        if self.read_root != normalized_read_root:
+            raise ValueError("Workspace access read_root must be normalized")
+        if len(set(self.write_roots)) != len(self.write_roots):
+            raise ValueError("Workspace access write_roots must be unique")
+        for raw_root in self.write_roots:
+            root = Path(raw_root)
+            if not root.is_absolute() or str(root.resolve()) != raw_root:
+                raise ValueError(
+                    "Workspace access write_roots must be absolute and normalized"
+                )
+            if raw_root != normalized_read_root:
+                raise ValueError(
+                    "Workspace writes must be limited to the exact execution root"
+                )
+        expected_mode = (
+            WorkspaceAccessMode.WORKSPACE_WRITE
+            if self.mutation_required
+            else WorkspaceAccessMode.READ_ONLY
+        )
+        if self.access_mode != expected_mode:
+            raise ValueError(
+                "Workspace access mode does not match mutation requirement"
+            )
+        expected_roots = (normalized_read_root,) if self.mutation_required else ()
+        if self.write_roots != expected_roots:
+            raise ValueError("Workspace write roots do not match mutation requirement")
+        if self.interactive_approval_mode != InteractiveApprovalMode.NEVER:
+            raise ValueError(
+                "Supervisor execution cannot require interactive approval"
+            )
+
+    @classmethod
+    def for_workspace(
+        cls, workspace: Path, *, mutation_required: bool
+    ) -> "WorkspaceAccessPolicy":
+        root = str(Path(workspace).resolve())
+        return cls(
+            schema_version=1,
+            read_root=root,
+            write_roots=(root,) if mutation_required else (),
+            mutation_required=mutation_required,
+            access_mode=(
+                WorkspaceAccessMode.WORKSPACE_WRITE
+                if mutation_required
+                else WorkspaceAccessMode.READ_ONLY
+            ),
+            interactive_approval_mode=InteractiveApprovalMode.NEVER,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "read_root": self.read_root,
+            "write_roots": list(self.write_roots),
+            "mutation_required": self.mutation_required,
+            "access_mode": self.access_mode.value,
+            "interactive_approval_mode": self.interactive_approval_mode.value,
+        }
+
+
+@dataclass(frozen=True)
+class WorkspaceAccessEvidence:
+    schema_version: int
+    policy: WorkspaceAccessPolicy
+    adapter_accepted: bool
+    adapter_contract: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "policy": self.policy.to_dict(),
+            "adapter_accepted": self.adapter_accepted,
+            "adapter_contract": self.adapter_contract,
+        }
+
+
 @dataclass
 class ExecutionResult:
     success: bool
@@ -578,11 +682,14 @@ class ExecutionResult:
     usage_source: Optional[str] = None
     process_success: Optional[bool] = None
     completion_evidence: Optional[CompletionEvidence] = None
+    workspace_access: Optional[WorkspaceAccessEvidence] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
         if self.completion_evidence is not None:
             payload["completion_evidence"] = self.completion_evidence.to_dict()
+        if self.workspace_access is not None:
+            payload["workspace_access"] = self.workspace_access.to_dict()
         return payload
 
 

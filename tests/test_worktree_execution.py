@@ -167,11 +167,32 @@ class NoEffectThenWriteAdapter:
         return ExecutionResult(True, "worker", 0, stdout="process completed")
 
 
+class AccessCapturingAdapter:
+    def __init__(self):
+        self.policies = []
+
+    def execute(
+        self,
+        task_path,
+        project_path,
+        *,
+        control=None,
+        execution_path=None,
+        execution_context=None,
+        workspace_access=None,
+    ):
+        self.policies.append(workspace_access)
+        return ExecutionResult(True, "worker", 0, stdout="inspection complete")
+
+
 class ContextAwareWritingAdapter(BaseAgentAdapter):
+    bounded_workspace_write_supported = True
+
     def __init__(self, key="worker"):
         super().__init__(key, key, sys.executable, 5)
         self.prompts = []
         self.deliveries = []
+        self.workspace_access_policies = []
 
     def detect(self):
         return AgentCapability(True, sys.executable, "python", True)
@@ -184,17 +205,20 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
         control=None,
         execution_path=None,
         execution_context=None,
+        workspace_access=None,
     ):
         self.deliveries.append(execution_context)
+        self.workspace_access_policies.append(workspace_access)
         return super().execute(
             task_path,
             project_path,
             control=control,
             execution_path=execution_path,
             execution_context=execution_context,
+            workspace_access=workspace_access,
         )
 
-    def build_command(self, executable, prompt, project_path):
+    def build_command(self, executable, prompt, project_path, workspace_access):
         self.prompts.append(prompt)
         script = (
             "from pathlib import Path; "
@@ -435,6 +459,7 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertTrue(first.success, first.result.stderr)
         self.assertEqual(len(adapter.prompts), 1)
         self.assertEqual(len(adapter.deliveries), 1)
+        self.assertEqual(len(adapter.workspace_access_policies), 1)
         delivery = adapter.deliveries[0]
         prompt = adapter.prompts[0]
         self.assertIsNotNone(delivery)
@@ -442,6 +467,10 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertIn("Pilot calculator project", prompt)
         self.assertIn("Use small tested Python functions", prompt)
         self.assertIn("Preserve README.md", prompt)
+        self.assertIn(
+            "Non-interactive write access is granted only for this exact workspace",
+            prompt,
+        )
         self.assertIn("API_TOKEN=[REDACTED]", prompt)
         self.assertNotIn("super-secret", prompt)
         self.assertNotIn(str(self.project.ai_dir), prompt)
@@ -453,10 +482,24 @@ class WorktreeExecutionTests(unittest.TestCase):
         details = service.get_task("demo", submission.task_id)
         workspace = details.workspaces[-1]
         workspace_path = self.manager.workspace_path(workspace)
+        access = adapter.workspace_access_policies[0]
+        self.assertTrue(access.mutation_required)
+        self.assertEqual(access.read_root, str(workspace_path.resolve()))
+        self.assertEqual(access.write_roots, (str(workspace_path.resolve()),))
+        self.assertEqual(access.interactive_approval_mode.value, "never")
+        self.assertNotEqual(
+            access.read_root, str(self.project.project_path.resolve())
+        )
         self.assertEqual(
             set(workspace.changed_files), {"calculator.py", "test_calculator.py"}
         )
         self.assertFalse((workspace_path / ".virtuoso-context").exists())
+        attempt = TaskStore(self.project).get_attempt(submission.task_id, 1)
+        self.assertTrue(attempt["workspace_access"]["adapter_accepted"])
+        self.assertEqual(
+            attempt["workspace_access"]["policy"]["write_roots"],
+            [str(workspace_path.resolve())],
+        )
         first_context_path = (
             self.project.tasks_dir
             / submission.task_id
@@ -561,6 +604,27 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertFalse(evidence.mutation_required)
         self.assertEqual(evidence.workspace_effect.value, "no_changes")
         self.assertEqual(evidence.effective_outcome.value, "completed")
+
+    def test_read_only_requirement_receives_no_workspace_write_root(self):
+        selected = definition(
+            capabilities=(AgentTaskCapability.RESEARCH_PERFORM,)
+        )
+        registry = AgentRegistry([selected], default_agent="worker")
+        adapter = AccessCapturingAdapter()
+        registry.register_instance(selected, adapter)
+        service = self.service(None, registry=registry)
+        submission = service.submit_task(
+            "inspect existing behavior",
+            project_name="demo",
+            required_capabilities=["research.perform"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        self.assertEqual(len(adapter.policies), 1)
+        self.assertFalse(adapter.policies[0].mutation_required)
+        self.assertEqual(adapter.policies[0].write_roots, ())
 
     def test_cancel_one_parallel_process_preserves_both_workspaces(self):
         selected = definition(

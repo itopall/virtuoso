@@ -55,6 +55,7 @@ class ProcessRunner:
                 list(argv),
                 cwd=Path(cwd).resolve() if cwd else None,
                 env=env,
+                shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )

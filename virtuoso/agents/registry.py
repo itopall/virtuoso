@@ -13,6 +13,7 @@ from .capabilities import (
     DEFAULT_TASK_CAPABILITIES,
     AgentTaskCapability,
     parse_agent_capabilities,
+    requires_workspace_mutation,
 )
 from .roles import AgentRole, parse_agent_roles
 from ..process import ProcessRunner
@@ -228,7 +229,22 @@ class AgentRegistry:
         self, key: str, required: Iterable[AgentTaskCapability]
     ) -> bool:
         definition = self.get_definition(key)
-        return set(required).issubset(definition.capabilities)
+        requested = set(required)
+        if not requested.issubset(definition.capabilities):
+            return False
+        return self.supports_workspace_access(key, requested)
+
+    def supports_workspace_access(
+        self, key: str, required: Iterable[AgentTaskCapability]
+    ) -> bool:
+        if not requires_workspace_mutation(required):
+            return True
+        adapter = self.get(key)
+        if isinstance(adapter, BaseAgentAdapter):
+            return adapter.bounded_workspace_write_supported
+        # Explicitly injected legacy adapters are an embedding/test seam. Adapter
+        # classes loaded from configuration are always BaseAgentAdapter subclasses.
+        return True
 
     def register_instance(
         self, definition: AgentDefinition, adapter: BaseAgentAdapter

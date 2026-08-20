@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterable, Mapping, Optional, Sequence
 
+from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.analyzers.registry import AnalyzerRegistry
 from virtuoso.configuration import Settings
@@ -217,7 +218,15 @@ def run_host_preflight(
         unavailable = []
         for definition in registry.definitions():
             capability, runtime = registry.inspect(definition.key)
-            available = bool(capability.available and capability.supported)
+            mutation_required = requires_workspace_mutation(definition.capabilities)
+            workspace_write_ready = bool(
+                not mutation_required or capability.workspace_write_supported
+            )
+            available = bool(
+                capability.available
+                and capability.supported
+                and workspace_write_ready
+            )
             if not available:
                 unavailable.append(definition.key)
             agents.append({
@@ -226,8 +235,17 @@ def run_host_preflight(
                 "resolved_executable": capability.executable,
                 "version": capability.version,
                 "available": available,
+                "workspace_write_supported": capability.workspace_write_supported,
+                "workspace_write_required": mutation_required,
                 "provisioning_mode": definition.provisioning_mode,
-                "reason": capability.reason,
+                "reason": (
+                    capability.reason
+                    or (
+                        "bounded non-interactive workspace write is unsupported"
+                        if not workspace_write_ready
+                        else None
+                    )
+                ),
                 "runtime_requirements": [
                     {
                         "name": item.name,

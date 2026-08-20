@@ -3,9 +3,25 @@ import unittest
 from pathlib import Path
 
 from virtuoso.agents.antigravity import AntigravityAdapter
+from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
+from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.claude import ClaudeAdapter
 from virtuoso.agents.codex import CodexAdapter
-from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
+from virtuoso.agents.registry import (
+    AgentDefinition,
+    AgentRegistry,
+    default_agent_config_path,
+)
+from virtuoso.core.models import WorkspaceAccessPolicy
+from virtuoso.core.routing import AgentRouter, RoutingRequest
+
+
+class UnsupportedWriteAdapter(BaseAgentAdapter):
+    def detect(self):
+        return AgentCapability(True, "readonly", "1", True)
+
+    def build_command(self, executable, prompt, project_path, workspace_access):
+        raise AssertionError("unsupported write adapter must not start a process")
 
 
 class AgentTests(unittest.TestCase):
@@ -20,25 +36,154 @@ class AgentTests(unittest.TestCase):
         claude = ClaudeAdapter("claude-code", "Claude", "claude", 1)
         agy = AntigravityAdapter("antigravity", "Agy", "agy", 1)
         codex = CodexAdapter("codex", "Codex", "codex", 1)
-        self.assertEqual(
-            claude.build_command("claude", "work", Path("/project")),
-            ["claude", "--print", "--output-format", "text", "work"],
+        write_access = WorkspaceAccessPolicy.for_workspace(
+            Path("/project"), mutation_required=True
         )
         self.assertEqual(
-            agy.build_command("agy", "work", Path("/project")),
-            ["agy", "--output-format", "text", "--print", "work"],
+            claude.build_command(
+                "claude", "work", Path("/project"), write_access
+            ),
+            [
+                "claude",
+                "--print",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--permission-mode",
+                "acceptEdits",
+                "--tools",
+                "Read,Glob,Grep,Edit,Write,Bash",
+                "--allowedTools",
+                "Read,Glob,Grep,Edit,Write,Bash",
+                "work",
+            ],
         )
         self.assertEqual(
-            codex.build_command("codex", "work", Path("/project")),
+            agy.build_command("agy", "work", Path("/project"), write_access),
+            [
+                "agy",
+                "--output-format",
+                "text",
+                "--print",
+                "--sandbox",
+                "--mode",
+                "accept-edits",
+                "work",
+            ],
+        )
+        self.assertEqual(
+            codex.build_command("codex", "work", Path("/project"), write_access),
             [
                 "codex",
                 "exec",
                 "--cd",
                 "/project",
+                "--sandbox",
+                "workspace-write",
+                "--approve-for-me",
+                "--ephemeral",
+                "--ignore-user-config",
                 "--color",
                 "never",
                 "work",
             ],
+        )
+        for argv in (
+            claude.build_command("claude", "work", Path("/project"), write_access),
+            agy.build_command("agy", "work", Path("/project"), write_access),
+            codex.build_command("codex", "work", Path("/project"), write_access),
+        ):
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+            self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+            self.assertNotIn("--add-dir", argv)
+            self.assertFalse(any("/home/" in item for item in argv))
+
+    def test_read_only_policy_does_not_grant_write_permission(self):
+        root = Path("/project")
+        access = WorkspaceAccessPolicy.for_workspace(root, mutation_required=False)
+        claude = ClaudeAdapter("claude", "Claude", "claude", 1)
+        codex = CodexAdapter("codex", "Codex", "codex", 1)
+        agy = AntigravityAdapter("agy", "Agy", "agy", 1)
+
+        claude_argv = claude.build_command("claude", "inspect", root, access)
+        codex_argv = codex.build_command("codex", "inspect", root, access)
+        agy_argv = agy.build_command("agy", "inspect", root, access)
+
+        self.assertIn("plan", claude_argv)
+        self.assertNotIn("Edit", claude_argv)
+        self.assertIn("read-only", codex_argv)
+        self.assertIn("plan", agy_argv)
+        self.assertNotIn("accept-edits", agy_argv)
+
+    def test_workspace_access_policy_rejects_any_write_root_outside_worktree(self):
+        from virtuoso.core.models import (
+            InteractiveApprovalMode,
+            WorkspaceAccessMode,
+        )
+
+        with self.assertRaisesRegex(ValueError, "exact execution root"):
+            WorkspaceAccessPolicy(
+                schema_version=1,
+                read_root="/worktrees/attempt-4",
+                write_roots=("/var/lib/virtuoso/projects",),
+                mutation_required=True,
+                access_mode=WorkspaceAccessMode.WORKSPACE_WRITE,
+                interactive_approval_mode=InteractiveApprovalMode.NEVER,
+            )
+
+    def test_unsupported_bounded_write_fails_typed_before_process_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            task = project / "task.md"
+            task.write_text("modify code", encoding="utf-8")
+            adapter = UnsupportedWriteAdapter(
+                "readonly", "Read only", "must-not-run", 1
+            )
+            policy = WorkspaceAccessPolicy.for_workspace(
+                project, mutation_required=True
+            )
+
+            result = adapter.execute(task, project, workspace_access=policy)
+
+            self.assertFalse(result.success)
+            self.assertEqual(result.error_type, "workspace_write_unavailable")
+            self.assertFalse(result.workspace_access.adapter_accepted)
+            self.assertEqual(
+                result.workspace_access.policy.write_roots, (str(project),)
+            )
+
+    def test_registry_does_not_offer_read_only_adapter_for_code_modify(self):
+        definition = AgentDefinition(
+            key="readonly",
+            adapter_path="tests.test_agents:UnsupportedWriteAdapter",
+            display_name="Read only",
+            enabled=True,
+            executable="readonly",
+            timeout_seconds=1,
+            capabilities=(AgentTaskCapability.CODE_MODIFY,),
+        )
+        registry = AgentRegistry([definition], default_agent="readonly")
+        registry.register_instance(
+            definition,
+            UnsupportedWriteAdapter("readonly", "Read only", "readonly", 1),
+        )
+
+        self.assertFalse(
+            registry.supports("readonly", (AgentTaskCapability.CODE_MODIFY,))
+        )
+
+        decision = AgentRouter(registry).route(
+            RoutingRequest(
+                task_id="task-1",
+                project="demo",
+                requested_agent="auto",
+                required_capabilities=(AgentTaskCapability.CODE_MODIFY,),
+            ),
+            attempt=1,
+        )
+        self.assertFalse(decision.succeeded)
+        self.assertEqual(
+            decision.candidate_scores[0].reason, "workspace_write_unavailable"
         )
 
     def test_unavailable_cli_does_not_raise(self):
