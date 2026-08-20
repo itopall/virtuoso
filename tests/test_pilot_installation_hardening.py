@@ -94,7 +94,7 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         active.parent.mkdir(parents=True)
         template = ROOT / "config" / "authorization.pilot.example.json"
         active.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
-        installed_template = layout.app_root / "config" / template.name
+        installed_template = layout.active_app_root / "config" / template.name
         installed_template.parent.mkdir(parents=True)
         installed_template.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
         env = layout.render_environment(
@@ -318,9 +318,10 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             "from pathlib import Path\n"
             "class Settings:\n"
             "    @classmethod\n"
-            "    def from_environment(cls):\n"
+            "    def from_environment(cls, env=None):\n"
             "        value = cls()\n"
-            "        value.repository_root = Path(os.environ['VIRTUOSO_REPOSITORY_ROOT'])\n"
+            "        values = env or os.environ\n"
+            "        value.repository_root = Path(values['VIRTUOSO_REPOSITORY_ROOT'])\n"
             "        value.supervisor_enabled = True\n"
             "        value.supervisor_drain_seconds = 1\n"
             "        return value\n",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 
 class PilotInstallationError(ValueError):
@@ -18,13 +18,19 @@ class PilotInstallLayout:
     config_dir: Path
     projects_root: Path
     agent_runtime_root: Path
+    current_pointer: Optional[Path] = None
 
     def __post_init__(self) -> None:
+        pointer = Path(
+            self.current_pointer
+            or self.prefix.with_name(self.prefix.name + "-current")
+        ).absolute()
         resolved = {
             "prefix": Path(self.prefix).resolve(),
             "config_dir": Path(self.config_dir).resolve(),
             "projects_root": Path(self.projects_root).resolve(),
             "agent_runtime_root": Path(self.agent_runtime_root).resolve(),
+            "current_pointer": pointer,
         }
         for name, value in resolved.items():
             if not value.is_absolute() or value == Path("/"):
@@ -50,6 +56,10 @@ class PilotInstallLayout:
     @property
     def app_root(self) -> Path:
         return self.prefix / "app"
+
+    @property
+    def active_app_root(self) -> Path:
+        return self.current_pointer / "app"
 
     @property
     def venv_root(self) -> Path:
@@ -109,7 +119,7 @@ class PilotInstallLayout:
 
     def render_environment(self, template: str) -> str:
         replacements = {
-            "VIRTUOSO_REPOSITORY_ROOT": str(self.app_root),
+            "VIRTUOSO_REPOSITORY_ROOT": str(self.active_app_root),
             "VIRTUOSO_PROJECTS_ROOT": str(self.projects_root),
             "VIRTUOSO_AGENT_CONFIG": str(self.config_dir / "agents.json"),
             "VIRTUOSO_AUTHORIZATION_CONFIG": str(self.active_authorization),

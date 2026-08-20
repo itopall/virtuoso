@@ -23,7 +23,7 @@ they do not redefine ownership.
 | Project policy | `core/project_policy.py`, `ProjectPolicyService`, `ProjectPolicyStore` | Versioned profiles, bounded overrides, effective fingerprints and explanations | Capability grants, automatic approval, runtime authority |
 | Observability / readiness | `core/observability.py`, `ObservabilityService`, `RuntimeStore` | Read-only timelines/replay/health, bounded sanitized support export | Routing feedback, execution, reconciliation without explicit operator action |
 | Gateways | `gateways/web.py`, `gateways/telegram.py`, legacy CLI | Input parsing, identity resolution, presentation and transport-specific errors | Business state machines or the only authorization/policy check |
-| Pilot operations | `pilot_operations.py`, `PilotStateStore`, `scripts/pilot_*`, `scripts/*_pilot.py` | Host/config evidence, maintenance pointer, quiescent backup, verification and empty-target restore | Domain approval, live overwrite, credential backup, automatic repair |
+| Pilot operations | `pilot_operations.py`, `PilotStateStore`, `PilotReleaseStore`, `scripts/pilot_*`, `scripts/*_pilot.py` | Host/config evidence, maintenance, backup/restore, immutable release validation and atomic activation | Domain approval, live overwrite, state rollback, credential backup, automatic repair |
 | Composition root | `configuration.py`, `bootstrap.py` | Safe system defaults and concrete registry/VCS/provider wiring | Project-specific policy mutation or action approval |
 
 The historical `core` package contains both pure domain contracts and
@@ -2987,6 +2987,14 @@ Agent availability is config-driven: absolute executables, external/managed
 provisioning metadata, and typed runtime/version prerequisites are probed under
 the service environment. Executable presence never supplies authentication,
 authorization, routing capability, review authority, or approval.
+
+Application updates use immutable root-owned release directories and an atomic
+`/opt/virtuoso-current` symlink. Preparation and validation cannot change that
+pointer. Human-authorized activation requires maintenance, an inactive service,
+verified backup evidence, a passing read-only compatibility result, unchanged
+configuration, and settled journals. The exact pointer transition is journaled
+and forward-reconcilable. Config, canonical `.ai`, project Git, agent runtime,
+backup evidence and deployment identity remain shared and are never rolled back.
 
 ## Maintenance and backup evidence
 

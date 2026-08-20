@@ -1,30 +1,29 @@
 # Pilot update and application rollback
 
-Update is an explicit operator sequence:
+Application updates use the controlled lifecycle in [RELEASES.md](RELEASES.md).
+The clean installer remains a clean-install tool and must not bypass an existing
+deployment identity.
 
-1. Enter maintenance and wait for quiescence.
-2. Create, verify, and if due restore-test a backup.
-3. Export a bounded support bundle and record current build identity.
-4. Stop `virtuoso.service` and confirm the supervisor drained.
-5. Install the exact new revision into a new empty application prefix or release directory.
-6. Validate configuration and schema/read compatibility.
-7. Start and inspect liveness/health while maintenance still blocks claims.
-8. Exit maintenance, then require readiness and run the quick pilot smoke.
+## Update sequence
 
-Rollback changes application code/config only; it never resets a project Git
-repository. Stop, preserve evidence, install the previous known release, check
-that its readers support every schema written by the newer release, start, and
-re-run health. There is no implicit mass migration and no automatic schema
-downgrade. If compatibility cannot be proved, keep the service stopped, inspect
-the support bundle, and recover forward with operator review.
+1. Enter maintenance and wait for all work to settle.
+2. Create and verify a backup; complete a restore drill when due.
+3. Stop `virtuoso.service` and confirm it is inactive.
+4. Prepare an exact full Git revision into a new immutable release directory.
+5. Validate that release against shared configuration and authoritative state.
+6. Activate the exact release ID and revision. Activation only switches the current
+   pointer; it never starts the service.
+7. Start explicitly, then verify version, configuration, preflight, liveness, health
+   and readiness while maintenance remains enabled.
+8. Exit maintenance only after operator review.
 
-A failed update is not permission to delete journals, `.ai`, worktrees, or
-unknown records. Use the general recovery runbook and exact reconciliation
-paths.
+## Rollback boundary
 
-The Phase 24 installer intentionally implements clean install only. It refuses
-`INSTALLATION.json`-marked prefixes, unknown non-empty prefixes, and orphaned
-deployment identities. Reinstall/upgrade must not be simulated by deleting an
-active prefix. A future release mechanism must preserve the immutable app,
-privileged config, mutable project state, and external agent-runtime boundaries
-and prove schema compatibility before pointer switching.
+Rollback is explicit activation of the recorded previous release. First run
+`rollback-plan` and prove reader/schema compatibility with current shared state.
+Rollback does not restore `.ai`, repositories, configuration, backup evidence,
+attempts, or deployment identity. There is no automatic rollback or schema downgrade
+guess. If compatibility is not proven, keep the service stopped and recover forward.
+
+A failed update is never permission to delete journals, `.ai`, worktrees, or unknown
+records. Reconcile an interrupted activation by its exact operation ID.

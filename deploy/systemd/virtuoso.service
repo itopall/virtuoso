@@ -8,12 +8,12 @@ StartLimitBurst=3
 Type=simple
 User=virtuoso
 Group=virtuoso
-WorkingDirectory=/opt/virtuoso/app
+WorkingDirectory=/opt/virtuoso-current/app
 EnvironmentFile=/etc/virtuoso/virtuoso.env
 Environment="PATH=/opt/virtuoso-agent-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin"
 Environment="HOME=/var/lib/virtuoso/service-home"
-ExecStartPre=/opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/validate_pilot_config.py --env-file /etc/virtuoso/virtuoso.env
-ExecStart=/opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/run_pilot_service.py
+ExecStartPre=/opt/virtuoso-current/venv/bin/python /opt/virtuoso-current/app/scripts/validate_pilot_config.py --env-file /etc/virtuoso/virtuoso.env
+ExecStart=/opt/virtuoso-current/venv/bin/python /opt/virtuoso-current/app/scripts/run_pilot_service.py
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=45

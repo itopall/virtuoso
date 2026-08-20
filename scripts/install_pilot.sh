@@ -4,6 +4,7 @@ set -euo pipefail
 umask 0027
 
 prefix=/opt/virtuoso
+current_pointer=
 config_dir=/etc/virtuoso
 projects_root=/var/lib/virtuoso/projects
 agent_runtime_root=/opt/virtuoso-agent-runtime
@@ -19,7 +20,7 @@ stage_root=
 venv_probe_root=
 
 usage() {
-  echo "Usage: install_pilot.sh [--prefix PATH] [--config-dir PATH] [--projects-root PATH] [--agent-runtime-root PATH] [--service-user USER] [--service-group GROUP] [--python PATH] [--source PATH] [--check-prerequisites-only] [--install-systemd] [--enable] [--start]"
+  echo "Usage: install_pilot.sh [--prefix PATH] [--current-pointer PATH] [--config-dir PATH] [--projects-root PATH] [--agent-runtime-root PATH] [--service-user USER] [--service-group GROUP] [--python PATH] [--source PATH] [--check-prerequisites-only] [--install-systemd] [--enable] [--start]"
 }
 
 fail() {
@@ -43,6 +44,7 @@ trap cleanup EXIT
 while (($#)); do
   case "$1" in
     --prefix) prefix=$2; shift 2 ;;
+    --current-pointer) current_pointer=$2; shift 2 ;;
     --config-dir) config_dir=$2; shift 2 ;;
     --projects-root) projects_root=$2; shift 2 ;;
     --agent-runtime-root) agent_runtime_root=$2; shift 2 ;;
@@ -59,19 +61,24 @@ while (($#)); do
   esac
 done
 
+if [[ -z $current_pointer ]]; then current_pointer="${prefix}-current"; fi
+
 if [[ $enable_service == 1 || $start_service == 1 ]] && [[ $install_systemd != 1 ]]; then
   fail "--enable/--start require --install-systemd"
 fi
-for path in "$prefix" "$config_dir" "$projects_root" "$agent_runtime_root"; do
+for path in "$prefix" "$current_pointer" "$config_dir" "$projects_root" "$agent_runtime_root"; do
   [[ $path = /* && $path != / ]] || fail "installation roots must be non-root absolute paths: $path"
 done
 for path in "$config_dir" "$projects_root" "$agent_runtime_root"; do
   [[ ! -L $path ]] || fail "installation root symlink is not allowed: $path"
 done
 if [[ $install_systemd == 1 ]] && {
-  [[ $prefix != /opt/virtuoso ]] || [[ $config_dir != /etc/virtuoso ]];
+  [[ $prefix != /opt/virtuoso ]] || [[ $current_pointer != /opt/virtuoso-current ]] || [[ $config_dir != /etc/virtuoso ]];
 }; then
   fail "the packaged systemd unit supports only --prefix /opt/virtuoso and --config-dir /etc/virtuoso"
+fi
+if [[ -e $current_pointer || -L $current_pointer ]]; then
+  fail "current release pointer already exists at $current_pointer; use the explicit release lifecycle"
 fi
 if [[ -e $prefix || -L $prefix ]]; then
   if [[ -f $prefix/INSTALLATION.json ]]; then
@@ -82,7 +89,7 @@ fi
 if [[ -e $projects_root/.virtuoso/pilot/deployment.json ]]; then
   fail "deployment identity exists without an installed prefix; inspect this incomplete installation before retrying"
 fi
-for command in git tar install mktemp mkdir mv rm chown chmod find getent; do
+for command in git tar install mktemp mkdir mv rm chown chmod find getent ln; do
   command -v "$command" >/dev/null 2>&1 || fail "required executable is missing: $command"
 done
 if [[ $install_systemd == 1 ]]; then
@@ -137,6 +144,7 @@ tar -xf "$archive" -C "$payload/app"
 mkdir -p "$stage_root/rendered" "$stage_root/identity"
 "$payload/venv/bin/python" "$payload/app/scripts/render_pilot_install_config.py" \
   --prefix "$prefix" \
+  --current-pointer "$current_pointer" \
   --config-dir "$config_dir" \
   --projects-root "$projects_root" \
   --agent-runtime-root "$agent_runtime_root" \
@@ -214,6 +222,9 @@ chmod 0644 "$payload/INSTALLATION.json"
 find "$payload/app" -type d -exec chown root:root {} + -exec chmod 0755 {} +
 find "$payload/app" -type f -exec chown root:root {} + -exec chmod go-w {} +
 mv "$payload" "$prefix"
+pointer_tmp="$(dirname "$current_pointer")/.${current_pointer##*/}.$$"
+ln -s "$prefix" "$pointer_tmp"
+mv -T "$pointer_tmp" "$current_pointer"
 
 if [[ $install_systemd == 1 ]]; then
   install -o root -g root -m 0644 \

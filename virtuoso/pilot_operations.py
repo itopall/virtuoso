@@ -86,9 +86,25 @@ def sha256_file(path: Path) -> str:
 def application_identity(repository_root: Path, projects_root: Path) -> DeploymentIdentity:
     store = PilotStateStore(projects_root)
     existing = store.deployment()
+    root = Path(repository_root).resolve()
+    build_path = root / "BUILD.json"
+    if build_path.is_file() and not build_path.is_symlink():
+        try:
+            build = DeploymentIdentity.from_dict(
+                json.loads(build_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            raise PilotOperationError(
+                f"application_build_identity_invalid:{error}"
+            ) from error
+        if existing is not None and (
+            build.deployment_id != existing.deployment_id
+            or build.architecture_version != existing.architecture_version
+        ):
+            raise PilotOperationError("application_deployment_identity_mismatch")
+        return build
     if existing is not None:
         return existing
-    root = Path(repository_root).resolve()
     revision = "unknown"
     try:
         revision = _run(("git", "-C", str(root), "rev-parse", "HEAD")).stdout.strip()

@@ -1,0 +1,286 @@
+import grp
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from virtuoso.core.authorization import Principal, development_authorization
+from virtuoso.core.pilot import (
+    BackupVerificationRecord,
+    DeploymentIdentity,
+    MaintenanceState,
+)
+from virtuoso.core.pilot_release import ReleaseCompatibilityStatus
+from virtuoso.release_operations import PilotReleaseError, PilotReleaseManager
+from virtuoso.storage.pilot_store import PilotStateStore
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REVISION_A = "1" * 40
+REVISION_B = "2" * 40
+
+
+class PilotReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.projects = self.root / "projects"
+        self.config = self.root / "config"
+        self.releases = self.root / "releases"
+        self.pointer = self.root / "current"
+        self.source = self.root / "source"
+        self.agent_runtime = self.root / "agents"
+        for path in (self.projects, self.config, self.source, self.agent_runtime):
+            path.mkdir()
+        (self.config / "virtuoso.env").write_text(
+            "VIRTUOSO_REMOTE_DELIVERY_ENABLED=false\n"
+            "VIRTUOSO_GITHUB_PR_ENABLED=false\n",
+            encoding="utf-8",
+        )
+        self.state = PilotStateStore(self.projects)
+        self.identity = DeploymentIdentity(
+            1, "deployment-test", "24.0-pilot", REVISION_A, 24,
+            "2026-08-20T00:00:00+00:00",
+        )
+        self.state.write_deployment(self.identity)
+        self.state.write_maintenance(MaintenanceState(
+            1, True, "2026-08-20T00:00:00+00:00", "operator:local",
+            "release test", "event-maintenance",
+        ))
+        self.state.record_verification(BackupVerificationRecord(
+            1, "backup-test", "2026-08-20T00:00:00+00:00", None,
+            "verified", "sha256:" + "a" * 64, "event-backup",
+        ))
+        self.project = self.projects / "pilot-project"
+        (self.project / ".ai" / "tasks" / "task-history").mkdir(parents=True)
+        self.history = self.project / ".ai" / "tasks" / "task-history" / "attempts.json"
+        self.history.write_text('{"attempts":[1,2,3]}\n', encoding="utf-8")
+        self.principal = Principal.local_operator()
+        self.service_user = pwd.getpwuid(os.getuid()).pw_name
+        self.service_group = grp.getgrgid(os.getgid()).gr_name
+        self.service_state = "inactive"
+        self.manager = self._manager()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _manager(self, **changes):
+        values = dict(
+            projects_root=self.projects,
+            config_dir=self.config,
+            releases_root=self.releases,
+            current_pointer=self.pointer,
+            source_root=self.source,
+            agent_runtime_root=self.agent_runtime,
+            service_user=self.service_user,
+            service_group=self.service_group,
+            authorization=development_authorization(),
+            command_runner=self._runner,
+            service_state_probe=lambda: self.service_state,
+            revision_resolver=lambda revision: revision,
+            release_builder=self._builder,
+        )
+        values.update(changes)
+        return PilotReleaseManager(**values)
+
+    def _write_identity(self, path, identity):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(identity.to_dict(), sort_keys=True) + "\n", encoding="utf-8"
+        )
+
+    def _builder(self, staging, final, revision, deployment):
+        app = staging / "app"
+        venv = staging / "venv"
+        (app / "scripts").mkdir(parents=True)
+        (app / "virtuoso").mkdir()
+        (app / "virtuoso" / "__init__.py").write_text("", encoding="utf-8")
+        (app / "scripts" / "validate_pilot_config.py").write_text("", encoding="utf-8")
+        (app / "scripts" / "pilot_preflight.py").write_text("", encoding="utf-8")
+        (app / "scripts" / "run_pilot_service.py").write_text(
+            "import subprocess\nsubprocess.Popen([], cwd='.', shell=False)\n",
+            encoding="utf-8",
+        )
+        (venv / "bin").mkdir(parents=True)
+        (venv / "lib" / "site-packages").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home=test\n", encoding="utf-8")
+        os.chmod(venv / "pyvenv.cfg", 0o640)
+        os.chown(venv / "pyvenv.cfg", os.getuid(), os.getgid())
+        os.symlink(sys.executable, venv / "bin" / "python")
+        build = DeploymentIdentity(
+            1, deployment.deployment_id, deployment.application_version,
+            revision, deployment.architecture_version, "2026-08-20T00:00:00+00:00",
+        )
+        self._write_identity(app / "BUILD.json", build)
+        self._write_identity(staging / "INSTALLATION.json", build)
+
+    @staticmethod
+    def _json_result(argv, payload):
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    def _runner(self, argv, **kwargs):
+        joined = " ".join(map(str, argv))
+        if "validate_pilot_config.py" in joined:
+            return self._json_result(argv, {"status": "PASS", "checks": []})
+        if "pilot_preflight.py" in joined:
+            return self._json_result(argv, {
+                "status": "PASS",
+                "checks": [{"name": "remote_disabled_first", "status": "PASS"}],
+            })
+        if "probe_pilot_release.py" in joined:
+            return self._json_result(argv, {"status": "PASS"})
+        return subprocess.CompletedProcess(argv, 0, "Python test\n", "")
+
+    def _legacy(self):
+        legacy = self.root / "legacy"
+        (legacy / "app").mkdir(parents=True)
+        self._write_identity(legacy / "app" / "BUILD.json", self.identity)
+        self._write_identity(legacy / "INSTALLATION.json", self.identity)
+        return legacy
+
+    def _adopt(self):
+        return self.manager.adopt_current(self._legacy(), principal=self.principal)
+
+    def _prepare_validate(self, revision=REVISION_B):
+        release = self.manager.prepare(revision, principal=self.principal)
+        result = self.manager.validate(release.release_id, revision, principal=self.principal)
+        self.assertEqual(result["status"], "PASS")
+        return release
+
+    def test_prepare_preserves_shared_state_config_identity_and_attempt_history(self):
+        deployment_before = self.state.deployment()
+        config_before = (self.config / "virtuoso.env").read_bytes()
+        history_before = self.history.read_bytes()
+        record = self.manager.prepare(REVISION_B, principal=self.principal)
+        self.assertEqual(record.compatibility_status, ReleaseCompatibilityStatus.PENDING)
+        self.assertEqual(self.state.deployment(), deployment_before)
+        self.assertEqual((self.config / "virtuoso.env").read_bytes(), config_before)
+        self.assertEqual(self.history.read_bytes(), history_before)
+        self.assertFalse(self.pointer.exists())
+        self.assertTrue((Path(record.prefix) / "venv" / "pyvenv.cfg").stat().st_mode & stat.S_IRGRP)
+
+    def test_prepare_failure_leaves_no_release_or_partial_directory(self):
+        def fail_builder(*args):
+            (args[0] / "partial").write_text("partial", encoding="utf-8")
+            raise PilotReleaseError("build_failed")
+        manager = self._manager(release_builder=fail_builder)
+        with self.assertRaisesRegex(PilotReleaseError, "build_failed"):
+            manager.prepare(REVISION_B, principal=self.principal)
+        self.assertFalse((self.releases / REVISION_B).exists())
+        self.assertEqual(list(self.releases.glob(".*.incomplete.*")), [])
+
+    def test_clean_installer_still_refuses_orphan_deployment_identity(self):
+        prefix = self.root / "clean-prefix"
+        projects = self.root / "orphan-projects"
+        (projects / ".virtuoso" / "pilot").mkdir(parents=True)
+        (projects / ".virtuoso" / "pilot" / "deployment.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        result = subprocess.run(
+            (
+                "bash", str(ROOT / "scripts" / "install_pilot.sh"),
+                "--prefix", str(prefix), "--projects-root", str(projects),
+                "--config-dir", str(self.root / "orphan-config"),
+                "--agent-runtime-root", str(self.root / "orphan-agents"),
+            ),
+            check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("deployment identity exists without an installed prefix", result.stderr)
+        self.assertFalse(prefix.exists())
+
+    def test_validation_checks_release_runtime_and_rejects_invalid_schema(self):
+        record = self._prepare_validate()
+        stored = self.manager.store.get_release(record.release_id)
+        self.assertEqual(stored.compatibility_status, ReleaseCompatibilityStatus.PASS)
+        bad = self.manager.prepare("3" * 40, principal=self.principal)
+        raw = json.loads((Path(bad.prefix) / "app" / "BUILD.json").read_text())
+        raw["architecture_version"] = 23
+        (Path(bad.prefix) / "app" / "BUILD.json").write_text(json.dumps(raw))
+        with self.assertRaises(PilotReleaseError):
+            self.manager.validate(bad.release_id, bad.revision, principal=self.principal)
+
+    def test_activation_requires_all_controls_and_validation(self):
+        self._adopt()
+        record = self.manager.prepare(REVISION_B, principal=self.principal)
+        with self.assertRaisesRegex(PilotReleaseError, "validation_required"):
+            self.manager.activate(record.release_id, record.revision, principal=self.principal)
+        self.manager.validate(record.release_id, record.revision, principal=self.principal)
+        self.state.write_maintenance(MaintenanceState(
+            1, False, "now", "operator:local", "off", "event-off"
+        ))
+        with self.assertRaisesRegex(PilotReleaseError, "maintenance"):
+            self.manager.activate(record.release_id, record.revision, principal=self.principal)
+        self.state.write_maintenance(MaintenanceState(
+            1, True, "now", "operator:local", "on", "event-on"
+        ))
+        self.service_state = "active"
+        with self.assertRaisesRegex(PilotReleaseError, "service_stopped"):
+            self.manager.activate(record.release_id, record.revision, principal=self.principal)
+        self.service_state = "inactive"
+        self.state.latest_verification_path.unlink()
+        with self.assertRaisesRegex(PilotReleaseError, "verified_backup"):
+            self.manager.activate(record.release_id, record.revision, principal=self.principal)
+
+    def test_atomic_activation_preserves_previous_release_and_project_history(self):
+        first = self._adopt()
+        release = self._prepare_validate()
+        before = self.history.read_bytes()
+        pointer = self.manager.activate(release.release_id, release.revision, principal=self.principal)
+        self.assertEqual(Path(os.readlink(self.pointer)), Path(release.prefix))
+        self.assertEqual(pointer.previous_release_id, first.active_release_id)
+        self.assertEqual(self.manager.store.get_release(first.active_release_id).status.value, "superseded")
+        self.assertEqual(self.history.read_bytes(), before)
+
+    def test_activation_crash_reconciles_exact_pointer_without_duplicate_switch(self):
+        self._adopt()
+        release = self._prepare_validate()
+        crashing = self._manager(activation_hook=lambda point: (_ for _ in ()).throw(RuntimeError(point)))
+        with self.assertRaisesRegex(RuntimeError, "pointer_switched"):
+            crashing.activate(release.release_id, release.revision, principal=self.principal)
+        operations, _ = self.manager.store.operations()
+        started = [item for item in operations if item.status == "started"]
+        self.assertEqual(len(started), 1)
+        pointer = self.manager.reconcile(started[0].operation_id, principal=self.principal)
+        self.assertEqual(pointer.active_release_id, release.release_id)
+
+    def test_rollback_is_explicit_and_never_reverts_project_state(self):
+        first = self._adopt()
+        release = self._prepare_validate()
+        self.manager.activate(release.release_id, release.revision, principal=self.principal)
+        before = self.history.read_bytes()
+        plan = self.manager.rollback_plan(first.active_release_id, REVISION_A, principal=self.principal)
+        self.assertEqual(plan["status"], "eligible")
+        self.manager.activate(first.active_release_id, REVISION_A, principal=self.principal, rollback=True)
+        self.assertEqual(self.history.read_bytes(), before)
+        self.assertEqual(Path(os.readlink(self.pointer)), self.releases / REVISION_A)
+
+    def test_adopt_current_rejects_ambiguous_identity(self):
+        legacy = self._legacy()
+        raw = json.loads((legacy / "app" / "BUILD.json").read_text())
+        raw["deployment_id"] = "deployment-other"
+        (legacy / "app" / "BUILD.json").write_text(json.dumps(raw))
+        with self.assertRaisesRegex(PilotReleaseError, "ambiguous"):
+            self.manager.adopt_current(legacy, principal=self.principal)
+        self.assertFalse(self.pointer.exists())
+
+    def test_systemd_and_clean_install_use_pointer_and_keep_remote_disabled(self):
+        unit = (ROOT / "deploy" / "systemd" / "virtuoso.service").read_text()
+        installer = (ROOT / "scripts" / "install_pilot.sh").read_text()
+        template = (ROOT / "config" / "pilot.env.example").read_text()
+        self.assertIn("/opt/virtuoso-current", unit)
+        self.assertIn("--current-pointer", installer)
+        self.assertIn("VIRTUOSO_REPOSITORY_ROOT=/opt/virtuoso-current/app", template)
+        self.assertIn("VIRTUOSO_REMOTE_DELIVERY_ENABLED=false", template)
+        self.assertIn("VIRTUOSO_GITHUB_PR_ENABLED=false", template)
+        self.assertIn("deployment identity exists without an installed prefix", installer)
+
+
+if __name__ == "__main__":
+    unittest.main()

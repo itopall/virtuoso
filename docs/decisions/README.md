@@ -33,3 +33,4 @@ older decisions.
 | [0025](0025-remote-delivery-github-pr.md) | Remote delivery and GitHub PR | Separate no-force branch push, PR creation and remote observation. | remote service/providers |
 | [0026](0026-project-policy-workflow-profiles.md) | Project policy and profiles | Add typed versioned project governance that only narrows authority. | project policy service/store |
 | [0027](0027-controlled-pilot-deployment.md) | Controlled pilot deployment | Make install, health, backup/restore and soak explicit operator evidence. | pilot operations, deployment, backup/restore |
+| [0028](0028-pilot-release-activation.md) | Pilot release activation | Activate immutable releases through an atomic pointer and exact recovery journal. | release manager, systemd, pilot operations |

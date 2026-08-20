@@ -9,16 +9,22 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from virtuoso.configuration import Settings
-from virtuoso.pilot_operations import settings_from_env_file, validate_pilot_configuration
+from virtuoso.pilot_operations import parse_env_file, validate_pilot_configuration
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--repository-root", type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
-        settings = settings_from_env_file(args.env_file) if args.env_file else Settings.from_environment()
+        values = dict(__import__("os").environ)
+        if args.env_file:
+            values.update(parse_env_file(args.env_file))
+        if args.repository_root:
+            values["VIRTUOSO_REPOSITORY_ROOT"] = str(args.repository_root.resolve())
+        settings = Settings.from_environment(values)
         report = validate_pilot_configuration(settings)
     except (OSError, ValueError) as error:
         print(f"Pilot configuration invalid: {error}", file=sys.stderr)

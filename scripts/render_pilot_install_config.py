@@ -16,13 +16,15 @@ def main(argv=None) -> int:
     parser.add_argument("--config-dir", required=True, type=Path)
     parser.add_argument("--projects-root", required=True, type=Path)
     parser.add_argument("--agent-runtime-root", required=True, type=Path)
+    parser.add_argument("--current-pointer", type=Path)
     parser.add_argument("--env-template", required=True, type=Path)
     parser.add_argument("--agent-template", required=True, type=Path)
     parser.add_argument("--env-output", required=True, type=Path)
     parser.add_argument("--agent-output", required=True, type=Path)
     args = parser.parse_args(argv)
     layout = PilotInstallLayout(
-        args.prefix, args.config_dir, args.projects_root, args.agent_runtime_root
+        args.prefix, args.config_dir, args.projects_root, args.agent_runtime_root,
+        args.current_pointer,
     )
     args.env_output.write_text(
         layout.render_environment(args.env_template.read_text(encoding="utf-8")),

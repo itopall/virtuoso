@@ -14,14 +14,18 @@ from virtuoso.configuration import Settings
 
 
 def main() -> int:
-    settings = Settings.from_environment()
-    application_root = settings.repository_root.resolve()
+    application_root = Path(__file__).resolve().parents[1]
+    child_environment = dict(os.environ)
+    child_environment["VIRTUOSO_REPOSITORY_ROOT"] = str(application_root)
+    settings = Settings.from_environment(child_environment)
     commands = []
     if settings.supervisor_enabled:
         commands.append((sys.executable, "-m", "virtuoso.supervisor"))
     commands.append((sys.executable, str(application_root / "server.py")))
     children = [
-        subprocess.Popen(command, cwd=application_root, shell=False)
+        subprocess.Popen(
+            command, cwd=application_root, env=child_environment, shell=False
+        )
         for command in commands
     ]
     stopping = False

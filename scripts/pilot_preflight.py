@@ -10,19 +10,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from virtuoso.configuration import Settings
-from virtuoso.pilot_operations import run_host_preflight, settings_from_env_file
+from virtuoso.pilot_operations import parse_env_file, run_host_preflight
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--repository-root", type=Path)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--min-free-gb", type=float, default=float(os.environ.get("VIRTUOSO_PILOT_MIN_FREE_GB", "5")))
     parser.add_argument("--hard-fail-free-gb", type=float, default=1.0)
     parser.add_argument("--expected-user")
     args = parser.parse_args(argv)
     try:
-        settings = settings_from_env_file(args.env_file) if args.env_file else Settings.from_environment()
+        values = dict(os.environ)
+        if args.env_file:
+            values.update(parse_env_file(args.env_file))
+        if args.repository_root:
+            values["VIRTUOSO_REPOSITORY_ROOT"] = str(args.repository_root.resolve())
+        settings = Settings.from_environment(values)
         report = run_host_preflight(
             settings,
             minimum_free_gb=args.min_free_gb,
