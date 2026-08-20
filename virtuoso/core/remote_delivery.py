@@ -207,6 +207,50 @@ class ProviderPullRequestResult:
     duration_ms: Optional[int] = None
 
 
+@dataclass(frozen=True)
+class RemoteCancellationRecord:
+    schema_version: int
+    cancellation_id: str
+    project: str
+    subject_type: str
+    subject_id: str
+    principal: str
+    reason: str
+    created_at: str
+    event_id: str
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value):
+        expected = {"schema_version", "cancellation_id", "project", "subject_type", "subject_id", "principal", "reason", "created_at", "event_id"}
+        if (
+            not isinstance(value, dict)
+            or set(value) != expected
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or value.get("subject_type") not in {"remote_delivery", "pull_request"}
+            or not isinstance(value.get("cancellation_id"), str)
+            or not value["cancellation_id"].startswith("cancellation_")
+            or not isinstance(value.get("project"), str)
+            or not value["project"]
+            or not isinstance(value.get("subject_id"), str)
+            or not value["subject_id"].startswith(("delivery_", "pr_"))
+            or not isinstance(value.get("principal"), str)
+            or not value["principal"]
+            or not isinstance(value.get("reason"), str)
+            or not value["reason"].strip()
+            or len(value["reason"]) > 2000
+            or not isinstance(value.get("created_at"), str)
+            or not value["created_at"]
+            or not isinstance(value.get("event_id"), str)
+            or not value["event_id"].startswith("event_")
+        ):
+            raise ValueError("remote_cancellation_record_invalid")
+        return cls(**value)
+
+
 def stable_remote_id(prefix: str, value: dict, length: int = 32) -> str:
     encoded = json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False

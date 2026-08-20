@@ -8,6 +8,7 @@ from virtuoso.core.remote_delivery import (
     PullRequestStatus,
     RemoteDeliveryRecord,
     RemoteDeliveryStatus,
+    RemoteCancellationRecord,
 )
 from virtuoso.storage.filesystem import atomic_create_json, atomic_write_json
 from virtuoso.storage.locking import FileLock
@@ -38,6 +39,7 @@ class RemoteDeliveryStore:
         self.root = project.ai_dir / "remote-delivery"
         self.deliveries_root = self.root / "deliveries"
         self.prs_root = self.root / "pull-requests"
+        self.cancellations_root = self.root / "cancellations"
 
     def create_delivery(self, record):
         path = self._delivery_path(record.delivery_id)
@@ -117,6 +119,16 @@ class RemoteDeliveryStore:
     def prs_for_delivery(self, delivery_id):
         values, issues = self.pull_requests()
         return [item for item in values if item.delivery_id == delivery_id], issues
+
+    def create_cancellation(self, record):
+        path=self._safe(self.cancellations_root,record.cancellation_id,"cancellation_")
+        if not atomic_create_json(path,record.to_dict()):
+            existing=RemoteCancellationRecord.from_dict(self._read(path))
+            if existing!=record:raise ValueError("remote_cancellation_identity_collision")
+        return record
+
+    def cancellations(self):
+        return self._scan(self.cancellations_root,"cancellation_*.json",RemoteCancellationRecord.from_dict,"remote_cancellation")
 
     def lock(self, subject_id, operation):
         return FileLock(

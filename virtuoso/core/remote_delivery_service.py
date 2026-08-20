@@ -33,6 +33,7 @@ from .remote_delivery import (
     validate_branch,
     validate_commit,
     validate_remote_name,
+    RemoteCancellationRecord,
 )
 
 
@@ -45,6 +46,8 @@ REMOTE_DELIVERY_EVENTS = (
     "remote.pr_created",
     "remote.pr_failed",
     "remote.pr_state_observed",
+    "remote.delivery_cancelled",
+    "remote.pr_cancelled",
 )
 
 
@@ -73,6 +76,7 @@ class RemoteDeliveryService:
         allowed_remotes=(),
         default_remote: Optional[str] = None,
         redactor=None,
+        policy_service=None,
     ):
         self.projects_root = Path(projects_root).resolve()
         self.authorization = authorization
@@ -87,6 +91,7 @@ class RemoteDeliveryService:
             validate_remote_name(item)
         self.default_remote = validate_remote_name(default_remote) if default_remote else None
         self.redactor = redactor or ConservativeContextRedactor()
+        self.policy_service = policy_service
         if self.default_remote and self.default_remote not in self.allowed_remotes:
             raise ValueError("default_remote_not_allowed")
 
@@ -107,6 +112,10 @@ class RemoteDeliveryService:
         subject = self._subject(project, RemoteSubjectType(subject_type), source_publish_id)
         remote = self._select_remote(project, remote_name)
         target = validate_branch(target_branch or subject["local_target_branch"])
+        if self.policy_service:
+            policy=self.policy_service.resolve(project_name).rules.remote_delivery
+            if policy.allowed_remotes and remote["name"] not in policy.allowed_remotes: raise RemoteDeliveryError("remote_denied_by_project_policy")
+            if policy.allowed_targets and target not in policy.allowed_targets: raise RemoteDeliveryError("remote_target_denied_by_project_policy")
         branch = validate_branch(
             remote_branch or self._default_branch(subject["subject_type"], source_publish_id),
             dedicated=True,
@@ -393,15 +402,88 @@ class RemoteDeliveryService:
     def records(self, project_name, principal):
         project = self._project(project_name)
         self.authorization.require(principal, Capability.REMOTE_READ, project_name)
-        deliveries, delivery_issues = RemoteDeliveryStore(project).deliveries()
-        prs, pr_issues = RemoteDeliveryStore(project).pull_requests()
+        store=RemoteDeliveryStore(project)
+        deliveries, delivery_issues = store.deliveries()
+        prs, pr_issues = store.pull_requests()
+        cancellations, cancellation_issues = store.cancellations()
         return {
             "enabled": self.enabled,
             "github_pr_enabled": self.github_pr_enabled,
             "deliveries": [item.to_dict() for item in deliveries],
             "pull_requests": [item.to_dict() for item in prs],
-            "issues": [str(item.error) for item in (*delivery_issues, *pr_issues)],
+            "cancellations": [item.to_dict() for item in cancellations],
+            "issues": [str(item.error) for item in (*delivery_issues, *pr_issues, *cancellation_issues)],
         }
+
+    def cancel_delivery(self, project_name, delivery_id, principal, reason):
+        self._local_cancel(principal, Capability.REMOTE_DELIVERY_PROPOSE, project_name)
+        project=self._project(project_name);store=RemoteDeliveryStore(project);clean=self._cancel_reason(reason)
+        with store.lock(delivery_id,"cancel-delivery"):
+            current=store.get_delivery(delivery_id)
+            if current.status==RemoteDeliveryStatus.CANCELLED:
+                existing,issues=store.cancellations()
+                matches=[item for item in existing if item.subject_type=="remote_delivery" and item.subject_id==delivery_id]
+                if issues or len(matches)!=1:raise RemoteDeliveryError("remote_cancellation_history_ambiguous")
+                return matches[0]
+            if current.status not in {RemoteDeliveryStatus.PROPOSED,RemoteDeliveryStatus.READY}:raise RemoteDeliveryError("remote_delivery_not_locally_cancellable")
+            now=_utc_now();identity=stable_remote_id("cancellation_",{"subject":"remote_delivery","id":delivery_id})
+            record=RemoteCancellationRecord(1,identity,project_name,"remote_delivery",delivery_id,principal.principal_id,clean,now,stable_remote_id("event_",{"cancel":identity}))
+            store.create_cancellation(record);store.update_delivery_locked(replace(current,status=RemoteDeliveryStatus.CANCELLED,failure_reason="cancelled_by_operator"))
+        self._event(project,"remote.delivery_cancelled",delivery_id,principal.principal_id,now,{"cancellation_id":identity,"remote_side_effect":False},record.event_id)
+        return record
+
+    def cancel_pull_request(self, project_name, pr_record_id, principal, reason):
+        self._local_cancel(principal, Capability.REMOTE_PR_PROPOSE, project_name)
+        project=self._project(project_name);store=RemoteDeliveryStore(project);clean=self._cancel_reason(reason)
+        with store.lock(pr_record_id,"cancel-pr"):
+            current=store.get_pr(pr_record_id)
+            if current.status==PullRequestStatus.CANCELLED:
+                existing,issues=store.cancellations()
+                matches=[item for item in existing if item.subject_type=="pull_request" and item.subject_id==pr_record_id]
+                if issues or len(matches)!=1:raise RemoteDeliveryError("remote_cancellation_history_ambiguous")
+                return matches[0]
+            if current.status not in {PullRequestStatus.PROPOSED,PullRequestStatus.READY}:raise RemoteDeliveryError("remote_pr_not_locally_cancellable")
+            now=_utc_now();identity=stable_remote_id("cancellation_",{"subject":"pull_request","id":pr_record_id})
+            record=RemoteCancellationRecord(1,identity,project_name,"pull_request",pr_record_id,principal.principal_id,clean,now,stable_remote_id("event_",{"cancel":identity}))
+            store.create_cancellation(record);store.update_pr_locked(replace(current,status=PullRequestStatus.CANCELLED,failure_reason="cancelled_by_operator"))
+        self._event(project,"remote.pr_cancelled",pr_record_id,principal.principal_id,now,{"cancellation_id":identity,"remote_side_effect":False},record.event_id)
+        return record
+
+    def uncertainty_view(self, project_name, principal):
+        self.authorization.require(principal,Capability.REMOTE_READ,project_name)
+        project=self._project(project_name);store=RemoteDeliveryStore(project);journal=FilesystemOperationJournal(project)
+        deliveries,_=store.deliveries();prs,_=store.pull_requests();operations,_=journal.scan()
+        indexed={item.delivery_id:item.to_dict() for item in deliveries};indexed.update({item.pr_record_id:item.to_dict() for item in prs})
+        output=[]
+        for issue in self.runtime.read_issues():
+            if issue.get("project")!=project_name or issue.get("record_type") not in {"remote_delivery_uncertain","remote_pr_uncertain","remote_operation_intent_missing"}:continue
+            subject=str(issue.get("path","")).split(":",1)[-1];operation=next((item for item in operations if item.subject_id==subject),None);record=indexed.get(subject)
+            output.append({"issue":issue,"journal_intent":operation.to_dict() if operation else None,"record":record,"last_normalized_provider_response":self._normalized_provider_evidence(record)})
+        return output
+
+    def _normalized_provider_evidence(self, record):
+        if record is None:
+            return None
+        evidence = {
+            "status": record.get("status"),
+            "preflight_result": record.get("preflight_result") or {},
+            "failure_reason": self.redactor.redact_text(
+                str(record.get("failure_reason") or ""), max_chars=500
+            ) or None,
+        }
+        if "delivery_id" in record:
+            evidence.update({
+                "remote_commit": record.get("remote_commit"),
+                "expected_remote_branch_head": record.get("expected_remote_branch_head"),
+                "expected_remote_target_head": record.get("expected_remote_target_head"),
+            })
+        else:
+            evidence.update({
+                "remote_pr_number": record.get("remote_pr_number"),
+                "remote_state": record.get("remote_state"),
+                "checks_state": record.get("checks_state"),
+            })
+        return evidence
 
     def reconcile(self, project_name, principal):
         """Forward-only recovery; it never performs push or PR creation."""
@@ -678,14 +760,26 @@ class RemoteDeliveryService:
         if principal.principal_type != PrincipalType.OPERATOR:
             raise RemoteDeliveryError("remote_mutation_requires_human_operator")
         self.authorization.require(principal, capability, project_name)
+        if self.policy_service:self.policy_service.require(project_name,"remote_delivery.remote_delivery_enabled")
 
     def _pr_mutation(self, principal, capability, project_name):
         if not self.github_pr_enabled:
             raise RemoteDeliveryError("github_pr_disabled")
         self._mutation(principal, capability, project_name)
+        if self.policy_service:self.policy_service.require(project_name,"remote_delivery.github_pr_enabled")
+
+    def _local_cancel(self,principal,capability,project_name):
+        if principal.principal_type!=PrincipalType.OPERATOR:raise RemoteDeliveryError("remote_mutation_requires_human_operator")
+        self.authorization.require(principal,capability,project_name)
 
     def _project(self, project_name):
         return ProjectStore.from_name(self.projects_root, project_name)
+
+    @staticmethod
+    def _cancel_reason(reason):
+        if not isinstance(reason,str) or not reason.strip() or len(reason)>2000:
+            raise RemoteDeliveryError("remote_cancellation_reason_invalid")
+        return reason.strip()
 
     def _issue(self, project, subject_id, reason):
         self.runtime.record_issue(
