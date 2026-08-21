@@ -117,7 +117,7 @@ class PublishService:
         if not validation_id:
             raise InvalidPublishTransition("publish_validation_missing")
         validation = ValidationStore(project).get(task_id, validation_id)
-        if validation.status != ValidationStatus.PASSED:
+        if not validation.allows_progression:
             raise InvalidPublishTransition("publish_validation_failed")
         if review.snapshot_fingerprint:
             if review.snapshot_fingerprint != validation.workspace_fingerprint:
@@ -277,10 +277,10 @@ class PublishService:
                 fingerprint=lambda: self.vcs.integration_fingerprint(preparation.workspace),
             )
             unchanged = validation.workspace_fingerprint == preparation.fingerprint
-            if validation.status != ValidationStatus.PASSED or not unchanged:
+            if not validation.allows_progression or not unchanged:
                 reason = (
                     "integration_workspace_dirty"
-                    if validation.status == ValidationStatus.PASSED and not unchanged
+                    if validation.allows_progression and not unchanged
                     else "integration_validation_failed"
                 )
                 failed = store.update(replace(

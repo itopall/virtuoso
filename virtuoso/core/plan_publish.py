@@ -189,7 +189,7 @@ class PlanPublishService:
         unchanged = validation.workspace_fingerprint == expected
         status = (
             PlanIntegrationStatus.READY
-            if validation.status == ValidationStatus.PASSED and unchanged
+            if validation.allows_progression and unchanged
             else PlanIntegrationStatus.VALIDATION_FAILED
         )
         event_id = (

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from virtuoso.core.models import ValidationStatus
+from virtuoso.core.models import ValidationRequirement, ValidationStatus
 from virtuoso.core.validation import (
     ValidationConfigurationError,
     ValidationPipeline,
@@ -87,6 +87,62 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(check=check):
                 with self.assertRaises(ValidationConfigurationError):
                     self.profile([check])
+
+    def test_zero_checks_are_not_configured_when_validation_is_required(self):
+        result = ValidationPipeline(self.profile([]), self.manager).run(
+            self.project,
+            self.workspace,
+            requirement=ValidationRequirement.REQUIRED,
+        )
+
+        self.assertEqual(result.status, ValidationStatus.NOT_CONFIGURED)
+        self.assertFalse(result.allows_progression)
+        self.assertEqual(result.checks, [])
+        self.assertIn("no executable checks", result.summary)
+
+    def test_read_only_work_is_explicitly_validation_not_required(self):
+        result = ValidationPipeline(self.profile([]), self.manager).run(
+            self.project,
+            self.workspace,
+            requirement=ValidationRequirement.NOT_REQUIRED,
+        )
+
+        self.assertEqual(result.status, ValidationStatus.NOT_REQUIRED)
+        self.assertTrue(result.allows_progression)
+        self.assertEqual(result.requirement, ValidationRequirement.NOT_REQUIRED)
+        self.assertEqual(result.checks, [])
+
+    def test_configured_python_unittest_discovery_runs_and_passes(self):
+        path = self.manager.workspace_path(self.workspace)
+        (path / "test_calculator.py").write_text(
+            "import unittest\n\n"
+            "class CalculatorTests(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(2 + 3, 5)\n",
+            encoding="utf-8",
+        )
+        self.workspace = self.manager.complete_workspace(
+            self.project, self.workspace.task_id, self.workspace.workspace_id
+        )
+        profile = self.profile([
+            {
+                "name": "python-unittest-discovery",
+                "command": [sys.executable, "-m", "unittest", "discover"],
+                "timeout_seconds": 10,
+                "required": True,
+                "working_directory": "task_workspace",
+                "env": {"PYTHONDONTWRITEBYTECODE": "1"},
+            }
+        ])
+
+        result = ValidationPipeline(profile, self.manager).run(
+            self.project, self.workspace
+        )
+
+        self.assertEqual(result.status, ValidationStatus.PASSED)
+        self.assertEqual(len(result.checks), 1)
+        self.assertEqual(result.checks[0].name, "python-unittest-discovery")
+        self.assertEqual(result.checks[0].status, "passed")
 
 
 if __name__ == "__main__":

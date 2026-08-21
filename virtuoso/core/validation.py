@@ -13,6 +13,7 @@ from virtuoso.storage.validation_store import ValidationStore
 from .models import (
     ValidationCheckResult,
     ValidationResult,
+    ValidationRequirement,
     ValidationStatus,
     WorkspaceState,
 )
@@ -38,10 +39,18 @@ class ValidationCheck:
 
 
 class ValidationProfile:
-    def __init__(self, name: str, checks: List[ValidationCheck], source_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        checks: List[ValidationCheck],
+        source_path: Optional[Path] = None,
+        *,
+        allow_no_checks: bool = False,
+    ) -> None:
         self.name = name
         self.checks = checks
         self.source_path = Path(source_path).resolve() if source_path else None
+        self.allow_no_checks = allow_no_checks
 
     @classmethod
     def from_file(cls, path: Path, profile: str = "default") -> "ValidationProfile":
@@ -57,6 +66,11 @@ class ValidationProfile:
         if not isinstance(selected, dict) or not isinstance(selected.get("checks"), list):
             raise ValidationConfigurationError(
                 f"Validation profile {profile!r} is missing or invalid"
+            )
+        allow_no_checks = selected.get("allow_no_checks", False)
+        if not isinstance(allow_no_checks, bool):
+            raise ValidationConfigurationError(
+                f"Validation profile {profile!r} allow_no_checks must be boolean"
             )
         checks = []
         seen = set()
@@ -92,7 +106,12 @@ class ValidationProfile:
             checks.append(
                 ValidationCheck(name, list(command), float(timeout), required, working, environment)
             )
-        return cls(profile, checks, Path(path))
+        return cls(
+            profile,
+            checks,
+            Path(path),
+            allow_no_checks=allow_no_checks,
+        )
 
 
 class ValidationPipeline:
@@ -106,7 +125,13 @@ class ValidationPipeline:
         self.workspace_manager = workspace_manager
         self.process_runner = process_runner or ProcessRunner()
 
-    def run(self, project, workspace: WorkspaceState) -> ValidationResult:
+    def run(
+        self,
+        project,
+        workspace: WorkspaceState,
+        *,
+        requirement: ValidationRequirement = ValidationRequirement.REQUIRED,
+    ) -> ValidationResult:
         self.workspace_manager.validate_workspace(project, workspace)
         path = self.workspace_manager.workspace_path(workspace)
         return self._run_at(
@@ -117,6 +142,7 @@ class ValidationPipeline:
             fingerprint=lambda: self.workspace_manager.fingerprint_workspace(
                 project, workspace
             ),
+            requirement=requirement,
         )
 
     def run_integration(
@@ -129,6 +155,7 @@ class ValidationPipeline:
         path: Path,
         fingerprint: Callable[[], str],
         purpose: str = "integration",
+        requirement: ValidationRequirement = ValidationRequirement.REQUIRED,
     ) -> ValidationResult:
         """Reuse the configured commands with an explicit integration cwd."""
         return self._run_at(
@@ -139,6 +166,7 @@ class ValidationPipeline:
             fingerprint=fingerprint,
             purpose=purpose,
             publish_id=publish_id,
+            requirement=requirement,
         )
 
     def _run_at(
@@ -151,6 +179,7 @@ class ValidationPipeline:
         fingerprint: Callable[[], str],
         purpose: str = "task",
         publish_id: Optional[str] = None,
+        requirement: ValidationRequirement = ValidationRequirement.REQUIRED,
     ) -> ValidationResult:
         record = ValidationResult(
             schema_version=1,
@@ -162,9 +191,29 @@ class ValidationPipeline:
             started_at=_utc_now(),
             purpose=purpose,
             publish_id=publish_id,
+            requirement=requirement,
         )
         store = ValidationStore(project)
         store.create(record)
+        if requirement == ValidationRequirement.NOT_REQUIRED or (
+            not self.profile.checks and self.profile.allow_no_checks
+        ):
+            record.requirement = ValidationRequirement.NOT_REQUIRED
+            record.workspace_fingerprint = fingerprint()
+            record.completed_at = _utc_now()
+            record.status = ValidationStatus.NOT_REQUIRED
+            record.summary = (
+                "validation not required by configured policy; 0 checks ran"
+            )
+            return store.update(record)
+        if not self.profile.checks:
+            record.workspace_fingerprint = fingerprint()
+            record.completed_at = _utc_now()
+            record.status = ValidationStatus.NOT_CONFIGURED
+            record.summary = (
+                "validation required but no executable checks are configured"
+            )
+            return store.update(record)
         required_failed = False
         errors = False
         for check in self.profile.checks:

@@ -740,6 +740,10 @@ def _format_task(task) -> str:
     workspace = task.get("workspace") or {}
     changed = workspace.get("changed_files") or []
     validation = task.get("validation") or {}
+    validation_checks = ", ".join(
+        f"{item.get('name', '?')}={item.get('status', '?')}"
+        for item in validation.get("checks") or []
+    ) or "no checks ran"
     review = task.get("review") or {}
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
@@ -776,8 +780,11 @@ def _format_task(task) -> str:
         f"Workspace status: {workspace.get('status') or '-'}\n"
         f"Changes: {len(changed)} files, +{workspace.get('insertions', 0)} "
         f"-{workspace.get('deletions', 0)}\n"
+        f"Product files: {', '.join(changed) or '-'} "
+        "(generated runtime artifacts excluded)\n"
         f"Validation: {validation.get('status') or '-'} · "
         f"{validation.get('summary') or '-'}\n"
+        f"Validation checks: {validation_checks}\n"
         f"Review: {review.get('status') or 'not reviewed'}\n"
         f"Review reason: {review.get('reason') or '-'}\n"
         f"AI review: {latest_advisory.get('effective_status') or 'none'} · "

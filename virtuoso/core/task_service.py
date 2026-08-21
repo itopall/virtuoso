@@ -128,6 +128,7 @@ from .models import (
     WorkspaceState,
     WorkspaceEffect,
     ValidationResult,
+    ValidationRequirement,
     ValidationStatus,
     PublishRecord,
     PublishStatus,
@@ -2367,7 +2368,15 @@ class CoordinationService:
                 payload={"workspace_id": workspace.workspace_id},
             )
         )
-        validation = self.validation_pipeline.run(project, workspace)
+        validation = self.validation_pipeline.run(
+            project,
+            workspace,
+            requirement=(
+                ValidationRequirement.REQUIRED
+                if self._task_requires_workspace_mutation(project, task)
+                else ValidationRequirement.NOT_REQUIRED
+            ),
+        )
         review = ReviewRecord(
             schema_version=1,
             review_id=f"review_{uuid.uuid4().hex}",
@@ -2391,7 +2400,7 @@ class CoordinationService:
         dispatcher.emit(
             Event(
                 VALIDATION_PASSED
-                if validation.status == ValidationStatus.PASSED
+                if validation.allows_progression
                 else VALIDATION_FAILED,
                 _utc_now(),
                 project.project_name,
@@ -2460,7 +2469,15 @@ class CoordinationService:
                 **self._principal_payload(principal, Capability.VALIDATION_RUN),
             },
         ))
-        validation = self.validation_pipeline.run(project, workspace)
+        validation = self.validation_pipeline.run(
+            project,
+            workspace,
+            requirement=(
+                ValidationRequirement.REQUIRED
+                if self._task_requires_workspace_mutation(project, task)
+                else ValidationRequirement.NOT_REQUIRED
+            ),
+        )
         ReviewStore(project).attach_validation(
             workspace.task_id,
             review.review_id,
@@ -2474,7 +2491,7 @@ class CoordinationService:
         )
         dispatcher.emit(Event(
             VALIDATION_PASSED
-            if validation.status == ValidationStatus.PASSED
+            if validation.allows_progression
             else VALIDATION_FAILED,
             _utc_now(),
             project.project_name,
@@ -2525,7 +2542,7 @@ class CoordinationService:
         if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
             raise InvalidReviewTransition("no_required_changes")
         validation, review = self._review_context(project, workspace)
-        if validation.status != ValidationStatus.PASSED:
+        if not validation.allows_progression:
             raise InvalidReviewTransition("Validation has not passed")
         current = self.workspace_manager.fingerprint_workspace(project, workspace)
         if current != validation.workspace_fingerprint:
@@ -2915,7 +2932,7 @@ class CoordinationService:
             governance=self.policy_service.resolve(project_name)
             if governance.rules.review.advisory_review_required and not advisory_suggestion_id:
                 raise InvalidReviewTransition("advisory_review_required_by_project_policy")
-            if validation.status != ValidationStatus.PASSED:
+            if not validation.allows_progression:
                 raise InvalidReviewTransition("Validation has not passed")
             required_steps=set(governance.rules.validation.required_validation_steps)
             passed_steps={item.name for item in validation.checks if item.status=="passed"}

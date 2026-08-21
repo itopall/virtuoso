@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from virtuoso.core.models import WorkspaceStatus
+from virtuoso.core.product_changes import ProductArtifactFilter
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
@@ -179,6 +180,111 @@ class GitWorktreeManagerTests(unittest.TestCase):
         self.assertGreaterEqual(completed.deletions, 1)
         self.assertTrue(path.exists())
         self.assertTrue(git(self.project.project_path, "branch", "--list", workspace.branch))
+
+    def test_product_artifact_filter_excludes_python_runtime_outputs(self):
+        policy = ProductArtifactFilter()
+
+        self.assertFalse(policy.is_product_path("__pycache__/module.cpython-310.pyc"))
+        self.assertFalse(policy.is_product_path("pkg/__pycache__/module.pyc"))
+        self.assertFalse(policy.is_product_path("module.pyc"))
+        self.assertFalse(policy.is_product_path("module.pyo"))
+        self.assertTrue(policy.is_product_path("module.py"))
+
+    def test_generated_and_product_changes_use_only_product_accounting(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        (path / "calculator.py").write_text("def add(a, b):\n    return a + b\n")
+        cache = path / "__pycache__"
+        cache.mkdir()
+        (cache / "calculator.cpython-310.pyc").write_bytes(b"\x00runtime")
+        (path / "standalone.pyc").write_bytes(b"\x00runtime")
+
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+
+        self.assertEqual(completed.changed_files, ["calculator.py"])
+        self.assertEqual(completed.insertions, 2)
+        self.assertEqual(completed.deletions, 0)
+
+    def test_new_calculator_files_count_insertions_and_deletion_counts_lines(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        (path / "calculator.py").write_text(
+            "def add(a, b):\n    return a + b\n", encoding="utf-8"
+        )
+        (path / "test_calculator.py").write_text(
+            "import unittest\n\nclass Tests(unittest.TestCase):\n    pass\n",
+            encoding="utf-8",
+        )
+        (path / "file.txt").unlink()
+
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+
+        self.assertEqual(
+            set(completed.changed_files),
+            {"calculator.py", "test_calculator.py", "file.txt"},
+        )
+        self.assertEqual(completed.insertions, 6)
+        self.assertEqual(completed.deletions, 1)
+
+    def test_binary_and_large_untracked_stats_are_bounded(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        (path / "binary.bin").write_bytes(b"\x00" + b"x" * (2 * 1024 * 1024))
+        (path / "large.txt").write_bytes(b"line\n" * 400000)
+
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+        diff = self.manager.inspect_diff(self.project, completed, 512)
+
+        self.assertEqual(completed.changed_files, ["binary.bin", "large.txt"])
+        self.assertGreater(completed.insertions, 0)
+        self.assertLessEqual(completed.insertions, 1024 * 1024)
+        self.assertTrue(diff.truncated)
+        self.assertLessEqual(len(diff.patch.encode("utf-8")), 512)
+
+    def test_symlink_escape_is_rejected_without_reading_external_content(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        outside = self.root / "outside-secret.txt"
+        outside.write_text("must-not-be-read", encoding="utf-8")
+        (path / "escape.txt").symlink_to(outside)
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+
+        self.assertEqual(completed.changed_files, ["escape.txt"])
+        self.assertEqual(completed.insertions, 0)
+        with self.assertRaisesRegex(WorkspaceError, "escapes root"):
+            self.manager.fingerprint_workspace(self.project, completed)
+
+    def test_snapshot_excludes_generated_artifacts_and_product_cleanliness_ignores_them(self):
+        task = self.task()
+        workspace = self.manager.create_workspace(self.project, task.state.id, 1)
+        path = self.manager.workspace_path(workspace)
+        (path / "calculator.py").write_text("value = 1\n", encoding="utf-8")
+        cache = path / "__pycache__"
+        cache.mkdir()
+        (cache / "calculator.cpython-310.pyc").write_bytes(b"runtime")
+        completed = self.manager.complete_workspace(
+            self.project, task.state.id, workspace.workspace_id
+        )
+
+        snapshot = self.manager.snapshot_workspace(self.project, completed)
+
+        names = git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", snapshot.commit)
+        self.assertEqual(names.splitlines(), ["calculator.py"])
+        self.assertTrue((cache / "calculator.cpython-310.pyc").exists())
+        persisted = WorkspaceStore(self.project).get(task.state.id, workspace.workspace_id)
+        self.assertTrue(self.manager.workspace_is_clean(self.project, persisted))
 
     def test_concurrent_worktree_adds_are_serialized_and_distinct(self):
         task_ids = [self.task(str(index)).state.id for index in range(4)]

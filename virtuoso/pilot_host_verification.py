@@ -20,6 +20,7 @@ from virtuoso.core.pilot import (
     PilotCheck,
     PilotCheckStatus,
 )
+from virtuoso.core.validation import ValidationProfile
 from virtuoso.pilot_operations import utc_now, validate_pilot_configuration
 from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.pilot_release_store import PilotReleaseStore
@@ -290,6 +291,41 @@ def verify_pilot_host(
         "configuration", config_report.status,
         "Pilot configuration validation completed.",
         {"status": config_report.status.value},
+    ))
+    validation_path = getattr(settings, "validation_config", None)
+    validation_profile = None
+    try:
+        if validation_path is None:
+            raise ValueError("validation_configuration_path_missing")
+        validation_profile = ValidationProfile.from_file(validation_path)
+    except (OSError, ValueError):
+        pass
+    executable_checks = (
+        len(validation_profile.checks) if validation_profile is not None else 0
+    )
+    validation_ready = bool(
+        validation_profile is not None
+        and (executable_checks or validation_profile.allow_no_checks)
+    )
+    checks.append(_check(
+        "mutation_validation_evidence",
+        validation_ready,
+        (
+            "Active validation policy has executable checks or explicitly allows none."
+            if validation_ready
+            else "Active validation policy has zero executable checks; mutation/test work will be not_configured."
+        ),
+        {
+            "validation_config": str(validation_path) if validation_path else None,
+            "executable_check_count": executable_checks,
+            "allow_no_checks": (
+                validation_profile.allow_no_checks
+                if validation_profile is not None
+                else False
+            ),
+            "configuration_mutated": False,
+        },
+        warning=True,
     ))
 
     unit_text = ""

@@ -205,9 +205,15 @@ class PilotReleaseTests(unittest.TestCase):
             "KillMode=mixed\n",
             encoding="utf-8",
         )
+        validation_config = self.config / "validation.json"
+        validation_config.write_text(
+            json.dumps({"profiles": {"default": {"checks": []}}}),
+            encoding="utf-8",
+        )
         settings = SimpleNamespace(
             projects_root=self.projects,
             agent_config=self.config / "agents.json",
+            validation_config=validation_config,
             remote_delivery_enabled=False,
             github_pr_enabled=False,
             web_host="127.0.0.1",
@@ -247,6 +253,13 @@ class PilotReleaseTests(unittest.TestCase):
         failures = [item.name for item in report.checks if item.status == PilotCheckStatus.FAIL]
         self.assertEqual(failures, [])
         self.assertEqual(report.status, PilotCheckStatus.WARN)
+        validation_evidence = next(
+            item for item in report.checks
+            if item.name == "mutation_validation_evidence"
+        )
+        self.assertEqual(validation_evidence.status, PilotCheckStatus.WARN)
+        self.assertEqual(validation_evidence.details["executable_check_count"], 0)
+        self.assertFalse(validation_evidence.details["configuration_mutated"])
         self.assertEqual(self.state.deployment_path.read_bytes(), snapshots["deployment"])
         self.assertEqual(self.history.read_bytes(), snapshots["history"])
         self.assertEqual((self.config / "virtuoso.env").read_bytes(), snapshots["config"])

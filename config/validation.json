@@ -1,7 +1,19 @@
 {
   "profiles": {
     "default": {
-      "checks": []
+      "allow_no_checks": false,
+      "checks": [
+        {
+          "name": "python-unittest-discovery",
+          "command": ["python", "-m", "unittest", "discover"],
+          "timeout_seconds": 120,
+          "required": true,
+          "working_directory": "task_workspace",
+          "env": {
+            "PYTHONDONTWRITEBYTECODE": "1"
+          }
+        }
+      ]
     }
   }
 }

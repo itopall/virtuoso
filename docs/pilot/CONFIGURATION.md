@@ -10,6 +10,44 @@ typed schemas, scans current project-policy pointers, checks upper-bound gates,
 and warns when an example authorization file is still selected. It never prints
 secret environment values.
 
+## Validation policy
+
+`VIRTUOSO_VALIDATION_CONFIG` selects an operator-controlled JSON profile. Every
+check command is an argv array, runs without a shell in the isolated task or
+integration workspace, and has an explicit timeout. Agent output never becomes
+a validation command. The source default is a bounded Python policy:
+
+```json
+{
+  "profiles": {
+    "default": {
+      "allow_no_checks": false,
+      "checks": [{
+        "name": "python-unittest-discovery",
+        "command": ["python", "-m", "unittest", "discover"],
+        "timeout_seconds": 120,
+        "required": true,
+        "working_directory": "task_workspace",
+        "env": {"PYTHONDONTWRITEBYTECODE": "1"}
+      }]
+    }
+  }
+}
+```
+
+Replace that command with checks appropriate to the repositories admitted to a
+pilot. A mutation-required task with zero configured checks records
+`not_configured`; it does not record `passed`, cannot be snapshotted or accepted,
+and cannot reach publish. Read-only work records `not_required`. Setting
+`allow_no_checks` to `true` is an explicit operator policy exception and should
+be rare. `verify_pilot_host.py` warns, without changing configuration, when the
+active profile has neither executable checks nor that explicit exception.
+
+The four evidence meanings are distinct: `not_required` means policy did not
+require an external check; `not_configured` means evidence was required but no
+check could run; `passed` means configured checks ran without required failure;
+and `failed`/`error` means a required check failed or could not complete.
+
 The canonical active authorization path is
 `/etc/virtuoso/authorization.pilot.json`; the checked-in
 `authorization.pilot.example.json` is only a template. The validator uses both

@@ -68,6 +68,13 @@ class ValidationStatus(str, Enum):
     PASSED = "passed"
     FAILED = "failed"
     ERROR = "error"
+    NOT_CONFIGURED = "not_configured"
+    NOT_REQUIRED = "not_required"
+
+
+class ValidationRequirement(str, Enum):
+    REQUIRED = "required"
+    NOT_REQUIRED = "not_required"
 
 
 class ReviewStatus(str, Enum):
@@ -299,10 +306,19 @@ class ValidationResult:
     workspace_fingerprint: Optional[str] = None
     purpose: str = "task"
     publish_id: Optional[str] = None
+    requirement: ValidationRequirement = ValidationRequirement.REQUIRED
+
+    @property
+    def allows_progression(self) -> bool:
+        return self.status in {
+            ValidationStatus.PASSED,
+            ValidationStatus.NOT_REQUIRED,
+        }
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
         payload["status"] = self.status.value
+        payload["requirement"] = self.requirement.value
         return payload
 
     @classmethod
@@ -310,6 +326,9 @@ class ValidationResult:
         accepted = {item.name for item in fields(cls)}
         values = {key: value for key, value in payload.items() if key in accepted}
         values["status"] = ValidationStatus(values.get("status", "pending"))
+        values["requirement"] = ValidationRequirement(
+            values.get("requirement", ValidationRequirement.REQUIRED)
+        )
         values["checks"] = [
             ValidationCheckResult.from_dict(item) for item in values.get("checks", [])
         ]

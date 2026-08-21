@@ -172,6 +172,15 @@ class NoEffectThenWriteAdapter:
         return ExecutionResult(True, "worker", 0, stdout="process completed")
 
 
+class GeneratedArtifactOnlyAdapter:
+    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+        cache = Path(execution_path) / "__pycache__"
+        cache.mkdir()
+        (cache / "calculator.cpython-310.pyc").write_bytes(b"runtime")
+        (Path(execution_path) / "standalone.pyo").write_bytes(b"runtime")
+        return ExecutionResult(True, "worker", 0, stdout="process completed")
+
+
 class AccessCapturingAdapter:
     def __init__(self):
         self.policies = []
@@ -232,12 +241,15 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
     def build_command(self, executable, prompt, project_path, workspace_access):
         self.prompts.append(prompt)
         script = (
-            "from pathlib import Path; "
+            "from pathlib import Path; import subprocess, sys; "
             "Path('calculator.py').write_text('def add(a, b):\\n    return a + b\\n\\n'"
             "+ 'def subtract(a, b):\\n    return a - b\\n'); "
-            "Path('test_calculator.py').write_text('from calculator import add, subtract\\n'"
-            "+ 'def test_add(): assert add(2, 3) == 5\\n'"
-            "+ 'def test_subtract(): assert subtract(5, 3) == 2\\n')"
+            "Path('test_calculator.py').write_text('import unittest\\n'"
+            "+ 'from calculator import add, subtract\\n\\n'"
+            "+ 'class CalculatorTests(unittest.TestCase):\\n'"
+            "+ '    def test_add(self): self.assertEqual(add(2, 3), 5)\\n'"
+            "+ '    def test_subtract(self): self.assertEqual(subtract(5, 3), 2)\\n'); "
+            "subprocess.run([sys.executable, '-m', 'unittest', 'discover'], check=True)"
         )
         return [executable, "-c", script]
 
@@ -473,16 +485,11 @@ class WorktreeExecutionTests(unittest.TestCase):
                 [
                     ValidationCheck(
                         "calculator-tests",
-                        [
-                            sys.executable,
-                            "-c",
-                            "from calculator import add, subtract; "
-                            "assert add(2, 3) == 5; assert subtract(5, 3) == 2",
-                        ],
+                        [sys.executable, "-m", "unittest", "discover"],
                         10,
                         True,
                         "task_workspace",
-                        {},
+                        {"PYTHONDONTWRITEBYTECODE": "1"},
                     )
                 ],
             ),
@@ -526,6 +533,7 @@ class WorktreeExecutionTests(unittest.TestCase):
         details = service.get_task("demo", submission.task_id)
         self.assertEqual(details.state.selected_agent, "worker")
         self.assertEqual(details.validations[-1].status.value, "passed")
+        self.assertGreaterEqual(len(details.validations[-1].checks), 1)
         self.assertEqual(details.reviews[-1].status.value, "pending")
         workspace = details.workspaces[-1]
         workspace_path = self.manager.workspace_path(workspace)
@@ -540,6 +548,10 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertEqual(
             set(workspace.changed_files), {"calculator.py", "test_calculator.py"}
         )
+        self.assertGreater(workspace.insertions, 0)
+        self.assertTrue((workspace_path / "__pycache__").is_dir())
+        self.assertIsNone(workspace.snapshot_commit)
+        self.assertEqual(details.publishes, [])
         self.assertFalse((workspace_path / ".virtuoso-context").exists())
         attempt = TaskStore(self.project).get_attempt(submission.task_id, 1)
         self.assertTrue(attempt["workspace_access"]["adapter_accepted"])
@@ -630,6 +642,22 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertEqual(second.result.completion_evidence.workspace_effect.value, "changes_present")
         self.assertEqual(attempt_path.read_bytes(), historical)
         self.assertEqual(task_store.get_task(submission.task_id).state.attempt, 2)
+
+    def test_generated_artifacts_only_are_no_required_changes(self):
+        service = self.service(GeneratedArtifactOnlyAdapter())
+        submission = service.submit_task("modify code", project_name="demo")
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.result.error_type, "no_required_changes")
+        self.assertEqual(
+            outcome.result.completion_evidence.workspace_effect.value,
+            "no_changes",
+        )
+        workspace = service.get_task("demo", submission.task_id).workspaces[-1]
+        self.assertEqual(workspace.changed_files, [])
+        self.assertEqual((workspace.insertions, workspace.deletions), (0, 0))
 
     def test_read_only_requirement_can_complete_with_zero_workspace_diff(self):
         selected = definition(

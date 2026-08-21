@@ -1970,6 +1970,16 @@ def _task_row(task, permissions=None):
     publish = task.get("publish") or {}
     routing = task.get("routing") or {}
     resolution = task.get("requirement_resolution") or {}
+    validation_checks = ", ".join(
+        f"{item.get('name', '?')}={item.get('status', '?')}"
+        for item in validation.get("checks") or []
+    ) or "no checks ran"
+    product_files = workspace.get("changed_files") or []
+    product_summary = (
+        f"{len(product_files)} product files · "
+        f"+{int(workspace.get('insertions') or 0)} "
+        f"-{int(workspace.get('deletions') or 0)}"
+    )
     advisory_reviews = task.get("advisory_reviews") or []
     fresh_advisory = next(
         (
@@ -2044,7 +2054,7 @@ def _task_row(task, permissions=None):
                 '<button type="submit">Revalidate</button></form>'
             )
         if (
-            validation.get("status") == "passed"
+            validation.get("status") in {"passed", "not_required"}
             and not workspace.get("snapshot_commit")
             and _has(permissions, Capability.WORKSPACE_SNAPSHOT)
         ):
@@ -2054,7 +2064,7 @@ def _task_row(task, permissions=None):
                 '<button type="submit">Snapshot</button></form>'
             )
         if (
-            validation.get("status") == "passed"
+            validation.get("status") in {"passed", "not_required"}
             and workspace.get("snapshot_commit")
             and _has(permissions, Capability.REVIEW_DECIDE)
         ):
@@ -2118,7 +2128,9 @@ def _task_row(task, permissions=None):
         f"{html.escape(', '.join(resolution.get('required_capabilities') or []))}</small></td>"
         f"<td>{html.escape(str(task.get('current_agent') or '-'))}</td>"
         f"<td>{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}</td>"
-        f"<td>{html.escape(str(validation.get('status') or '-'))}</td>"
+        f"<td>{html.escape(str(validation.get('status') or '-'))}<br>"
+        f"<small>{html.escape(str(validation.get('summary') or '-'))}<br>"
+        f"{html.escape(validation_checks)}</small></td>"
         f"<td>{html.escape(str(review.get('status') or 'not reviewed'))} · publish "
         f"{html.escape(str(publish.get('status') or 'not proposed'))}"
         f"<br><code>{html.escape(str(publish.get('target_branch') or '-'))}</code> "
@@ -2129,7 +2141,10 @@ def _task_row(task, permissions=None):
         f"<br>{html.escape(publish_summary)}"
         f"<br>{html.escape(', '.join(str(item) for item in conflicts)[:500])} "
         f"{html.escape(str(publish.get('failure_reason') or ''))}</td>"
-        f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code></td>"
+        f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code>"
+        f"<br><small>{html.escape(product_summary)}<br>"
+        f"{html.escape(', '.join(str(item) for item in product_files) or '-')}<br>"
+        "generated runtime artifacts excluded</small></td>"
         f"<td>{html.escape(str(task.get('active_pid') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('last_heartbeat') or '-'))}</td>"
         f"<td>{html.escape(str(task.get('updated_at') or '-'))}</td>"

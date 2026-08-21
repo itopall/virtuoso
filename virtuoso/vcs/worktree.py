@@ -6,6 +6,7 @@ import uuid
 import difflib
 import hashlib
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Sequence, Set, Tuple
@@ -16,6 +17,7 @@ from virtuoso.core.models import (
     WorkspaceState,
     WorkspaceStatus,
 )
+from virtuoso.core.product_changes import ProductArtifactFilter
 from virtuoso.core.workspaces import TaskWorkspaceManager, WorkspaceError
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
@@ -25,6 +27,7 @@ from virtuoso.vcs.base import CleanupInspection, CleanupRemoval
 
 
 SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+MAX_UNTRACKED_STAT_BYTES = 1024 * 1024
 
 
 def _utc_now() -> str:
@@ -49,6 +52,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
             ) from error
         self.process_runner = process_runner or ProcessRunner()
         self.executable = shutil.which("git") or "git"
+        self.product_filter = ProductArtifactFilter()
 
     def create_workspace(
         self,
@@ -286,10 +290,10 @@ class GitWorktreeManager(TaskWorkspaceManager):
             path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
         )
         names = self._git(
-            path, ["diff", "--name-only", state.base_revision, "--"]
+            path, ["diff", "--name-only", "-z", state.base_revision, "--"]
         )
         numstat = self._git(
-            path, ["diff", "--numstat", state.base_revision, "--"]
+            path, ["diff", "--numstat", "-z", state.base_revision, "--"]
         )
         if not status.success or not names.success or not numstat.success:
             error = status.stderr or names.stderr or numstat.stderr or "git diff failed"
@@ -299,9 +303,24 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 status=WorkspaceStatus.INVALID,
                 last_error=error[:1000],
             )
-        changed = set(line for line in names.stdout.splitlines() if line)
-        changed.update(self._status_paths(status.stdout))
-        insertions, deletions = self._numstat(numstat.stdout)
+        raw_changed = set(item for item in names.stdout.split("\0") if item)
+        raw_changed.update(self._status_paths(status.stdout))
+        changed = set(self.product_filter.filter_paths(raw_changed))
+        insertions, deletions = self._filtered_numstat(numstat.stdout)
+        untracked = self._git(
+            path, ["ls-files", "--others", "--exclude-standard", "-z"]
+        )
+        if not untracked.success:
+            return store.update(
+                task_id,
+                workspace_id,
+                status=WorkspaceStatus.INVALID,
+                last_error=(untracked.stderr or "git untracked scan failed")[:1000],
+            )
+        for raw in self.product_filter.filter_paths(
+            item for item in untracked.stdout.split("\0") if item
+        ):
+            insertions += self._untracked_text_insertions(path, raw)
         return store.update(
             task_id,
             workspace_id,
@@ -310,7 +329,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
             changed_files=sorted(changed),
             insertions=insertions,
             deletions=deletions,
-            git_status=status.stdout[:4000],
+            git_status="\0".join(sorted(changed))[:4000],
             last_error=None,
         )
 
@@ -337,7 +356,9 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 error_type="workspace_invalid",
             )
         digest = hashlib.sha256()
-        for raw in sorted(item for item in listed.stdout.split("\0") if item):
+        for raw in self.product_filter.filter_paths(
+            item for item in listed.stdout.split("\0") if item
+        ):
             relative = Path(raw)
             unresolved = path / relative
             candidate = unresolved.resolve(strict=False)
@@ -373,44 +394,82 @@ class GitWorktreeManager(TaskWorkspaceManager):
             raise ValueError("Diff limit must be positive")
         self.validate_workspace(project, workspace)
         path = self.workspace_path(workspace)
-        tracked = self._git(
-            path,
-            ["diff", "--no-ext-diff", "--no-color", workspace.base_revision, "--"],
+        tracked = self.process_runner.run(
+            [
+                self.executable,
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                workspace.base_revision,
+                "--",
+                ".",
+                *self.product_filter.git_exclusion_pathspecs,
+            ],
+            actor="git-worktree",
+            cwd=path,
             timeout_seconds=60,
+            max_stdout_bytes=max_bytes,
+            max_stderr_bytes=8192,
         )
-        if tracked.exit_code not in {0, None}:
+        if not tracked.success and tracked.error_type != "output_limit":
             raise WorkspaceError(
                 tracked.stderr or "Cannot inspect workspace diff",
                 error_type="workspace_invalid",
             )
         parts = [tracked.stdout]
+        byte_count = len(tracked.stdout.encode("utf-8", errors="replace"))
+        truncated = tracked.error_type == "output_limit"
         untracked = self._git(path, ["ls-files", "--others", "--exclude-standard", "-z"])
         if not untracked.success:
             raise WorkspaceError(
                 untracked.stderr or "Cannot inspect untracked files",
                 error_type="workspace_invalid",
             )
-        for raw in sorted(item for item in untracked.stdout.split("\0") if item):
-            candidate = (path / raw).resolve()
-            try:
-                candidate.relative_to(path)
-            except ValueError as error:
-                raise WorkspaceError("Diff path escapes workspace", error_type="workspace_invalid") from error
-            data = candidate.read_bytes()
+        for raw in self.product_filter.filter_paths(
+            item for item in untracked.stdout.split("\0") if item
+        ):
+            if truncated:
+                break
+            candidate = self._contained_workspace_entry(path, raw)
+            if candidate is None:
+                continue
+            metadata = candidate.lstat()
+            if stat.S_ISLNK(metadata.st_mode):
+                addition = (
+                    f"diff --git a/{raw} b/{raw}\nnew file mode 120000\n"
+                    f"--- /dev/null\n+++ b/{raw}\n@@ -0,0 +1 @@\n"
+                    f"+{os.readlink(candidate)}\n"
+                )
+                parts.append(addition)
+                byte_count += len(addition.encode("utf-8", errors="replace"))
+                truncated = byte_count > max_bytes
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                continue
+            with candidate.open("rb") as handle:
+                data = handle.read(max_bytes + 1)
             if b"\0" in data:
-                parts.append(f"\nBinary file {raw} (untracked, {len(data)} bytes)\n")
+                addition = f"\nBinary file {raw} (untracked, {metadata.st_size} bytes)\n"
+                parts.append(addition)
+                byte_count += len(addition.encode("utf-8", errors="replace"))
+                truncated = byte_count > max_bytes
                 continue
             text = data.decode("utf-8", errors="replace").splitlines(keepends=True)
-            parts.append("".join(difflib.unified_diff([], text, fromfile="/dev/null", tofile=f"b/{raw}")))
+            addition = "".join(
+                difflib.unified_diff([], text, fromfile="/dev/null", tofile=f"b/{raw}")
+            )
+            parts.append(addition)
+            byte_count += len(addition.encode("utf-8", errors="replace"))
+            truncated = len(data) > max_bytes or byte_count > max_bytes
         encoded = "".join(parts).encode("utf-8", errors="replace")
-        truncated = len(encoded) > max_bytes
+        truncated = truncated or len(encoded) > max_bytes
         bounded = encoded[:max_bytes].decode("utf-8", errors="replace")
         return WorkspaceDiff(
             workspace.workspace_id,
             bounded,
             list(workspace.changed_files),
             truncated,
-            len(encoded),
+            max(byte_count, max_bytes + 1 if truncated else len(encoded)),
         )
 
     def snapshot_workspace(
@@ -428,17 +487,86 @@ class GitWorktreeManager(TaskWorkspaceManager):
             branch = self._git(path, ["branch", "--show-current"])
             if not branch.success or branch.stdout.strip() != workspace.branch:
                 raise WorkspaceError("Workspace branch mismatch", error_type="workspace_invalid")
-            dirty = self._git(path, ["status", "--porcelain=v1", "--untracked-files=all"])
+            dirty = self._git(
+                path,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            )
             if not dirty.success:
                 raise WorkspaceError(dirty.stderr or "Cannot inspect snapshot", error_type="snapshot_failed")
             head = self._git(path, ["rev-parse", "HEAD"])
-            if not dirty.stdout.strip():
+            raw_dirty = self._status_paths(dirty.stdout)
+            product_dirty = self.product_filter.filter_paths(raw_dirty)
+            generated_dirty = tuple(sorted(raw_dirty - set(product_dirty)))
+            committed_names = self._git(
+                path,
+                ["diff", "--name-only", "-z", workspace.base_revision, "HEAD", "--"],
+            )
+            if not committed_names.success:
+                raise WorkspaceError(
+                    committed_names.stderr or "Cannot inspect snapshot ancestry",
+                    error_type="snapshot_failed",
+                )
+            committed_raw = tuple(
+                item for item in committed_names.stdout.split("\0") if item
+            )
+            if set(committed_raw) != set(
+                self.product_filter.filter_paths(committed_raw)
+            ):
+                raise WorkspaceError(
+                    "Committed generated artifacts cannot enter a product snapshot",
+                    error_type="snapshot_contains_generated_artifacts",
+                )
+            if not product_dirty:
                 if workspace.snapshot_commit and head.stdout.strip() == workspace.snapshot_commit:
                     return SnapshotResult(workspace.snapshot_commit, False)
+                if committed_raw and head.stdout.strip() != workspace.base_revision:
+                    commit = head.stdout.strip()
+                    WorkspaceStore(project).update(
+                        workspace.task_id,
+                        workspace.workspace_id,
+                        snapshot_commit=commit,
+                    )
+                    return SnapshotResult(commit, False)
                 raise WorkspaceError("Workspace has no changes to snapshot", error_type="snapshot_no_changes")
-            staged = self._git(path, ["add", "-A", "--", "."])
-            if not staged.success:
-                raise WorkspaceError(staged.stderr or "Cannot stage snapshot", error_type="snapshot_failed")
+            for offset in range(0, len(generated_dirty), 100):
+                unstaged = self._git(
+                    path,
+                    [
+                        "reset",
+                        "--quiet",
+                        "HEAD",
+                        "--",
+                        *generated_dirty[offset : offset + 100],
+                    ],
+                )
+                if not unstaged.success:
+                    raise WorkspaceError(
+                        unstaged.stderr or "Cannot exclude generated artifacts",
+                        error_type="snapshot_failed",
+                    )
+            for offset in range(0, len(product_dirty), 100):
+                staged = self._git(
+                    path,
+                    ["add", "-A", "--", *product_dirty[offset : offset + 100]],
+                )
+                if not staged.success:
+                    raise WorkspaceError(
+                        staged.stderr or "Cannot stage snapshot",
+                        error_type="snapshot_failed",
+                    )
+            staged_names = self._git(
+                path, ["diff", "--cached", "--name-only", "-z", "--"]
+            )
+            staged_raw = tuple(
+                item for item in staged_names.stdout.split("\0") if item
+            )
+            if not staged_names.success or set(staged_raw) != set(
+                self.product_filter.filter_paths(staged_raw)
+            ):
+                raise WorkspaceError(
+                    staged_names.stderr or "Generated artifacts reached snapshot staging",
+                    error_type="snapshot_contains_generated_artifacts",
+                )
             committed = self._git(
                 path,
                 ["commit", "-m", f"virtuoso(task): snapshot {workspace.task_id} attempt {workspace.attempt}"],
@@ -470,7 +598,10 @@ class GitWorktreeManager(TaskWorkspaceManager):
             raise WorkspaceError("Snapshot commit is not workspace HEAD", error_type="snapshot_stale")
         names = self._git(
             path,
-            ["diff", "--name-only", workspace.base_revision, workspace.snapshot_commit, "--"],
+            [
+                "diff", "--name-only", "-z", workspace.base_revision,
+                workspace.snapshot_commit, "--",
+            ],
         )
         patch = self.process_runner.run(
             [
@@ -488,7 +619,13 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 names.stderr or patch.stderr or "Cannot inspect snapshot diff",
                 error_type="snapshot_diff_failed",
             )
-        changed = tuple(line for line in names.stdout.splitlines() if line)
+        raw_changed = tuple(item for item in names.stdout.split("\0") if item)
+        changed = self.product_filter.filter_paths(raw_changed)
+        if set(raw_changed) != set(changed):
+            raise WorkspaceError(
+                "Snapshot contains generated artifacts",
+                error_type="snapshot_contains_generated_artifacts",
+            )
         return WorkspaceDiff(
             workspace.workspace_id,
             patch.stdout,
@@ -514,7 +651,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 status.stderr or "Cannot inspect workspace cleanliness",
                 error_type="workspace_invalid",
             )
-        return not status.stdout.strip()
+        return not self.product_filter.filter_paths(self._status_paths(status.stdout))
 
     def inspect_for_cleanup(
         self, project: ProjectStore, workspace: WorkspaceState
@@ -756,18 +893,61 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 index += 1
         return paths
 
-    @staticmethod
-    def _numstat(output: str) -> Tuple[int, int]:
+    def _filtered_numstat(self, output: str) -> Tuple[int, int]:
         insertions = deletions = 0
-        for line in output.splitlines():
-            parts = line.split("\t", 2)
+        records = output.split("\0")
+        index = 0
+        while index < len(records):
+            record = records[index]
+            index += 1
+            if not record:
+                continue
+            parts = record.split("\t", 2)
             if len(parts) < 3:
+                continue
+            path = parts[2]
+            if not path:
+                # With -z, rename/copy entries place old and new names in the
+                # following two NUL-delimited records.
+                if index + 1 >= len(records):
+                    continue
+                old_path, new_path = records[index], records[index + 1]
+                index += 2
+                path = new_path or old_path
+            if not self.product_filter.is_product_path(path):
                 continue
             if parts[0].isdigit():
                 insertions += int(parts[0])
             if parts[1].isdigit():
                 deletions += int(parts[1])
         return insertions, deletions
+
+    def _untracked_text_insertions(self, root: Path, raw: str) -> int:
+        candidate = self._contained_workspace_entry(root, raw)
+        if candidate is None:
+            return 0
+        try:
+            metadata = candidate.lstat()
+            if not stat.S_ISREG(metadata.st_mode):
+                return 0
+            with candidate.open("rb") as handle:
+                data = handle.read(MAX_UNTRACKED_STAT_BYTES + 1)
+        except OSError:
+            return 0
+        bounded = data[:MAX_UNTRACKED_STAT_BYTES]
+        if b"\0" in bounded:
+            return 0
+        return bounded.count(b"\n") + int(bool(bounded) and not bounded.endswith(b"\n"))
+
+    @staticmethod
+    def _contained_workspace_entry(root: Path, raw: str) -> Optional[Path]:
+        candidate = root / raw
+        try:
+            candidate.parent.resolve(strict=True).relative_to(root.resolve())
+            candidate.lstat()
+        except (OSError, ValueError):
+            return None
+        return candidate
 
     @staticmethod
     def _repository_lock(common_dir: Path, workspace_id: str) -> FileLock:

@@ -39,6 +39,30 @@ venv readability, launcher contract, disabled remote gates and local HTTP status
 It performs no network authentication probe and reports agent authentication as an
 operator warning rather than reading credentials.
 
+## Product changes, validation, and review
+
+Workspace accounting applies one orchestrator-owned product artifact filter even
+when a project has no `.gitignore`. Paths below `__pycache__/` and files ending in
+`.pyc` or `.pyo` are generated Python runtime artifacts. They remain available in
+the preserved worktree for diagnosis, but they do not count as completion
+evidence, changed files, diff lines, validation fingerprints, snapshots, review
+diffs, integration staging, or publish content. A task that produces only these
+files is `no_required_changes` when mutation was required.
+
+Review displays the filtered product paths, insertion/deletion totals, validation
+state, summary, and each check that actually ran. It also labels generated runtime
+artifacts as excluded. A `pending` review is not approval, and validation never
+accepts or publishes automatically.
+
+Tracked text modifications and deletions use Git numstat. A new untracked regular
+text file contributes its newline-based added-line count. Binary files and
+symlinks contribute no invented line count. Untracked content inspection is
+bounded to 1 MiB per file; larger text statistics are a bounded lower count and
+review diffs remain subject to the configured byte limit. Parent containment is
+checked before reading, symlink targets are never traversed for line accounting,
+and a symlink escaping the workspace causes fingerprint validation to fail
+closed.
+
 The launcher gives both the supervisor and Web child an explicit working
 directory equal to the configured installed application root. Package discovery
 therefore does not depend on the operator's launch directory, systemd's

@@ -48,7 +48,11 @@ class QueueWriter:
 
     def execute(self, task_path, project_path, *, control=None, execution_path=None):
         filename, content = self.changes.pop(0)
-        (Path(execution_path) / filename).write_text(content, encoding="utf-8")
+        root = Path(execution_path)
+        (root / filename).write_text(content, encoding="utf-8")
+        cache = root / "__pycache__"
+        cache.mkdir()
+        (cache / "runtime.cpython-310.pyc").write_bytes(b"runtime")
         return ExecutionResult(True, "writer", 0, stdout="done")
 
 
@@ -201,6 +205,9 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual((self.project.project_path / "file.txt").read_text(), "original\n")
         self.assertEqual(ready.review_id, review.review_id)
         self.assertEqual(ready.snapshot_commit, snapshot.commit)
+        self.assertEqual(ready.preflight_result["changed_files"], ["feature.txt"])
+        integration = self.publisher.integration_path(ready.integration_workspace)
+        self.assertFalse((integration / "__pycache__").exists())
 
         published = self.service.publish(
             "demo", submission.task_id, ready.publish_id,

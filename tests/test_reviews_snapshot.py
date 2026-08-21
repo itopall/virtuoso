@@ -48,6 +48,9 @@ class WritingAdapter:
         path = Path(execution_path)
         self.paths.append(path)
         (path / f"attempt-{len(self.paths)}.txt").write_text("review me\n")
+        cache = path / "__pycache__"
+        cache.mkdir()
+        (cache / "runtime.cpython-310.pyc").write_bytes(b"runtime")
         return ExecutionResult(True, "writer", 0, stdout="done")
 
 
@@ -172,6 +175,57 @@ class ReviewSnapshotTests(unittest.TestCase):
             principal=self.principal, reason="Validation failed"
         )
         self.assertEqual(rejected.status, ReviewStatus.REJECTED)
+
+    def test_zero_check_validation_is_visible_and_blocks_snapshot_and_publish(self):
+        self.service.validation_pipeline = ValidationPipeline(
+            ValidationProfile("empty", []), self.manager
+        )
+
+        submission, detail = self.execute()
+        workspace = detail.workspaces[-1]
+        validation = detail.validations[-1]
+        review = detail.reviews[-1]
+
+        self.assertEqual(validation.status.value, "not_configured")
+        self.assertEqual(validation.checks, [])
+        self.assertIn("no executable checks", validation.summary)
+        self.assertEqual(review.status, ReviewStatus.PENDING)
+        self.assertEqual(review.validation_id, validation.validation_id)
+        self.assertEqual(review.validation_summary, validation.summary)
+        self.assertEqual(workspace.changed_files, ["attempt-1.txt"])
+        with self.assertRaisesRegex(InvalidReviewTransition, "Validation has not passed"):
+            self.service.snapshot_workspace(
+                "demo", workspace.workspace_id, principal=self.principal
+            )
+        with self.assertRaises(InvalidReviewTransition):
+            self.service.review_task(
+                "demo", submission.task_id, "accepted", principal=self.principal
+            )
+        self.assertEqual(self.service.get_task("demo", submission.task_id).publishes, [])
+
+    def test_review_diff_and_snapshot_exclude_generated_artifacts(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[-1]
+
+        diff = self.service.inspect_workspace_diff("demo", workspace.workspace_id)
+        snapshot = self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        committed = git(
+            self.manager.workspace_path(workspace),
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            snapshot.commit,
+        )
+
+        self.assertEqual(diff.changed_files, ["attempt-1.txt"])
+        self.assertNotIn("__pycache__", diff.patch)
+        self.assertEqual(committed.splitlines(), ["attempt-1.txt"])
+        refreshed = self.service.get_task("demo", submission.task_id)
+        self.assertEqual(refreshed.workspaces[-1].changed_files, ["attempt-1.txt"])
+        self.assertEqual(refreshed.validations[-1].checks[0].name, "pass")
 
     def test_two_same_repository_snapshots_are_serialized_and_main_stays_unchanged(self):
         first, first_detail = self.execute()
@@ -362,9 +416,13 @@ class ReviewSnapshotTests(unittest.TestCase):
         )
         self.assertTrue(payload["publish_proposal_available"])
         self.assertFalse(payload["publish_ready"])
+        self.assertEqual(payload["workspace"]["changed_files"], ["attempt-1.txt"])
+        self.assertEqual(payload["validation"]["checks"][0]["name"], "pass")
         dashboard = self.endpoint(app, "/")()
         self.assertIn("accepted", dashboard)
         self.assertIn(snap["commit"][:12], dashboard)
+        self.assertIn("pass=passed", dashboard)
+        self.assertIn("generated runtime artifacts excluded", dashboard)
 
     def test_telegram_review_snapshot_accept_authorized_without_network(self):
         submission, _ = self.execute()
