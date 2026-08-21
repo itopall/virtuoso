@@ -12,6 +12,46 @@ class PilotInstallationError(ValueError):
     pass
 
 
+def render_pilot_validation_configuration(
+    template: str, *, service_python: Path
+) -> str:
+    try:
+        payload = json.loads(template)
+    except json.JSONDecodeError as error:
+        raise PilotInstallationError(
+            f"invalid pilot validation template: {error}"
+        ) from error
+    profiles = payload.get("profiles") if isinstance(payload, dict) else None
+    default = profiles.get("default") if isinstance(profiles, dict) else None
+    checks = default.get("checks") if isinstance(default, dict) else None
+    if not isinstance(checks, list):
+        raise PilotInstallationError(
+            "pilot validation template must contain default checks"
+        )
+    matches = [
+        check for check in checks
+        if isinstance(check, dict)
+        and check.get("name") == "python-unittest-discovery"
+    ]
+    if len(matches) != 1:
+        raise PilotInstallationError(
+            "pilot validation template must contain one Python discovery check"
+        )
+    check = matches[0]
+    command = check.get("command")
+    if command != [
+        "@VIRTUOSO_SERVICE_PYTHON@", "-m", "unittest", "discover"
+    ]:
+        raise PilotInstallationError(
+            "pilot Python validation command contract is invalid"
+        )
+    executable = Path(service_python)
+    if not executable.is_absolute() or ".." in executable.parts:
+        raise PilotInstallationError("pilot service Python path is invalid")
+    command[0] = str(executable)
+    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
 @dataclass(frozen=True)
 class PilotInstallLayout:
     prefix: Path
@@ -166,3 +206,9 @@ class PilotInstallLayout:
                 if isinstance(runtime_executable, str) and runtime_executable.startswith(old_root + "/"):
                     requirement["executable"] = new_root + runtime_executable[len(old_root):]
         return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+    def render_validation_configuration(self, template: str) -> str:
+        return render_pilot_validation_configuration(
+            template,
+            service_python=self.current_pointer / "venv" / "bin" / "python",
+        )

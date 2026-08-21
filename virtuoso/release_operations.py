@@ -115,7 +115,9 @@ class PilotReleaseManager:
         self.release_builder = release_builder or self._build_release
         self.activation_hook = activation_hook
         self.state = PilotStateStore(self.projects_root)
-        self.store = PilotReleaseStore(self.projects_root)
+        self.store = PilotReleaseStore(
+            self.projects_root, reader_group=self.service_group
+        )
         self._validate_layout()
 
     def prepare(self, revision: str, *, principal: Principal) -> PilotReleaseRecord:
@@ -587,6 +589,7 @@ class PilotReleaseManager:
     def _require_mutation_controls(self, principal: Principal) -> None:
         self._require_operator(principal)
         self._require_runtime_controls()
+        self.store.ensure_reader_access()
 
     def _require_operator(self, principal: Principal, *, read_only: bool = False) -> None:
         self.authorization.require(

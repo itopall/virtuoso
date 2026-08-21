@@ -267,6 +267,164 @@ class PilotReleaseTests(unittest.TestCase):
             self.manager.store.pointer_path.read_bytes(), snapshots["release_pointer"]
         )
 
+    def test_prepare_validate_activate_start_then_verify_release_status_passes(self):
+        validation_config = self.config / "validation.json"
+        validation_config.write_text(
+            json.dumps({
+                "profiles": {"default": {
+                    "allow_no_checks": False,
+                    "checks": [{
+                        "name": "python-unittest-discovery",
+                        "command": [
+                            sys.executable, "-m", "unittest", "discover"
+                        ],
+                        "timeout_seconds": 120,
+                        "required": True,
+                        "working_directory": "task_workspace",
+                        "env": {
+                            "PYTHONDONTWRITEBYTECODE": "1",
+                            "PYTHONNOUSERSITE": "1",
+                        },
+                    }],
+                }},
+            }),
+            encoding="utf-8",
+        )
+        self._adopt()
+        release = self._prepare_validate()
+        pointer = self.manager.activate(
+            release.release_id, REVISION_B, principal=self.principal
+        )
+        self.service_state = "active"
+        unit = self.root / "virtuoso.service"
+        unit.write_text(
+            "Environment=HOME=/var/lib/virtuoso/service-home\n"
+            f"Environment=PATH={self.agent_runtime.resolve()}/bin:/usr/bin\n"
+            "KillMode=mixed\n",
+            encoding="utf-8",
+        )
+        settings = SimpleNamespace(
+            projects_root=self.projects,
+            agent_config=self.config / "agents.json",
+            validation_config=validation_config,
+            remote_delivery_enabled=False,
+            github_pr_enabled=False,
+            web_host="127.0.0.1",
+            web_port=8000,
+        )
+        passed = PilotCheck("configuration", PilotCheckStatus.PASS, "pass", {})
+        registry = Mock()
+        registry.definitions.return_value = []
+
+        with patch(
+            "virtuoso.pilot_host_verification.validate_pilot_configuration",
+            return_value=ConfigValidationReport.create("now", [passed]),
+        ), patch(
+            "virtuoso.pilot_host_verification.AgentRegistry.from_file",
+            return_value=registry,
+        ):
+            report = verify_pilot_host(
+                settings,
+                current_pointer=self.pointer,
+                releases_root=self.releases,
+                agent_runtime_root=self.agent_runtime,
+                systemd_unit=unit,
+                service_user=self.service_user,
+                service_group=self.service_group,
+                service_probe=lambda _unit: {
+                    "state": "active", "sub_state": "running", "result": "success",
+                    "main_pid": 0, "control_group": None, "pids": [],
+                },
+                http_probe=lambda _url: {"ok": True, "status": 200},
+            )
+
+        release_status = next(
+            item for item in report.checks if item.name == "release_status"
+        )
+        validation_status = next(
+            item for item in report.checks
+            if item.name == "mutation_validation_evidence"
+        )
+        self.assertEqual(pointer.active_release_id, release.release_id)
+        self.assertEqual(release_status.status, PilotCheckStatus.PASS)
+        self.assertIsNone(release_status.details["pointer_issue"])
+        self.assertEqual(release_status.details["release_issue_count"], 0)
+        self.assertEqual(validation_status.status, PilotCheckStatus.PASS)
+        metadata = [
+            self.manager.store.pointer_path,
+            *self.manager.store.releases_root.glob("release_*.json"),
+            *self.manager.store.operations_root.glob("operation_*/*.json"),
+        ]
+        self.assertTrue(metadata)
+        self.assertTrue(
+            all(stat.S_IMODE(path.stat().st_mode) == 0o640 for path in metadata)
+        )
+        self.assertTrue(all(path.stat().st_gid == os.getgid() for path in metadata))
+
+    def test_prepare_repairs_legacy_metadata_modes_without_rewriting_history(self):
+        self._adopt()
+        legacy_metadata = [
+            self.manager.store.pointer_path,
+            *self.manager.store.releases_root.glob("release_*.json"),
+            *self.manager.store.operations_root.glob("operation_*/*.json"),
+        ]
+        snapshots = {path: path.read_bytes() for path in legacy_metadata}
+        for path in legacy_metadata:
+            path.chmod(0o600)
+
+        self.manager.prepare(REVISION_B, principal=self.principal)
+
+        for path, content in snapshots.items():
+            self.assertEqual(path.read_bytes(), content)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+    def test_verifier_reports_pointer_read_failure_separately_from_release_records(self):
+        self._adopt()
+        pointer_path = self.manager.store.pointer_path
+        pointer_path.chmod(0)
+        settings = SimpleNamespace(
+            projects_root=self.projects,
+            agent_config=self.config / "agents.json",
+            validation_config=None,
+            remote_delivery_enabled=False,
+            github_pr_enabled=False,
+            web_host="127.0.0.1",
+            web_port=8000,
+        )
+        unit = self.root / "unit"
+        unit.write_text("", encoding="utf-8")
+        passed = PilotCheck("configuration", PilotCheckStatus.PASS, "pass", {})
+        registry = Mock()
+        registry.definitions.return_value = []
+        try:
+            with patch(
+                "virtuoso.pilot_host_verification.validate_pilot_configuration",
+                return_value=ConfigValidationReport.create("now", [passed]),
+            ), patch(
+                "virtuoso.pilot_host_verification.AgentRegistry.from_file",
+                return_value=registry,
+            ):
+                report = verify_pilot_host(
+                    settings,
+                    current_pointer=self.pointer,
+                    releases_root=self.releases,
+                    agent_runtime_root=self.agent_runtime,
+                    systemd_unit=unit,
+                    service_user=self.service_user,
+                    service_group=self.service_group,
+                    service_probe=lambda _unit: {
+                        "state": "inactive", "result": "success", "pids": []
+                    },
+                )
+        finally:
+            pointer_path.chmod(0o640)
+        release_status = next(
+            item for item in report.checks if item.name == "release_status"
+        )
+        self.assertEqual(release_status.status, PilotCheckStatus.FAIL)
+        self.assertIsNotNone(release_status.details["pointer_issue"])
+        self.assertEqual(release_status.details["release_issue_count"], 0)
+
     def test_prepare_failure_leaves_no_release_or_partial_directory(self):
         def fail_builder(*args):
             (args[0] / "partial").write_text("partial", encoding="utf-8")

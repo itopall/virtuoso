@@ -144,6 +144,40 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(result.checks[0].name, "python-unittest-discovery")
         self.assertEqual(result.checks[0].status, "passed")
 
+    def test_failing_python_unittest_discovery_blocks_progression(self):
+        path = self.manager.workspace_path(self.workspace)
+        (path / "test_failure.py").write_text(
+            "import unittest\n\n"
+            "class FailureTests(unittest.TestCase):\n"
+            "    def test_failure(self):\n"
+            "        self.fail('expected failure')\n",
+            encoding="utf-8",
+        )
+        self.workspace = self.manager.complete_workspace(
+            self.project, self.workspace.task_id, self.workspace.workspace_id
+        )
+        profile = self.profile([
+            {
+                "name": "python-unittest-discovery",
+                "command": [sys.executable, "-m", "unittest", "discover"],
+                "timeout_seconds": 10,
+                "required": True,
+                "working_directory": "task_workspace",
+                "env": {
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONNOUSERSITE": "1",
+                },
+            }
+        ])
+
+        result = ValidationPipeline(profile, self.manager).run(
+            self.project, self.workspace
+        )
+
+        self.assertEqual(result.status, ValidationStatus.FAILED)
+        self.assertFalse(result.allows_progression)
+        self.assertEqual(result.checks[0].status, "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

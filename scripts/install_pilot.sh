@@ -150,8 +150,10 @@ mkdir -p "$stage_root/rendered" "$stage_root/identity"
   --agent-runtime-root "$agent_runtime_root" \
   --env-template "$payload/app/config/pilot.env.example" \
   --agent-template "$payload/app/config/agents.pilot.example.json" \
+  --validation-template "$payload/app/config/validation.pilot.example.json" \
   --env-output "$stage_root/rendered/virtuoso.env" \
-  --agent-output "$stage_root/rendered/agents.json"
+  --agent-output "$stage_root/rendered/agents.json" \
+  --validation-output "$stage_root/rendered/validation.json"
 "$payload/venv/bin/python" "$payload/app/scripts/write_deployment_identity.py" \
   --projects-root "$stage_root/identity" \
   --revision "$revision" \
@@ -168,7 +170,7 @@ install -m 0644 "$payload/app/BUILD.json" "$payload/INSTALLATION.json"
 # Privileged, runtime-readable configuration. Existing files are never
 # overwritten, but their deliberate root:service-group read contract is restored.
 install -d -o root -g "$service_group" -m 0750 "$config_dir"
-for name in analyzers.json planners.json retention.json reviewers.json validation.json; do
+for name in analyzers.json planners.json retention.json reviewers.json; do
   target=$config_dir/$name
   [[ ! -L $target ]] || fail "configuration symlink is not allowed: $target"
   if [[ ! -e $target ]]; then
@@ -178,7 +180,7 @@ for name in analyzers.json planners.json retention.json reviewers.json validatio
     chmod 0640 "$target"
   fi
 done
-for rendered_name in agents.json virtuoso.env; do
+for rendered_name in agents.json validation.json virtuoso.env; do
   target=$config_dir/$rendered_name
   [[ ! -L $target ]] || fail "configuration symlink is not allowed: $target"
   if [[ ! -e $target ]]; then

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.configuration import Settings
+from virtuoso.core.validation import ValidationProfile
 from virtuoso.pilot_installation import PilotInstallLayout, PilotInstallationError
 from virtuoso.pilot_operations import (
     _authorization_example_state,
@@ -20,6 +21,7 @@ from virtuoso.pilot_operations import (
 from virtuoso.storage.locking import process_is_alive
 from scripts.relocate_pilot_venv import relocate
 from scripts.normalize_pilot_venv_permissions import normalize_venv_permissions
+from scripts.render_pilot_validation_config import main as render_validation_config
 from scripts.run_pilot_service import _shutdown_children
 from scripts.write_deployment_identity import main as write_deployment_identity
 
@@ -60,6 +62,74 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertFalse(settings.remote_delivery_enabled)
         self.assertFalse(settings.github_pr_enabled)
         self.assertEqual(settings.max_parallel_tasks, 1)
+
+    def test_pilot_validation_template_uses_active_release_python(self):
+        layout = self._layout()
+        rendered = layout.render_validation_configuration(
+            (ROOT / "config" / "validation.pilot.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        output = self.root / "validation.json"
+        output.write_text(rendered, encoding="utf-8")
+
+        profile = ValidationProfile.from_file(output)
+
+        self.assertFalse(profile.allow_no_checks)
+        self.assertEqual(len(profile.checks), 1)
+        check = profile.checks[0]
+        self.assertEqual(check.name, "python-unittest-discovery")
+        self.assertEqual(
+            check.command,
+            [
+                str(layout.current_pointer / "venv" / "bin" / "python"),
+                "-m",
+                "unittest",
+                "discover",
+            ],
+        )
+        self.assertEqual(check.working_directory, "task_workspace")
+        self.assertEqual(check.timeout_seconds, 120)
+        self.assertTrue(check.required)
+        self.assertEqual(check.environment["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(check.environment["PYTHONPATH"], "")
+
+    def test_operator_validation_renderer_creates_new_schema_checked_candidate(self):
+        output = self.root / "candidate" / "validation.json"
+        current = self.root / "opt" / "virtuoso-current"
+
+        result = render_validation_config([
+            "--current-pointer", str(current),
+            "--output", str(output),
+        ])
+
+        self.assertEqual(result, 0)
+        profile = ValidationProfile.from_file(output)
+        self.assertEqual(len(profile.checks), 1)
+        self.assertEqual(
+            profile.checks[0].command[0],
+            str(current.absolute() / "venv" / "bin" / "python"),
+        )
+        self.assertEqual(
+            render_validation_config([
+                "--current-pointer", str(current),
+                "--output", str(output),
+            ]),
+            2,
+        )
+        sentinel = self.root / "sentinel.json"
+        sentinel.write_text("preserve\n", encoding="utf-8")
+        linked_output = self.root / "linked-validation.json"
+        linked_output.symlink_to(sentinel)
+        self.assertEqual(
+            render_validation_config([
+                "--current-pointer", str(current),
+                "--output", str(linked_output),
+            ]),
+            2,
+        )
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve\n")
+        self.assertTrue(linked_output.is_symlink())
 
     def test_install_ownership_intent_is_service_readable_but_not_world_readable(self):
         intent = self._layout().ownership_intent("virtuoso", "virtuoso")

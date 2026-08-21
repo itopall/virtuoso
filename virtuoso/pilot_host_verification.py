@@ -236,13 +236,30 @@ def verify_pilot_host(
     ))
 
     release_store = PilotReleaseStore(settings.projects_root)
+    pointer_issue = None
     try:
         durable_pointer = release_store.pointer()
-        releases, release_issues = release_store.releases()
-        operations, operation_issues = release_store.operations()
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-        durable_pointer, releases, operations = None, [], []
-        release_issues, operation_issues = [error], []
+        durable_pointer = None
+        pointer_issue = str(error)[:200] or error.__class__.__name__
+    try:
+        releases, release_issues = release_store.releases()
+        release_issue_details = [item.error[:200] for item in release_issues[:20]]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        releases, release_issues = [], [error]
+        release_issue_details = [
+            str(error)[:200] or error.__class__.__name__
+        ]
+    try:
+        operations, operation_issues = release_store.operations()
+        operation_issue_details = [
+            item.error[:200] for item in operation_issues[:20]
+        ]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        operations, operation_issues = [], [error]
+        operation_issue_details = [
+            str(error)[:200] or error.__class__.__name__
+        ]
     active_record = next(
         (item for item in releases if durable_pointer and item.release_id == durable_pointer.active_release_id),
         None,
@@ -250,14 +267,32 @@ def verify_pilot_host(
     release_ok = bool(
         durable_pointer and active_record and pointer_target
         and Path(durable_pointer.active_prefix).resolve() == pointer_target
-        and not release_issues and not operation_issues
+        and Path(active_record.prefix).resolve() == pointer_target
+        and durable_pointer.active_revision == active_record.revision
+        and active_record.status.value == "active"
+        and active_record.compatibility_status.value == "pass"
+        and durable_pointer.previous_release_id == active_record.previous_release_id
+        and pointer_issue is None and not release_issues and not operation_issues
     )
     checks.append(_check(
         "release_status", release_ok,
         "Durable release metadata agrees with the filesystem pointer."
         if release_ok else "Release metadata is missing, corrupt, or disagrees with the filesystem pointer.",
         {"active_release_id": durable_pointer.active_release_id if durable_pointer else None,
-         "release_issue_count": len(release_issues), "operation_issue_count": len(operation_issues)},
+         "active_revision": durable_pointer.active_revision if durable_pointer else None,
+         "active_prefix": durable_pointer.active_prefix if durable_pointer else None,
+         "filesystem_prefix": str(pointer_target) if pointer_target else None,
+         "active_record_found": active_record is not None,
+         "active_record_revision": active_record.revision if active_record else None,
+         "active_record_status": active_record.status.value if active_record else None,
+         "active_record_compatibility": (
+             active_record.compatibility_status.value if active_record else None
+         ),
+         "pointer_issue": pointer_issue,
+         "release_issue_count": len(release_issues),
+         "release_issues": release_issue_details,
+         "operation_issue_count": len(operation_issues),
+         "operation_issues": operation_issue_details},
     ))
     unfinished = [item.operation_id for item in operations if item.status == "started"]
     checks.append(_check(

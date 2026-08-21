@@ -1,0 +1,26 @@
+{
+  "profiles": {
+    "default": {
+      "allow_no_checks": false,
+      "checks": [
+        {
+          "name": "python-unittest-discovery",
+          "command": [
+            "@VIRTUOSO_SERVICE_PYTHON@",
+            "-m",
+            "unittest",
+            "discover"
+          ],
+          "timeout_seconds": 120,
+          "required": true,
+          "working_directory": "task_workspace",
+          "env": {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": ""
+          }
+        }
+      ]
+    }
+  }
+}

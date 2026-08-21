@@ -16,6 +16,16 @@ agent authentication and deployment identity are never copied into or replaced b
 a release. Commands require the configured human operator and never start/stop
 systemd.
 
+Durable release pointer, release records, and activation journal files are
+root-owned, service-group-readable `0640`; their known directories are `0750`.
+Release mutations restore that group/mode contract before reading legacy
+records because root-created atomic JSON files otherwise inherit private `0600`
+temporary-file modes. This reconciliation changes only group/mode metadata: it
+never rewrites records, project/task history, deployment identity, or infers an
+active release from `/opt/virtuoso-current`. Host verification reports
+pointer-read, release-record, and operation-journal errors separately and
+requires all durable identities to agree with the filesystem pointer.
+
 ## One-time legacy adoption
 
 With maintenance enabled, a verified backup available, and the service stopped:

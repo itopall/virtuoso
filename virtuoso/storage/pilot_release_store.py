@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import grp
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from virtuoso.core.pilot_release import (
     PilotReleaseOperation,
@@ -24,14 +27,26 @@ class PilotReleaseStoreIssue:
 
 
 class PilotReleaseStore:
-    def __init__(self, projects_root: Path) -> None:
+    def __init__(
+        self, projects_root: Path, *, reader_group: Optional[str] = None
+    ) -> None:
         self.root = Path(projects_root) / ".virtuoso" / "pilot"
         self.releases_root = self.root / "releases"
         self.pointer_path = self.root / "current-release.json"
         self.operations_root = self.root / "release-operations"
         self.lock_path = self.root / "release.lock"
+        self.reader_group = reader_group
+        try:
+            self.reader_gid = (
+                grp.getgrnam(reader_group).gr_gid
+                if reader_group is not None
+                else None
+            )
+        except KeyError as error:
+            raise ValueError("pilot_release_reader_group_missing") from error
 
     def lock(self, operation: str):
+        self._publish_directory(self.root)
         return FileLock(
             self.lock_path,
             owner=f"pilot-release:{operation}",
@@ -43,6 +58,7 @@ class PilotReleaseStore:
         path = self._release_path(record.release_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(path, record.to_dict())
+        self._publish_file(path)
         return record
 
     def get_release(self, release_id: str) -> PilotReleaseRecord:
@@ -68,6 +84,7 @@ class PilotReleaseStore:
 
     def write_pointer(self, pointer: PilotReleasePointer) -> PilotReleasePointer:
         atomic_write_json(self.pointer_path, pointer.to_dict())
+        self._publish_file(self.pointer_path)
         return pointer
 
     def pointer(self):
@@ -88,6 +105,7 @@ class PilotReleaseStore:
                 or dict(existing.intent) != dict(operation.intent)
             ):
                 raise ValueError("pilot_release_operation_ambiguous")
+        self._publish_file(path)
         return self.get_operation(operation.operation_id)
 
     def commit_operation(self, operation_id: str, committed_at: str):
@@ -110,6 +128,7 @@ class PilotReleaseStore:
             ):
                 raise ValueError("pilot_release_operation_commit_ambiguous")
             committed_at = existing["committed_at"]
+        self._publish_file(commit_path)
         return PilotReleaseOperation.from_dict(
             {**operation.to_dict(), "committed_at": committed_at, "status": "committed"}
         )
@@ -147,6 +166,44 @@ class PilotReleaseStore:
                     )
                 )
         return values, issues
+
+    def ensure_reader_access(self) -> None:
+        """Repair modes only; never infer or rewrite durable release content."""
+        if self.reader_gid is None:
+            return
+        for directory in (self.root, self.releases_root, self.operations_root):
+            if directory.exists():
+                self._publish_directory(directory)
+        paths = [self.pointer_path]
+        if self.releases_root.is_dir():
+            paths.extend(sorted(self.releases_root.glob("release_*.json")))
+        if self.operations_root.is_dir():
+            for operation_root in sorted(self.operations_root.glob("operation_*/")):
+                self._publish_directory(operation_root)
+                paths.extend(
+                    operation_root / name for name in ("intent.json", "commit.json")
+                )
+        for path in paths:
+            if path.exists():
+                self._publish_file(path)
+
+    def _publish_directory(self, path: Path) -> None:
+        if self.reader_gid is None:
+            return
+        path.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("pilot_release_metadata_directory_invalid")
+        os.chown(path, -1, self.reader_gid, follow_symlinks=False)
+        os.chmod(path, 0o750, follow_symlinks=False)
+
+    def _publish_file(self, path: Path) -> None:
+        if self.reader_gid is None:
+            return
+        self._publish_directory(path.parent)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("pilot_release_metadata_file_invalid")
+        os.chown(path, -1, self.reader_gid, follow_symlinks=False)
+        os.chmod(path, 0o640, follow_symlinks=False)
 
     def _release_path(self, release_id: str) -> Path:
         if not release_id.startswith("release_"):

@@ -17,6 +17,36 @@ deployment identity.
    and readiness while maintenance remains enabled.
 8. Exit maintenance only after operator review.
 
+## Enable the bounded Python validation profile
+
+Render to a new path from the verified source revision, inspect it, then install
+it through a same-directory candidate so the final rename is atomic:
+
+```bash
+python3 scripts/render_pilot_validation_config.py \
+  --current-pointer /opt/virtuoso-current \
+  --output /tmp/virtuoso-validation-candidate.json
+python3 -m json.tool /tmp/virtuoso-validation-candidate.json
+sudo install -o root -g virtuoso -m 0640 \
+  /tmp/virtuoso-validation-candidate.json \
+  /etc/virtuoso/.validation.json.new
+sudo cp --preserve=mode,ownership,timestamps \
+  /etc/virtuoso/validation.json \
+  /etc/virtuoso/validation.json.before-python-unittest
+sudo mv -T /etc/virtuoso/.validation.json.new \
+  /etc/virtuoso/validation.json
+sudo -u virtuoso /opt/virtuoso-current/venv/bin/python \
+  /opt/virtuoso-current/app/scripts/validate_pilot_config.py \
+  --env-file /etc/virtuoso/virtuoso.env \
+  --repository-root /opt/virtuoso-current/app
+```
+
+The active shape has one required `python-unittest-discovery` check with argv
+`[/opt/virtuoso-current/venv/bin/python, -m, unittest, discover]`, a 120-second
+timeout, `working_directory=task_workspace`, and bytecode/user-site suppression.
+No shell string, agent-generated command, review approval, or publish action is
+introduced.
+
 ## Rollback boundary
 
 Rollback is explicit activation of the recorded previous release. First run

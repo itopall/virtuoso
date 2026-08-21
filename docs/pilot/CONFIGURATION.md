@@ -13,9 +13,11 @@ secret environment values.
 ## Validation policy
 
 `VIRTUOSO_VALIDATION_CONFIG` selects an operator-controlled JSON profile. Every
-check command is an argv array, runs without a shell in the isolated task or
+check command is an argv array, runs with `shell=False` in the isolated task or
 integration workspace, and has an explicit timeout. Agent output never becomes
-a validation command. The source default is a bounded Python policy:
+a validation command. `config/validation.pilot.example.json` is the installable
+pilot template. Its placeholder is rendered to the stable current-release
+Python path, never a developer-home or login-shell Python:
 
 ```json
 {
@@ -24,16 +26,43 @@ a validation command. The source default is a bounded Python policy:
       "allow_no_checks": false,
       "checks": [{
         "name": "python-unittest-discovery",
-        "command": ["python", "-m", "unittest", "discover"],
+        "command": [
+          "/opt/virtuoso-current/venv/bin/python",
+          "-m", "unittest", "discover"
+        ],
         "timeout_seconds": 120,
         "required": true,
         "working_directory": "task_workspace",
-        "env": {"PYTHONDONTWRITEBYTECODE": "1"}
+        "env": {
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONNOUSERSITE": "1",
+          "PYTHONPATH": ""
+        }
       }]
     }
   }
 }
 ```
+
+The command starts in the task worktree, performs standard-library unittest
+discovery, needs no network or package download, clears inherited `PYTHONPATH`,
+and grants no additional filesystem access beyond the service sandbox. It does
+not approve a review or publish. Repository tests themselves remain
+operator-admitted code and must fit the pilot's existing process and service
+boundaries; the profile is not a new kernel sandbox.
+
+Render a new, schema-checked candidate without changing the active file:
+
+```bash
+python3 scripts/render_pilot_validation_config.py \
+  --current-pointer /opt/virtuoso-current \
+  --output /tmp/virtuoso-validation-candidate.json
+```
+
+The renderer refuses to overwrite an existing path. The installer uses the same
+renderer for a clean install, but never overwrites an existing active
+`/etc/virtuoso/validation.json`; updates require the explicit operator procedure
+in [UPDATE_ROLLBACK.md](UPDATE_ROLLBACK.md).
 
 Replace that command with checks appropriate to the repositories admitted to a
 pilot. A mutation-required task with zero configured checks records
