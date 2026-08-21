@@ -7,6 +7,7 @@ from pathlib import Path
 
 from virtuoso.core.models import ValidationRequirement, ValidationStatus
 from virtuoso.core.validation import (
+    SERVICE_PYTHON_PLACEHOLDER,
     ValidationConfigurationError,
     ValidationPipeline,
     ValidationProfile,
@@ -87,6 +88,60 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(check=check):
                 with self.assertRaises(ValidationConfigurationError):
                     self.profile([check])
+
+    def test_service_python_placeholder_resolves_and_preserves_remaining_argv(self):
+        remaining = ["-c", "import sys; raise SystemExit(0)", "literal-argument"]
+
+        profile = self.profile([{
+            "name": "controlled-python",
+            "command": [SERVICE_PYTHON_PLACEHOLDER, *remaining],
+            "timeout_seconds": 3,
+            "required": True,
+            "working_directory": "task_workspace",
+        }])
+        result = ValidationPipeline(profile, self.manager).run(
+            self.project, self.workspace
+        )
+
+        self.assertEqual(profile.checks[0].command[0], sys.executable)
+        self.assertEqual(profile.checks[0].command[1:], remaining)
+        self.assertEqual(result.status, ValidationStatus.PASSED)
+
+    def test_unknown_or_misplaced_command_placeholders_fail_closed(self):
+        commands = (
+            ["@UNKNOWN_VALIDATION_EXECUTABLE@", "--version"],
+            [sys.executable, SERVICE_PYTHON_PLACEHOLDER],
+            [sys.executable, "--option=@UNKNOWN_VALUE@"],
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(
+                    ValidationConfigurationError, "unsupported placeholder"
+                ):
+                    self.profile([{
+                        "name": "unsupported-placeholder",
+                        "command": command,
+                        "timeout_seconds": 3,
+                        "required": True,
+                        "working_directory": "task_workspace",
+                    }])
+
+    def test_normal_command_without_placeholder_is_unchanged(self):
+        command = [sys.executable, "-c", "raise SystemExit(0)"]
+
+        profile = self.profile([{
+            "name": "normal-python",
+            "command": command,
+            "timeout_seconds": 3,
+            "required": True,
+            "working_directory": "task_workspace",
+        }])
+        result = ValidationPipeline(profile, self.manager).run(
+            self.project, self.workspace
+        )
+
+        self.assertEqual(profile.checks[0].command, command)
+        self.assertEqual(result.status, ValidationStatus.PASSED)
 
     def test_zero_checks_are_not_configured_when_validation_is_required(self):
         result = ValidationPipeline(self.profile([]), self.manager).run(

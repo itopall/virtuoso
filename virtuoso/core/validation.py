@@ -1,6 +1,9 @@
 """Config-driven workspace validation using the shared ProcessRunner."""
 
 import json
+import os
+import re
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +31,36 @@ class ValidationConfigurationError(ValueError):
     pass
 
 
+SERVICE_PYTHON_PLACEHOLDER = "@VIRTUOSO_SERVICE_PYTHON@"
+_COMMAND_PLACEHOLDER = re.compile(r"@[A-Za-z_][A-Za-z0-9_]*@")
+
+
+def _resolve_validation_command(name: str, command: List[str]) -> List[str]:
+    placeholders = [
+        (index, match.group(0))
+        for index, argument in enumerate(command)
+        for match in _COMMAND_PLACEHOLDER.finditer(argument)
+    ]
+    if not placeholders:
+        return list(command)
+    if placeholders != [(0, SERVICE_PYTHON_PLACEHOLDER)] or (
+        command[0] != SERVICE_PYTHON_PLACEHOLDER
+    ):
+        raise ValidationConfigurationError(
+            f"Check {name} command contains an unsupported placeholder"
+        )
+    executable = Path(sys.executable)
+    if (
+        not executable.is_absolute()
+        or not executable.is_file()
+        or not os.access(executable, os.X_OK)
+    ):
+        raise ValidationConfigurationError(
+            f"Check {name} cannot resolve the controlled service Python"
+        )
+    return [str(executable), *command[1:]]
+
+
 @dataclass(frozen=True)
 class ValidationCheck:
     name: str
@@ -48,7 +81,17 @@ class ValidationProfile:
         allow_no_checks: bool = False,
     ) -> None:
         self.name = name
-        self.checks = checks
+        self.checks = [
+            ValidationCheck(
+                check.name,
+                _resolve_validation_command(check.name, check.command),
+                check.timeout_seconds,
+                check.required,
+                check.working_directory,
+                check.environment,
+            )
+            for check in checks
+        ]
         self.source_path = Path(source_path).resolve() if source_path else None
         self.allow_no_checks = allow_no_checks
 
