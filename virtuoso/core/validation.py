@@ -95,6 +95,32 @@ class ValidationProfile:
         self.source_path = Path(source_path).resolve() if source_path else None
         self.allow_no_checks = allow_no_checks
 
+    def test_generation_guidance(self) -> Optional[str]:
+        required = [check for check in self.checks if check.required]
+        if not required:
+            return None
+        check_names = [check.name for check in required]
+        guidance = [
+            "Generated tests must be compatible with the active "
+            "operator-controlled validation profile.",
+            f"Validation profile: {json.dumps(self.name, ensure_ascii=False)}.",
+            "Required validation checks (names are configuration data): "
+            f"{json.dumps(check_names, ensure_ascii=False)}.",
+            "Do not assume test frameworks or dependencies that are not "
+            "implied by these configured checks.",
+        ]
+        if any(
+            check.command[1:4] == ["-m", "unittest", "discover"]
+            for check in required
+        ):
+            guidance.extend([
+                "The configured Python runner uses standard-library unittest "
+                "discovery (`python -m unittest discover`).",
+                "Write unittest-compatible, discoverable tests. Do not import "
+                "or require pytest or another undeclared third-party test framework.",
+            ])
+        return "\n".join(guidance)
+
     @classmethod
     def from_file(cls, path: Path, profile: str = "default") -> "ValidationProfile":
         try:

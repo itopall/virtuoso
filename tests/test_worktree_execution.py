@@ -484,7 +484,7 @@ class WorktreeExecutionTests(unittest.TestCase):
                 "calculator-regression",
                 [
                     ValidationCheck(
-                        "calculator-tests",
+                        "python-unittest-discovery",
                         [sys.executable, "-m", "unittest", "discover"],
                         10,
                         True,
@@ -518,6 +518,10 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertIn("Pilot calculator project", prompt)
         self.assertIn("Use small tested Python functions", prompt)
         self.assertIn("Preserve README.md", prompt)
+        self.assertIn("## 7. Active validation/test contract", prompt)
+        self.assertIn("python-unittest-discovery", prompt)
+        self.assertIn("standard-library unittest", prompt)
+        self.assertIn("Do not import or require pytest", prompt)
         self.assertIn(
             "Non-interactive write access is granted only for this exact workspace",
             prompt,
@@ -584,7 +588,54 @@ class WorktreeExecutionTests(unittest.TestCase):
             )
             self.assertIn(delivery.delivery_fingerprint, vendor_prompt)
             self.assertIn("Create calculator.py", vendor_prompt)
+            self.assertIn("standard-library unittest", vendor_prompt)
             self.assertNotIn(str(self.project.ai_dir), vendor_prompt)
+
+    def test_non_test_task_context_omits_test_generation_guidance(self):
+        adapter = ContextAwareWritingAdapter()
+        selected = definition(
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            )
+        )
+        registry = AgentRegistry([selected], default_agent=selected.key)
+        registry.register_instance(selected, adapter)
+        validation = ValidationPipeline(
+            ValidationProfile(
+                "calculator-regression",
+                [
+                    ValidationCheck(
+                        "python-unittest-discovery",
+                        [sys.executable, "-m", "unittest", "discover"],
+                        10,
+                        True,
+                        "task_workspace",
+                        {"PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                ],
+            ),
+            self.manager,
+        )
+        service = self.service(
+            None, registry=registry, validation_pipeline=validation
+        )
+        submission = service.submit_task(
+            "Modify calculator implementation only.",
+            project_name="demo",
+            agent="auto",
+            required_capabilities=["code.modify"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        self.assertNotIn("Active validation/test contract", adapter.prompts[0])
+        self.assertNotIn("standard-library unittest", adapter.prompts[0])
+        details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.validations[-1].status.value, "passed")
+        self.assertEqual(details.reviews[-1].status.value, "pending")
+        self.assertEqual(details.publishes, [])
 
     def test_code_modify_exit_zero_without_diff_is_incomplete_and_retry_is_new(self):
         adapter = NoEffectThenWriteAdapter(write_on_call=2)

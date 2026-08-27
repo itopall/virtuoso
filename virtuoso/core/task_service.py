@@ -2038,6 +2038,7 @@ class CoordinationService:
         required_capabilities: Iterable[str] = (),
     ) -> OrchestrationOutcome:
         manager = self.workspace_manager
+        required_capabilities = tuple(required_capabilities)
 
         def run_started(run_id: str) -> None:
             if workspace is not None and manager is not None:
@@ -2067,6 +2068,19 @@ class CoordinationService:
         completed_workspace = None
         artifact_manifest = None
         delegation_manifest = None
+        required_capability_names = {
+            item.value if isinstance(item, AgentTaskCapability) else str(item)
+            for item in required_capabilities
+        }
+        test_guidance = None
+        if self.validation_pipeline is not None and required_capability_names & {
+            AgentTaskCapability.TEST_WRITE.value,
+            AgentTaskCapability.TEST_FIX.value,
+        }:
+            test_guidance = (
+                self.validation_pipeline.profile.test_generation_guidance()
+            )
+
         def create_execution_context(attempt: int, run_id: str, selected_agent: str):
             return self.artifact_service.create_execution_context_delivery(
                 project,
@@ -2075,6 +2089,7 @@ class CoordinationService:
                 run_id,
                 selected_agent,
                 workspace=workspace,
+                validation_guidance=test_guidance,
             )
 
         def collect_completion_evidence(result: ExecutionResult):

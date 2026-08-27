@@ -51,6 +51,13 @@ not approve a review or publish. Repository tests themselves remain
 operator-admitted code and must fit the pilot's existing process and service
 boundaries; the profile is not a new kernel sandbox.
 
+For tasks whose resolved required capabilities include `test.write` or
+`test.fix`, Virtuoso derives bounded test-generation guidance from the active
+validation profile and freezes it into the agent execution context. The unittest
+discovery profile therefore directs agents to write discoverable standard-library
+`unittest` tests and not assume undeclared pytest dependencies. Tasks without a
+required test capability do not receive this test-specific context section.
+
 Render a new, schema-checked candidate without changing the active file:
 
 ```bash

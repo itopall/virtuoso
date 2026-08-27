@@ -143,6 +143,38 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(profile.checks[0].command, command)
         self.assertEqual(result.status, ValidationStatus.PASSED)
 
+    def test_unittest_profile_derives_test_generation_guidance(self):
+        profile = self.profile([{
+            "name": "python-unittest-discovery",
+            "command": [
+                SERVICE_PYTHON_PLACEHOLDER, "-m", "unittest", "discover"
+            ],
+            "timeout_seconds": 10,
+            "required": True,
+            "working_directory": "task_workspace",
+        }])
+
+        guidance = profile.test_generation_guidance()
+
+        self.assertIn("python-unittest-discovery", guidance)
+        self.assertIn("standard-library unittest", guidance)
+        self.assertIn("Do not import or require pytest", guidance)
+
+    def test_generic_profile_guidance_does_not_invent_unittest_or_pytest(self):
+        profile = self.profile([{
+            "name": "repository-test-command",
+            "command": [sys.executable, "-c", "raise SystemExit(0)"],
+            "timeout_seconds": 10,
+            "required": True,
+            "working_directory": "task_workspace",
+        }])
+
+        guidance = profile.test_generation_guidance()
+
+        self.assertIn("repository-test-command", guidance)
+        self.assertNotIn("standard-library unittest", guidance)
+        self.assertNotIn("pytest", guidance)
+
     def test_zero_checks_are_not_configured_when_validation_is_required(self):
         result = ValidationPipeline(self.profile([]), self.manager).run(
             self.project,
