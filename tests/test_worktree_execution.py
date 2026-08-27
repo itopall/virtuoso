@@ -254,6 +254,64 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
         return [executable, "-c", script]
 
 
+class CodexExecutionRunner:
+    def __init__(self, *, succeeds):
+        self.succeeds = succeeds
+        self.execution_calls = []
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        if arguments[1:] == ["--version"]:
+            return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.147.0")
+        if arguments[1:] == ["--help"]:
+            return ExecutionResult(
+                True,
+                "codex",
+                0,
+                stdout=(
+                    "--sandbox read-only workspace-write\n"
+                    "--ask-for-approval never\n"
+                ),
+            )
+        if arguments[1:] == ["exec", "--help"]:
+            return ExecutionResult(
+                True,
+                "codex",
+                0,
+                stdout=(
+                    "Run Codex non-interactively\n"
+                    "--cd --ephemeral --ignore-user-config --color\n"
+                ),
+            )
+        if arguments[-1] == "--version":
+            return ExecutionResult(
+                True, "codex", 0, stdout="codex-cli-exec 0.147.0"
+            )
+
+        self.execution_calls.append((arguments, kwargs))
+        if not self.succeeds:
+            return ExecutionResult(
+                False,
+                "codex",
+                2,
+                stderr="controlled Codex failure",
+                error_type="nonzero_exit",
+            )
+        workspace = Path(kwargs["cwd"])
+        (workspace / "multiply.py").write_text(
+            "def multiply(a, b):\n    return a * b\n", encoding="utf-8"
+        )
+        (workspace / "test_multiply.py").write_text(
+            "import unittest\n\n"
+            "from multiply import multiply\n\n\n"
+            "class MultiplyTests(unittest.TestCase):\n"
+            "    def test_multiply(self):\n"
+            "        self.assertEqual(multiply(6, 7), 42)\n",
+            encoding="utf-8",
+        )
+        return ExecutionResult(True, "codex", 0, stdout="completed")
+
+
 class WorktreeExecutionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -590,6 +648,107 @@ class WorktreeExecutionTests(unittest.TestCase):
             self.assertIn("Create calculator.py", vendor_prompt)
             self.assertIn("standard-library unittest", vendor_prompt)
             self.assertNotIn(str(self.project.ai_dir), vendor_prompt)
+
+    def test_failed_codex_execution_stops_before_validation_review_or_publish(self):
+        runner = CodexExecutionRunner(succeeds=False)
+        adapter = CodexAdapter(
+            "codex", "Codex", sys.executable, 5, process_runner=runner
+        )
+        selected = definition(
+            "codex",
+            executable=sys.executable,
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            ),
+        )
+        registry = AgentRegistry([selected], default_agent="codex")
+        registry.register_instance(selected, adapter)
+        service = self.service(None, registry=registry)
+        submission = service.submit_task(
+            "Create multiply.py and unittest tests.",
+            project_name="demo",
+            agent="codex",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.result.exit_code, 2)
+        self.assertEqual(outcome.result.error_type, "nonzero_exit")
+        details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.validations, [])
+        self.assertEqual(details.reviews, [])
+        self.assertEqual(details.publishes, [])
+        self.assertEqual(details.workspaces[-1].changed_files, [])
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+
+    def test_successful_codex_execution_validates_and_leaves_review_pending(self):
+        runner = CodexExecutionRunner(succeeds=True)
+        adapter = CodexAdapter(
+            "codex", "Codex", sys.executable, 5, process_runner=runner
+        )
+        selected = definition(
+            "codex",
+            executable=sys.executable,
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            ),
+        )
+        registry = AgentRegistry([selected], default_agent="codex")
+        registry.register_instance(selected, adapter)
+        validation = ValidationPipeline(
+            ValidationProfile(
+                "codex-unittest",
+                [
+                    ValidationCheck(
+                        "python-unittest-discovery",
+                        [sys.executable, "-m", "unittest", "discover"],
+                        10,
+                        True,
+                        "task_workspace",
+                        {"PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                ],
+            ),
+            self.manager,
+        )
+        service = self.service(
+            None, registry=registry, validation_pipeline=validation
+        )
+        submission = service.submit_task(
+            "Create multiply.py and unittest tests.",
+            project_name="demo",
+            agent="codex",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.validations[-1].status.value, "passed")
+        self.assertEqual(details.reviews[-1].status.value, "pending")
+        self.assertEqual(details.publishes, [])
+        self.assertEqual(
+            set(details.workspaces[-1].changed_files),
+            {"multiply.py", "test_multiply.py"},
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        self.assertFalse(self.project.tasks_dir.is_relative_to(self.project.project_path))
+        self.assertEqual(len(runner.execution_calls), 1)
+        argv, options = runner.execution_calls[0]
+        workspace = self.manager.workspace_path(details.workspaces[-1]).resolve()
+        self.assertEqual(options["cwd"], workspace)
+        self.assertEqual(argv[argv.index("--cd") + 1], str(workspace))
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(argv[argv.index("--ask-for-approval") + 1], "never")
+        self.assertLess(argv.index("--ask-for-approval"), argv.index("exec"))
+        self.assertNotIn("--approve-for-me", argv)
+        self.assertNotIn("--add-dir", argv)
+        self.assertNotIn("danger-full-access", argv)
 
     def test_non_test_task_context_omits_test_generation_guidance(self):
         adapter = ContextAwareWritingAdapter()

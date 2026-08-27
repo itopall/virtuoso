@@ -88,7 +88,7 @@ class PilotDeploymentTests(unittest.TestCase):
             "default_agent": "fake",
             "agents": {
                 "fake": {
-                    "adapter": "virtuoso.agents.codex:CodexAdapter",
+                    "adapter": "virtuoso.agents.claude:ClaudeAdapter",
                     "display_name": "Fake",
                     "enabled": True,
                     "executable": "true",

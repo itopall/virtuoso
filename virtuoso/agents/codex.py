@@ -1,16 +1,123 @@
 """Codex CLI adapter."""
 
+import re
+import shutil
 from pathlib import Path
 from typing import List
 
 from virtuoso.core.models import WorkspaceAccessPolicy
 
-from .base import BaseAgentAdapter
+from .base import AgentCapability, BaseAgentAdapter
 
 
 class CodexAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
-    workspace_access_contract = "codex:workspace-write-sandbox"
+    workspace_access_contract = "codex:sandbox+approval-never"
+
+    _version_pattern = re.compile(r"^codex-cli (\d+)\.(\d+)\.(\d+)$")
+    _root_help_contract = (
+        "--sandbox",
+        "read-only",
+        "workspace-write",
+        "--ask-for-approval",
+        "never",
+    )
+    _exec_help_contract = (
+        "Run Codex non-interactively",
+        "--cd",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--color",
+    )
+
+    def detect(self) -> AgentCapability:
+        """Verify the exact non-interactive sandbox contract before execution."""
+        executable = shutil.which(self.executable_name)
+        if not executable:
+            return AgentCapability(
+                False,
+                None,
+                None,
+                False,
+                f"Executable not found: {self.executable_name}",
+                self.bounded_workspace_write_supported,
+            )
+        version_result = self._probe(executable, "--version")
+        version = self._first_output_line(version_result)
+        if not version_result.success or not self._version_pattern.fullmatch(version):
+            return self._unsupported(
+                executable,
+                version or None,
+                "Codex version output is unsupported or ambiguous",
+            )
+
+        root_help = self._probe(executable, "--help")
+        exec_help = self._probe(executable, "exec", "--help")
+        if (
+            not root_help.success
+            or not exec_help.success
+            or not all(token in root_help.stdout for token in self._root_help_contract)
+            or not all(token in exec_help.stdout for token in self._exec_help_contract)
+        ):
+            return self._unsupported(
+                executable, version, "Codex non-interactive sandbox contract is unsupported"
+            )
+
+        for sandbox in ("read-only", "workspace-write"):
+            parser_probe = self._probe(
+                executable,
+                "--sandbox",
+                sandbox,
+                "--ask-for-approval",
+                "never",
+                "--cd",
+                ".",
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--color",
+                "never",
+                "--version",
+            )
+            if not parser_probe.success:
+                return self._unsupported(
+                    executable,
+                    version,
+                    f"Codex {sandbox} argv contract probe failed",
+                )
+        return AgentCapability(
+            True,
+            executable,
+            version,
+            True,
+            workspace_write_supported=self.bounded_workspace_write_supported,
+        )
+
+    def _probe(self, executable: str, *arguments: str):
+        return self.process_runner.run(
+            [executable, *arguments],
+            actor=f"{self.key}:contract-probe",
+            timeout_seconds=10,
+            max_stdout_bytes=65536,
+            max_stderr_bytes=65536,
+        )
+
+    @staticmethod
+    def _first_output_line(result) -> str:
+        output = (result.stdout or result.stderr).strip()
+        return output.splitlines()[0] if output else ""
+
+    def _unsupported(
+        self, executable: str, version: str | None, reason: str
+    ) -> AgentCapability:
+        return AgentCapability(
+            True,
+            executable,
+            version,
+            False,
+            reason,
+            self.bounded_workspace_write_supported,
+        )
 
     def build_command(
         self,
@@ -24,14 +131,14 @@ class CodexAdapter(BaseAgentAdapter):
         )
         argv = [
             executable,
-            "exec",
-            "--cd",
-            str(project_path),
             "--sandbox",
             sandbox,
+            "--ask-for-approval",
+            "never",
+            "--cd",
+            str(project_path),
+            "exec",
         ]
-        if workspace_access.mutation_required:
-            argv.append("--approve-for-me")
         argv.extend(
             [
                 "--ephemeral",

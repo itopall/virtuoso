@@ -12,7 +12,7 @@ from virtuoso.agents.registry import (
     AgentRegistry,
     default_agent_config_path,
 )
-from virtuoso.core.models import WorkspaceAccessPolicy
+from virtuoso.core.models import ExecutionResult, WorkspaceAccessPolicy
 from virtuoso.core.routing import AgentRouter, RoutingRequest
 
 
@@ -22,6 +22,48 @@ class UnsupportedWriteAdapter(BaseAgentAdapter):
 
     def build_command(self, executable, prompt, project_path, workspace_access):
         raise AssertionError("unsupported write adapter must not start a process")
+
+
+class CodexContractRunner:
+    def __init__(self, *, version="codex-cli 0.147.0", omit_root_token=None):
+        self.version = version
+        self.omit_root_token = omit_root_token
+        self.calls = []
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        self.calls.append((arguments, kwargs))
+        if arguments[-1] == "--help":
+            output = (
+                "Run Codex non-interactively\n"
+                "--sandbox read-only workspace-write\n"
+                "--ask-for-approval never\n"
+                "--cd --ephemeral --ignore-user-config --color\n"
+            )
+            if self.omit_root_token and arguments[1:] == ["--help"]:
+                output = output.replace(self.omit_root_token, "")
+            return ExecutionResult(True, "codex", 0, stdout=output)
+        if arguments[1:] == ["--version"]:
+            return ExecutionResult(True, "codex", 0, stdout=self.version)
+        if arguments[-1] == "--version":
+            valid = (
+                arguments[1:3] in (
+                    ["--sandbox", "read-only"],
+                    ["--sandbox", "workspace-write"],
+                )
+                and arguments[3:5] == ["--ask-for-approval", "never"]
+                and "exec" in arguments
+                and "--approve-for-me" not in arguments
+            )
+            return ExecutionResult(
+                valid,
+                "codex",
+                0 if valid else 2,
+                stdout="codex-cli-exec 0.147.0" if valid else "",
+                stderr="" if valid else "invalid contract",
+                error_type=None if valid else "nonzero_exit",
+            )
+        raise AssertionError(f"Unexpected Codex contract probe: {arguments}")
 
 
 class AgentTests(unittest.TestCase):
@@ -76,12 +118,13 @@ class AgentTests(unittest.TestCase):
             codex.build_command("codex", "work", Path("/project"), write_access),
             [
                 "codex",
-                "exec",
-                "--cd",
-                "/project",
                 "--sandbox",
                 "workspace-write",
-                "--approve-for-me",
+                "--ask-for-approval",
+                "never",
+                "--cd",
+                "/project",
+                "exec",
                 "--ephemeral",
                 "--ignore-user-config",
                 "--color",
@@ -97,7 +140,84 @@ class AgentTests(unittest.TestCase):
             self.assertNotIn("--dangerously-skip-permissions", argv)
             self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
             self.assertNotIn("--add-dir", argv)
+            self.assertNotIn("--approve-for-me", argv)
             self.assertFalse(any("/home/" in item for item in argv))
+
+    def test_codex_0147_contract_probe_accepts_bounded_noninteractive_modes(self):
+        runner = CodexContractRunner()
+        adapter = CodexAdapter(
+            "codex", "Codex", "codex", 1, process_runner=runner
+        )
+
+        capability = adapter.detect()
+
+        self.assertTrue(capability.supported, capability.reason)
+        parser_calls = [
+            argv for argv, _kwargs in runner.calls
+            if argv[-1] == "--version" and len(argv) > 2
+        ]
+        self.assertEqual(len(parser_calls), 2)
+        self.assertEqual(
+            {argv[argv.index("--sandbox") + 1] for argv in parser_calls},
+            {"read-only", "workspace-write"},
+        )
+        for argv in parser_calls:
+            self.assertEqual(
+                argv[argv.index("--ask-for-approval") + 1], "never"
+            )
+            self.assertLess(argv.index("--ask-for-approval"), argv.index("exec"))
+            self.assertNotIn("--approve-for-me", argv)
+
+    def test_codex_contract_probe_fails_closed_for_ambiguous_or_missing_contract(self):
+        ambiguous = CodexAdapter(
+            "codex",
+            "Codex",
+            "codex",
+            1,
+            process_runner=CodexContractRunner(
+                version="codex-cli 0.147.0 unexpected"
+            ),
+        ).detect()
+        incomplete = CodexAdapter(
+            "codex",
+            "Codex",
+            "codex",
+            1,
+            process_runner=CodexContractRunner(omit_root_token="--ask-for-approval"),
+        ).detect()
+
+        self.assertFalse(ambiguous.supported)
+        self.assertIn("ambiguous", ambiguous.reason)
+        self.assertFalse(incomplete.supported)
+        self.assertIn("contract", incomplete.reason)
+
+    def test_installed_codex_0147_parser_accepts_generated_contract(self):
+        executable = Path("/opt/virtuoso/runtime/codex/bin/codex.js")
+        if not executable.is_file():
+            self.skipTest("Pinned pilot Codex runtime is not installed")
+        adapter = CodexAdapter("codex", "Codex", str(executable), 1)
+
+        capability = adapter.detect()
+
+        self.assertEqual(capability.version, "codex-cli 0.147.0")
+        self.assertTrue(capability.supported, capability.reason)
+        workspace = Path.cwd().resolve()
+        for mutation_required in (False, True):
+            access = WorkspaceAccessPolicy.for_workspace(
+                workspace, mutation_required=mutation_required
+            )
+            argv = adapter.build_command(
+                str(executable), "contract prompt", workspace, access
+            )
+            argv[-1] = "--version"
+            parsed = adapter.process_runner.run(
+                argv,
+                actor="codex-contract-regression",
+                cwd=workspace,
+                timeout_seconds=10,
+            )
+            self.assertTrue(parsed.success, parsed.stderr)
+            self.assertIn("codex-cli-exec 0.147.0", parsed.stdout)
 
     def test_claude_variadic_tool_options_cannot_consume_markdown_prompt(self):
         root = Path("/project")
@@ -143,6 +263,10 @@ class AgentTests(unittest.TestCase):
         )
         self.assertEqual(claude_argv[claude_boundary + 1 :], ["inspect"])
         self.assertIn("read-only", codex_argv)
+        self.assertEqual(
+            codex_argv[codex_argv.index("--ask-for-approval") + 1], "never"
+        )
+        self.assertNotIn("--approve-for-me", codex_argv)
         self.assertIn("plan", agy_argv)
         self.assertNotIn("accept-edits", agy_argv)
 
