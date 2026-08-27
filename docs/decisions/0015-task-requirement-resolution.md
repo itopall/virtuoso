@@ -51,11 +51,11 @@ union is empty, `code.modify` preserves the conservative legacy default.
 ## Explicit overrides
 
 Task metadata remains the explicit user input and contributes capabilities and
-exclusions. An explicit requested agent remains authoritative for scoring and
-may retain the established visible capability-mismatch override. It still must
-exist, be enabled, be available, and not be excluded by project policy.
-Project exclusion is a constraint and cannot be bypassed by an explicit agent
-key.
+exclusions. An explicit requested agent must satisfy every required capability,
+exist, be enabled, be available, support the required workspace access, and not
+be excluded by project policy. Explicit selection does not grant capabilities
+and cannot bypass a safety restriction or project exclusion. A mismatch fails
+before workspace creation with an operator-readable routing decision.
 
 ## Excluded agents
 

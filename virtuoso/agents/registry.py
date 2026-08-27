@@ -114,12 +114,15 @@ class AgentRegistry:
                 raise AgentConfigError(
                     f"Agent {key} has unknown fields: {', '.join(sorted(unknown))}"
                 )
+            enabled = values.get("enabled", True)
+            if not isinstance(enabled, bool):
+                raise AgentConfigError(f"Agent {key} enabled must be boolean")
             try:
                 definition = AgentDefinition(
                     key=key,
                     adapter_path=_required_string(values, "adapter", key),
                     display_name=values.get("display_name", key),
-                    enabled=values.get("enabled", True),
+                    enabled=enabled,
                     executable=_required_string(values, "executable", key),
                     timeout_seconds=float(values.get("timeout_seconds", 900)),
                     fallback=_string_list(values.get("fallback", []), "fallback", key),
@@ -132,6 +135,7 @@ class AgentRegistry:
                             [item.value for item in DEFAULT_TASK_CAPABILITIES],
                         ),
                         field_name=f"agent {key} capabilities",
+                        allow_empty=not enabled,
                     ),
                     priority=values.get("priority", 50),
                     roles=parse_agent_roles(
@@ -144,8 +148,6 @@ class AgentRegistry:
                 )
             except (TypeError, ValueError) as error:
                 raise AgentConfigError(f"Invalid agent {key}: {error}") from error
-            if not isinstance(definition.enabled, bool):
-                raise AgentConfigError(f"Agent {key} enabled must be boolean")
             if definition.timeout_seconds <= 0:
                 raise AgentConfigError(f"Agent {key} timeout_seconds must be positive")
             definitions.append(definition)
@@ -259,6 +261,7 @@ class AgentRegistry:
             parsed = parse_agent_capabilities(
                 definition.capabilities,
                 field_name=f"agent {definition.key} capabilities",
+                allow_empty=not definition.enabled,
             )
         except ValueError as error:
             raise AgentConfigError(str(error)) from error

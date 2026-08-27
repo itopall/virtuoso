@@ -159,6 +159,14 @@ class AgentRouter:
                 selected = candidate.agent
                 matched = candidate.matched_required + candidate.matched_preferred
                 reason = candidate.reason
+            elif candidate is not None:
+                if candidate.missing_required:
+                    reason = (
+                        f"requested agent {candidate.agent} does not satisfy required "
+                        f"capabilities: {', '.join(candidate.missing_required)}"
+                    )
+                else:
+                    reason = f"requested agent {candidate.agent} is {candidate.reason}"
         else:
             eligible = [item for item in candidates if item.eligible]
             if eligible:
@@ -218,17 +226,13 @@ class AgentRouter:
                 available = False
                 probe_reason = "workspace_write_unavailable"
         excluded = definition.key in request.excluded_agents
-        explicit = mode == RoutingMode.EXPLICIT and definition.key == request.requested_agent
         eligible = (
             definition.enabled
             and available
             and workspace_access_supported
             and not excluded
+            and not missing_required
         )
-        if not explicit:
-            eligible = eligible and not missing_required
-        elif missing_required and eligible:
-            probe_reason = "explicit capability override"
         score = (
             len(matched_preferred) * 1000
             + (101 if preferred_agent else 0)
@@ -243,10 +247,8 @@ class AgentRouter:
             reason = "excluded"
         elif not available:
             reason = (probe_reason or "unavailable")[:160]
-        elif missing_required and not explicit:
+        elif missing_required:
             reason = "missing " + ", ".join(missing_required)
-        elif explicit and missing_required:
-            reason = "explicit override; missing " + ", ".join(missing_required)
         else:
             reason = (
                 f"matched {len(matched_required)} required, "

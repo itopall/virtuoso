@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
+from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.core.pilot import (
     DeploymentIdentity,
@@ -485,13 +486,38 @@ def verify_pilot_host(
     agents = []
     try:
         registry = AgentRegistry.from_file(settings.agent_config)
-        for definition in registry.definitions():
+        for definition in registry.definitions(enabled_only=False):
+            declared = tuple(definition.capabilities)
+            if not definition.enabled:
+                agents.append({
+                    "key": definition.key,
+                    "enabled": False,
+                    "version": None,
+                    "available": False,
+                    "capabilities": [],
+                    "mutation_ready": False,
+                    "runtime_count": len(definition.runtime_requirements),
+                    "reason": "disabled by agent policy",
+                })
+                continue
             capability, runtime = registry.inspect(definition.key)
             available = bool(capability.available and capability.supported)
             if not available:
                 unavailable.append(definition.key)
-            agents.append({"key": definition.key, "version": capability.version,
-                           "available": available, "runtime_count": len(runtime)})
+            agents.append({
+                "key": definition.key,
+                "enabled": True,
+                "version": capability.version,
+                "available": available,
+                "capabilities": [item.value for item in declared],
+                "mutation_ready": bool(
+                    available
+                    and requires_workspace_mutation(declared)
+                    and capability.workspace_write_supported
+                ),
+                "runtime_count": len(runtime),
+                "reason": capability.reason,
+            })
     except (OSError, ValueError) as error:
         unavailable.append("configuration")
         agents.append({"error": str(error)[:200]})

@@ -66,6 +66,21 @@ class RoutingWritingAdapter(DynamicAdapter):
         return ExecutionResult(True, self.key, 0, stdout="done")
 
 
+class NeverStartedAdapter(DynamicAdapter):
+    def __init__(self, key):
+        super().__init__(key, [])
+        self.detect_calls = 0
+        self.execute_calls = 0
+
+    def detect(self):
+        self.detect_calls += 1
+        raise AssertionError("disabled Antigravity must not be probed")
+
+    def execute(self, *args, **kwargs):
+        self.execute_calls += 1
+        raise AssertionError("disabled Antigravity must not execute")
+
+
 def registry_with(*entries):
     registry = AgentRegistry([item[0] for item in entries], default_agent=entries[0][0].key)
     for selected, adapter in entries:
@@ -152,7 +167,7 @@ class RoutingTests(unittest.TestCase):
             {"alpha"},
         )
 
-    def test_disabled_unavailable_excluded_and_explicit_override(self):
+    def test_disabled_unavailable_excluded_and_explicit_capability_safety(self):
         unavailable = definition("a", ["code.modify"], priority=100)
         disabled = definition("b", ["code.modify"], priority=90, enabled=False)
         available = definition("c", ["code.modify"], priority=20)
@@ -167,8 +182,11 @@ class RoutingTests(unittest.TestCase):
             router.route(self.request(["code.modify"], excluded=("c",)), attempt=1).selected_agent
         )
         explicit = router.route(self.request(["test.write"], requested="c"), attempt=1)
-        self.assertEqual(explicit.selected_agent, "c")
-        self.assertIn("explicit override", explicit.reason)
+        self.assertIsNone(explicit.selected_agent)
+        self.assertEqual(
+            explicit.reason,
+            "requested agent c does not satisfy required capabilities: test.write",
+        )
         self.assertIsNone(
             router.route(self.request(["code.modify"], requested="a"), attempt=1).selected_agent
         )
@@ -206,6 +224,118 @@ class RoutingTests(unittest.TestCase):
             routed = [item for item in events if item["event"] == "routing.failed"]
             self.assertEqual(len(routed), 1)
             self.assertNotIn("work", routed[0]["payload"])
+
+    def test_pilot_mutation_routing_uses_only_claude_or_codex(self):
+        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
+        registry = AgentRegistry.from_file(config)
+        definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        claude = DynamicAdapter("claude-code", [])
+        codex = DynamicAdapter("codex", [])
+        antigravity = NeverStartedAdapter("antigravity")
+        registry.register_instance(definitions["claude-code"], claude)
+        registry.register_instance(definitions["codex"], codex)
+        registry.register_instance(definitions["antigravity"], antigravity)
+        router = AgentRouter(registry)
+        mutation = self.request(["code.modify", "test.write"])
+
+        selected = router.route(mutation, attempt=1)
+        claude.available = False
+        fallback_selection = router.route(mutation, attempt=2)
+
+        self.assertEqual(selected.selected_agent, "claude-code")
+        self.assertEqual(fallback_selection.selected_agent, "codex")
+        self.assertNotIn(
+            "antigravity",
+            {selected.selected_agent, fallback_selection.selected_agent},
+        )
+        self.assertEqual(antigravity.detect_calls, 0)
+        self.assertEqual(antigravity.execute_calls, 0)
+
+    def test_explicit_pilot_antigravity_mutation_fails_before_workspace_or_process(
+        self,
+    ):
+        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
+        registry = AgentRegistry.from_file(config)
+        definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        antigravity = NeverStartedAdapter("antigravity")
+        registry.register_instance(definitions["antigravity"], antigravity)
+
+        class NoWorkspace:
+            def create_workspace(self, *args, **kwargs):
+                raise AssertionError("rejected submission must not create a workspace")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = CoordinationService(
+                repository_root=root,
+                projects_root=root / "projects",
+                agent_registry=registry,
+                workspace_mode="worktree",
+                workspace_manager=NoWorkspace(),
+            )
+            for capability in ("code.modify", "test.write"):
+                with self.subTest(capability=capability):
+                    decision = AgentRouter(registry).route(
+                        self.request([capability], requested="antigravity"),
+                        attempt=1,
+                    )
+                    self.assertIsNone(decision.selected_agent)
+                    self.assertEqual(
+                        decision.reason,
+                        "requested agent antigravity does not satisfy required "
+                        f"capabilities: {capability}",
+                    )
+                    with self.assertRaisesRegex(KeyError, "Agent is disabled"):
+                        service.submit_task(
+                            "mutation",
+                            project_name="demo",
+                            agent="antigravity",
+                            required_capabilities=[capability],
+                        )
+            self.assertFalse((root / "projects" / "demo").exists())
+        self.assertEqual(antigravity.detect_calls, 0)
+        self.assertEqual(antigravity.execute_calls, 0)
+
+    def test_pilot_claude_quota_falls_back_to_codex_not_antigravity(self):
+        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
+        registry = AgentRegistry.from_file(config)
+        definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        claude = DynamicAdapter(
+            "claude-code",
+            [ExecutionResult(False, "claude-code", 1, error_type="quota")],
+        )
+        codex = DynamicAdapter(
+            "codex", [ExecutionResult(True, "codex", 0, stdout="done")]
+        )
+        antigravity = NeverStartedAdapter("antigravity")
+        registry.register_instance(definitions["claude-code"], claude)
+        registry.register_instance(definitions["codex"], codex)
+        registry.register_instance(definitions["antigravity"], antigravity)
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = ProjectStore.from_name(Path(directory), "demo")
+            tasks = TaskStore(project)
+            task = tasks.create_task("work", agent="claude-code")
+            outcome = Orchestrator(registry).execute_task(
+                tasks,
+                task.state.id,
+                "claude-code",
+                required_capabilities=["code.modify", "test.write"],
+            )
+
+        self.assertTrue(outcome.success)
+        self.assertEqual(outcome.completed_by, "codex")
+        self.assertEqual(
+            [item.agent for item in outcome.attempts], ["claude-code", "codex"]
+        )
+        self.assertEqual(antigravity.detect_calls, 0)
+        self.assertEqual(antigravity.execute_calls, 0)
 
     def test_auto_retry_reroutes_and_preserves_history(self):
         a = definition("a", ["code.modify"], priority=90)

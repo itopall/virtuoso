@@ -84,3 +84,25 @@ tokens, SSH private keys, NVM state, or credential databases. Authentication is
 not included in pilot backup by default and is not granted by the agent registry.
 After authentication, Virtuoso authorization, project policy, hard invariants,
 domain state, and explicit human action still apply.
+
+## Antigravity mutation status
+
+Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
+and bound to an exact task worktree while still being unsuitable for controlled
+headless mutation. In print mode it may request a command such as `agy --help`
+even when instructed to use only file editing. Its permission system then
+correctly refuses the command because no bounded non-interactive command
+approval contract is available.
+
+The controlled pilot therefore keeps the Antigravity adapter and CLI contract
+probes in the source tree but disables the agent in pilot routing and declares
+no Antigravity task capabilities. This is a security policy decision, not an
+installation or authentication failure. Explicit Antigravity mutation requests
+fail during capability routing before a workspace or process is created.
+
+Claude Code and Codex remain the mutation-capable pilot agents. Claude's bounded
+fallback chain uses Codex for configured quota or availability failures; it does
+not fall back to Antigravity. Do not compensate with
+`--dangerously-skip-permissions`, broad command allow rules, or reduced
+sandboxing. Antigravity can be reconsidered when a future CLI supplies a tested,
+bounded, non-interactive permission contract.

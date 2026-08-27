@@ -93,7 +93,7 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("/tasks/{project}/{task_id}/requirements", paths)
             self.assertEqual(
                 app.state.coordination.agent_registry.keys(),
-                ["claude-code", "antigravity", "codex"],
+                ["claude-code", "codex"],
             )
 
     def test_telegram_config_validation_is_controlled(self):

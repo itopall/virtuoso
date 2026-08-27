@@ -110,10 +110,50 @@ class AntigravityContractRunner:
 class AgentTests(unittest.TestCase):
     def test_default_registry_is_config_driven(self):
         registry = AgentRegistry.from_file(default_agent_config_path())
-        self.assertEqual(
-            registry.keys(), ["claude-code", "antigravity", "codex"]
-        )
+        self.assertEqual(registry.keys(), ["claude-code", "codex"])
+        definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        self.assertFalse(definitions["antigravity"].enabled)
+        self.assertEqual(definitions["antigravity"].capabilities, ())
+        self.assertEqual(definitions["claude-code"].fallback, ["codex"])
+        self.assertNotIn("antigravity", definitions["claude-code"].fallback)
         self.assertIsInstance(registry.get("codex"), CodexAdapter)
+
+    def test_default_and_pilot_agent_policy_have_the_same_safe_routing_matrix(self):
+        root = Path(__file__).resolve().parents[1]
+        default = AgentRegistry.from_file(root / "config" / "agents.json")
+        pilot = AgentRegistry.from_file(
+            root / "config" / "agents.pilot.example.json"
+        )
+
+        for key in ("claude-code", "antigravity", "codex"):
+            default_definition = next(
+                item
+                for item in default.definitions(enabled_only=False)
+                if item.key == key
+            )
+            pilot_definition = next(
+                item
+                for item in pilot.definitions(enabled_only=False)
+                if item.key == key
+            )
+            self.assertEqual(
+                (
+                    default_definition.enabled,
+                    default_definition.capabilities,
+                    default_definition.fallback,
+                    default_definition.fallback_on,
+                    default_definition.priority,
+                ),
+                (
+                    pilot_definition.enabled,
+                    pilot_definition.capabilities,
+                    pilot_definition.fallback,
+                    pilot_definition.fallback_on,
+                    pilot_definition.priority,
+                ),
+            )
 
     def test_commands_match_verified_noninteractive_help(self):
         claude = ClaudeAdapter("claude-code", "Claude", "claude", 1)

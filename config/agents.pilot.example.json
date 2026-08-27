@@ -25,24 +25,18 @@
       ],
       "priority": 60,
       "roles": ["architect", "researcher", "reviewer", "generalist"],
-      "fallback": ["antigravity"],
+      "fallback": ["codex"],
       "fallback_on": ["quota", "unavailable"]
     },
     "antigravity": {
       "adapter": "virtuoso.agents.antigravity:AntigravityAdapter",
       "display_name": "Antigravity",
-      "enabled": true,
+      "enabled": false,
       "executable": "/opt/virtuoso-agent-runtime/bin/agy",
       "provisioning_mode": "external",
       "runtime_requirements": [],
       "timeout_seconds": 900,
-      "capabilities": [
-        "code.generate",
-        "code.modify",
-        "code.debug",
-        "test.write",
-        "shell.execute"
-      ],
+      "capabilities": [],
       "priority": 40,
       "roles": ["implementer"],
       "fallback": [],

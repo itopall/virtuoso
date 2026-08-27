@@ -235,7 +235,13 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         path = self.root / "agents.json"
         path.write_text(rendered, encoding="utf-8")
         registry = AgentRegistry.from_file(path)
-        self.assertEqual(set(registry.keys()), {"claude-code", "antigravity", "codex"})
+        self.assertEqual(set(registry.keys()), {"claude-code", "codex"})
+        all_definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        self.assertFalse(all_definitions["antigravity"].enabled)
+        self.assertEqual(all_definitions["antigravity"].capabilities, ())
+        self.assertEqual(all_definitions["claude-code"].fallback, ["codex"])
         for definition in registry.definitions():
             self.assertTrue(Path(definition.executable).is_absolute())
             self.assertTrue(str(definition.executable).startswith(str(layout.agent_runtime_root)))

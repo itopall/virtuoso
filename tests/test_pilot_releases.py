@@ -221,7 +221,14 @@ class PilotReleaseTests(unittest.TestCase):
         )
         passed = PilotCheck("configuration", PilotCheckStatus.PASS, "pass", {})
         registry = Mock()
-        registry.definitions.return_value = []
+        registry.definitions.return_value = [
+            SimpleNamespace(
+                key="antigravity",
+                enabled=False,
+                capabilities=(),
+                runtime_requirements=(),
+            )
+        ]
         snapshots = {
             "deployment": self.state.deployment_path.read_bytes(),
             "history": self.history.read_bytes(),
@@ -266,6 +273,26 @@ class PilotReleaseTests(unittest.TestCase):
         self.assertEqual(validation_evidence.status, PilotCheckStatus.WARN)
         self.assertEqual(validation_evidence.details["executable_check_count"], 0)
         self.assertFalse(validation_evidence.details["configuration_mutated"])
+        agent_runtime = next(
+            item for item in report.checks if item.name == "agent_runtime"
+        )
+        self.assertEqual(agent_runtime.status, PilotCheckStatus.PASS)
+        self.assertEqual(
+            agent_runtime.details["agents"],
+            [
+                {
+                    "key": "antigravity",
+                    "enabled": False,
+                    "version": None,
+                    "available": False,
+                    "capabilities": [],
+                    "mutation_ready": False,
+                    "runtime_count": 0,
+                    "reason": "disabled by agent policy",
+                }
+            ],
+        )
+        registry.inspect.assert_not_called()
         self.assertEqual(self.state.deployment_path.read_bytes(), snapshots["deployment"])
         self.assertEqual(self.history.read_bytes(), snapshots["history"])
         self.assertEqual((self.config / "virtuoso.env").read_bytes(), snapshots["config"])
