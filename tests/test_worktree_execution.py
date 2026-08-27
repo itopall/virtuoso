@@ -312,6 +312,57 @@ class CodexExecutionRunner:
         return ExecutionResult(True, "codex", 0, stdout="completed")
 
 
+class AntigravityExecutionRunner:
+    def __init__(self, *, outcome="success"):
+        self.outcome = outcome
+        self.execution_calls = []
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        if arguments[1:] == ["--version"]:
+            return ExecutionResult(True, "antigravity", 0, stdout="1.1.12")
+        if arguments[1:] == ["--help"]:
+            return ExecutionResult(
+                True,
+                "antigravity",
+                0,
+                stdout=(
+                    "--add-dir Add a directory to the workspace\n"
+                    "--mode accept-edits plan\n"
+                    "--print Run non-interactively\n"
+                    "--sandbox Enable terminal restrictions\n"
+                ),
+            )
+        if arguments[-1] == "--version":
+            return ExecutionResult(True, "antigravity", 0, stdout="1.1.12")
+
+        self.execution_calls.append((arguments, kwargs))
+        if self.outcome == "authentication_failure":
+            return ExecutionResult(
+                False,
+                "antigravity",
+                1,
+                stderr="authentication required",
+                error_type="nonzero_exit",
+            )
+        if self.outcome == "no_changes":
+            return ExecutionResult(True, "antigravity", 0, stdout="completed")
+
+        workspace = Path(kwargs["cwd"]).resolve()
+        (workspace / "multiply.py").write_text(
+            "def multiply(a, b):\n    return a * b\n", encoding="utf-8"
+        )
+        (workspace / "test_multiply.py").write_text(
+            "import unittest\n\n"
+            "from multiply import multiply\n\n\n"
+            "class MultiplyTests(unittest.TestCase):\n"
+            "    def test_multiply(self):\n"
+            "        self.assertEqual(multiply(6, 7), 42)\n",
+            encoding="utf-8",
+        )
+        return ExecutionResult(True, "antigravity", 0, stdout="completed")
+
+
 class WorktreeExecutionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -749,6 +800,190 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertNotIn("--approve-for-me", argv)
         self.assertNotIn("--add-dir", argv)
         self.assertNotIn("danger-full-access", argv)
+
+    def test_successful_antigravity_execution_is_bound_to_exact_task_worktree(self):
+        runner = AntigravityExecutionRunner(outcome="success")
+        adapter = AntigravityAdapter(
+            "antigravity",
+            "Antigravity",
+            sys.executable,
+            5,
+            process_runner=runner,
+        )
+        selected = definition(
+            "antigravity",
+            executable=sys.executable,
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            ),
+        )
+        registry = AgentRegistry([selected], default_agent="antigravity")
+        registry.register_instance(selected, adapter)
+        validation = ValidationPipeline(
+            ValidationProfile(
+                "antigravity-unittest",
+                [
+                    ValidationCheck(
+                        "python-unittest-discovery",
+                        [sys.executable, "-m", "unittest", "discover"],
+                        10,
+                        True,
+                        "task_workspace",
+                        {"PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                ],
+            ),
+            self.manager,
+        )
+        service = self.service(
+            None, registry=registry, validation_pipeline=validation
+        )
+        submission = service.submit_task(
+            "Create multiply.py and unittest tests.",
+            project_name="demo",
+            agent="antigravity",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        details = service.get_task("demo", submission.task_id)
+        self.assertEqual(details.validations[-1].status.value, "passed")
+        self.assertEqual(details.reviews[-1].status.value, "pending")
+        self.assertEqual(details.publishes, [])
+        self.assertEqual(
+            set(details.workspaces[-1].changed_files),
+            {"multiply.py", "test_multiply.py"},
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        self.assertEqual(len(runner.execution_calls), 1)
+        argv, options = runner.execution_calls[0]
+        workspace = self.manager.workspace_path(details.workspaces[-1]).resolve()
+        self.assertIsInstance(argv, list)
+        self.assertEqual(options["cwd"], workspace)
+        self.assertNotIn("--add-dir", argv)
+        self.assertNotEqual(str(workspace), str(self.project.project_path.resolve()))
+        self.assertNotIn(str(self.project.project_path.resolve()), argv)
+        self.assertIn("--print", argv)
+        self.assertIn("--sandbox", argv)
+        self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertFalse(any("service-home" in item for item in argv))
+
+    def test_antigravity_no_changes_and_authentication_failure_stop_progression(self):
+        for runner_outcome, expected_exit_code, expected_error in (
+            ("no_changes", 0, "no_required_changes"),
+            ("authentication_failure", 1, "nonzero_exit"),
+        ):
+            with self.subTest(outcome=runner_outcome):
+                runner = AntigravityExecutionRunner(outcome=runner_outcome)
+                adapter = AntigravityAdapter(
+                    "antigravity",
+                    "Antigravity",
+                    sys.executable,
+                    5,
+                    process_runner=runner,
+                )
+                selected = definition(
+                    "antigravity",
+                    executable=sys.executable,
+                    capabilities=(
+                        AgentTaskCapability.CODE_MODIFY,
+                        AgentTaskCapability.TEST_WRITE,
+                    ),
+                )
+                registry = AgentRegistry(
+                    [selected], default_agent="antigravity"
+                )
+                registry.register_instance(selected, adapter)
+                service = self.service(None, registry=registry)
+                submission = service.submit_task(
+                    "Create product code and tests.",
+                    project_name="demo",
+                    agent="antigravity",
+                    required_capabilities=["code.modify", "test.write"],
+                )
+
+                outcome = service.execute_task("demo", submission.task_id)
+
+                self.assertFalse(outcome.success)
+                self.assertEqual(outcome.result.exit_code, expected_exit_code)
+                self.assertEqual(outcome.result.error_type, expected_error)
+                details = service.get_task("demo", submission.task_id)
+                self.assertEqual(details.validations, [])
+                self.assertEqual(details.reviews, [])
+                self.assertEqual(details.publishes, [])
+                self.assertEqual(details.workspaces[-1].changed_files, [])
+                self.assertEqual(
+                    git(self.project.project_path, "status", "--porcelain"), ""
+                )
+
+    def test_antigravity_tasks_across_projects_bind_distinct_worktrees(self):
+        other = ProjectStore.from_name(self.projects, "other")
+        (other.project_path / ".gitignore").write_text(".ai/\n", encoding="utf-8")
+        (other.project_path / "source.txt").write_text(
+            "other canonical\n", encoding="utf-8"
+        )
+        git(other.project_path, "init")
+        git(other.project_path, "config", "user.name", "Virtuoso Test")
+        git(
+            other.project_path,
+            "config",
+            "user.email",
+            "virtuoso@example.invalid",
+        )
+        git(other.project_path, "add", ".gitignore", "source.txt")
+        git(other.project_path, "commit", "-m", "initial")
+        runner = AntigravityExecutionRunner(outcome="success")
+        adapter = AntigravityAdapter(
+            "antigravity",
+            "Antigravity",
+            sys.executable,
+            5,
+            process_runner=runner,
+        )
+        selected = definition(
+            "antigravity",
+            executable=sys.executable,
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            ),
+        )
+        registry = AgentRegistry([selected], default_agent="antigravity")
+        registry.register_instance(selected, adapter)
+        service = self.service(None, registry=registry)
+        first = service.submit_task(
+            "Create product code and tests.",
+            project_name="demo",
+            agent="antigravity",
+            required_capabilities=["code.modify", "test.write"],
+        )
+        second = service.submit_task(
+            "Create product code and tests.",
+            project_name="other",
+            agent="antigravity",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        first_outcome = service.execute_task("demo", first.task_id)
+        second_outcome = service.execute_task("other", second.task_id)
+
+        self.assertTrue(first_outcome.success, first_outcome.result.stderr)
+        self.assertTrue(second_outcome.success, second_outcome.result.stderr)
+        self.assertEqual(len(runner.execution_calls), 2)
+        bindings = []
+        for argv, options in runner.execution_calls:
+            cwd = Path(options["cwd"]).resolve()
+            self.assertNotIn("--add-dir", argv)
+            bindings.append(cwd)
+        self.assertEqual(len(set(bindings)), 2)
+        self.assertTrue(any("demo" in path.parts for path in bindings))
+        self.assertTrue(any("other" in path.parts for path in bindings))
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        self.assertEqual(git(other.project_path, "status", "--porcelain"), "")
 
     def test_non_test_task_context_omits_test_generation_guidance(self):
         adapter = ContextAwareWritingAdapter()

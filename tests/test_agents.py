@@ -66,6 +66,47 @@ class CodexContractRunner:
         raise AssertionError(f"Unexpected Codex contract probe: {arguments}")
 
 
+class AntigravityContractRunner:
+    def __init__(self, *, version="1.1.12", omit_help_token=None):
+        self.version = version
+        self.omit_help_token = omit_help_token
+        self.calls = []
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        self.calls.append((arguments, kwargs))
+        if arguments[1:] == ["--version"]:
+            return ExecutionResult(True, "antigravity", 0, stdout=self.version)
+        if arguments[1:] == ["--help"]:
+            output = (
+                "--add-dir Add a directory to the workspace\n"
+                "--mode accept-edits plan\n"
+                "--print Run non-interactively\n"
+                "--sandbox Enable terminal restrictions\n"
+            )
+            if self.omit_help_token:
+                output = output.replace(self.omit_help_token, "")
+            return ExecutionResult(True, "antigravity", 0, stdout=output)
+        if arguments[-1] == "--version":
+            valid = (
+                arguments[1:5]
+                == ["--output-format", "text", "--print", "--sandbox"]
+                and arguments[5] == "--mode"
+                and arguments[6] in {"plan", "accept-edits"}
+                and "--add-dir" not in arguments
+                and "--dangerously-skip-permissions" not in arguments
+            )
+            return ExecutionResult(
+                valid,
+                "antigravity",
+                0 if valid else 2,
+                stdout=self.version if valid else "",
+                stderr="" if valid else "invalid contract",
+                error_type=None if valid else "nonzero_exit",
+            )
+        return ExecutionResult(True, "antigravity", 0, stdout="completed")
+
+
 class AgentTests(unittest.TestCase):
     def test_default_registry_is_config_driven(self):
         registry = AgentRegistry.from_file(default_agent_config_path())
@@ -219,6 +260,83 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(parsed.success, parsed.stderr)
             self.assertIn("codex-cli-exec 0.147.0", parsed.stdout)
 
+    def test_antigravity_1112_contract_probe_accepts_bounded_headless_modes(self):
+        runner = AntigravityContractRunner()
+        adapter = AntigravityAdapter(
+            "antigravity", "Antigravity", "agy", 1, process_runner=runner
+        )
+
+        capability = adapter.detect()
+
+        self.assertTrue(capability.supported, capability.reason)
+        parser_calls = [
+            argv for argv, _kwargs in runner.calls
+            if argv[-1] == "--version" and len(argv) > 2
+        ]
+        self.assertEqual(len(parser_calls), 2)
+        self.assertEqual(
+            {argv[argv.index("--mode") + 1] for argv in parser_calls},
+            {"plan", "accept-edits"},
+        )
+        for argv in parser_calls:
+            self.assertIn("--print", argv)
+            self.assertIn("--sandbox", argv)
+            self.assertNotIn("--add-dir", argv)
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+
+    def test_antigravity_contract_probe_fails_closed_for_unknown_or_incomplete_contract(
+        self,
+    ):
+        unknown = AntigravityAdapter(
+            "antigravity",
+            "Antigravity",
+            "agy",
+            1,
+            process_runner=AntigravityContractRunner(version="1.1.13"),
+        ).detect()
+        incomplete = AntigravityAdapter(
+            "antigravity",
+            "Antigravity",
+            "agy",
+            1,
+            process_runner=AntigravityContractRunner(omit_help_token="--sandbox"),
+        ).detect()
+
+        self.assertFalse(unknown.supported)
+        self.assertIn("ambiguous", unknown.reason)
+        self.assertFalse(incomplete.supported)
+        self.assertIn("contract", incomplete.reason)
+
+    def test_installed_antigravity_1112_parser_accepts_generated_contract(self):
+        executable = Path("/usr/local/bin/agy")
+        if not executable.is_file():
+            self.skipTest("Pilot Antigravity runtime is not installed")
+        adapter = AntigravityAdapter(
+            "antigravity", "Antigravity", str(executable), 1
+        )
+
+        capability = adapter.detect()
+
+        self.assertEqual(capability.version, "1.1.12")
+        self.assertTrue(capability.supported, capability.reason)
+        workspace = Path.cwd().resolve()
+        for mutation_required in (False, True):
+            access = WorkspaceAccessPolicy.for_workspace(
+                workspace, mutation_required=mutation_required
+            )
+            argv = adapter.build_command(
+                str(executable), "contract prompt", workspace, access
+            )
+            argv[-1] = "--version"
+            parsed = adapter.process_runner.run(
+                argv,
+                actor="antigravity-contract-regression",
+                cwd=workspace,
+                timeout_seconds=10,
+            )
+            self.assertTrue(parsed.success, parsed.stderr)
+            self.assertEqual(parsed.stdout.strip(), "1.1.12")
+
     def test_claude_variadic_tool_options_cannot_consume_markdown_prompt(self):
         root = Path("/project")
         access = WorkspaceAccessPolicy.for_workspace(root, mutation_required=True)
@@ -269,6 +387,7 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("--approve-for-me", codex_argv)
         self.assertIn("plan", agy_argv)
         self.assertNotIn("accept-edits", agy_argv)
+        self.assertNotIn("--add-dir", agy_argv)
 
     def test_codex_and_antigravity_deliver_markdown_prompt_as_one_argument(self):
         root = Path("/project")
@@ -289,6 +408,51 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(codex_argv[codex_argv.index("--cd") + 1], "/project")
         self.assertEqual(codex_argv.count(prompt), 1)
         self.assertEqual(antigravity_argv.count(prompt), 1)
+        self.assertNotIn("--add-dir", antigravity_argv)
+
+    def test_antigravity_rejects_a_workspace_binding_mismatch(self):
+        access = WorkspaceAccessPolicy.for_workspace(
+            Path("/worktrees/task-1"), mutation_required=True
+        )
+        adapter = AntigravityAdapter("agy", "Agy", "agy", 1)
+
+        with self.assertRaisesRegex(ValueError, "exact execution root"):
+            adapter.build_command(
+                "agy", "work", Path("/canonical/project"), access
+            )
+
+    def test_antigravity_read_only_execution_binds_exact_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            task = project / "task.md"
+            task.write_text("Inspect only.\n", encoding="utf-8")
+            runner = AntigravityContractRunner()
+            adapter = AntigravityAdapter(
+                "antigravity",
+                "Antigravity",
+                "agy",
+                1,
+                process_runner=runner,
+            )
+            policy = WorkspaceAccessPolicy.for_workspace(
+                project, mutation_required=False
+            )
+
+            result = adapter.execute(task, project, workspace_access=policy)
+
+            self.assertTrue(result.success, result.stderr)
+            execution_calls = [
+                (argv, options)
+                for argv, options in runner.calls
+                if argv[-1] != "--version"
+                and argv[1:] not in (["--version"], ["--help"])
+            ]
+            self.assertEqual(len(execution_calls), 1)
+            argv, options = execution_calls[0]
+            self.assertEqual(options["cwd"], project)
+            self.assertNotIn("--add-dir", argv)
+            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+            self.assertEqual(policy.write_roots, ())
 
     def test_workspace_access_policy_rejects_any_write_root_outside_worktree(self):
         from virtuoso.core.models import (
