@@ -113,10 +113,6 @@ class GitWorktreeManager(TaskWorkspaceManager):
                     "status",
                     "--porcelain=v1",
                     "--untracked-files=all",
-                    "--",
-                    ".",
-                    ":(exclude).ai",
-                    ":(exclude).ai/**",
                 ],
             )
             if not dirty.success:
@@ -126,7 +122,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 )
             if dirty.stdout.strip():
                 raise WorkspaceError(
-                    "Canonical repository has user-code changes outside .ai",
+                    "Canonical repository has user or project-authored changes",
                     error_type="workspace_dirty_repository",
                 )
             revision = self._git(project.project_path, ["rev-parse", "HEAD"])

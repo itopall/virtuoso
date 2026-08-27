@@ -7,6 +7,7 @@ import json
 import os
 import grp
 import pwd
+import re
 import stat
 import subprocess
 import urllib.request
@@ -26,6 +27,15 @@ from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.pilot_release_store import PilotReleaseStore
 from virtuoso.storage.pilot_store import PilotStateStore
 from virtuoso.storage.runtime import RuntimeStore
+
+
+_LEGACY_RUNTIME_ROOTS = frozenset({
+    "assets", "cleanup", "decisions", "goals", "locks", "operations",
+    "outbox", "policy", "remote-delivery", "tasks",
+})
+_LEGACY_RUNTIME_FILES = frozenset({
+    ".ai/audit.jsonl", ".ai/handoff.md", ".ai/log.jsonl", ".ai/meta.json",
+})
 
 
 def _check(name, passed, summary, details, *, warning=False):
@@ -113,6 +123,99 @@ def _mode_allows(path: Path, uid: int, gid: int, *, write=False, execute=False):
     required |= stat.S_IXOTH if execute and shift == 0 else 0
     read_bit = (stat.S_IRUSR, stat.S_IRGRP, stat.S_IROTH)[{6: 0, 3: 1, 0: 2}[shift]]
     return bool(mode & read_bit) and (not required or mode & required == required)
+
+
+def _known_legacy_runtime_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    if normalized in _LEGACY_RUNTIME_FILES:
+        return True
+    if not normalized.startswith(".ai/"):
+        return False
+    relative = normalized[4:]
+    root = relative.split("/", 1)[0]
+    return root in _LEGACY_RUNTIME_ROOTS or bool(
+        re.fullmatch(r"\.[^/]+\.tmp", relative)
+    )
+
+
+def canonical_repository_runtime_hygiene(projects_root: Path) -> PilotCheck:
+    """Classify canonical dirtiness without mutating or hiding user changes."""
+    projects = Path(projects_root)
+    known = []
+    unrelated = []
+    failures = []
+    if not projects.is_dir():
+        return PilotCheck(
+            "canonical_repository_runtime_hygiene",
+            PilotCheckStatus.FAIL,
+            "Projects root is unavailable for canonical Git hygiene inspection.",
+            {"projects_root": str(projects), "known_runtime_paths": []},
+        )
+    for repository in sorted(projects.iterdir()):
+        if repository.name.startswith(".") or not (repository / ".git").exists():
+            continue
+        try:
+            result = subprocess.run(
+                (
+                    "git", "-C", str(repository), "status", "--porcelain=v1",
+                    "-z", "--untracked-files=all",
+                ),
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            failures.append({"project": repository.name, "error": str(error)[:200]})
+            continue
+        if result.returncode != 0:
+            failures.append({
+                "project": repository.name,
+                "error": (result.stderr or "git_status_failed")[:200],
+            })
+            continue
+        entries = [item for item in result.stdout.split("\0") if item]
+        index = 0
+        while index < len(entries):
+            entry = entries[index]
+            status = entry[:2]
+            path = entry[3:] if len(entry) > 3 else ""
+            if "R" in status or "C" in status:
+                index += 1
+                if index < len(entries):
+                    path = entries[index]
+            record = {"project": repository.name, "status": status, "path": path}
+            (known if _known_legacy_runtime_path(path) else unrelated).append(record)
+            index += 1
+    details = {
+        "projects_root": str(projects),
+        "known_runtime_paths": known[:100],
+        "unrelated_paths": unrelated[:100],
+        "inspection_failures": failures[:20],
+    }
+    if known or failures:
+        return PilotCheck(
+            "canonical_repository_runtime_hygiene",
+            PilotCheckStatus.FAIL,
+            "Known Virtuoso runtime paths dirty a canonical repository."
+            if known else "Canonical repository hygiene could not be inspected.",
+            details,
+        )
+    if unrelated:
+        return PilotCheck(
+            "canonical_repository_runtime_hygiene",
+            PilotCheckStatus.WARN,
+            "Canonical repositories contain unrelated user or project-authored changes, but no known Virtuoso runtime dirtiness.",
+            details,
+        )
+    return PilotCheck(
+        "canonical_repository_runtime_hygiene",
+        PilotCheckStatus.PASS,
+        "Canonical repositories contain no Virtuoso-generated runtime dirtiness.",
+        details,
+    )
 
 
 def _is_supervisor_process(pid: object) -> bool:
@@ -423,6 +526,7 @@ def verify_pilot_host(
         if permissions_ok else "Projects or mutable .virtuoso state permissions violate the service-user contract.",
         {"projects_root": str(settings.projects_root), "service_user": service_user},
     ))
+    checks.append(canonical_repository_runtime_hygiene(settings.projects_root))
 
     venv_ok = False
     if pointer_target is not None:

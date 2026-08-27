@@ -281,9 +281,9 @@ class ArtifactService:
     def _context_sources(self,project,task):
         return {
             "task":self.redactor.redact_text(task.task_path.read_text(encoding="utf-8"),max_chars=32000),
-            "project_context":self.redactor.redact_text(project.context_path.read_text(encoding="utf-8"),max_chars=16000),
-            "conventions":self.redactor.redact_text(project.conventions_path.read_text(encoding="utf-8"),max_chars=16000),
-            "handoff":self.redactor.redact_text(project.handoff_path.read_text(encoding="utf-8"),max_chars=16000),
+            "project_context":self.redactor.redact_text(project.read_context(),max_chars=16000),
+            "conventions":self.redactor.redact_text(project.read_conventions(),max_chars=16000),
+            "handoff":self.redactor.redact_text(project.read_handoff(),max_chars=16000),
             "review_feedback":self.redactor.redact_text(task.state.review_feedback or "None",max_chars=4000),
         }
 

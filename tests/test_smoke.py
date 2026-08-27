@@ -317,7 +317,13 @@ class ApplicationSmokeTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertTrue((project / ".ai" / "meta.json").is_file())
+            self.assertTrue(
+                (
+                    project.parent / ".virtuoso" / "projects"
+                    / project.name / "meta.json"
+                ).is_file()
+            )
+            self.assertFalse((project / ".ai" / "meta.json").exists())
 
     def test_project_task_fake_agent_and_example_hook(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1012,7 +1012,7 @@ class CoordinationService:
 
     def read_context(self, project_name: str) -> str:
         project = ProjectStore.from_name(self.projects_root, project_name)
-        return project.context_path.read_text(encoding="utf-8")
+        return project.read_context()
 
     def list_tasks(self, project_name: Optional[str] = None) -> List[TaskDetails]:
         projects = [project_name] if project_name else self.list_projects()
@@ -1268,7 +1268,7 @@ class CoordinationService:
         for error in artifact_details["issues"]:
             self.runtime.record_issue(
                 project=tasks.project.project_name,
-                path=f"{tasks.project.project_name}/.ai/tasks/{task_id}",
+                path=tasks.project.runtime_reference(tasks.project.tasks_dir / task_id),
                 record_type="artifact_metadata",
                 error=error,
             )
@@ -1317,9 +1317,9 @@ class CoordinationService:
                 ):
                     self.runtime.record_issue(
                         project=project.project_name,
-                        path=(
-                            f"{project.project_name}/.ai/tasks/{state.id}/suggestions/"
-                            f"{decision.decision_id}.json"
+                        path=project.runtime_reference(
+                            project.tasks_dir / state.id / "suggestions"
+                            / f"{decision.decision_id}.json"
                         ),
                         record_type="advisory_orphan_decision",
                         error=(
@@ -1333,9 +1333,9 @@ class CoordinationService:
             if suggestion_id and suggestion_id not in known_reviews:
                 self.runtime.record_issue(
                     project=project.project_name,
-                    path=(
-                        f"{project.project_name}/.ai/tasks/{state.id}/reviews/"
-                        f"{review.review_id}.json"
+                    path=project.runtime_reference(
+                        project.tasks_dir / state.id / "reviews"
+                        / f"{review.review_id}.json"
                     ),
                     record_type="advisory_review_link",
                     error=(
@@ -1372,7 +1372,9 @@ class CoordinationService:
         if workspace is None:
             self.runtime.record_issue(
                 project=project.project_name,
-                path=f"{project.project_name}/.ai/tasks/{run.task_id}/workspaces",
+                path=project.runtime_reference(
+                    project.tasks_dir / run.task_id / "workspaces"
+                ),
                 record_type="workspace_state",
                 error=f"Workspace record missing for active run {run.run_id}",
             )
@@ -1592,7 +1594,7 @@ class CoordinationService:
                 atomic_write_bytes(stored_asset, asset_content)
 
             asset_reference = (
-                stored_asset.relative_to(project.project_path).as_posix()
+                project.runtime_reference(stored_asset)
                 if stored_asset
                 else "Yok"
             )
@@ -2834,7 +2836,7 @@ class CoordinationService:
         diff = self.workspace_manager.inspect_snapshot_diff(
             project, workspace, max_patch_bytes
         )
-        conventions = project.conventions_path.read_text(encoding="utf-8")[:16000]
+        conventions = project.read_conventions()[:16000]
         task_text = TaskStore(project).get_task(workspace.task_id).task_path.read_text(
             encoding="utf-8"
         )
@@ -3545,7 +3547,7 @@ class CoordinationService:
                 LOGGER.exception("Event reconciliation failed for %s", name)
                 self.runtime.record_issue(
                     project=name,
-                    path=f"{name}/.ai/outbox",
+                    path=project.runtime_reference(project.outbox_dir),
                     record_type="event_delivery",
                     error=str(error),
                 )
@@ -3647,7 +3649,7 @@ class CoordinationService:
     def _record_link_issue(self, project, task_id: str, reason: str) -> None:
         self.runtime.record_issue(
             project=project.project_name,
-            path=f"{project.project_name}/.ai/tasks/{task_id}",
+            path=project.runtime_reference(project.tasks_dir / task_id),
             record_type="decision_link",
             error=reason,
         )

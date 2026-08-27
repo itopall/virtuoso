@@ -53,6 +53,9 @@ class GitWorktreeManagerTests(unittest.TestCase):
         git(self.project.project_path, "commit", "-m", "initial")
         # Coordination state may be versioned, but it must not be checked out as
         # an independent source of truth inside task worktrees.
+        self.project.context_path.write_text(
+            self.project.default_context(), encoding="utf-8"
+        )
         git(self.project.project_path, "add", "-f", ".ai/CONTEXT.md")
         git(self.project.project_path, "commit", "-m", "track coordination context")
         self.base = git(self.project.project_path, "rev-parse", "HEAD")

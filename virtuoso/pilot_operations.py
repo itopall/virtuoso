@@ -548,10 +548,20 @@ class PilotBackupManager:
                 _run(("git", "-C", str(project_path), "bundle", "create", str(bundle), "--all"))
                 _run(("git", "-C", str(project_path), "bundle", "verify", str(bundle)))
                 repositories.append({"project": name, "strategy": "git_bundle_all_refs", "path": bundle_rel})
-                ai_source = project_path / ".ai"
-                ai_target = temporary / "projects" / name / ".ai"
-                count, total = _copy_tree_safely(ai_source, ai_target)
-                metadata.append({"project": name, "path": f"projects/{name}/.ai", "file_count": count, "bytes": total})
+                state_source = self.projects_root / ".virtuoso" / "projects" / name
+                state_kind = "runtime_state"
+                if not state_source.is_dir():
+                    state_source = project_path / ".ai"
+                    state_kind = "legacy_runtime_state"
+                state_target = temporary / "projects" / name / "state"
+                count, total = _copy_tree_safely(state_source, state_target)
+                metadata.append({
+                    "project": name,
+                    "path": f"projects/{name}/state",
+                    "kind": state_kind,
+                    "file_count": count,
+                    "bytes": total,
+                })
             for source in config_paths:
                 source = Path(source).resolve()
                 if not source.is_file() or source.is_symlink() or source.stat().st_size > MAX_CONFIG_BACKUP_BYTES:
@@ -649,12 +659,16 @@ class PilotBackupManager:
             project_target = target_root / name
             _run(("git", "clone", str(_contained_manifest_path(root, repo["path"])), str(project_target)))
             _run(("git", "-C", str(project_target), "fsck", "--full"))
-            source_ai = root / "projects" / name / ".ai"
-            _copy_tree_safely(source_ai, project_target / ".ai")
+            metadata = next(
+                item for item in manifest.ai_metadata if item["project"] == name
+            )
+            source_state = _contained_manifest_path(root, metadata["path"])
+            state_target = target_root / ".virtuoso" / "projects" / name
+            _copy_tree_safely(source_state, state_target)
             for relative, checksum in manifest.checksums.items():
-                prefix = f"projects/{name}/.ai/"
+                prefix = f"{metadata['path']}/"
                 if relative.startswith(prefix):
-                    restored = project_target / ".ai" / relative[len(prefix):]
+                    restored = state_target / relative[len(prefix):]
                     if sha256_file(restored) != checksum:
                         raise PilotOperationError("restored_metadata_checksum_mismatch")
             _verify_restored_project(target_root, name)
@@ -670,14 +684,20 @@ class PilotBackupManager:
         if requested is None:
             requested = [
                 item.name for item in self.projects_root.iterdir()
-                if item.is_dir() and not item.name.startswith(".") and (item / ".ai").is_dir()
+                if item.is_dir() and not item.name.startswith(".")
+                and (
+                    (self.projects_root / ".virtuoso" / "projects" / item.name).is_dir()
+                    or (item / ".ai").is_dir()
+                )
             ]
         selected = tuple(sorted(set(requested)))
         if not selected:
             raise PilotOperationError("backup_project_selection_empty")
         for name in selected:
             path = self.projects_root / name
-            if not PROJECT_NAME.fullmatch(name) or path.is_symlink() or not (path / ".git").exists() or not (path / ".ai").is_dir():
+            state = self.projects_root / ".virtuoso" / "projects" / name
+            legacy = path / ".ai"
+            if not PROJECT_NAME.fullmatch(name) or path.is_symlink() or not (path / ".git").exists() or (not state.is_dir() and not legacy.is_dir()) or state.is_symlink() or legacy.is_symlink():
                 raise PilotOperationError(f"backup_project_invalid:{name}")
         return selected
 
@@ -712,7 +732,7 @@ class PilotBackupManager:
         for workspace in workspaces:
             if workspace.path and Path(workspace.path).is_dir() and _git_dirty(Path(workspace.path)):
                 raise PilotOperationError(f"backup_dirty_authoritative_workspace:{name}")
-        if _git_dirty(project.project_path, exclude_ai=True):
+        if _git_dirty(project.project_path):
             raise PilotOperationError(f"backup_dirty_canonical_repository:{name}")
 
 
@@ -865,10 +885,12 @@ def _read_only_project(root: Path, name: str):
         path.relative_to(base)
     except ValueError as error:
         raise PilotOperationError("project_path_escape") from error
-    ai_dir = path / ".ai"
+    state_dir = base / ".virtuoso" / "projects" / name
+    ai_dir = state_dir if state_dir.is_dir() else path / ".ai"
     return SimpleNamespace(
         project_path=path,
         project_name=name,
+        state_dir=ai_dir,
         ai_dir=ai_dir,
         tasks_dir=ai_dir / "tasks",
         log_path=ai_dir / "log.jsonl",

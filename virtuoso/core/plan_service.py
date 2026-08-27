@@ -417,7 +417,7 @@ class PlanService:
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
         return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],"transitions":[x.to_dict() for x in transitions],"versions":output,"issues":[item.error for item in issues]}
     def _context(self,project,goal):
-        policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.conventions_path.read_text(encoding="utf-8")[:16000]
+        policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.read_conventions()[:16000]
         fingerprint=goal_fingerprint(goal.title,goal.description,policy.get("fingerprint"),1)
         return PlannerContext(goal.goal_id,project.project_name,goal.title,goal.description,policy,tuple(x.value for x in AgentTaskCapability),tuple(self.agent_registry.keys()),conventions,fingerprint,1)
     def _replan_context(self,project,goal,source,request):

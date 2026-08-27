@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -70,3 +71,29 @@ def atomic_create_text(path: Path, content: str) -> bool:
 def atomic_create_json(path: Path, payload: Any) -> bool:
     content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     return atomic_create_text(Path(path), content)
+
+
+def atomic_copy_file(source: Path, destination: Path) -> bool:
+    """Copy one regular file without following links or replacing a peer."""
+    source = Path(source)
+    destination = Path(destination)
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"Atomic copy source must be a regular file: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with source.open("rb") as reader, os.fdopen(descriptor, "wb") as writer:
+            shutil.copyfileobj(reader, writer, length=1024 * 1024)
+            writer.flush()
+            os.fsync(writer.fileno())
+        try:
+            os.link(str(temporary_path), str(destination))
+        except FileExistsError:
+            return False
+        sync_directory(destination.parent)
+        return True
+    finally:
+        temporary_path.unlink(missing_ok=True)

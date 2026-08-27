@@ -218,7 +218,10 @@ class PlanPublishService:
         return updated
 
     def _validation_pipeline(self, project):
-        policy_path = project.ai_dir / "plan-validation.json"
+        policy_path = project.project_ai_dir / "plan-validation.json"
+        compatibility_path = project.state_dir / "plan-validation.json"
+        if not policy_path.exists() and compatibility_path.exists():
+            policy_path = compatibility_path
         if not policy_path.exists():
             return self.validation_pipeline
         try:

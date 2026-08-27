@@ -228,6 +228,8 @@ class PilotDeploymentTests(unittest.TestCase):
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["projects"], ["demo"])
+        self.assertEqual(manifest["ai_metadata"][0]["kind"], "runtime_state")
+        self.assertEqual(manifest["ai_metadata"][0]["path"], "projects/demo/state")
         self.assertTrue(manifest["manifest_fingerprint"].startswith("sha256:"))
         verified = manager.verify_backup(backup)
         self.assertEqual(verified.result, "verified")
@@ -235,7 +237,9 @@ class PilotDeploymentTests(unittest.TestCase):
         drill = manager.restore_backup(backup, restored)
         self.assertEqual(drill.result, "restore_verified")
         self.assertEqual((restored / "demo" / "README.md").read_text(encoding="utf-8"), "pilot\n")
-        self.assertTrue((restored / "demo" / ".ai" / "meta.json").is_file())
+        self.assertTrue(
+            (restored / ".virtuoso" / "projects" / "demo" / "meta.json").is_file()
+        )
         git("-C", restored / "demo", "fsck", "--full")
 
     def test_pilot_active_task_blocks_backup_without_finalized_output(self):

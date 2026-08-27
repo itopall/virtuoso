@@ -92,13 +92,20 @@ class BaseAgentAdapter(ABC):
         try:
             relative_task = task.relative_to(project)
         except ValueError:
-            return ExecutionResult(
-                success=False,
-                agent=self.key,
-                exit_code=None,
-                stderr=f"Task path is outside project: {task}",
-                error_type="invalid_task_path",
-            )
+            if (
+                execution_context is None
+                or task.name != "task.md"
+                or task.parent.name != execution_context.task_id
+                or task.parent.parent.name != "tasks"
+            ):
+                return ExecutionResult(
+                    success=False,
+                    agent=self.key,
+                    exit_code=None,
+                    stderr=f"Task path is outside project: {task}",
+                    error_type="invalid_task_path",
+                )
+            relative_task = Path(".virtuoso-state") / "tasks" / task.parent.name / task.name
         if not task.is_file():
             return ExecutionResult(
                 success=False,

@@ -617,12 +617,14 @@ class PilotReleaseManager:
         if not self.projects_root.is_dir():
             raise PilotReleaseError("projects_root_unavailable")
         for child in sorted(self.projects_root.iterdir()):
-            if not child.is_dir() or child.name.startswith(".") or not (child / ".ai").is_dir():
+            if not child.is_dir() or child.name.startswith(".") or not (child / ".git").exists():
                 continue
-            ai = child / ".ai"
+            state = self.projects_root / ".virtuoso" / "projects" / child.name
+            ai = state if state.is_dir() else child / ".ai"
             project = SimpleNamespace(
                 project_name=child.name,
                 project_path=child,
+                state_dir=ai,
                 ai_dir=ai,
                 tasks_dir=ai / "tasks",
                 assets_dir=ai / "assets",

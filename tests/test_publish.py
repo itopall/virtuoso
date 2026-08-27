@@ -6,6 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.authorization import (
     AuthorizationDenied,
@@ -19,12 +20,17 @@ from virtuoso.core.authorization import (
 )
 from virtuoso.core.models import ExecutionResult, PublishStatus
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+from virtuoso.core.validation import (
+    ValidationCheck,
+    ValidationPipeline,
+    ValidationProfile,
+)
 from virtuoso.gateways.web import _task_row
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import InvalidPublishTransition, PublishStore
+from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.validation_store import ValidationStore
 from virtuoso.vcs.publish import GitPublishManager
 from virtuoso.vcs.worktree import GitWorktreeManager
@@ -46,10 +52,15 @@ class QueueWriter:
     def queue(self, filename, content):
         self.changes.append((filename, content))
 
+    def queue_many(self, *changes):
+        self.changes.append(list(changes))
+
     def execute(self, task_path, project_path, *, control=None, execution_path=None):
-        filename, content = self.changes.pop(0)
+        selected = self.changes.pop(0)
+        changes = selected if isinstance(selected, list) else [selected]
         root = Path(execution_path)
-        (root / filename).write_text(content, encoding="utf-8")
+        for filename, content in changes:
+            (root / filename).write_text(content, encoding="utf-8")
         cache = root / "__pycache__"
         cache.mkdir()
         (cache / "runtime.cpython-310.pyc").write_bytes(b"runtime")
@@ -62,12 +73,11 @@ class PublishBoundaryTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.projects = self.root / "projects"
         self.project = ProjectStore.from_name(self.projects, "demo")
-        (self.project.project_path / ".gitignore").write_text(".ai/\n", encoding="utf-8")
         (self.project.project_path / "file.txt").write_text("original\n", encoding="utf-8")
         git(self.project.project_path, "init", "-b", "trunk")
         git(self.project.project_path, "config", "user.name", "Virtuoso Test")
         git(self.project.project_path, "config", "user.email", "test@example.invalid")
-        git(self.project.project_path, "add", ".gitignore", "file.txt")
+        git(self.project.project_path, "add", "file.txt")
         git(self.project.project_path, "commit", "-m", "initial")
         self.initial = git(self.project.project_path, "rev-parse", "HEAD")
         self.worktrees = GitWorktreeManager(
@@ -78,7 +88,11 @@ class PublishBoundaryTests(unittest.TestCase):
         )
         self.pass_profile = self.profile("pass", "print('ok')")
         definition = AgentDefinition(
-            "writer", "tests.fakes:FakeAdapter", "Writer", True, "fake", 5
+            "writer", "tests.fakes:FakeAdapter", "Writer", True, "fake", 5,
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            ),
         )
         registry = AgentRegistry([definition], default_agent="writer")
         self.writer = QueueWriter()
@@ -231,6 +245,84 @@ class PublishBoundaryTests(unittest.TestCase):
         audit = [item for item in read_audit_log(self.project.log_path) if item.get("event_id") == published.event_id]
         self.assertEqual(len(audit), 1)
 
+    def test_full_lifecycle_keeps_runtime_state_outside_canonical_git(self):
+        unittest_profile = ValidationProfile(
+            "python-unittest",
+            [ValidationCheck(
+                "python-unittest-discovery",
+                [sys.executable, "-m", "unittest", "discover"],
+                10,
+                True,
+                "task_workspace",
+                {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": ""},
+            )],
+        )
+        pipeline = ValidationPipeline(unittest_profile, self.worktrees)
+        self.service.validation_pipeline = pipeline
+        self.service.publish_service.validation_pipeline = pipeline
+        self.writer.queue_many(
+            ("modulus.py", "def modulus(a, b):\n    return a % b\n"),
+            (
+                "test_modulus.py",
+                "import unittest\n\n"
+                "from modulus import modulus\n\n"
+                "class ModulusTests(unittest.TestCase):\n"
+                "    def test_modulus(self):\n"
+                "        self.assertEqual(modulus(7, 3), 1)\n",
+            ),
+        )
+        submission = self.service.submit_task(
+            "add modulus", project_name="demo",
+            required_capabilities=["code.modify", "test.write"],
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+
+        outcome = self.service.execute_task("demo", submission.task_id)
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        detail = self.service.get_task("demo", submission.task_id)
+        workspace = detail.workspaces[-1]
+        snapshot = self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        self.service.review_task(
+            "demo", submission.task_id, "accepted", principal=self.principal
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        proposal = self.service.create_publish_proposal(
+            "demo", submission.task_id, principal=self.principal
+        )
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        ready = self.service.run_publish_preflight(
+            "demo", submission.task_id, proposal.publish_id,
+            principal=self.principal,
+        )
+        self.assertEqual(ready.status, PublishStatus.READY)
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        published = self.service.publish(
+            "demo", submission.task_id, ready.publish_id,
+            principal=self.principal,
+        )
+
+        self.assertEqual(published.status, PublishStatus.PUBLISHED)
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+        self.assertEqual(
+            set(git(
+                self.project.project_path, "diff", "--name-only",
+                self.initial, published.merge_commit,
+            ).splitlines()),
+            {"modulus.py", "test_modulus.py"},
+        )
+        self.assertTrue((self.project.tasks_dir / submission.task_id).is_dir())
+        self.assertFalse(self.project.tasks_dir.is_relative_to(self.project.project_path))
+        restarted = ProjectStore.from_name(self.projects, "demo")
+        self.assertEqual(TaskStore(restarted).get_task(submission.task_id).state.id, submission.task_id)
+        self.assertEqual(
+            PublishStore(restarted).get(submission.task_id, proposal.publish_id).status,
+            PublishStatus.PUBLISHED,
+        )
+
     def test_dirty_target_blocks_without_changing_user_file(self):
         submission, _, _, _ = self.accepted()
         proposal = self.service.create_publish_proposal(
@@ -238,6 +330,8 @@ class PublishBoundaryTests(unittest.TestCase):
         )
         source = self.project.project_path / "file.txt"
         source.write_text("user work\n", encoding="utf-8")
+        untracked = self.project.project_path / "user-notes.txt"
+        untracked.write_text("preserve me\n", encoding="utf-8")
 
         result = self.service.run_publish_preflight(
             "demo", submission.task_id, proposal.publish_id,
@@ -247,6 +341,7 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(result.status, PublishStatus.FAILED)
         self.assertEqual(result.failure_reason, "publish_target_dirty")
         self.assertEqual(source.read_text(), "user work\n")
+        self.assertEqual(untracked.read_text(), "preserve me\n")
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.initial)
 
     def test_conflict_is_visible_and_integration_workspace_is_preserved(self):

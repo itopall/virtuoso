@@ -235,6 +235,12 @@ class PilotReleaseTests(unittest.TestCase):
         ), patch(
             "virtuoso.pilot_host_verification.AgentRegistry.from_file",
             return_value=registry,
+        ), patch(
+            "virtuoso.pilot_host_verification._matching_processes",
+            return_value=set(),
+        ), patch(
+            "virtuoso.pilot_host_verification._is_supervisor_process",
+            return_value=False,
         ):
             report = verify_pilot_host(
                 settings,

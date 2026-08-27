@@ -47,7 +47,9 @@ class ProjectRoutingPolicyLoader:
 
     @property
     def path(self) -> Path:
-        return self.project.ai_dir / "routing.json"
+        canonical = self.project.project_ai_dir / "routing.json"
+        compatibility = self.project.state_dir / "routing.json"
+        return canonical if canonical.exists() or not compatibility.exists() else compatibility
 
     def load(self) -> ProjectRoutingPolicy:
         if not self.path.exists():

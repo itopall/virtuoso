@@ -1,4 +1,4 @@
-"""Backward-compatible metadata for project-local ``.ai`` stores."""
+"""Backward-compatible metadata for project coordination stores."""
 
 import json
 import uuid
@@ -17,8 +17,14 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def load_metadata(project_path: Path) -> Optional[Dict[str, Any]]:
-    meta_path = Path(project_path).resolve() / ".ai" / "meta.json"
+def load_metadata(
+    project_path: Path, coordination_dir: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
+    meta_path = (
+        Path(coordination_dir).resolve() / "meta.json"
+        if coordination_dir is not None
+        else Path(project_path).resolve() / ".ai" / "meta.json"
+    )
     if not meta_path.exists():
         return None
     with meta_path.open("r", encoding="utf-8") as handle:
@@ -28,8 +34,10 @@ def load_metadata(project_path: Path) -> Optional[Dict[str, Any]]:
     return payload
 
 
-def detect_schema_version(project_path: Path) -> int:
-    payload = load_metadata(project_path)
+def detect_schema_version(
+    project_path: Path, coordination_dir: Optional[Path] = None
+) -> int:
+    payload = load_metadata(project_path, coordination_dir)
     if payload is None:
         return 0
     version = payload.get("schema_version")
@@ -38,12 +46,18 @@ def detect_schema_version(project_path: Path) -> int:
     return version
 
 
-def ensure_metadata(project_path: Path) -> Dict[str, Any]:
-    """Create v1 metadata once without rewriting legacy Markdown files."""
+def ensure_metadata(
+    project_path: Path, coordination_dir: Optional[Path] = None
+) -> Dict[str, Any]:
+    """Create v1 metadata once without rewriting project-authored files."""
     project = Path(project_path).resolve()
-    ai_dir = project / ".ai"
+    ai_dir = (
+        Path(coordination_dir).resolve()
+        if coordination_dir is not None
+        else project / ".ai"
+    )
     ai_dir.mkdir(parents=True, exist_ok=True)
-    existing = load_metadata(project)
+    existing = load_metadata(project, ai_dir)
     if existing is not None:
         return existing
 
@@ -56,4 +70,4 @@ def ensure_metadata(project_path: Path) -> Dict[str, Any]:
     meta_path = ai_dir / "meta.json"
     if atomic_create_json(meta_path, payload):
         return payload
-    return load_metadata(project) or payload
+    return load_metadata(project, ai_dir) or payload

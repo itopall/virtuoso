@@ -407,7 +407,7 @@ class AdvisoryReviewerTests(unittest.TestCase):
         gemini_reviewer = FakeReviewer([])
         gemini_definition = review_definition("gemini-reviewer", "gemini", priority=50)
         self.reviewers.register_instance(gemini_definition, gemini_reviewer)
-        policy_path = self.project.ai_dir / "review-routing.json"
+        policy_path = self.project.project_ai_dir / "review-routing.json"
         policy_path.write_text(
             json.dumps(
                 {
@@ -525,7 +525,7 @@ class AdvisoryReviewerTests(unittest.TestCase):
         self.assertEqual(claude_review.calls, 0)
 
     def test_project_exclusion_blocks_explicit_and_provider_contract_is_visible(self):
-        (self.project.ai_dir / "review-routing.json").write_text(
+        (self.project.project_ai_dir / "review-routing.json").write_text(
             json.dumps(
                 {
                     "schema_version": 1,

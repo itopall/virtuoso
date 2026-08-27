@@ -105,10 +105,6 @@ class GitPublishManager(PublishVCS):
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=all",
-                "--",
-                ".",
-                ":(exclude).ai",
-                ":(exclude).ai/**",
             ],
         )
         if not result.success:

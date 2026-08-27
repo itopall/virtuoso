@@ -160,7 +160,7 @@ class ProjectPolicyService:
                 if self.runtime is not None:
                     self.runtime.record_issue(
                         project=project_name,
-                        path=str(path.relative_to(project.project_path)),
+                        path=project.runtime_reference(path),
                         record_type="policy_activation_ambiguous",
                         error=str(error),
                     )

@@ -12,12 +12,14 @@ from types import SimpleNamespace
 
 def _project(root: Path, name: str):
     path = root / name
-    ai = path / ".ai"
+    state = root / ".virtuoso" / "projects" / name
+    ai = state if state.is_dir() else path / ".ai"
     return SimpleNamespace(
-        project_name=name, project_path=path, ai_dir=ai,
+        project_name=name, project_path=path, state_dir=ai, ai_dir=ai,
         tasks_dir=ai / "tasks", assets_dir=ai / "assets",
         context_path=ai / "CONTEXT.md", conventions_path=ai / "conventions.md",
         handoff_path=ai / "handoff.md", log_path=ai / "audit.jsonl",
+        migration_required=ai != state,
     )
 
 
@@ -46,11 +48,12 @@ def main(argv=None) -> int:
             raise ValueError("deployment_identity_mismatch")
         if deployment.architecture_version != args.architecture_version:
             raise ValueError("architecture_schema_incompatible")
-        failures, task_count, policy_count = [], 0, 0
+        failures, task_count, policy_count, migration_required = [], 0, 0, False
         for child in sorted(projects.iterdir()):
-            if not child.is_dir() or child.name.startswith(".") or not (child / ".ai").is_dir():
+            if not child.is_dir() or child.name.startswith(".") or not (child / ".git").exists():
                 continue
             project = _project(projects, child.name)
+            migration_required = migration_required or project.migration_required
             tasks, issues = TaskStore(project).scan_tasks()
             failures.extend(str(item.error) for item in issues)
             failures.extend(str(item.error) for item in WorkspaceStore(project).scan()[1])
@@ -77,7 +80,7 @@ def main(argv=None) -> int:
             "schema_version": 1, "status": "PASS",
             "architecture_version": args.architecture_version,
             "tasks_read": task_count, "policies_read": policy_count,
-            "migration_required": False,
+            "migration_required": migration_required,
         }, sort_keys=True))
         return 0
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:

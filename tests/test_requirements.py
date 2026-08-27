@@ -83,7 +83,7 @@ def write_policy(project, **overrides):
         "excluded_agents": [],
     }
     payload.update(overrides)
-    (project.ai_dir / "routing.json").write_text(
+    (project.project_ai_dir / "routing.json").write_text(
         json.dumps(payload), encoding="utf-8"
     )
 
@@ -375,7 +375,7 @@ class RequirementResolutionTests(unittest.TestCase):
             agent_registry=registry,
         )
         bad = ProjectStore.from_name(self.projects, "bad")
-        (bad.ai_dir / "routing.json").write_text("{bad", encoding="utf-8")
+        (bad.project_ai_dir / "routing.json").write_text("{bad", encoding="utf-8")
         bad_task = service.submit_task("bad", project_name="bad", agent="auto")
         good_task = service.submit_task("good", project_name="good", agent="auto")
         bad_result = service.execute_task("bad", bad_task.task_id)
@@ -504,7 +504,7 @@ class RequirementResolutionTests(unittest.TestCase):
             excluded_agents="a",
         )
         self.assertEqual(amended["required_capabilities"], ["test.write"])
-        (project.ai_dir / "routing.json").write_text(
+        (project.project_ai_dir / "routing.json").write_text(
             json.dumps({"schema_version": 1, "<script>": []}),
             encoding="utf-8",
         )

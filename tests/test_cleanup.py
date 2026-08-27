@@ -152,6 +152,13 @@ class CleanupBoundaryTests(unittest.TestCase):
         workspace = self.service.get_task("demo", submission.task_id).workspaces[-1]
         return submission, workspace
 
+    def test_cleanup_and_retention_records_use_external_project_state(self):
+        store = CleanupStore(self.project)
+
+        self.assertTrue(store.root.is_relative_to(self.project.state_dir))
+        self.assertFalse(store.root.is_relative_to(self.project.project_path))
+        self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
+
     def accepted(self, name="feature.txt", content="feature\n"):
         submission, workspace = self.execute(name, content)
         snapshot = self.service.snapshot_workspace(

@@ -34,8 +34,12 @@ def main(argv=None) -> int:
         run(["git", "-C", str(project.project_path), "config", "user.name", args.git_name])
         run(["git", "-C", str(project.project_path), "config", "user.email", args.git_email])
         (project.project_path / "README.md").write_text(f"# {project.project_name}\n", encoding="utf-8")
-        (project.project_path / ".gitignore").write_text(".ai/\n", encoding="utf-8")
-        run(["git", "-C", str(project.project_path), "add", "README.md", ".gitignore"])
+        project.context_path.write_text(project.default_context(), encoding="utf-8")
+        project.conventions_path.write_text(project.default_conventions(), encoding="utf-8")
+        run([
+            "git", "-C", str(project.project_path), "add",
+            "README.md", ".ai/CONTEXT.md", ".ai/conventions.md",
+        ])
         run(["git", "-C", str(project.project_path), "commit", "-m", "chore: initialize controlled pilot project"])
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Pilot project creation failed: {error}", file=sys.stderr)
