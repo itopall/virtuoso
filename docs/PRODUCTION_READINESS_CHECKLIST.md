@@ -12,6 +12,7 @@ internet-scale production. Mark every applicable item before enabling operators.
 ## Git
 
 - [ ] Each canonical repository is healthy and has operator-approved identity/config.
+- [ ] `canonical_repository_runtime_hygiene` passes; any warning is reviewed as user/project-authored dirtiness.
 - [ ] Worktree/integration roots are contained under the configured projects root.
 - [ ] Publish targets and remote allowlist contain only intended names.
 
@@ -36,7 +37,7 @@ internet-scale production. Mark every applicable item before enabling operators.
 
 ## Storage and backups
 
-- [ ] Canonical repositories, `.ai`, relevant `.virtuoso` runtime evidence and config are backed up.
+- [ ] Canonical repositories, project-authored `.ai`, external `.virtuoso/projects/<project>` state and config are backed up.
 - [ ] Restore procedure is tested in an isolated location.
 - [ ] Filesystem supports required atomic create/replace and lock semantics.
 - [ ] Append-only growth and disk alert thresholds are configured externally.

@@ -35,9 +35,41 @@ shutdown drill.
 `verify_pilot_host.py` is a read-only correlation check across the active release,
 durable deployment identity, release journal, maintenance and backup evidence,
 service state/cgroup, configuration, HOME/PATH, agent probes, state permissions,
-venv readability, launcher contract, disabled remote gates and local HTTP status.
+venv readability, launcher contract, disabled remote gates, canonical repository
+runtime hygiene and local HTTP status.
 It performs no network authentication probe and reports agent authentication as an
 operator warning rather than reading credentials.
+
+The `canonical_repository_runtime_hygiene` result is `PASS` when canonical Git
+status contains no known Virtuoso runtime path, `WARN` when only unrelated user
+or project-authored changes exist, and `FAIL` when legacy task/outbox/log/handoff,
+managed-policy, lock, or atomic-temp paths dirty canonical Git. The verifier
+never resets, cleans, stashes, restores, moves, or deletes a repository path.
+
+## Canonical repository and runtime-state boundaries
+
+Normal task, execution-context, audit, validation, review, publish, remote and
+cleanup records live at:
+
+```text
+<projects-root>/.virtuoso/projects/<project>/
+```
+
+Worktrees remain under `.virtuoso/worktrees` and integrations under
+`.virtuoso/integration`. The canonical repository changes only through an
+explicit product publish commit or a separate user action. Snapshot, review,
+proposal and preflight do not write it. Publish preflight treats any existing
+tracked or untracked canonical change—including a project-authored `.ai`
+change—as user state and fails without resetting or stashing it.
+
+On first access to a legacy project, known mutable `.ai` paths are copied under
+a project lock into the external state root. `legacy-adoption.json` records file
+SHA-256 values. Source paths remain untouched. Restart is idempotent; an existing
+different destination fails closed as `legacy_state_conflict` instead of
+choosing a winner. Operators must inspect and separately archive/reconcile old
+canonical runtime paths after verifying the copy. Never remove `.ai` wholesale:
+`CONTEXT.md`, `conventions.md`, and routing/validation inputs may be authored and
+tracked.
 
 ## Product changes, validation, and review
 

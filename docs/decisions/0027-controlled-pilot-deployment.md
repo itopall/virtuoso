@@ -28,8 +28,9 @@ multi-host operation are not claimed.
 ## Install layout and safe defaults
 
 Application and venv live under `/opt/virtuoso`, non-secret configuration under
-`/etc/virtuoso`, and projects/runtime under `/var/lib/virtuoso`. Project `.ai`
-remains authoritative beside its repository. Installation does not start or
+`/etc/virtuoso`, and projects/runtime under `/var/lib/virtuoso`. Project-authored
+`.ai` inputs remain beside the repository; mutable coordination state is under
+the projects-root `.virtuoso/projects/<project>` boundary. Installation does not start or
 enable the service without explicit flags. Web is loopback-only, remote and PR
 gates are false, parallelism is one, human review remains authoritative, and no
 cleanup/publish/delegation/policy action becomes automatic.
@@ -47,8 +48,8 @@ boundary, permits reads, and never kills running work.
 Backup requires maintenance, a stopped supervisor/service, and proven quiescence:
 no active task/publish/
 integration/policy/remote mutation, no ambiguous journal, and no dirty recorded
-workspace or canonical source. All Git refs are bundled; `.ai` is copied without
-symlink traversal; selected non-secret JSON config is copied; temporary output
+workspace or canonical source. All Git refs are bundled; external per-project
+state is copied without symlink traversal; selected non-secret JSON config is copied; temporary output
 is marked incomplete until atomically finalized. Every file and the manifest are
 SHA-256 fingerprinted. Restore repeats verification and only targets a new empty,
 non-symlink root, then runs Git and typed-record checks. It never resumes work or

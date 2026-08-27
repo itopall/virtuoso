@@ -34,13 +34,19 @@ is passed.
 | `/opt/virtuoso-agent-runtime` | externally provisioned agent binaries/runtimes | `root:root`, service-readable |
 | `/etc/virtuoso` | privileged config directory, mode 0750 | `root:virtuoso` |
 | `/etc/virtuoso/*` | runtime-readable config, mode 0640 | `root:virtuoso` |
-| `/var/lib/virtuoso/projects` | canonical repos and authoritative project `.ai` | service user |
-| `/var/lib/virtuoso/projects/.virtuoso` | mutable deployment, locks, worktree and integration state | `virtuoso:virtuoso`, mode 0750 |
+| `/var/lib/virtuoso/projects/<project>` | canonical product repository and explicitly versioned project-authored `.ai` inputs | service user |
+| `/var/lib/virtuoso/projects/.virtuoso/projects/<project>` | durable project task, audit, outbox, review, publish, policy and handoff state | `virtuoso:virtuoso`, non-world-writable |
+| `/var/lib/virtuoso/projects/.virtuoso` | mutable deployment, locks, worktree, integration and project-state roots | `virtuoso:virtuoso`, mode 0750 |
 | `/var/lib/virtuoso/service-home` | private service CLI state, excluded from pilot backup | `virtuoso:virtuoso`, mode 0700 |
 | systemd journal | stdout/stderr logs | host rotation policy |
 
-Authoritative `.ai` metadata stays beside each project. Phase 24 does not move
-the data model.
+Canonical `.ai` is project-authored input only. `CONTEXT.md`, `conventions.md`,
+`routing.json`, `review-routing.json`, and `plan-validation.json` may be tracked
+when deliberately maintained by the project. Virtuoso does not create mutable
+task/audit/outbox state there. Durable service bookkeeping is under the matching
+`.virtuoso/projects/<project>` root and is included in pilot backup/restore.
+Ignoring `.ai` is not the state-isolation mechanism and new pilot projects do
+not receive a blanket `.ai/` ignore rule.
 
 ## Install and validate
 

@@ -17,6 +17,14 @@ deployment identity.
    and readiness while maintenance remains enabled.
 8. Exit maintenance only after operator review.
 
+The first release containing external project state performs a locked,
+copy-only adoption of known legacy `.ai` runtime paths when each project is
+opened. It does not delete or restore canonical paths. Before leaving
+maintenance, inspect each `.virtuoso/projects/<project>/legacy-adoption.json`,
+compare the recorded hashes to the preserved legacy files, and run
+`verify_pilot_host.py`. A conflict is a stop condition. Resolve it from verified
+backup evidence; never overwrite either side or run a blanket `git clean`.
+
 ## Enable the bounded Python validation profile
 
 Render to a new path from the verified source revision, inspect it, then install
@@ -51,9 +59,11 @@ introduced.
 
 Rollback is explicit activation of the recorded previous release. First run
 `rollback-plan` and prove reader/schema compatibility with current shared state.
-Rollback does not restore `.ai`, repositories, configuration, backup evidence,
+Rollback does not restore project-authored `.ai`, external project state,
+repositories, configuration, backup evidence,
 attempts, or deployment identity. There is no automatic rollback or schema downgrade
 guess. If compatibility is not proven, keep the service stopped and recover forward.
 
-A failed update is never permission to delete journals, `.ai`, worktrees, or unknown
-records. Reconcile an interrupted activation by its exact operation ID.
+A failed update is never permission to delete journals, `.ai`, `.virtuoso`
+project state, worktrees, or unknown records. Reconcile an interrupted
+activation by its exact operation ID.

@@ -18,8 +18,9 @@ and verified backup evidence.
 ## Immutable releases and shared state
 
 Application and venv live under `/opt/virtuoso-releases/<revision>`. Configuration
-in `/etc/virtuoso`, canonical state under `/var/lib/virtuoso/projects`, and the agent
-runtime remain shared. Releases never recreate deployment identity or rewrite state.
+in `/etc/virtuoso`, canonical repositories under `/var/lib/virtuoso/projects`,
+external mutable project state under its `.virtuoso/projects` subtree, and the
+agent runtime remain shared. Releases never recreate deployment identity or rewrite state.
 
 ## Current pointer, activation and recovery
 

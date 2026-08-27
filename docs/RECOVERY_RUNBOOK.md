@@ -1,7 +1,8 @@
 # Recovery runbook
 
 This runbook is inspection-first and forward-only. Back up the canonical
-repository and authoritative `.ai` metadata before any manual host-level work.
+repository, project-authored `.ai` inputs and external durable project state
+before any manual host-level work.
 Do not edit durable JSON, journal intents, accepted snapshots or policy pointers
 by hand.
 
@@ -74,8 +75,15 @@ select “latest file” by guess or auto-activate a draft.
 
 ## Backup/restore boundary
 
-Back up canonical repositories, every project `.ai` authoritative tree, the
-projects-root `.virtuoso` runtime evidence needed for open operations, and
+Back up canonical repositories and every project external durable state tree
+under `<projects-root>/.virtuoso/projects`, plus projects-root runtime evidence and
 configuration files/environment management. Worktrees and integration
 workspaces are normally reconstructable only when no active/conflicted evidence
 depends on them; preserve active/conflicted workspaces during incident handling.
+
+Legacy backups remain readable: a legacy project `.ai` metadata payload restores
+into the external project-state boundary. New backups label that payload
+`runtime_state`. Restore targets must remain empty and are verified before use.
+Project-authored `.ai` files are recovered through the Git bundle when tracked;
+an untracked authored file makes the canonical repository dirty and blocks a
+quiescent backup rather than being silently classified as service state.
