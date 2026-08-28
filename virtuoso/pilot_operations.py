@@ -20,7 +20,8 @@ from types import SimpleNamespace
 from typing import Iterable, Mapping, Optional, Sequence
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
-from virtuoso.agents.registry import AgentRegistry
+from virtuoso.agents.policy import inspect_agent_policy_compatibility
+from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.analyzers.registry import AnalyzerRegistry
 from virtuoso.configuration import Settings
 from virtuoso.core.models import PublishStatus, TaskStatus
@@ -369,6 +370,25 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.PASS, "Agent configuration schema is valid.", {}))
     except (OSError, ValueError) as error:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.FAIL, "Agent configuration is invalid.", {"error": str(error)[:200]}))
+    release_local_agent_config = default_agent_config_path().resolve()
+    compatibility, _ = inspect_agent_policy_compatibility(
+        settings.agent_config,
+        release_policy_path=(
+            release_local_agent_config
+            if Path(settings.agent_config).resolve() == release_local_agent_config
+            else None
+        ),
+    )
+    checks.append(PilotCheck(
+        "agent_policy_compatibility",
+        PilotCheckStatus.PASS if compatibility.compatible else PilotCheckStatus.FAIL,
+        (
+            "Operator agent policy is within the immutable release security baseline."
+            if compatibility.compatible
+            else "Operator agent policy exceeds or conflicts with the immutable release security baseline."
+        ),
+        compatibility.to_dict(),
+    ))
     typed_configs = (
         ("validation_configuration", ValidationProfile.from_file, settings.validation_config),
         ("retention_configuration", load_retention_policy, settings.retention_config),

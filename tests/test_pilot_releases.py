@@ -44,7 +44,16 @@ class PilotReleaseTests(unittest.TestCase):
         self.agent_runtime = self.root / "agents"
         for path in (self.projects, self.config, self.source, self.agent_runtime):
             path.mkdir()
+        self.agent_policy = json.loads(
+            (ROOT / "config" / "agents.pilot.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        (self.config / "agents.json").write_text(
+            json.dumps(self.agent_policy, sort_keys=True), encoding="utf-8"
+        )
         (self.config / "virtuoso.env").write_text(
+            f"VIRTUOSO_AGENT_CONFIG={self.config / 'agents.json'}\n"
             "VIRTUOSO_REMOTE_DELIVERY_ENABLED=false\n"
             "VIRTUOSO_GITHUB_PR_ENABLED=false\n",
             encoding="utf-8",
@@ -107,6 +116,7 @@ class PilotReleaseTests(unittest.TestCase):
         app = staging / "app"
         venv = staging / "venv"
         (app / "scripts").mkdir(parents=True)
+        (app / "config").mkdir()
         (app / "virtuoso").mkdir()
         (app / "virtuoso" / "__init__.py").write_text("", encoding="utf-8")
         (app / "scripts" / "validate_pilot_config.py").write_text("", encoding="utf-8")
@@ -117,6 +127,9 @@ class PilotReleaseTests(unittest.TestCase):
         (app / "scripts" / "run_pilot_service.py").write_text(
             "import subprocess\nsubprocess.Popen([], cwd='.', shell=False)\n",
             encoding="utf-8",
+        )
+        (app / "config" / "agents.pilot.example.json").write_text(
+            json.dumps(self.agent_policy, sort_keys=True), encoding="utf-8"
         )
         (venv / "bin").mkdir(parents=True)
         (venv / "lib" / "site-packages").mkdir(parents=True)
@@ -140,7 +153,12 @@ class PilotReleaseTests(unittest.TestCase):
         self.runner_call_details.append((tuple(map(str, argv)), dict(kwargs)))
         joined = " ".join(map(str, argv))
         if "validate_pilot_config.py" in joined:
-            return self._json_result(argv, {"status": "PASS", "checks": []})
+            return self._json_result(argv, {
+                "status": "PASS",
+                "checks": [{
+                    "name": "agent_policy_compatibility", "status": "PASS"
+                }],
+            })
         if "pilot_preflight.py" in joined:
             return self._json_result(argv, {
                 "status": "PASS",
@@ -154,6 +172,7 @@ class PilotReleaseTests(unittest.TestCase):
         legacy = self.root / "legacy"
         app = legacy / "app"
         (app / "scripts").mkdir(parents=True)
+        (app / "config").mkdir()
         (app / "virtuoso").mkdir()
         (legacy / "venv" / "bin").mkdir(parents=True)
         (app / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
@@ -161,6 +180,9 @@ class PilotReleaseTests(unittest.TestCase):
         (app / "virtuoso" / "__init__.py").write_text("", encoding="utf-8")
         (app / "scripts" / "run_pilot_service.py").write_text(
             "# launcher\n", encoding="utf-8"
+        )
+        (app / "config" / "agents.pilot.example.json").write_text(
+            json.dumps(self.agent_policy, sort_keys=True), encoding="utf-8"
         )
         (legacy / "venv" / "pyvenv.cfg").write_text("home=test\n", encoding="utf-8")
         os.symlink(sys.executable, legacy / "venv" / "bin" / "python")
@@ -171,6 +193,19 @@ class PilotReleaseTests(unittest.TestCase):
 
     def _adopt(self):
         return self.manager.adopt_current(self._legacy(), principal=self.principal)
+
+    @staticmethod
+    def _compatible_policy(registry):
+        report = Mock()
+        report.compatible = True
+        report.to_dict.return_value = {
+            "compatible": True,
+            "release_policy_path": "/release/agents.json",
+            "runtime_policy_path": "/runtime/agents.json",
+            "agents": [],
+            "issues": [],
+        }
+        return report, registry
 
     def _prepare_validate(self, revision=REVISION_B):
         release = self.manager.prepare(revision, principal=self.principal)
@@ -240,8 +275,8 @@ class PilotReleaseTests(unittest.TestCase):
             "virtuoso.pilot_host_verification.validate_pilot_configuration",
             return_value=ConfigValidationReport.create("now", [passed]),
         ), patch(
-            "virtuoso.pilot_host_verification.AgentRegistry.from_file",
-            return_value=registry,
+            "virtuoso.pilot_host_verification.inspect_agent_policy_compatibility",
+            return_value=self._compatible_policy(registry),
         ), patch(
             "virtuoso.pilot_host_verification._matching_processes",
             return_value=set(),
@@ -300,6 +335,93 @@ class PilotReleaseTests(unittest.TestCase):
             self.manager.store.pointer_path.read_bytes(), snapshots["release_pointer"]
         )
 
+    def test_host_verifier_fails_exact_incident_against_active_release(self):
+        adopted = self._adopt()
+        active = Path(adopted.active_prefix)
+        runtime = json.loads(
+            (self.config / "agents.json").read_text(encoding="utf-8")
+        )
+        runtime["agents"]["claude-code"]["fallback"] = ["antigravity"]
+        runtime["agents"]["antigravity"].update({
+            "enabled": True,
+            "capabilities": ["code.modify", "test.write"],
+        })
+        (self.config / "agents.json").write_text(
+            json.dumps(runtime, sort_keys=True), encoding="utf-8"
+        )
+        unit = self.root / "virtuoso.service"
+        unit.write_text(
+            "Environment=HOME=/var/lib/virtuoso/service-home\n"
+            f"Environment=PATH={self.agent_runtime.resolve()}/bin:/usr/bin\n"
+            "KillMode=mixed\n",
+            encoding="utf-8",
+        )
+        settings = SimpleNamespace(
+            repository_root=active / "app",
+            projects_root=self.projects,
+            agent_config=self.config / "agents.json",
+            validation_config=None,
+            remote_delivery_enabled=False,
+            github_pr_enabled=False,
+            web_host="127.0.0.1",
+            web_port=8000,
+        )
+        passed = PilotCheck("configuration", PilotCheckStatus.PASS, "pass", {})
+
+        with patch(
+            "virtuoso.pilot_host_verification.validate_pilot_configuration",
+            return_value=ConfigValidationReport.create("now", [passed]),
+        ), patch(
+            "virtuoso.pilot_host_verification._matching_processes",
+            return_value=set(),
+        ), patch(
+            "virtuoso.pilot_host_verification._is_supervisor_process",
+            return_value=False,
+        ):
+            report = verify_pilot_host(
+                settings,
+                current_pointer=self.pointer,
+                releases_root=self.releases,
+                agent_runtime_root=self.agent_runtime,
+                systemd_unit=unit,
+                service_user=self.service_user,
+                service_group=self.service_group,
+                service_probe=lambda _unit: {
+                    "state": "inactive", "sub_state": "dead",
+                    "result": "success", "main_pid": 0,
+                    "control_group": None, "pids": [],
+                },
+            )
+
+        policy = next(
+            item for item in report.checks
+            if item.name == "agent_policy_compatibility"
+        )
+        self.assertEqual(policy.status, PilotCheckStatus.FAIL)
+        self.assertEqual(
+            policy.details["active_release_id"], adopted.active_release_id
+        )
+        self.assertEqual(
+            policy.details["runtime_policy_path"],
+            str((self.config / "agents.json").resolve()),
+        )
+        self.assertTrue(policy.details["release_identity_tied"])
+        self.assertIn(
+            "agent_enabled_expansion",
+            {item["code"] for item in policy.details["issues"]},
+        )
+        agent_runtime = next(
+            item for item in report.checks if item.name == "agent_runtime"
+        )
+        antigravity = next(
+            item for item in agent_runtime.details["agents"]
+            if item["key"] == "antigravity"
+        )
+        self.assertEqual(agent_runtime.status, PilotCheckStatus.FAIL)
+        self.assertTrue(antigravity["enabled"])
+        self.assertFalse(antigravity["mutation_ready"])
+        self.assertIn("incompatible", antigravity["reason"])
+
     def test_prepare_validate_activate_start_then_verify_release_status_passes(self):
         validation_config = self.config / "validation.json"
         validation_config.write_text(
@@ -353,8 +475,8 @@ class PilotReleaseTests(unittest.TestCase):
             "virtuoso.pilot_host_verification.validate_pilot_configuration",
             return_value=ConfigValidationReport.create("now", [passed]),
         ), patch(
-            "virtuoso.pilot_host_verification.AgentRegistry.from_file",
-            return_value=registry,
+            "virtuoso.pilot_host_verification.inspect_agent_policy_compatibility",
+            return_value=self._compatible_policy(registry),
         ):
             report = verify_pilot_host(
                 settings,
@@ -434,8 +556,8 @@ class PilotReleaseTests(unittest.TestCase):
                 "virtuoso.pilot_host_verification.validate_pilot_configuration",
                 return_value=ConfigValidationReport.create("now", [passed]),
             ), patch(
-                "virtuoso.pilot_host_verification.AgentRegistry.from_file",
-                return_value=registry,
+                "virtuoso.pilot_host_verification.inspect_agent_policy_compatibility",
+                return_value=self._compatible_policy(registry),
             ):
                 report = verify_pilot_host(
                     settings,
@@ -499,6 +621,67 @@ class PilotReleaseTests(unittest.TestCase):
         with self.assertRaises(PilotReleaseError):
             self.manager.validate(bad.release_id, bad.revision, principal=self.principal)
 
+    def test_release_validation_rejects_exact_stale_runtime_agent_policy(self):
+        record = self.manager.prepare(REVISION_B, principal=self.principal)
+        runtime = json.loads(
+            (self.config / "agents.json").read_text(encoding="utf-8")
+        )
+        runtime["agents"]["claude-code"]["fallback"] = ["antigravity"]
+        runtime["agents"]["antigravity"].update({
+            "enabled": True,
+            "capabilities": ["code.modify", "test.write"],
+        })
+        (self.config / "agents.json").write_text(
+            json.dumps(runtime, sort_keys=True), encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(
+            PilotReleaseError,
+            "release_agent_policy_incompatible",
+        ):
+            self.manager.validate(
+                record.release_id, record.revision, principal=self.principal
+            )
+
+        rejected = self.manager.store.get_release(record.release_id)
+        self.assertEqual(
+            rejected.compatibility_status, ReleaseCompatibilityStatus.FAIL
+        )
+        invoked = "\n".join(" ".join(item) for item in self.runner_calls)
+        self.assertNotIn("pilot_preflight.py", invoked)
+
+    def test_previous_release_validator_remains_usable_under_manager_policy_gate(self):
+        def runner(argv, **kwargs):
+            if "validate_pilot_config.py" in " ".join(map(str, argv)):
+                return self._json_result(
+                    argv, {"status": "PASS", "checks": []}
+                )
+            return self._runner(argv, **kwargs)
+
+        manager = self._manager(command_runner=runner)
+        record = manager.prepare(REVISION_B, principal=self.principal)
+
+        result = manager.validate(
+            record.release_id, record.revision, principal=self.principal
+        )
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("agent_policy_compatibility", result["checks"])
+        self.assertEqual(
+            manager.store.get_release(record.release_id).compatibility_status,
+            ReleaseCompatibilityStatus.PASS,
+        )
+
+    def test_config_fingerprint_tracks_runtime_files_not_release_policy(self):
+        original = self.manager._config_fingerprint()
+        (self.config / "operator-note.json").write_text(
+            '{"operator": true}\n', encoding="utf-8"
+        )
+        changed = self.manager._config_fingerprint()
+
+        self.assertNotEqual(original, changed)
+        release = self.manager.prepare(REVISION_B, principal=self.principal)
+        self.assertEqual(release.config_fingerprint, changed)
+
     def test_validation_is_release_local_source_independent_and_read_only(self):
         adopted = self._adopt()
         record = self.manager.prepare(REVISION_B, principal=self.principal)
@@ -523,9 +706,9 @@ class PilotReleaseTests(unittest.TestCase):
             result["checks"],
             [
                 "build_identity", "venv_permissions", "python_runtime",
-                "application_import", "configuration", "agent_runtime",
-                "remote_disabled", "record_readability", "policy_readability",
-                "launcher_contract",
+                "application_import", "configuration",
+                "agent_policy_compatibility", "agent_runtime", "remote_disabled",
+                "record_readability", "policy_readability", "launcher_contract",
             ],
         )
         expected_python = str(prefix / "venv" / "bin" / "python")

@@ -65,8 +65,12 @@ stages a Git archive and venv before atomic placement and does not change the cu
 pointer. Validation runs target Python as `virtuoso`, imports the application, loads
 active configuration through a temporary service-readable environment snapshot with
 the target root, probes agents and disabled remote gates, reads project/policy records,
-and checks the cwd-independent launcher. The compatibility probe is executed from the
-prepared release's own `app/scripts` directory with that release's venv; validation
+and checks the cwd-independent launcher. Before agent probes, it semantically compares
+the actual `VIRTUOSO_AGENT_CONFIG` with the prepared release's immutable pilot
+agent-policy upper bound. A stale operator file that enables a forbidden agent,
+expands capabilities or fallback behavior, or changes an adapter/executable contract
+rejects the release; validation never rewrites `/etc`. The compatibility probe is
+executed from the prepared release's own `app/scripts` directory with that release's venv; validation
 never reads a developer checkout or ambient `PYTHONPATH`. Validation deletes the
 temporary snapshot and reports incompatibility instead of migrating. A target that
 predates the release-local probe contract must be superseded by a compatible release
@@ -80,9 +84,14 @@ sudo python3 scripts/release_pilot.py activate \
 ```
 
 Activation rechecks maintenance, inactive service, backup, config fingerprint,
-validation, exact pointer and settled journals. It writes intent, atomically replaces
-`/opt/virtuoso-current`, records active/previous releases, then commits. It never
-starts the service. After an interruption:
+semantic agent-policy compatibility against the exact target, validation, exact
+pointer and settled journals. The fingerprint is a canonical hash of the names and
+SHA-256 content digests of every regular file directly in the shared config directory;
+it detects byte changes between validation and activation but does not itself express
+semantic compatibility or include release-local templates. It writes intent,
+atomically replaces `/opt/virtuoso-current`, records active/previous releases, then commits. It never
+starts the service. Startup validation and registry construction repeat the semantic
+policy check to close the post-activation/restart drift window. After an interruption:
 
 ```bash
 sudo python3 scripts/release_pilot.py status

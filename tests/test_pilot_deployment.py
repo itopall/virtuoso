@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -83,16 +84,22 @@ class PilotDeploymentTests(unittest.TestCase):
     def _settings(self):
         config = self.root / "config"
         config.mkdir(exist_ok=True)
+        claude = self.root / "claude"
+        if not claude.exists():
+            os.symlink(shutil.which("true"), claude)
         agents = {
             "schema_version": 1,
-            "default_agent": "fake",
+            "default_agent": "claude-code",
             "agents": {
-                "fake": {
+                "claude-code": {
                     "adapter": "virtuoso.agents.claude:ClaudeAdapter",
-                    "display_name": "Fake",
+                    "display_name": "Fake Claude",
                     "enabled": True,
-                    "executable": "true",
+                    "executable": str(claude),
                     "timeout_seconds": 1,
+                    "capabilities": ["code.modify"],
+                    "fallback": [],
+                    "fallback_on": [],
                 }
             },
         }

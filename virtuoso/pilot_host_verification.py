@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
-from virtuoso.agents.registry import AgentRegistry
+from virtuoso.agents.policy import inspect_agent_policy_compatibility
 from virtuoso.core.pilot import (
     DeploymentIdentity,
     HostPreflightReport,
@@ -398,6 +398,47 @@ def verify_pilot_host(
          "operation_issue_count": len(operation_issues),
          "operation_issues": operation_issue_details},
     ))
+    configured_repository = Path(
+        getattr(settings, "repository_root", pointer_target or Path("."))
+    ).resolve()
+    release_policy_path = (
+        pointer_target / "app" / "config" / "agents.pilot.example.json"
+        if pointer_target is not None
+        else configured_repository / "config" / "agents.pilot.example.json"
+    )
+    policy_compatibility, compatible_runtime_registry = (
+        inspect_agent_policy_compatibility(
+            settings.agent_config,
+            release_policy_path=release_policy_path,
+        )
+    )
+    agent_policy_ok = bool(
+        identity_ok and release_ok and policy_compatibility.compatible
+    )
+    policy_details = policy_compatibility.to_dict()
+    policy_details.update({
+        "active_release_id": (
+            durable_pointer.active_release_id if durable_pointer else None
+        ),
+        "active_revision": (
+            durable_pointer.active_revision if durable_pointer else None
+        ),
+        "active_release_app": (
+            str(pointer_target / "app") if pointer_target else None
+        ),
+        "configured_repository_root": str(configured_repository),
+        "release_identity_tied": bool(identity_ok and release_ok),
+    })
+    checks.append(_check(
+        "agent_policy_compatibility",
+        agent_policy_ok,
+        (
+            "Actual runtime agent policy is within the active release security baseline."
+            if agent_policy_ok
+            else "Actual runtime agent policy is incompatible with, or cannot be tied to, the active release security baseline."
+        ),
+        policy_details,
+    ))
     unfinished = [item.operation_id for item in operations if item.status == "started"]
     checks.append(_check(
         "unfinished_release_operations", not unfinished,
@@ -485,9 +526,23 @@ def verify_pilot_host(
     unavailable = []
     agents = []
     try:
-        registry = AgentRegistry.from_file(settings.agent_config)
+        registry = compatible_runtime_registry
+        if registry is None:
+            raise ValueError("runtime_agent_policy_unreadable")
         for definition in registry.definitions(enabled_only=False):
             declared = tuple(definition.capabilities)
+            if not agent_policy_ok:
+                agents.append({
+                    "key": definition.key,
+                    "enabled": definition.enabled,
+                    "version": None,
+                    "available": False,
+                    "capabilities": [item.value for item in declared],
+                    "mutation_ready": False,
+                    "runtime_count": len(definition.runtime_requirements),
+                    "reason": "incompatible with active release agent policy",
+                })
+                continue
             if not definition.enabled:
                 agents.append({
                     "key": definition.key,
@@ -518,6 +573,8 @@ def verify_pilot_host(
                 "runtime_count": len(runtime),
                 "reason": capability.reason,
             })
+        if not agent_policy_ok:
+            unavailable.append("agent_policy_incompatible")
     except (OSError, ValueError) as error:
         unavailable.append("configuration")
         agents.append({"error": str(error)[:200]})

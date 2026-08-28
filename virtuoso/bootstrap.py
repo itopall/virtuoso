@@ -1,8 +1,10 @@
 """Composition root for gateways; infrastructure choices stay out of core."""
 
+from pathlib import Path
 from typing import Optional
 
-from .agents.registry import AgentRegistry
+from .agents.policy import load_compatible_agent_registry
+from .agents.registry import default_agent_config_path
 from .analyzers.registry import AnalyzerRegistry
 from .reviewers.registry import ReviewerRegistry
 from .planners.registry import PlannerRegistry
@@ -30,6 +32,12 @@ from .remote.github import GhCliPullRequestProvider
 def create_service(
     settings: Settings, *, vcs: Optional[VCSAdapter] = None, auto_vcs: bool = True
 ) -> CoordinationService:
+    release_local_agent_config = default_agent_config_path().resolve()
+    selected_agent_baseline = (
+        release_local_agent_config
+        if Path(settings.agent_config).resolve() == release_local_agent_config
+        else None
+    )
     selected_vcs = vcs
     if selected_vcs is None and auto_vcs:
         try:
@@ -80,7 +88,13 @@ def create_service(
     return CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
-        agent_registry=AgentRegistry.from_file(settings.agent_config),
+        # Use the exact registry instance that passed the immutable release
+        # policy upper-bound check. Re-reading after checking would create a
+        # config-change race before routing becomes authoritative.
+        agent_registry=load_compatible_agent_registry(
+            settings.agent_config,
+            release_policy_path=selected_agent_baseline,
+        ),
         plugin_roots=[settings.plugin_root],
         vcs=selected_vcs,
         max_upload_bytes=settings.max_upload_bytes,

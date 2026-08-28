@@ -17,6 +17,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Mapping, Optional, Sequence
 
+from virtuoso.agents.policy import inspect_agent_policy_compatibility
+from virtuoso.configuration import Settings
 from virtuoso.core.authorization import (
     AuthorizationService,
     Capability,
@@ -190,6 +192,9 @@ class PilotReleaseManager:
             ):
                 raise PilotReleaseError("release_build_identity_incompatible")
             checks.append("build_identity")
+            # Compare the shared operator policy to this target release's own
+            # immutable baseline before invoking any configured agent probes.
+            self._require_agent_policy_compatibility(prefix)
             environment = self._release_environment(prefix)
             self._verify_venv_permissions(prefix / "venv")
             checks.append("venv_permissions")
@@ -221,9 +226,19 @@ class PilotReleaseManager:
                 env=environment,
             )
             config_report = json.loads(config_result.stdout)
+            policy_check = next(
+                (
+                    item
+                    for item in config_report.get("checks", [])
+                    if item.get("name") == "agent_policy_compatibility"
+                ),
+                None,
+            )
+            if policy_check is not None and policy_check.get("status") != "PASS":
+                raise PilotReleaseError("release_agent_policy_incompatible")
             if config_report.get("status") == "FAIL":
                 raise PilotReleaseError("release_configuration_incompatible")
-            checks.append("configuration")
+            checks.extend(("configuration", "agent_policy_compatibility"))
             preflight_result = self._run_as_service(
                 (
                     str(prefix / "venv" / "bin" / "python"),
@@ -316,7 +331,8 @@ class PilotReleaseManager:
                     raise PilotReleaseError("rollback_target_must_be_superseded")
             elif record.status != PilotReleaseStatus.PREPARED:
                 raise PilotReleaseError("release_status_not_prepared")
-            self._verified_release_prefix(record)
+            prefix = self._verified_release_prefix(record)
+            self._require_agent_policy_compatibility(prefix)
             self._require_settled_journals()
             previous = self.store.get_release(pointer.active_release_id)
             if self._pointer_target() != Path(previous.prefix):
@@ -715,6 +731,24 @@ class PilotReleaseManager:
         if "virtuoso.env" not in entries:
             raise PilotReleaseError("release_environment_missing")
         return canonical_fingerprint({"files": entries})
+
+    def _require_agent_policy_compatibility(self, prefix: Path) -> None:
+        values = dict(os.environ)
+        values.update(parse_env_file(self.config_dir / "virtuoso.env"))
+        values["VIRTUOSO_REPOSITORY_ROOT"] = str(prefix / "app")
+        values["VIRTUOSO_PROJECTS_ROOT"] = str(self.projects_root)
+        settings = Settings.from_environment(values)
+        report, _ = inspect_agent_policy_compatibility(
+            settings.agent_config,
+            release_policy_path=(
+                prefix / "app" / "config" / "agents.pilot.example.json"
+            ),
+        )
+        if not report.compatible:
+            codes = ",".join(item.code for item in report.issues[:5])
+            raise PilotReleaseError(
+                f"release_agent_policy_incompatible:{codes or 'unknown'}"
+            )
 
     def _release_environment(self, prefix: Path) -> dict[str, str]:
         values = dict(os.environ)

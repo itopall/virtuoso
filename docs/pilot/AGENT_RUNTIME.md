@@ -100,6 +100,13 @@ no Antigravity task capabilities. This is a security policy decision, not an
 installation or authentication failure. Explicit Antigravity mutation requests
 fail during capability routing before a workspace or process is created.
 
+`/etc/virtuoso/agents.json` remains operator-owned and is not silently replaced
+by release activation. It must nevertheless remain within the active release's
+immutable agent-policy upper bound. A stale file that enables Antigravity or
+restores its mutation capabilities/fallback eligibility blocks release
+validation, activation, and service registry initialization; host verification
+reports the actual runtime path and semantic mismatch.
+
 Claude Code and Codex remain the mutation-capable pilot agents. Claude's bounded
 fallback chain uses Codex for configured quota or availability failures; it does
 not fall back to Antigravity. Do not compensate with

@@ -10,6 +10,35 @@ typed schemas, scans current project-policy pointers, checks upper-bound gates,
 and warns when an example authorization file is still selected. It never prints
 secret environment values.
 
+## Configuration ownership and agent security baseline
+
+Files under `/etc/virtuoso` are shared, privileged, operator-owned runtime
+configuration. Clean installation creates missing files from release templates;
+installation retry and application release activation do not overwrite existing
+files. Authorization, validation, retention, analyzer, reviewer, and planner
+changes therefore remain explicit operator operations with their existing typed
+validation and authorization boundaries.
+
+Agent policy has an additional release compatibility contract because it grants
+execution and mutation eligibility. The immutable
+`config/agents.pilot.example.json` shipped in each release is a security upper
+bound, while `VIRTUOSO_AGENT_CONFIG` remains the operator-owned active policy.
+The active policy may disable agents, remove capabilities or fallback behavior,
+choose another release-permitted enabled default, use a different absolute
+runtime root with the same executable identities, or strengthen runtime minimum
+versions. It may not enable a release-disabled agent, add capabilities or
+fallback triggers, change an adapter/provisioning contract, remove a required
+runtime probe, or substitute a different executable identity.
+
+This is a semantic comparison rather than file equality: display names,
+timeouts, priorities, roles, and installation-specific absolute runtime roots
+can legitimately differ. Unknown operator extensions are accepted only while
+inert (disabled, with no capabilities or fallback). A parsing or compatibility
+error is fatal. Release validation and activation check the target release's
+own baseline; systemd pre-start validation and service registry construction
+repeat the check so a post-validation `/etc` change cannot silently broaden
+routing.
+
 ## Validation policy
 
 `VIRTUOSO_VALIDATION_CONFIG` selects an operator-controlled JSON profile. Every
