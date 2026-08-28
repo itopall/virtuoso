@@ -232,6 +232,9 @@ if [[ $install_systemd == 1 ]]; then
   install -o root -g root -m 0644 \
     "$prefix/app/deploy/systemd/virtuoso.service" \
     /etc/systemd/system/virtuoso.service
+  install -o root -g root -m 0755 \
+    "$prefix/app/deploy/virtuoso-pilot" \
+    /usr/local/sbin/virtuoso-pilot
   systemctl daemon-reload
 fi
 if [[ $enable_service == 1 ]]; then systemctl enable virtuoso.service; fi

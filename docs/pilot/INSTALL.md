@@ -61,6 +61,12 @@ sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/pilot_p
 sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/validate_pilot_config.py --env-file /etc/virtuoso/virtuoso.env
 ```
 
+With `--install-systemd`, the installer also installs the fixed root-owned
+`/usr/local/sbin/virtuoso-pilot` launcher. It dispatches only to the active
+release's `scripts/virtuoso_pilot.py`; it does not accept an executable or
+service name. See [RELEASES.md](RELEASES.md) for deploy planning, explicit
+configuration-migration authorization, and recovery states.
+
 The installer exports the exact Git revision into a prefix-adjacent staging
 directory, builds and relocates the venv launchers, renders the canonical
 contained paths, then atomically commits the prefix. Staging is removed on

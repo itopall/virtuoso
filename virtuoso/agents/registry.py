@@ -95,7 +95,12 @@ class AgentRegistry:
                 payload = json.load(handle)
         except (OSError, json.JSONDecodeError) as error:
             raise AgentConfigError(f"Cannot read agent config {path}: {error}") from error
-        if payload.get("schema_version") != 1:
+        return cls.from_mapping(payload)
+
+    @classmethod
+    def from_mapping(cls, payload) -> "AgentRegistry":
+        """Build a registry from an already decoded policy document."""
+        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
             raise AgentConfigError("Agent config schema_version must be 1")
         raw_agents = payload.get("agents")
         if not isinstance(raw_agents, dict) or not raw_agents:

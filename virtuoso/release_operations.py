@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import Callable, Mapping, Optional, Sequence
 
 from virtuoso.agents.policy import inspect_agent_policy_compatibility
+from virtuoso.agents.registry import AgentRegistry
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import (
     AuthorizationService,
@@ -124,7 +125,7 @@ class PilotReleaseManager:
 
     def prepare(self, revision: str, *, principal: Principal) -> PilotReleaseRecord:
         self._require_mutation_controls(principal)
-        exact_revision = self.revision_resolver(str(revision).lower())
+        exact_revision = self.resolve_revision(revision)
         if not REVISION_PATTERN.fullmatch(exact_revision):
             raise PilotReleaseError("release_revision_not_exact")
         identity = self._deployment_identity()
@@ -171,6 +172,30 @@ class PilotReleaseManager:
                 PilotReleaseStatus.PREPARED,
             )
             return self.store.write_release(record)
+
+    def resolve_revision(self, revision: str) -> str:
+        """Resolve only an exact full commit revision through the configured seam."""
+        value = str(revision).lower()
+        if not REVISION_PATTERN.fullmatch(value):
+            raise PilotReleaseError("release_revision_must_be_full_hex")
+        exact = self.revision_resolver(value)
+        if exact != value or not REVISION_PATTERN.fullmatch(exact):
+            raise PilotReleaseError("release_revision_resolution_mismatch")
+        return exact
+
+    def revision_agent_policy(self, revision: str) -> Mapping[str, object]:
+        """Read and validate the immutable pilot policy from an exact commit."""
+        exact = self.resolve_revision(revision)
+        result = self.command_runner((
+            "git", "-C", str(self.source_root), "show",
+            f"{exact}:config/agents.pilot.example.json",
+        ))
+        try:
+            payload = json.loads(result.stdout)
+            AgentRegistry.from_mapping(payload)
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise PilotReleaseError("release_revision_agent_policy_invalid") from error
+        return payload
 
     def validate(self, release_id: str, revision: str, *, principal: Principal):
         self._require_operator(principal)

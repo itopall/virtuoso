@@ -6,6 +6,19 @@ deployment identity.
 
 ## Update sequence
 
+For normal updates use the transaction planner and orchestrator documented in
+[RELEASES.md](RELEASES.md):
+
+```bash
+sudo virtuoso-pilot --json deploy <full-40-character-revision> --plan
+sudo virtuoso-pilot deploy <full-40-character-revision>
+```
+
+If the first command reports an auto-proposable agent-policy narrowing, review it
+and repeat the deploy with `--approve-config-migration`. The detailed sequence
+below describes the gates composed by that command and remains the manual recovery
+reference, not the normal deployment UX.
+
 1. Enter maintenance and wait for all work to settle.
 2. Create and verify a backup; complete a restore drill when due.
 3. Stop `virtuoso.service` and confirm it is inactive.

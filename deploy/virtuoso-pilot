@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+exec /opt/virtuoso-current/venv/bin/python \
+  /opt/virtuoso-current/app/scripts/virtuoso_pilot.py "$@"

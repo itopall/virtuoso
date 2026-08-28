@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +62,27 @@ class AgentPolicyCompatibilityError(AgentConfigError):
         super().__init__(f"runtime_agent_policy_incompatible:{codes or 'unknown'}")
 
 
+@dataclass(frozen=True)
+class AgentPolicyMigrationPlan:
+    required: bool
+    auto_proposable: bool
+    compatibility: AgentPolicyCompatibility
+    proposed_policy: Optional[Mapping[str, Any]]
+    changes: Tuple[Mapping[str, Any], ...]
+    blockers: Tuple[str, ...]
+    proposed_fingerprint: Optional[str]
+
+    def to_dict(self) -> dict:
+        return {
+            "required": self.required,
+            "auto_proposable": self.auto_proposable,
+            "compatibility": self.compatibility.to_dict(),
+            "changes": [dict(item) for item in self.changes],
+            "blockers": list(self.blockers),
+            "proposed_fingerprint": self.proposed_fingerprint,
+        }
+
+
 def release_agent_policy_path() -> Path:
     """Return the immutable pilot policy shipped beside the running code."""
     return Path(__file__).resolve().parents[2] / "config" / "agents.pilot.example.json"
@@ -108,6 +132,23 @@ def inspect_agent_policy_compatibility(
             release_path, runtime_path, release_registry, None, (), issues
         ), None
 
+    return inspect_agent_policy_registries(
+        release_registry,
+        runtime_registry,
+        release_policy_path=str(release_path),
+        runtime_policy_path=str(runtime_path),
+    )
+
+
+def inspect_agent_policy_registries(
+    release_registry: AgentRegistry,
+    runtime_registry: AgentRegistry,
+    *,
+    release_policy_path: str,
+    runtime_policy_path: str,
+) -> tuple[AgentPolicyCompatibility, AgentRegistry]:
+    """Compare validated registries without depending on filesystem staging."""
+    issues = []
     release = {
         item.key: item
         for item in release_registry.definitions(enabled_only=False)
@@ -148,13 +189,165 @@ def inspect_agent_policy_compatibility(
             runtime_registry.default_agent,
         ))
     return _report(
-        release_path,
-        runtime_path,
+        Path(release_policy_path),
+        Path(runtime_policy_path),
         release_registry,
         runtime_registry,
         tuple(agent_details),
         issues,
     ), runtime_registry
+
+
+def inspect_agent_policy_mappings(
+    runtime_policy: Mapping[str, Any],
+    release_policy: Mapping[str, Any],
+    *,
+    runtime_policy_path: str = "runtime:agents.json",
+    release_policy_path: str = "release:agents.pilot.example.json",
+) -> tuple[AgentPolicyCompatibility, Optional[AgentRegistry]]:
+    """Validate and compare decoded policy documents without writing temp files."""
+    try:
+        release_registry = AgentRegistry.from_mapping(copy.deepcopy(dict(release_policy)))
+    except (TypeError, ValueError) as error:
+        issue = AgentPolicyIssue(
+            "release_policy_invalid", None, "policy",
+            "valid release-owned agent policy", str(error)[:300],
+        )
+        return _report(
+            Path(release_policy_path), Path(runtime_policy_path), None, None, (), (issue,)
+        ), None
+    try:
+        runtime_registry = AgentRegistry.from_mapping(copy.deepcopy(dict(runtime_policy)))
+    except (TypeError, ValueError) as error:
+        issue = AgentPolicyIssue(
+            "runtime_policy_invalid", None, "policy",
+            "valid operator-owned agent policy", str(error)[:300],
+        )
+        return _report(
+            Path(release_policy_path), Path(runtime_policy_path),
+            release_registry, None, (), (issue,),
+        ), None
+    return inspect_agent_policy_registries(
+        release_registry,
+        runtime_registry,
+        release_policy_path=release_policy_path,
+        runtime_policy_path=runtime_policy_path,
+    )
+
+
+def plan_safe_agent_policy_narrowing(
+    runtime_policy: Mapping[str, Any],
+    release_policy: Mapping[str, Any],
+    *,
+    runtime_policy_path: str = "runtime:agents.json",
+    release_policy_path: str = "release:agents.pilot.example.json",
+) -> AgentPolicyMigrationPlan:
+    """Propose only removal of authority from a valid runtime agent policy."""
+    compatibility, _ = inspect_agent_policy_mappings(
+        runtime_policy,
+        release_policy,
+        runtime_policy_path=runtime_policy_path,
+        release_policy_path=release_policy_path,
+    )
+    if compatibility.compatible:
+        return AgentPolicyMigrationPlan(
+            False, True, compatibility, None, (), (), None
+        )
+    safely_narrowable = {
+        "agent_enabled_expansion",
+        "capability_expansion",
+        "fallback_expansion",
+        "fallback_trigger_expansion",
+        "agent_not_permitted",
+    }
+    blockers = tuple(sorted({
+        item.code for item in compatibility.issues
+        if item.code not in safely_narrowable
+    }))
+    if blockers:
+        return AgentPolicyMigrationPlan(
+            True, False, compatibility, None, (), blockers, None
+        )
+
+    proposed = copy.deepcopy(dict(runtime_policy))
+    proposed_agents = proposed.get("agents")
+    release_agents = release_policy.get("agents")
+    if not isinstance(proposed_agents, dict) or not isinstance(release_agents, Mapping):
+        return AgentPolicyMigrationPlan(
+            True, False, compatibility, None, (), ("policy_shape_ambiguous",), None
+        )
+    changes = []
+    for key in sorted(proposed_agents):
+        active = proposed_agents[key]
+        baseline = release_agents.get(key)
+        if not isinstance(active, dict):
+            return AgentPolicyMigrationPlan(
+                True, False, compatibility, None, (), ("policy_shape_ambiguous",), None
+            )
+        if not isinstance(baseline, Mapping):
+            for field, narrowed in (
+                ("enabled", False), ("capabilities", []),
+                ("fallback", []), ("fallback_on", []),
+            ):
+                before = active.get(field, [] if field != "enabled" else True)
+                if before != narrowed:
+                    changes.append(_migration_change(key, field, before, narrowed))
+                    active[field] = narrowed
+            continue
+        if bool(active.get("enabled", True)) and not bool(baseline.get("enabled", True)):
+            changes.append(_migration_change(key, "enabled", True, False))
+            active["enabled"] = False
+        for field in ("capabilities", "fallback", "fallback_on"):
+            before = active.get(field, [])
+            allowed = baseline.get(field, [])
+            if not isinstance(before, list) or not isinstance(allowed, list):
+                return AgentPolicyMigrationPlan(
+                    True, False, compatibility, None, (), ("policy_shape_ambiguous",), None
+                )
+            allowed_set = set(allowed)
+            seen = set()
+            narrowed = []
+            for value in before:
+                if value in allowed_set and value not in seen:
+                    narrowed.append(value)
+                    seen.add(value)
+            if narrowed != before:
+                changes.append(_migration_change(key, field, before, narrowed))
+                active[field] = narrowed
+
+    proposed_report, _ = inspect_agent_policy_mappings(
+        proposed,
+        release_policy,
+        runtime_policy_path=runtime_policy_path,
+        release_policy_path=release_policy_path,
+    )
+    if not proposed_report.compatible:
+        remaining = tuple(sorted({item.code for item in proposed_report.issues}))
+        return AgentPolicyMigrationPlan(
+            True, False, compatibility, None, tuple(changes), remaining, None
+        )
+    encoded = json.dumps(
+        proposed, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return AgentPolicyMigrationPlan(
+        True,
+        True,
+        compatibility,
+        proposed,
+        tuple(changes),
+        (),
+        "sha256:" + hashlib.sha256(encoded).hexdigest(),
+    )
+
+
+def _migration_change(agent: str, field: str, before: Any, after: Any) -> dict:
+    return {
+        "agent": agent,
+        "field": field,
+        "before": before,
+        "after": after,
+        "direction": "narrow",
+    }
 
 
 def load_compatible_agent_registry(

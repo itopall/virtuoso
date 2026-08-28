@@ -21,6 +21,7 @@ PATTERNS = (
     "test_requirements.py",
     "test_worktree_execution.py",
     "test_pilot_deployment.py",
+    "test_pilot_deploy_orchestrator.py",
 )
 
 
