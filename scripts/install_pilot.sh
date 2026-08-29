@@ -142,6 +142,10 @@ tar -xf "$archive" -C "$payload/app"
   --requirement "$payload/app/requirements.txt"
 
 mkdir -p "$stage_root/rendered" "$stage_root/identity"
+"$payload/venv/bin/python" "$payload/app/scripts/render_pilot_release_trust.py" \
+  --source "$source_root" \
+  --revision "$revision" \
+  --output "$stage_root/rendered/release-trust.json"
 "$payload/venv/bin/python" "$payload/app/scripts/render_pilot_install_config.py" \
   --prefix "$prefix" \
   --current-pointer "$current_pointer" \
@@ -199,6 +203,13 @@ else
   chown root:"$service_group" "$active_authorization"
   chmod 0640 "$active_authorization"
 fi
+release_trust=$config_dir/release-trust.json
+[[ ! -L $release_trust ]] || fail "release trust policy symlink is not allowed: $release_trust"
+if [[ -e $release_trust ]]; then
+  fail "release trust policy already exists; preserve and review it explicitly"
+fi
+install -o root -g root -m 0600 \
+  "$stage_root/rendered/release-trust.json" "$release_trust"
 
 # Mutable state belongs only to the service account. Do not recursively chown
 # project repositories or unrelated host trees.

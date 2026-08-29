@@ -62,9 +62,12 @@ sudo -u virtuoso /opt/virtuoso/venv/bin/python /opt/virtuoso/app/scripts/validat
 ```
 
 With `--install-systemd`, the installer also installs the fixed root-owned
-`/usr/local/sbin/virtuoso-pilot` launcher. It dispatches only to the active
-release's `scripts/virtuoso_pilot.py`; it does not accept an executable or
-service name. See [RELEASES.md](RELEASES.md) for deploy planning, explicit
+`/usr/local/sbin/virtuoso-pilot` launcher and root-only
+`/etc/virtuoso/release-trust.json`. The launcher accepts only the deployment
+grammar, snapshots the exact trusted Git object into a root-only temporary
+repository, and dispatches to the active release's `scripts/virtuoso_pilot.py`.
+It does not accept an executable, service name, source path, or configuration
+path. See [RELEASES.md](RELEASES.md) for deploy planning, explicit
 configuration-migration authorization, and recovery states.
 
 The installer exports the exact Git revision into a prefix-adjacent staging

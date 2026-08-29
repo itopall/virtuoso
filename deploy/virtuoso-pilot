@@ -1,5 +1,364 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/python3
+"""Fixed privileged launcher for controlled Virtuoso pilot deployments."""
 
-exec /opt/virtuoso-current/venv/bin/python \
-  /opt/virtuoso-current/app/scripts/virtuoso_pilot.py "$@"
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Mapping, Sequence
+
+
+REVISION_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+TRUST_POLICY = Path("/etc/virtuoso/release-trust.json")
+CURRENT_POINTER = Path("/opt/virtuoso-current")
+RELEASES_ROOT = Path("/opt/virtuoso-releases")
+ACTIVE_PYTHON = CURRENT_POINTER / "venv/bin/python"
+ACTIVE_CLI = CURRENT_POINTER / "app/scripts/virtuoso_pilot.py"
+GIT = Path("/usr/bin/git")
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 20_000
+
+
+class LauncherError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Invocation:
+    revision: str
+    json_output: bool = False
+    plan: bool = False
+    approve_config_migration: bool = False
+
+
+@dataclass(frozen=True)
+class TrustRecord:
+    source_repository: Path
+    revision: str
+    tree: str
+    commit_sha256: str
+    archive_sha256: str
+
+
+def usage(stream=sys.stdout) -> None:
+    print(
+        "Usage:\n"
+        "  virtuoso-pilot --help\n"
+        "  virtuoso-pilot [--json] deploy <full-40-character-revision> [--plan]\n"
+        "  virtuoso-pilot [--json] deploy <full-40-character-revision> "
+        "[--approve-config-migration]",
+        file=stream,
+    )
+
+
+def parse_invocation(argv: Sequence[str]) -> Invocation | None:
+    values = list(argv)
+    if values in (["--help"], ["-h"]):
+        return None
+    json_output = bool(values and values[0] == "--json")
+    if json_output:
+        values.pop(0)
+    if len(values) < 2 or values[0] != "deploy":
+        raise LauncherError("launcher_accepts_only_deploy")
+    revision = values[1]
+    if not REVISION_RE.fullmatch(revision):
+        raise LauncherError("deployment_revision_must_be_full_lowercase_hex")
+    flags = values[2:]
+    allowed = {"--plan", "--approve-config-migration"}
+    if any(value not in allowed for value in flags) or len(flags) != len(set(flags)):
+        raise LauncherError("launcher_argument_not_allowed")
+    if "--plan" in flags and "--approve-config-migration" in flags:
+        raise LauncherError("plan_cannot_approve_config_migration")
+    return Invocation(
+        revision=revision,
+        json_output=json_output,
+        plan="--plan" in flags,
+        approve_config_migration="--approve-config-migration" in flags,
+    )
+
+
+def _read_controlled_json(path: Path, *, expected_uid: int = 0) -> Mapping[str, object]:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise LauncherError("release_trust_policy_unavailable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or metadata.st_mode & 0o022
+            or metadata.st_nlink != 1
+        ):
+            raise LauncherError("release_trust_policy_not_root_controlled")
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = -1
+            payload = json.load(handle)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise LauncherError("release_trust_policy_invalid_json") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not isinstance(payload, dict):
+        raise LauncherError("release_trust_policy_invalid")
+    return payload
+
+
+def load_trust_record(
+    revision: str, *, policy_path: Path = TRUST_POLICY, expected_uid: int = 0
+) -> TrustRecord:
+    payload = _read_controlled_json(policy_path, expected_uid=expected_uid)
+    if set(payload) != {"schema_version", "source_repository", "revisions"}:
+        raise LauncherError("release_trust_policy_fields_invalid")
+    if payload.get("schema_version") != 1:
+        raise LauncherError("release_trust_policy_schema_unsupported")
+    source_value = payload.get("source_repository")
+    revisions = payload.get("revisions")
+    if not isinstance(source_value, str) or not isinstance(revisions, dict):
+        raise LauncherError("release_trust_policy_invalid")
+    source = Path(source_value)
+    if not source.is_absolute() or source == Path("/"):
+        raise LauncherError("release_source_must_be_nonroot_absolute_path")
+    raw = revisions.get(revision)
+    if not isinstance(raw, dict) or set(raw) != {
+        "tree", "commit_sha256", "archive_sha256"
+    }:
+        raise LauncherError("deployment_revision_not_trusted")
+    tree = raw.get("tree")
+    commit_sha256 = raw.get("commit_sha256")
+    archive_sha256 = raw.get("archive_sha256")
+    if (
+        not isinstance(tree, str) or not REVISION_RE.fullmatch(tree)
+        or not isinstance(commit_sha256, str) or not SHA256_RE.fullmatch(commit_sha256)
+        or not isinstance(archive_sha256, str) or not SHA256_RE.fullmatch(archive_sha256)
+    ):
+        raise LauncherError("release_trust_record_invalid")
+    return TrustRecord(source, revision, tree, commit_sha256, archive_sha256)
+
+
+def _safe_environment() -> dict[str, str]:
+    return {
+        "HOME": "/root",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+
+
+def _git(
+    source: Path, *arguments: str, binary: bool = False,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [
+                str(GIT), "-c", "core.hooksPath=/dev/null",
+                "-c", "core.fsmonitor=false", "-C", str(source), *arguments,
+            ],
+            check=True,
+            input=input_bytes,
+            text=not binary,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_safe_environment(),
+            timeout=300,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LauncherError("trusted_release_git_operation_failed") from error
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_member_path(name: str) -> PurePosixPath:
+    value = PurePosixPath(name)
+    if (
+        not name or value.is_absolute()
+        or any(part in {"", ".", "..", ".git"} for part in value.parts)
+    ):
+        raise LauncherError("trusted_release_archive_path_rejected")
+    return value
+
+
+def _extract_verified_archive(archive: Path, destination: Path) -> None:
+    seen: set[PurePosixPath] = set()
+    total = 0
+    directories: list[Path] = []
+    try:
+        with tarfile.open(archive, "r:") as bundle:
+            members = bundle.getmembers()
+            if len(members) > MAX_ARCHIVE_MEMBERS:
+                raise LauncherError("trusted_release_archive_too_many_members")
+            for member in members:
+                relative = _safe_member_path(member.name)
+                if relative in seen:
+                    raise LauncherError("trusted_release_archive_duplicate_path")
+                seen.add(relative)
+                target = destination.joinpath(*relative.parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=False)
+                    directories.append(target)
+                    continue
+                if not member.isfile():
+                    raise LauncherError("trusted_release_archive_type_rejected")
+                total += member.size
+                if total > MAX_ARCHIVE_BYTES:
+                    raise LauncherError("trusted_release_archive_too_large")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = bundle.extractfile(member)
+                if source is None:
+                    raise LauncherError("trusted_release_archive_member_unreadable")
+                descriptor = os.open(
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                )
+                with os.fdopen(descriptor, "wb") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    output.flush()
+                    os.fsync(output.fileno())
+                target.chmod(0o755 if member.mode & 0o111 else 0o644)
+            for target in reversed(directories):
+                target.chmod(0o755)
+    except (OSError, tarfile.TarError) as error:
+        raise LauncherError("trusted_release_archive_invalid") from error
+
+
+def build_trusted_snapshot(record: TrustRecord, workspace: Path) -> Path:
+    source = record.source_repository
+    if not (source / ".git").is_dir():
+        raise LauncherError("trusted_release_source_not_git_checkout")
+    resolved = _git(source, "rev-parse", "--verify", f"{record.revision}^{{commit}}")
+    if resolved.stdout.strip().lower() != record.revision:
+        raise LauncherError("trusted_release_revision_resolution_mismatch")
+    commit = _git(source, "cat-file", "commit", record.revision, binary=True).stdout
+    if not isinstance(commit, bytes) or hashlib.sha256(commit).hexdigest() != record.commit_sha256:
+        raise LauncherError("trusted_release_commit_digest_mismatch")
+    try:
+        first_line = commit.splitlines()[0].decode("ascii", errors="strict")
+    except (IndexError, UnicodeError) as error:
+        raise LauncherError("trusted_release_commit_invalid") from error
+    if first_line != f"tree {record.tree}":
+        raise LauncherError("trusted_release_tree_mismatch")
+    archive = workspace / "release.tar"
+    _git(source, "archive", "--format=tar", f"--output={archive}", record.revision)
+    if _hash_file(archive) != record.archive_sha256:
+        raise LauncherError("trusted_release_archive_digest_mismatch")
+
+    snapshot = workspace / "source"
+    snapshot.mkdir(mode=0o700)
+    _extract_verified_archive(archive, snapshot)
+    _git(snapshot, "init", "--quiet")
+    _git(snapshot, "add", "--force", "--all", "--", ".")
+    if _git(snapshot, "write-tree").stdout.strip().lower() != record.tree:
+        raise LauncherError("trusted_release_snapshot_tree_mismatch")
+    written = _git(
+        snapshot, "hash-object", "-t", "commit", "-w", "--stdin",
+        binary=True, input_bytes=commit,
+    ).stdout
+    if not isinstance(written, bytes) or written.decode("ascii").strip() != record.revision:
+        raise LauncherError("trusted_release_snapshot_commit_mismatch")
+    _git(snapshot, "update-ref", "refs/heads/trusted-release", record.revision)
+    _git(snapshot, "symbolic-ref", "HEAD", "refs/heads/trusted-release")
+    return snapshot
+
+
+def _safe_active_runtime() -> tuple[Path, Path | None]:
+    try:
+        release = CURRENT_POINTER.resolve(strict=True)
+        release.relative_to(RELEASES_ROOT)
+        release_metadata = release.stat()
+        python = ACTIVE_PYTHON.resolve(strict=True)
+        python_metadata = python.stat()
+    except (OSError, ValueError) as error:
+        raise LauncherError("active_release_entrypoint_invalid") from error
+    if (
+        release.parent != RELEASES_ROOT
+        or release_metadata.st_uid != 0
+        or release_metadata.st_mode & 0o022
+        or python_metadata.st_uid != 0
+        or python_metadata.st_mode & 0o022
+        or not stat.S_ISREG(python_metadata.st_mode)
+    ):
+        raise LauncherError("active_release_entrypoint_not_root_controlled")
+    if not ACTIVE_CLI.exists():
+        return ACTIVE_PYTHON, None
+    cli_metadata = ACTIVE_CLI.stat()
+    if (
+        cli_metadata.st_uid != 0
+        or cli_metadata.st_mode & 0o022
+        or not stat.S_ISREG(cli_metadata.st_mode)
+    ):
+        raise LauncherError("active_release_entrypoint_not_root_controlled")
+    return ACTIVE_PYTHON, ACTIVE_CLI
+
+
+def _cli_argv(invocation: Invocation, source: Path, script: Path) -> list[str]:
+    argv = [str(script), "--source", str(source)]
+    if invocation.json_output:
+        argv.append("--json")
+    argv.extend(("deploy", invocation.revision))
+    if invocation.plan:
+        argv.append("--plan")
+    if invocation.approve_config_migration:
+        argv.append("--approve-config-migration")
+    return argv
+
+
+def execute(invocation: Invocation, snapshot: Path) -> int:
+    python, script = _safe_active_runtime()
+    if script is None:
+        script = snapshot / "scripts/virtuoso_pilot.py"
+        if not script.is_file():
+            raise LauncherError("bootstrap_orchestrator_entrypoint_missing")
+    try:
+        result = subprocess.run(
+            [str(python), *_cli_argv(invocation, snapshot, script)],
+            check=False, env=_safe_environment(), shell=False,
+        )
+    except OSError as error:
+        raise LauncherError("pilot_orchestrator_execution_failed") from error
+    return int(result.returncode)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        invocation = parse_invocation(sys.argv[1:] if argv is None else argv)
+        if invocation is None:
+            usage()
+            return 0
+        if os.geteuid() != 0:
+            raise LauncherError("pilot_deployment_requires_root")
+        record = load_trust_record(invocation.revision)
+        with tempfile.TemporaryDirectory(prefix="virtuoso-pilot-trusted-") as temporary:
+            workspace = Path(temporary)
+            workspace.chmod(0o700)
+            return execute(invocation, build_trusted_snapshot(record, workspace))
+    except LauncherError as error:
+        print(f"Virtuoso pilot launcher refused: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
