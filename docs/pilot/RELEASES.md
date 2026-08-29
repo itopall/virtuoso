@@ -34,10 +34,12 @@ only defined Virtuoso operator subcommands. It is itself the `sudo` privilege
 boundary: caller-supplied executable, source, service, configuration and state
 paths are rejected. Every revision must have an exact record in the root-owned,
 non-writable `/etc/virtuoso/release-trust.json`. The record fixes the source
-checkout selected by the administrator and binds the commit bytes, tree and Git
-archive with SHA-256. Dirty working-tree files are therefore neither trusted nor
-copied. The launcher reconstructs a root-only temporary Git snapshot and passes
-only that snapshot to the orchestrator with a sanitized environment and bounded
+identity selected by the administrator and binds embedded commit bytes, tree and
+a separately installed root-owned Git archive with SHA-256. The root process never
+opens the user-writable checkout or its Git configuration/object database. Dirty
+working-tree files are therefore neither trusted nor copied. The launcher
+reconstructs a root-only temporary Git snapshot and passes only that snapshot to
+the orchestrator with Python isolated mode, a sanitized environment and bounded
 argv execution (`shell=False`).
 
 ```bash
@@ -53,11 +55,16 @@ own trust policy: code promotion and deployment authorization remain separate
 boundaries.
 
 ```bash
-python3 scripts/render_pilot_release_trust.py \
+/usr/bin/python3 -I scripts/render_pilot_release_trust.py \
   --source /path/to/verified/virtuoso \
   --revision <full-40-character-revision> \
-  --output /tmp/release-trust.json
+  --output /tmp/release-trust.json \
+  --archive-output /tmp/release-<full-40-character-revision>.tar
 python3 -m json.tool /tmp/release-trust.json
+sudo install -d -o root -g root -m 0700 /var/lib/virtuoso/release-trust
+sudo install -o root -g root -m 0400 \
+  /tmp/release-<full-40-character-revision>.tar \
+  /var/lib/virtuoso/release-trust/<full-40-character-revision>.tar
 sudo install -o root -g root -m 0600 \
   /tmp/release-trust.json /etc/virtuoso/release-trust.json
 ```
@@ -96,8 +103,9 @@ identity, and host-verification boundaries. It controls only
 the service continues to run as the dedicated non-root user. A minimal sudo rule
 may authorize the exact `/usr/local/sbin/virtuoso-pilot deploy` command for the
 operator group. The launcher still requires a separately installed root-owned
-trust record for the exact revision. Do not authorize arbitrary Python, shell,
-`systemctl`, or wildcard commands.
+trust record and archive for the exact revision. Keep the command tagged
+`NOSETENV`; do not authorize arbitrary Python, shell, `systemctl`, or wildcard
+commands.
 
 The lock is the existing tokenized, process-aware `FileLock` at
 `<releases-root>/.virtuoso-deployment.lock`, inside the root-owned release

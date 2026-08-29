@@ -1,8 +1,10 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Fixed privileged launcher for controlled Virtuoso pilot deployments."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -21,6 +23,7 @@ from typing import Mapping, Sequence
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 TRUST_POLICY = Path("/etc/virtuoso/release-trust.json")
+TRUST_ARCHIVES_ROOT = Path("/var/lib/virtuoso/release-trust")
 CURRENT_POINTER = Path("/opt/virtuoso-current")
 RELEASES_ROOT = Path("/opt/virtuoso-releases")
 ACTIVE_PYTHON = CURRENT_POINTER / "venv/bin/python"
@@ -28,6 +31,8 @@ ACTIVE_CLI = CURRENT_POINTER / "app/scripts/virtuoso_pilot.py"
 GIT = Path("/usr/bin/git")
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 20_000
+MAX_TRUST_POLICY_BYTES = 1024 * 1024
+MAX_COMMIT_BYTES = 64 * 1024
 
 
 class LauncherError(RuntimeError):
@@ -44,10 +49,11 @@ class Invocation:
 
 @dataclass(frozen=True)
 class TrustRecord:
-    source_repository: Path
+    source_repository: str
     revision: str
     tree: str
     commit_sha256: str
+    commit_base64: str
     archive_sha256: str
 
 
@@ -100,6 +106,7 @@ def _read_controlled_json(path: Path, *, expected_uid: int = 0) -> Mapping[str, 
             or metadata.st_uid != expected_uid
             or metadata.st_mode & 0o022
             or metadata.st_nlink != 1
+            or metadata.st_size > MAX_TRUST_POLICY_BYTES
         ):
             raise LauncherError("release_trust_policy_not_root_controlled")
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
@@ -121,30 +128,32 @@ def load_trust_record(
     payload = _read_controlled_json(policy_path, expected_uid=expected_uid)
     if set(payload) != {"schema_version", "source_repository", "revisions"}:
         raise LauncherError("release_trust_policy_fields_invalid")
-    if payload.get("schema_version") != 1:
+    if payload.get("schema_version") != 2:
         raise LauncherError("release_trust_policy_schema_unsupported")
     source_value = payload.get("source_repository")
     revisions = payload.get("revisions")
     if not isinstance(source_value, str) or not isinstance(revisions, dict):
         raise LauncherError("release_trust_policy_invalid")
     source = Path(source_value)
-    if not source.is_absolute() or source == Path("/"):
+    if not source.is_absolute() or source == Path("/") or "\x00" in source_value:
         raise LauncherError("release_source_must_be_nonroot_absolute_path")
     raw = revisions.get(revision)
     if not isinstance(raw, dict) or set(raw) != {
-        "tree", "commit_sha256", "archive_sha256"
+        "tree", "commit_sha256", "commit_base64", "archive_sha256"
     }:
         raise LauncherError("deployment_revision_not_trusted")
     tree = raw.get("tree")
     commit_sha256 = raw.get("commit_sha256")
+    commit_base64 = raw.get("commit_base64")
     archive_sha256 = raw.get("archive_sha256")
     if (
         not isinstance(tree, str) or not REVISION_RE.fullmatch(tree)
         or not isinstance(commit_sha256, str) or not SHA256_RE.fullmatch(commit_sha256)
+        or not isinstance(commit_base64, str) or len(commit_base64) > MAX_COMMIT_BYTES * 2
         or not isinstance(archive_sha256, str) or not SHA256_RE.fullmatch(archive_sha256)
     ):
         raise LauncherError("release_trust_record_invalid")
-    return TrustRecord(source, revision, tree, commit_sha256, archive_sha256)
+    return TrustRecord(source_value, revision, tree, commit_sha256, commit_base64, archive_sha256)
 
 
 def _safe_environment() -> dict[str, str]:
@@ -152,7 +161,7 @@ def _safe_environment() -> dict[str, str]:
         "HOME": "/root",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_NO_REPLACE_OBJECTS": "1",
@@ -185,11 +194,43 @@ def _git(
         raise LauncherError("trusted_release_git_operation_failed") from error
 
 
-def _hash_file(path: Path) -> str:
+def _copy_controlled_archive(
+    source: Path, destination: Path, *, expected_uid: int = 0
+) -> str:
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise LauncherError("trusted_release_archive_unavailable") from error
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
+    total = 0
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or metadata.st_mode & 0o022
+            or metadata.st_nlink != 1
+            or metadata.st_size > MAX_ARCHIVE_BYTES
+        ):
+            raise LauncherError("trusted_release_archive_not_root_controlled")
+        output_descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        with os.fdopen(output_descriptor, "wb") as output:
+            while chunk := os.read(descriptor, 1024 * 1024):
+                total += len(chunk)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise LauncherError("trusted_release_archive_too_large")
+                digest.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+    except OSError as error:
+        raise LauncherError("trusted_release_archive_unreadable") from error
+    finally:
+        os.close(descriptor)
     return digest.hexdigest()
 
 
@@ -245,15 +286,22 @@ def _extract_verified_archive(archive: Path, destination: Path) -> None:
         raise LauncherError("trusted_release_archive_invalid") from error
 
 
-def build_trusted_snapshot(record: TrustRecord, workspace: Path) -> Path:
-    source = record.source_repository
-    if not (source / ".git").is_dir():
-        raise LauncherError("trusted_release_source_not_git_checkout")
-    resolved = _git(source, "rev-parse", "--verify", f"{record.revision}^{{commit}}")
-    if resolved.stdout.strip().lower() != record.revision:
-        raise LauncherError("trusted_release_revision_resolution_mismatch")
-    commit = _git(source, "cat-file", "commit", record.revision, binary=True).stdout
-    if not isinstance(commit, bytes) or hashlib.sha256(commit).hexdigest() != record.commit_sha256:
+def build_trusted_snapshot(
+    record: TrustRecord,
+    workspace: Path,
+    *,
+    archives_root: Path = TRUST_ARCHIVES_ROOT,
+    expected_uid: int = 0,
+) -> Path:
+    try:
+        commit = base64.b64decode(record.commit_base64, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise LauncherError("trusted_release_commit_encoding_invalid") from error
+    if (
+        not commit
+        or len(commit) > MAX_COMMIT_BYTES
+        or hashlib.sha256(commit).hexdigest() != record.commit_sha256
+    ):
         raise LauncherError("trusted_release_commit_digest_mismatch")
     try:
         first_line = commit.splitlines()[0].decode("ascii", errors="strict")
@@ -261,9 +309,13 @@ def build_trusted_snapshot(record: TrustRecord, workspace: Path) -> Path:
         raise LauncherError("trusted_release_commit_invalid") from error
     if first_line != f"tree {record.tree}":
         raise LauncherError("trusted_release_tree_mismatch")
+    archive_source = archives_root / f"{record.revision}.tar"
+    if archive_source.parent != archives_root:
+        raise LauncherError("trusted_release_archive_path_invalid")
     archive = workspace / "release.tar"
-    _git(source, "archive", "--format=tar", f"--output={archive}", record.revision)
-    if _hash_file(archive) != record.archive_sha256:
+    if _copy_controlled_archive(
+        archive_source, archive, expected_uid=expected_uid
+    ) != record.archive_sha256:
         raise LauncherError("trusted_release_archive_digest_mismatch")
 
     snapshot = workspace / "source"

@@ -142,10 +142,13 @@ tar -xf "$archive" -C "$payload/app"
   --requirement "$payload/app/requirements.txt"
 
 mkdir -p "$stage_root/rendered" "$stage_root/identity"
-"$payload/venv/bin/python" "$payload/app/scripts/render_pilot_release_trust.py" \
-  --source "$source_root" \
-  --revision "$revision" \
-  --output "$stage_root/rendered/release-trust.json"
+if [[ $install_systemd == 1 ]]; then
+  "$payload/venv/bin/python" "$payload/app/scripts/render_pilot_release_trust.py" \
+    --source "$source_root" \
+    --revision "$revision" \
+    --output "$stage_root/rendered/release-trust.json" \
+    --archive-output "$stage_root/rendered/release-$revision.tar"
+fi
 "$payload/venv/bin/python" "$payload/app/scripts/render_pilot_install_config.py" \
   --prefix "$prefix" \
   --current-pointer "$current_pointer" \
@@ -203,14 +206,6 @@ else
   chown root:"$service_group" "$active_authorization"
   chmod 0640 "$active_authorization"
 fi
-release_trust=$config_dir/release-trust.json
-[[ ! -L $release_trust ]] || fail "release trust policy symlink is not allowed: $release_trust"
-if [[ -e $release_trust ]]; then
-  fail "release trust policy already exists; preserve and review it explicitly"
-fi
-install -o root -g root -m 0600 \
-  "$stage_root/rendered/release-trust.json" "$release_trust"
-
 # Mutable state belongs only to the service account. Do not recursively chown
 # project repositories or unrelated host trees.
 install -d -o "$service_user" -g "$service_group" -m 0750 "$projects_root"
@@ -240,6 +235,19 @@ ln -s "$prefix" "$pointer_tmp"
 mv -T "$pointer_tmp" "$current_pointer"
 
 if [[ $install_systemd == 1 ]]; then
+  release_trust=$config_dir/release-trust.json
+  release_trust_root=/var/lib/virtuoso/release-trust
+  release_archive=$release_trust_root/$revision.tar
+  [[ ! -L $release_trust ]] || fail "release trust policy symlink is not allowed: $release_trust"
+  [[ ! -e $release_trust ]] || fail "release trust policy already exists; preserve and review it explicitly"
+  [[ ! -L $release_trust_root ]] || fail "release trust archive root symlink is not allowed: $release_trust_root"
+  install -d -o root -g root -m 0700 "$release_trust_root"
+  [[ ! -e $release_archive && ! -L $release_archive ]] || fail "release trust archive already exists; preserve and review it explicitly"
+  install -o root -g root -m 0400 \
+    "$stage_root/rendered/release-$revision.tar" \
+    "$release_archive"
+  install -o root -g root -m 0600 \
+    "$stage_root/rendered/release-trust.json" "$release_trust"
   install -o root -g root -m 0644 \
     "$prefix/app/deploy/systemd/virtuoso.service" \
     /etc/systemd/system/virtuoso.service
