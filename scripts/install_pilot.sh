@@ -237,10 +237,14 @@ mv -T "$pointer_tmp" "$current_pointer"
 if [[ $install_systemd == 1 ]]; then
   release_trust=$config_dir/release-trust.json
   release_trust_root=/var/lib/virtuoso/release-trust
+  release_trust_parent=/var/lib/virtuoso
   release_archive=$release_trust_root/$revision.tar
   [[ ! -L $release_trust ]] || fail "release trust policy symlink is not allowed: $release_trust"
   [[ ! -e $release_trust ]] || fail "release trust policy already exists; preserve and review it explicitly"
+  [[ ! -L $release_trust_parent ]] || fail "release trust parent symlink is not allowed: $release_trust_parent"
   [[ ! -L $release_trust_root ]] || fail "release trust archive root symlink is not allowed: $release_trust_root"
+  # The service owns mutable children, never the namespace containing root trust.
+  install -d -o root -g root -m 0755 "$release_trust_parent"
   install -d -o root -g root -m 0700 "$release_trust_root"
   [[ ! -e $release_archive && ! -L $release_archive ]] || fail "release trust archive already exists; preserve and review it explicitly"
   install -o root -g root -m 0400 \

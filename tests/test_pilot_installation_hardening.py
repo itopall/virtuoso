@@ -360,6 +360,14 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('install -d -o root -g "$service_group" -m 0750 "$config_dir"', installer)
+        self.assertIn(
+            'install -d -o root -g root -m 0755 "$release_trust_parent"',
+            installer,
+        )
+        self.assertIn(
+            'release_trust_parent=/var/lib/virtuoso',
+            installer,
+        )
         self.assertIn('-o "$service_user" -g "$service_group" -m 0750', installer)
         self.assertIn('authorization.pilot.json', installer)
         self.assertIn('.virtuoso-install.', installer)

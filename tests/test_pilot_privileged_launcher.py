@@ -3,12 +3,14 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from scripts.render_pilot_release_trust import render
 
@@ -62,6 +64,8 @@ class PrivilegedPilotLauncherTests(unittest.TestCase):
         )
         self.policy.chmod(0o600)
         self.launcher = load_launcher()
+        # The managed test sandbox maps host-root filesystem ownership to nobody.
+        self.launcher.ROOT_OWNER_UID = os.stat("/").st_uid
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -218,6 +222,34 @@ class PrivilegedPilotLauncherTests(unittest.TestCase):
                     self.record(), Path(temporary), archives_root=self.archives,
                     expected_uid=os.getuid() + 1,
                 )
+
+    def test_mutable_and_symlinked_archive_ancestors_fail_closed(self):
+        self.archives.chmod(0o770)
+        with self.assertRaisesRegex(
+            self.launcher.LauncherError, "trusted_release_archive_not_root_controlled"
+        ):
+            self.snapshot()
+        self.archives.chmod(0o700)
+        original = self.root / "trusted-archives-original"
+        self.archives.rename(original)
+        self.archives.symlink_to(original, target_is_directory=True)
+        with self.assertRaisesRegex(
+            self.launcher.LauncherError, "trusted_release_archive_unavailable"
+        ):
+            self.snapshot()
+
+    def test_service_owned_archive_parent_is_not_root_controlled(self):
+        production_launcher = load_launcher()
+        self.assertEqual(production_launcher.ROOT_OWNER_UID, 0)
+        untrusted_uid = max(os.getuid(), self.launcher.ROOT_OWNER_UID) + 1
+        metadata = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=untrusted_uid)
+        self.assertFalse(
+            self.launcher._controlled_directory_metadata(metadata, os.getuid())
+        )
+        service_metadata = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=1)
+        self.assertFalse(
+            production_launcher._controlled_directory_metadata(service_metadata, 0)
+        )
 
     def test_crafted_archive_paths_links_and_special_files_are_rejected(self):
         cases = (("../escape", "file"), ("link", "symlink"), ("pipe", "fifo"))
