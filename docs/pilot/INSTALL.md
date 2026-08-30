@@ -36,7 +36,11 @@ is passed.
 | `/etc/virtuoso/*` | runtime-readable config, mode 0640 | `root:virtuoso` |
 | `/var/lib/virtuoso/projects/<project>` | canonical product repository and explicitly versioned project-authored `.ai` inputs | service user |
 | `/var/lib/virtuoso/projects/.virtuoso/projects/<project>` | durable project task, audit, outbox, review, publish, policy and handoff state | `virtuoso:virtuoso`, non-world-writable |
-| `/var/lib/virtuoso/projects/.virtuoso` | mutable deployment, locks, worktree, integration and project-state roots | `virtuoso:virtuoso`, mode 0750 |
+| `/var/lib/virtuoso/projects/.virtuoso` | private mutable runtime state root | `virtuoso:virtuoso`, mode 0700 |
+| `/var/lib/virtuoso/projects/.virtuoso/worktrees` | private task worktrees | `virtuoso:virtuoso`, mode 0700 |
+| `/var/lib/virtuoso/projects/.virtuoso/integration` | private integration workspaces | `virtuoso:virtuoso`, mode 0700 |
+| `/var/lib/virtuoso/projects/.virtuoso/pilot` | pilot release metadata shared with the privileged release lifecycle | `virtuoso:virtuoso`, mode 0750 |
+| `/var/lib/virtuoso/projects/.virtuoso/pilot/deployment.json` | private deployment identity | `virtuoso:virtuoso`, regular file mode 0600 |
 | `/var/lib/virtuoso/service-home` | private service CLI state, excluded from pilot backup | `virtuoso:virtuoso`, mode 0700 |
 | systemd journal | stdout/stderr logs | host rotation policy |
 
@@ -79,6 +83,12 @@ failure. It never overwrites an existing prefix. Config files are copied only
 when absent, while their secure `root:virtuoso`/0640 read contract is enforced.
 The `.virtuoso` runtime tree and deployment identity are deliberately owned by
 the service account; no project tree is recursively chowned.
+
+The runtime root, worktrees, and integration workspaces are owner-private 0700.
+The `pilot` directory remains 0750 because privileged release operations create
+root-owned metadata below it and deliberately publish that metadata to the
+service group as directory mode 0750 and file mode 0640. That separate read
+contract does not apply to `deployment.json`, which remains service-owned 0600.
 
 Before the atomic commit, venv permissions are normalized separately from the
 application payload. Real directories become `root:virtuoso` 0750. Real files

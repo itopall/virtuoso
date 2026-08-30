@@ -211,11 +211,14 @@ fi
 install -d -o "$service_user" -g "$service_group" -m 0750 "$projects_root"
 install -d -o "$service_user" -g "$service_group" -m 0700 \
   "$(dirname "$projects_root")/service-home"
-install -d -o "$service_user" -g "$service_group" -m 0750 \
+install -d -o "$service_user" -g "$service_group" -m 0700 \
   "$projects_root/.virtuoso" \
-  "$projects_root/.virtuoso/pilot" \
   "$projects_root/.virtuoso/worktrees" \
   "$projects_root/.virtuoso/integration"
+# Pilot release metadata is intentionally service-group-readable: privileged
+# release lifecycle writes publish its directories as 0750 and records as 0640.
+install -d -o "$service_user" -g "$service_group" -m 0750 \
+  "$projects_root/.virtuoso/pilot"
 install -o "$service_user" -g "$service_group" -m 0600 \
   "$stage_root/identity/.virtuoso/pilot/deployment.json" \
   "$projects_root/.virtuoso/pilot/deployment.json"

@@ -114,6 +114,14 @@ class PilotInstallLayout:
         return self.projects_root / ".virtuoso" / "integration"
 
     @property
+    def pilot_root(self) -> Path:
+        return self.projects_root / ".virtuoso" / "pilot"
+
+    @property
+    def deployment_identity(self) -> Path:
+        return self.pilot_root / "deployment.json"
+
+    @property
     def active_authorization(self) -> Path:
         return self.config_dir / "authorization.pilot.json"
 
@@ -148,8 +156,24 @@ class PilotInstallLayout:
                 "service_writable": True, "purpose": "service-local CLI state; excluded from pilot backup",
             },
             str(self.projects_root / ".virtuoso"): {
+                "owner": service_user, "group": service_group, "mode": "0700",
+                "service_writable": True, "purpose": "owner-private mutable runtime state",
+            },
+            str(self.worktree_root): {
+                "owner": service_user, "group": service_group, "mode": "0700",
+                "service_writable": True, "purpose": "owner-private task worktrees",
+            },
+            str(self.integration_root): {
+                "owner": service_user, "group": service_group, "mode": "0700",
+                "service_writable": True, "purpose": "owner-private integration workspaces",
+            },
+            str(self.pilot_root): {
                 "owner": service_user, "group": service_group, "mode": "0750",
-                "service_writable": True, "purpose": "deployment, locks, worktrees, and integration state",
+                "service_writable": True, "purpose": "service-group-readable pilot release metadata",
+            },
+            str(self.deployment_identity): {
+                "owner": service_user, "group": service_group, "mode": "0600",
+                "service_writable": True, "purpose": "private deployment identity",
             },
             str(self.agent_runtime_root): {
                 "owner": "root", "group": "root", "mode": "0755",

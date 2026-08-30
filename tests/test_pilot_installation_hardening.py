@@ -131,10 +131,14 @@ class PilotInstallationHardeningTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve\n")
         self.assertTrue(linked_output.is_symlink())
 
-    def test_install_ownership_intent_is_service_readable_but_not_world_readable(self):
+    def test_install_ownership_intent_preserves_private_runtime_boundaries(self):
         intent = self._layout().ownership_intent("virtuoso", "virtuoso")
         config = intent[str(self._layout().config_dir / "virtuoso.env")]
         runtime = intent[str(self._layout().projects_root / ".virtuoso")]
+        worktrees = intent[str(self._layout().worktree_root)]
+        integration = intent[str(self._layout().integration_root)]
+        pilot = intent[str(self._layout().pilot_root)]
+        deployment = intent[str(self._layout().deployment_identity)]
         application = intent[str(self._layout().prefix)]
         venv = intent[str(self._layout().venv_root)]
         self.assertEqual(config, {
@@ -142,8 +146,13 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             "service_writable": False, "purpose": "active service environment",
         })
         self.assertEqual(runtime["owner"], "virtuoso")
-        self.assertEqual(runtime["mode"], "0750")
+        self.assertEqual(runtime["mode"], "0700")
         self.assertTrue(runtime["service_writable"])
+        self.assertEqual(worktrees["mode"], "0700")
+        self.assertEqual(integration["mode"], "0700")
+        self.assertEqual(pilot["mode"], "0750")
+        self.assertIn("service-group-readable", pilot["purpose"])
+        self.assertEqual(deployment["mode"], "0600")
         self.assertEqual(application["owner"], "root")
         self.assertFalse(application["service_writable"])
         self.assertEqual(venv["owner"], "root")
@@ -368,7 +377,23 @@ class PilotInstallationHardeningTests(unittest.TestCase):
             'release_trust_parent=/var/lib/virtuoso',
             installer,
         )
-        self.assertIn('-o "$service_user" -g "$service_group" -m 0750', installer)
+        private_directories = (
+            'install -d -o "$service_user" -g "$service_group" -m 0700 \\\n'
+            '  "$projects_root/.virtuoso" \\\n'
+            '  "$projects_root/.virtuoso/worktrees" \\\n'
+            '  "$projects_root/.virtuoso/integration"'
+        )
+        self.assertIn(private_directories, installer)
+        self.assertIn(
+            'install -d -o "$service_user" -g "$service_group" -m 0750 \\\n'
+            '  "$projects_root/.virtuoso/pilot"',
+            installer,
+        )
+        self.assertIn(
+            'install -o "$service_user" -g "$service_group" -m 0600 \\\n'
+            '  "$stage_root/identity/.virtuoso/pilot/deployment.json"',
+            installer,
+        )
         self.assertIn('authorization.pilot.json', installer)
         self.assertIn('.virtuoso-install.', installer)
         self.assertIn('normalize_pilot_venv_permissions.py', installer)

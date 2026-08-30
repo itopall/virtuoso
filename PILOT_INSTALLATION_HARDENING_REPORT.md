@@ -93,7 +93,10 @@ application prefixes and orphaned deployment identities fail closed.
 | `/etc/virtuoso/*.json` | root | virtuoso | 0640 | no | runtime-readable typed config |
 | `/etc/virtuoso/virtuoso.env` | root | virtuoso | 0640 | no | active service environment |
 | `/var/lib/virtuoso/projects` | virtuoso | virtuoso | 0750 | yes | canonical repositories/state root |
-| `/var/lib/virtuoso/projects/.virtuoso` | virtuoso | virtuoso | 0750 | yes | deployment evidence, locks, worktrees, integration |
+| `/var/lib/virtuoso/projects/.virtuoso` | virtuoso | virtuoso | 0700 | yes | private mutable runtime state root |
+| `/var/lib/virtuoso/projects/.virtuoso/worktrees` | virtuoso | virtuoso | 0700 | yes | private task worktrees |
+| `/var/lib/virtuoso/projects/.virtuoso/integration` | virtuoso | virtuoso | 0700 | yes | private integration workspaces |
+| `/var/lib/virtuoso/projects/.virtuoso/pilot` | virtuoso | virtuoso | 0750 | yes | service-group-readable privileged release metadata boundary |
 | `/var/lib/virtuoso/projects/.virtuoso/pilot/deployment.json` | virtuoso | virtuoso | 0600 | yes | deployment identity |
 | `/var/lib/virtuoso/service-home` | virtuoso | virtuoso | 0700 | yes | private vendor CLI state; excluded from pilot backup |
 
