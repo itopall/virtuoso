@@ -106,14 +106,22 @@ def _print_human(result: dict) -> None:
     print(f"Stage: {result.get('stage')}")
     if result.get("config_migration_required"):
         migration = result.get("config_migration", {})
-        print("Runtime agent policy requires an explicitly authorized safe narrowing.")
-        for change in migration.get("changes", []):
+        if migration.get("auto_proposable"):
+            print("Runtime agent policy requires an explicitly authorized safe narrowing.")
+            for change in migration.get("changes", []):
+                print(
+                    f"  {change['agent']}.{change['field']}: "
+                    f"{json.dumps(change['before'])} -> {json.dumps(change['after'])}"
+                )
+            if result.get("status") == "blocked":
+                print("Re-run with --approve-config-migration after reviewing this plan.")
+        else:
             print(
-                f"  {change['agent']}.{change['field']}: "
-                f"{json.dumps(change['before'])} -> {json.dumps(change['after'])}"
+                "Runtime agent policy requires manual reconciliation; "
+                "no automatic safe narrowing was proposed."
             )
-        if result.get("status") == "blocked" and migration.get("auto_proposable"):
-            print("Re-run with --approve-config-migration after reviewing this plan.")
+            for blocker in migration.get("blockers", []):
+                print(f"  Migration blocker: {blocker}")
     for blocker in result.get("blockers", []):
         print(f"Blocked: {blocker}")
     if result.get("error"):

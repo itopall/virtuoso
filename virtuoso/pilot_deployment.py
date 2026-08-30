@@ -333,6 +333,13 @@ class PilotDeploymentOrchestrator:
             if blockers or migration.required
             else "ready"
         )
+        config_actions = []
+        if migration.required:
+            config_actions.append(
+                "back up and atomically narrow agents.json"
+                if migration.auto_proposable
+                else "manually reconcile agents.json before deployment"
+            )
         return {
             "schema_version": 1,
             "status": status,
@@ -357,7 +364,7 @@ class PilotDeploymentOrchestrator:
             "expected_actions": [
                 "acquire deployment lock", "enter maintenance", "stop virtuoso.service",
                 "prepare immutable release",
-                *( ["back up and atomically narrow agents.json"] if migration.required else [] ),
+                *config_actions,
                 "validate release", "activate release", "start virtuoso.service",
                 "verify build identity", "verify host", "exit maintenance",
             ],

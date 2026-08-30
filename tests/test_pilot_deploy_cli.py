@@ -11,6 +11,31 @@ REVISION = "d" * 40
 
 
 class PilotDeployCliTests(unittest.TestCase):
+    def test_human_output_distinguishes_manual_reconciliation_from_safe_narrowing(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            virtuoso_pilot._print_human({
+                "status": "blocked",
+                "stage": "plan",
+                "revision": REVISION,
+                "config_migration_required": True,
+                "config_migration": {
+                    "auto_proposable": False,
+                    "changes": [],
+                    "blockers": [
+                        "executable_contract_changed",
+                        "runtime_requirement_removed",
+                    ],
+                },
+                "blockers": ["manual_config_migration_required"],
+            })
+        rendered = output.getvalue()
+        self.assertIn("requires manual reconciliation", rendered)
+        self.assertIn("Migration blocker: executable_contract_changed", rendered)
+        self.assertIn("Migration blocker: runtime_requirement_removed", rendered)
+        self.assertNotIn("requires an explicitly authorized safe narrowing", rendered)
+        self.assertNotIn("--approve-config-migration", rendered)
+
     def test_plan_json_calls_only_read_only_plan(self):
         orchestrator = Mock()
         orchestrator.plan.return_value = {

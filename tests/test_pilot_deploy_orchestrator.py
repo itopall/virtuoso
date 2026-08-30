@@ -497,6 +497,17 @@ class PilotDeployOrchestratorTests(unittest.TestCase):
         self.assertIn("adapter_contract_changed", plan.blockers)
         self.assertIsNone(plan.proposed_policy)
 
+        self.agent_config.write_text(json.dumps(unsafe), encoding="utf-8")
+        deployment_plan = self.orchestrator.plan(REVISION_B)
+        self.assertIn(
+            "manually reconcile agents.json before deployment",
+            deployment_plan["expected_actions"],
+        )
+        self.assertNotIn(
+            "back up and atomically narrow agents.json",
+            deployment_plan["expected_actions"],
+        )
+
     def test_recovery_matrix_must_accept_narrowed_policy(self):
         incompatible_old = copy.deepcopy(self.old_policy)
         incompatible_old["agents"]["claude-code"]["enabled"] = False
