@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -206,11 +207,14 @@ class PilotDeploymentTests(unittest.TestCase):
         submission = service.submit_task("work", project_name="demo", agent="fake", principal=operator)
         entered = service.set_maintenance_state(True, "backup window", principal=operator)
         self.assertTrue(entered["enabled"])
+        maintenance_path = PilotStateStore(self.projects).maintenance_path
+        self.assertEqual(stat.S_IMODE(maintenance_path.stat().st_mode), 0o600)
         outcome = service.execute_task("demo", submission.task_id)
         self.assertEqual(outcome.result.error_type, "maintenance_mode")
         self.assertEqual(TaskStore(ProjectStore.from_name(self.projects, "demo")).get_task(submission.task_id).state.status, TaskStatus.QUEUED)
         self.assertIn("status", service.get_system_health_report(principal=operator))
         self.assertFalse(service.set_maintenance_state(False, "backup complete", principal=operator)["enabled"])
+        self.assertEqual(stat.S_IMODE(maintenance_path.stat().st_mode), 0o600)
 
     def test_pilot_agent_cannot_receive_maintenance_authority(self):
         agent = Principal("agent:bad", PrincipalType.AGENT, "Bad", PrincipalSource.AGENT, True)

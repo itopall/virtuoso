@@ -32,6 +32,7 @@ from virtuoso.pilot_deployment import (
 from virtuoso.release_operations import PilotReleaseError, PilotReleaseManager, run_command
 from virtuoso.storage.pilot_deployment_store import PilotDeploymentStore
 from virtuoso.storage.pilot_store import PilotStateStore
+from virtuoso.storage.runtime import RuntimeStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -255,7 +256,9 @@ class PilotDeployOrchestratorTests(unittest.TestCase):
             runtime_agent_config=self.agent_config,
             service=self.service,
             maintenance=maintenance or DeploymentMaintenanceController(
-                projects_root=self.projects, authorization=self.authorization
+                projects_root=self.projects,
+                authorization=self.authorization,
+                reader_group=self.service_group,
             ),
             deployment_store=PilotDeploymentStore(
                 self.projects, lock_root=self.releases
@@ -422,6 +425,62 @@ class PilotDeployOrchestratorTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed_recovered")
         self.assertEqual(self.service.calls, [])
         self.assertEqual(self.service.state(), "active")
+
+    def test_privileged_maintenance_is_published_to_service_group(self):
+        runtime = RuntimeStore(self.projects)
+        runtime.write_health({"state": "active", "owner_id": "supervisor:test"})
+        health_before = runtime.health_path.stat()
+        controller = DeploymentMaintenanceController(
+            projects_root=self.projects,
+            authorization=self.authorization,
+            reader_group=self.service_group,
+        )
+
+        with patch(
+            "virtuoso.storage.pilot_store.os.chown", wraps=os.chown
+        ) as publish_owner:
+            entered = controller.enter(
+                "deployment started", principal=self.principal
+            )
+
+        metadata = controller.service.store.maintenance_path.stat()
+        self.assertTrue(entered.enabled)
+        publish_owner.assert_called_once_with(
+            controller.service.store.maintenance_path,
+            -1,
+            os.getgid(),
+            follow_symlinks=False,
+        )
+        self.assertEqual(metadata.st_uid, os.getuid())
+        self.assertEqual(metadata.st_gid, os.getgid())
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o640)
+        self.assertFalse(controller.service.admission_allowed())
+
+        exited = controller.exit("deployment recovered", principal=self.principal)
+
+        metadata = controller.service.store.maintenance_path.stat()
+        health_after = runtime.health_path.stat()
+        self.assertFalse(exited.enabled)
+        self.assertEqual(metadata.st_gid, os.getgid())
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o640)
+        self.assertTrue(controller.service.admission_allowed())
+        self.assertFalse(controller.service.store.lock_path.exists())
+        self.assertEqual(
+            [record["event"] for record in runtime.read_events()],
+            ["pilot.maintenance.entered", "pilot.maintenance.exited"],
+        )
+        self.assertEqual(
+            (
+                health_after.st_uid,
+                health_after.st_gid,
+                stat.S_IMODE(health_after.st_mode),
+            ),
+            (
+                health_before.st_uid,
+                health_before.st_gid,
+                stat.S_IMODE(health_before.st_mode),
+            ),
+        )
 
     def test_activation_interruption_reconciles_then_rolls_back(self):
         calls = []

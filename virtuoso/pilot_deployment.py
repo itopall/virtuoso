@@ -71,12 +71,15 @@ class SystemdServiceController:
 class DeploymentMaintenanceController:
     """Reuse the authorized maintenance application boundary without agent startup."""
 
-    def __init__(self, *, projects_root: Path, authorization) -> None:
+    def __init__(
+        self, *, projects_root: Path, authorization, reader_group=None
+    ) -> None:
         self.service = PilotOperationsService(
             projects_root=projects_root,
             authorization=authorization,
             runtime=RuntimeStore(projects_root),
             health_service=None,
+            maintenance_reader_group=reader_group,
         )
 
     def state(self, *, principal: Principal):

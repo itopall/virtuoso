@@ -87,7 +87,9 @@ def _orchestrator(args):
         runtime_agent_config=raw_agent_config,
         service=service,
         maintenance=DeploymentMaintenanceController(
-            projects_root=args.projects_root, authorization=authorization
+            projects_root=args.projects_root,
+            authorization=authorization,
+            reader_group=args.service_group,
         ),
         deployment_store=PilotDeploymentStore(
             args.projects_root,

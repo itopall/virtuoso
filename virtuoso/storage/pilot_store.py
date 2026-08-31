@@ -1,7 +1,10 @@
 """Small durable store for local pilot evidence and maintenance state."""
 
+import grp
 import json
+import os
 from pathlib import Path
+from typing import Optional
 
 from virtuoso.core.pilot import (
     BackupVerificationRecord,
@@ -14,13 +17,23 @@ from .locking import FileLock
 
 
 class PilotStateStore:
-    def __init__(self, projects_root: Path) -> None:
+    def __init__(
+        self, projects_root: Path, *, reader_group: Optional[str] = None
+    ) -> None:
         self.root = Path(projects_root) / ".virtuoso" / "pilot"
         self.deployment_path = self.root / "deployment.json"
         self.maintenance_path = self.root / "maintenance.json"
         self.verifications_dir = self.root / "backup-verifications"
         self.latest_verification_path = self.root / "latest-backup-verification.json"
         self.lock_path = self.root / "pilot.lock"
+        try:
+            self.reader_gid = (
+                grp.getgrnam(reader_group).gr_gid
+                if reader_group is not None
+                else None
+            )
+        except KeyError as error:
+            raise ValueError("pilot_state_reader_group_missing") from error
 
     def lock(self, operation: str):
         return FileLock(
@@ -45,6 +58,16 @@ class PilotStateStore:
 
     def write_maintenance(self, record: MaintenanceState) -> None:
         atomic_write_json(self.maintenance_path, record.to_dict())
+        self._publish_maintenance_file()
+
+    def _publish_maintenance_file(self) -> None:
+        if self.reader_gid is None:
+            return
+        path = self.maintenance_path
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("pilot_maintenance_file_invalid")
+        os.chown(path, -1, self.reader_gid, follow_symlinks=False)
+        os.chmod(path, 0o640, follow_symlinks=False)
 
     def record_verification(self, record: BackupVerificationRecord) -> None:
         path = self.verifications_dir / f"{record.event_id}.json"

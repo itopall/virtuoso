@@ -25,8 +25,18 @@ class PilotOperationsService:
         {"storage_path", "store_readability", "quarantine", "unfinished_operations", "git_executable", "supervisor"}
     )
 
-    def __init__(self, *, projects_root, authorization, runtime, health_service) -> None:
-        self.store = PilotStateStore(projects_root)
+    def __init__(
+        self,
+        *,
+        projects_root,
+        authorization,
+        runtime,
+        health_service,
+        maintenance_reader_group=None,
+    ) -> None:
+        self.store = PilotStateStore(
+            projects_root, reader_group=maintenance_reader_group
+        )
         self.authorization = authorization
         self.runtime = runtime
         self.health_service = health_service
