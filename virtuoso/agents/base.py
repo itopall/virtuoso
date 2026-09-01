@@ -27,6 +27,7 @@ class AgentCapability:
 
 class BaseAgentAdapter(ABC):
     version_arguments: Sequence[str] = ("--version",)
+    quota_error_markers: Sequence[str] = ("rate limit", "quota")
     bounded_workspace_write_supported = False
     workspace_access_contract = "read-only"
 
@@ -194,7 +195,7 @@ class BaseAgentAdapter(ABC):
         result.process_success = result.success
         result.workspace_access = access_evidence
         combined = f"{result.stdout}\n{result.stderr}".lower()
-        if "rate limit" in combined or "quota" in combined:
+        if any(marker in combined for marker in self.quota_error_markers):
             result.success = False
             result.error_type = "quota"
         return result

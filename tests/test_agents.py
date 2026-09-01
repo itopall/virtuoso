@@ -1,7 +1,9 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from fakes import FakeAdapter
 from virtuoso.agents.antigravity import AntigravityAdapter
 from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
@@ -12,8 +14,12 @@ from virtuoso.agents.registry import (
     AgentRegistry,
     default_agent_config_path,
 )
+from virtuoso.core.artifacts import ExecutionContextDelivery
 from virtuoso.core.models import ExecutionResult, WorkspaceAccessPolicy
+from virtuoso.core.orchestrator import Orchestrator
 from virtuoso.core.routing import AgentRouter, RoutingRequest
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
 
 
 class UnsupportedWriteAdapter(BaseAgentAdapter):
@@ -107,7 +113,131 @@ class AntigravityContractRunner:
         return ExecutionResult(True, "antigravity", 0, stdout="completed")
 
 
+class ClaudeFailureRunner:
+    def __init__(self, *, stdout="", stderr=""):
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def run(self, argv, **kwargs):
+        if list(argv)[1:] == ["--version"]:
+            return ExecutionResult(
+                True, "claude-code", 0, stdout="2.1.63 (Claude Code)"
+            )
+        return ExecutionResult(
+            False,
+            "claude-code",
+            1,
+            stdout=self.stdout,
+            stderr=self.stderr,
+            error_type="nonzero_exit",
+        )
+
+
 class AgentTests(unittest.TestCase):
+    def _claude_failure(self, *, stdout="", stderr=""):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        project = Path(temporary.name).resolve()
+        task = project / "task.md"
+        task.write_text("Modify code.\n", encoding="utf-8")
+        adapter = ClaudeAdapter(
+            "claude-code",
+            "Claude Code",
+            sys.executable,
+            1,
+            process_runner=ClaudeFailureRunner(stdout=stdout, stderr=stderr),
+        )
+        return adapter.execute(
+            task,
+            project,
+            workspace_access=WorkspaceAccessPolicy.for_workspace(
+                project, mutation_required=True
+            ),
+        )
+
+    def test_claude_session_limit_is_quota_from_stdout_or_stderr(self):
+        message = (
+            "You've hit your session limit · resets 12am (Europe/Istanbul)\n"
+        )
+
+        for channel in ("stdout", "stderr"):
+            with self.subTest(channel=channel):
+                result = self._claude_failure(**{channel: message})
+                self.assertFalse(result.success)
+                self.assertEqual(result.exit_code, 1)
+                self.assertEqual(result.error_type, "quota")
+                self.assertEqual(getattr(result, channel), message)
+
+    def test_claude_preserves_existing_quota_markers_and_ordinary_failures(self):
+        cases = (
+            ({"stdout": "Rate limit exceeded"}, "quota"),
+            ({"stderr": "Account quota exhausted"}, "quota"),
+            ({"stdout": "Compilation failed"}, "nonzero_exit"),
+        )
+
+        for streams, expected in cases:
+            with self.subTest(streams=streams):
+                result = self._claude_failure(**streams)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_type, expected)
+
+    def test_claude_session_limit_falls_back_to_codex(self):
+        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
+        registry = AgentRegistry.from_file(config)
+        definitions = {
+            item.key: item for item in registry.definitions(enabled_only=False)
+        }
+        registry.register_instance(
+            definitions["claude-code"],
+            ClaudeAdapter(
+                "claude-code",
+                "Claude Code",
+                sys.executable,
+                1,
+                process_runner=ClaudeFailureRunner(
+                    stdout=(
+                        "You've hit your session limit · resets 12am "
+                        "(Europe/Istanbul)\n"
+                    )
+                ),
+            ),
+        )
+        registry.register_instance(
+            definitions["codex"],
+            FakeAdapter(
+                "codex", [ExecutionResult(True, "codex", 0, stdout="done")]
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = ProjectStore.from_name(Path(directory), "demo")
+            tasks = TaskStore(project)
+            task = tasks.create_task("work", agent="claude-code")
+            outcome = Orchestrator(registry).execute_task(
+                tasks,
+                task.state.id,
+                "claude-code",
+                required_capabilities=["code.modify"],
+                execution_context_factory=lambda attempt, run_id, agent: (
+                    ExecutionContextDelivery(
+                        1,
+                        f"context-{attempt}-{agent}",
+                        task.state.id,
+                        attempt,
+                        "sha256:content",
+                        "sha256:delivery",
+                        "Frozen test context.\n",
+                    )
+                ),
+            )
+
+        self.assertTrue(outcome.success, outcome)
+        self.assertEqual(outcome.completed_by, "codex")
+        self.assertEqual(
+            [(item.agent, item.error_type) for item in outcome.attempts],
+            [("claude-code", "quota"), ("codex", None)],
+        )
+
     def test_default_registry_is_config_driven(self):
         registry = AgentRegistry.from_file(default_agent_config_path())
         self.assertEqual(registry.keys(), ["claude-code", "codex"])

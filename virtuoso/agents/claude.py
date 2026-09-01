@@ -9,6 +9,10 @@ from .base import BaseAgentAdapter
 
 
 class ClaudeAdapter(BaseAgentAdapter):
+    quota_error_markers = (
+        *BaseAgentAdapter.quota_error_markers,
+        "you've hit your session limit",
+    )
     bounded_workspace_write_supported = True
     workspace_access_contract = "claude:sandbox+permission-mode"
 
