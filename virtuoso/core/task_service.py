@@ -3149,7 +3149,15 @@ class CoordinationService:
                 resource_type="task", resource_id=task_id,
             )
         project = ProjectStore.from_name(self.projects_root, project_name)
-        record = TaskStore(project).manual_retry(task_id)
+        tasks = TaskStore(project)
+        state = tasks.get_task(task_id).state
+        record = (
+            self.plan_service.requeue_linked_task(
+                project_name, task_id, operation="retry"
+            )
+            if state.plan_version_id is not None
+            else tasks.manual_retry(task_id)
+        )
         self._dispatcher(project).emit(
             Event(
                 TASK_RETRIED,
@@ -3678,7 +3686,15 @@ class CoordinationService:
                 resource_type="task", resource_id=task_id,
             )
         project = ProjectStore.from_name(self.projects_root, project_name)
-        record = TaskStore(project).resume(task_id)
+        tasks = TaskStore(project)
+        state = tasks.get_task(task_id).state
+        record = (
+            self.plan_service.requeue_linked_task(
+                project_name, task_id, operation="resume"
+            )
+            if state.plan_version_id is not None
+            else tasks.resume(task_id)
+        )
         self._dispatcher(project).emit(
             Event(
                 TASK_RESUMED,

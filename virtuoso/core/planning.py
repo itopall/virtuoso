@@ -619,15 +619,166 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
         pair = (mapping[source], mapping[target])
         if pair[0] == pair[1] or pair in seen: raise PlannerResultError("Planner edge is self-referential or duplicate")
         seen.add(pair); edges.append(PlanEdge(*pair))
-    validate_dag(nodes, edges)
-    return PlanProposal(1, f"plan_{uuid.uuid4().hex}", context.project, context.goal_id,
-                        planner, planner_version, PlanProposalStatus.GENERATED, summary,
-                        tuple(nodes), tuple(edges), utc_now(), context.source_fingerprint,
-                        float(confidence), f"event_{uuid.uuid4().hex}", context.planner_context_version)
+    proposal = PlanProposal(1, f"plan_{uuid.uuid4().hex}", context.project, context.goal_id,
+                            planner, planner_version, PlanProposalStatus.GENERATED, summary,
+                            tuple(nodes), tuple(edges), utc_now(), context.source_fingerprint,
+                            float(confidence), f"event_{uuid.uuid4().hex}", context.planner_context_version)
+    return validate_plan_proposal(
+        proposal, context, planner=planner, planner_version=planner_version,
+        max_nodes=max_nodes, max_edges=max_edges,
+        max_node_description_chars=max_node_description_chars,
+        max_plan_bytes=max_plan_bytes,
+    )
+
+
+def validate_plan_proposal(proposal, context, *, planner, planner_version,
+                           max_nodes=20, max_edges=100,
+                           max_node_description_chars=4000,
+                           max_plan_bytes=MAX_PLAN_BYTES):
+    """Validate every generated proposal at the service persistence boundary.
+
+    AdvisoryPlanner is an extension point, so callers cannot assume its result was
+    produced by ``parse_plan_output``.  This validator deliberately re-checks the
+    complete schema-v1 executable contract on the constructed, typed proposal.
+    """
+    if not isinstance(proposal, PlanProposal):
+        raise PlannerResultError("Planner did not return a PlanProposal")
+    if proposal.schema_version != 1:
+        raise PlannerResultError("Planner schema_version must be 1")
+    if (
+        proposal.planner != planner
+        or proposal.planner_version != planner_version
+        or proposal.planner_context_version != context.planner_context_version
+    ):
+        raise PlannerResultError("Planner returned mismatched planner/schema identity")
+    if (
+        proposal.goal_id != context.goal_id
+        or proposal.project != context.project
+        or proposal.source_fingerprint != context.source_fingerprint
+        or not isinstance(proposal.status, PlanProposalStatus)
+        or proposal.status != PlanProposalStatus.GENERATED
+    ):
+        raise PlannerResultError("Planner returned mismatched proposal identity")
+    if not isinstance(proposal.plan_id, str) or not SAFE_KEY.fullmatch(proposal.plan_id):
+        raise PlannerResultError("Planner plan identity is invalid")
+    if not isinstance(proposal.event_id, str) or not SAFE_KEY.fullmatch(proposal.event_id):
+        raise PlannerResultError("Planner event identity is invalid")
+    _text(proposal.summary, "summary", 4000)
+    confidence = proposal.confidence
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        raise PlannerResultError("Planner confidence must be between 0 and 1")
+    if not isinstance(proposal.nodes, (tuple, list)) or not 1 <= len(proposal.nodes) <= max_nodes:
+        raise PlannerResultError("Planner node count is invalid")
+    if not isinstance(proposal.edges, (tuple, list)) or len(proposal.edges) > max_edges:
+        raise PlannerResultError("Planner edge count is invalid")
+
+    node_ids, node_keys = set(), set()
+    known_capabilities = set(context.known_capabilities)
+    known_agents = set(context.known_agents)
+    for node in proposal.nodes:
+        if not isinstance(node, PlanNode):
+            raise PlannerResultError("Planner node is invalid")
+        if (
+            not isinstance(node.node_id, str)
+            or not SAFE_KEY.fullmatch(node.node_id)
+            or node.node_id in node_ids
+        ):
+            raise PlannerResultError("Planner node identity is invalid or duplicate")
+        if (
+            not isinstance(node.node_key, str)
+            or not SAFE_KEY.fullmatch(node.node_key)
+            or node.node_key in node_keys
+        ):
+            raise PlannerResultError("Planner node key is invalid or duplicate")
+        node_ids.add(node.node_id); node_keys.add(node.node_key)
+        _text(node.title, "node title", 300)
+        _text(node.description, "node description", max_node_description_chars)
+        try:
+            required = parse_agent_capabilities(
+                node.required_capabilities,
+                field_name="plan required_capabilities",
+                allow_empty=True,
+            )
+            preferred = parse_agent_capabilities(
+                node.preferred_capabilities,
+                field_name="plan preferred_capabilities",
+                allow_empty=True,
+            )
+        except (TypeError, ValueError) as error:
+            raise PlannerResultError(str(error)) from error
+        if any(item.value not in known_capabilities for item in (*required, *preferred)):
+            raise PlannerResultError("Plan capability is not available in planner context")
+        if set(required) & set(preferred):
+            raise PlannerResultError("Plan capability sets overlap")
+        if not isinstance(node.requested_agent, str) or (
+            node.requested_agent != "auto" and node.requested_agent not in known_agents
+        ):
+            raise PlannerResultError("Plan requested agent is unknown")
+        if not isinstance(node.review_required, bool) or not isinstance(node.publish_required, bool):
+            raise PlannerResultError("Plan node gate flags are invalid")
+        if not isinstance(node.metadata, dict):
+            raise PlannerResultError("Plan node metadata is invalid")
+        if node.lineage_node_id is not None and (
+            not isinstance(node.lineage_node_id, str)
+            or not SAFE_KEY.fullmatch(node.lineage_node_id)
+        ):
+            raise PlannerResultError("Plan node lineage identity is invalid")
+
+    for edge in proposal.edges:
+        if (
+            not isinstance(edge, PlanEdge)
+            or not isinstance(edge.from_node, str)
+            or not isinstance(edge.to_node, str)
+            or not isinstance(edge.edge_type, str)
+        ):
+            raise PlannerResultError("Planner edge is invalid")
+    validate_dag(proposal.nodes, proposal.edges)
+    try:
+        serialized = json.dumps(
+            proposal.to_dict(), sort_keys=True, separators=(",", ":")
+        ).encode()
+        node_keys_by_id = {node.node_id: node.node_key for node in proposal.nodes}
+        contract_payload = json.dumps(
+            {
+                "schema_version": proposal.schema_version,
+                "summary": proposal.summary,
+                "confidence": proposal.confidence,
+                "nodes": [
+                    {
+                        "node_key": node.node_key,
+                        "title": node.title,
+                        "description": node.description,
+                        "required_capabilities": [item.value for item in node.required_capabilities],
+                        "preferred_capabilities": [item.value for item in node.preferred_capabilities],
+                        "requested_agent": node.requested_agent,
+                    }
+                    for node in proposal.nodes
+                ],
+                "edges": [
+                    {
+                        "from": node_keys_by_id[edge.from_node],
+                        "to": node_keys_by_id[edge.to_node],
+                    }
+                    for edge in proposal.edges
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    except (AttributeError, TypeError, ValueError) as error:
+        raise PlannerResultError("Planner proposal is not serializable") from error
+    internal_overhead = 4096 + len(proposal.nodes) * 512
+    if len(contract_payload) > max_plan_bytes or len(serialized) > max_plan_bytes + internal_overhead:
+        raise PlannerResultError("Planner output exceeds configured limit")
+    return proposal
 
 
 def validate_dag(nodes: Iterable[PlanNode], edges: Iterable[PlanEdge]):
+    nodes = tuple(nodes)
     node_ids = {item.node_id for item in nodes}
+    node_keys = {item.node_key for item in nodes}
+    if len(node_ids) != len(nodes) or len(node_keys) != len(nodes):
+        raise PlannerResultError("DAG node identity or key is duplicate")
     adjacency = {item: [] for item in node_ids}; indegree = {item: 0 for item in node_ids}; seen = set()
     for edge in edges:
         if edge.edge_type != "completion" or edge.from_node not in node_ids or edge.to_node not in node_ids:

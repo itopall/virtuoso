@@ -10,6 +10,7 @@ from virtuoso.core.models import ReviewStatus, TaskStatus
 from virtuoso.core.outbox import EventOutboxReconciler
 from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.plan_evolution import (
+    accepted_snapshot,
     accepted_lineages,
     align_proposal_to_source,
     build_node_actions,
@@ -39,6 +40,7 @@ from virtuoso.core.planning import (
     goal_fingerprint,
     utc_now,
     validate_dag,
+    validate_plan_proposal,
 )
 from virtuoso.planners.registry import PlannerConfigError, PlannerRegistry
 from virtuoso.storage.outbox import OutboxRecord, OutboxStore
@@ -84,10 +86,9 @@ class PlanService:
         context=self._context(project,goal); definition=self.planner_registry.definition(planner_name)
         try:
             proposal=self.planner_registry.get(planner_name).plan(context)
-            if proposal.goal_id!=goal_id or proposal.project!=project_name or proposal.source_fingerprint!=context.source_fingerprint or proposal.status!=PlanProposalStatus.GENERATED:
-                raise PlannerResultError("Planner returned mismatched proposal identity")
+            proposal=self._validate_generated_proposal(proposal,context,definition)
             event=PLAN_GENERATED
-        except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,ValueError) as error:
+        except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,TypeError,ValueError) as error:
             proposal=PlanProposal.failed(context,definition.name,definition.version,error); event=PLAN_FAILED
         store.create_proposal(proposal); self._audit(project,event,proposal.event_id,goal_id,{"plan_id":proposal.plan_id,"status":proposal.status.value,"planner":proposal.planner,"principal_id":principal.principal_id})
         return proposal
@@ -118,12 +119,12 @@ class PlanService:
         context=self._replan_context(project,store.get_goal(goal_id),source,request); definition=self.planner_registry.definition(planner_name)
         try:
             proposal=self.planner_registry.get(planner_name).plan(context)
-            if proposal.goal_id!=goal_id or proposal.project!=project_name or proposal.source_fingerprint!=context.source_fingerprint or proposal.status!=PlanProposalStatus.GENERATED:
-                raise PlannerResultError("Planner returned mismatched proposal identity")
+            proposal=self._validate_generated_proposal(proposal,context,definition)
             proposal=align_proposal_to_source(proposal,source)
             proposal=replace(proposal,source_plan_version=source.version_id,replan_reason=request.reason,replan_request_id=request.request_id)
+            proposal=self._validate_generated_proposal(proposal,context,definition)
             event=PLAN_GENERATED
-        except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,ValueError) as error:
+        except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,TypeError,ValueError) as error:
             proposal=PlanProposal.failed(context,definition.name,definition.version,error)
             proposal=replace(proposal,source_plan_version=source.version_id,replan_reason=request.reason,replan_request_id=request.request_id)
             event=PLAN_FAILED
@@ -390,18 +391,68 @@ class PlanService:
     def dependency_context(self,project_name,task_state):
         if not task_state.plan_version_id: return (),()
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); version=store.get_version(task_state.goal_id,task_state.plan_version_id)
+        validate_dag(version.nodes,version.edges)
         incoming={node.node_id:[] for node in version.nodes}
         for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
+        if task_state.plan_node_id not in incoming: raise InvalidPlanTransition("plan_node_not_in_version")
         ancestors=set()
         def visit(node):
             for parent in incoming[node]: ancestors.add(parent); visit(parent)
         visit(task_state.plan_node_id)
-        order=[item for item in self._topological(version) if item in ancestors]; links={x.node_id:x for x in store.links(task_state.goal_id,version.version_id)[0]}; snapshots=[]
+        raw_links,issues=store.links(task_state.goal_id,version.version_id)
+        links={x.node_id:x for x in raw_links}
+        if issues or len(links)!=len(raw_links): raise InvalidPlanTransition("plan_node_linkage_corrupt")
+        tasks=TaskStore(project)
+        order=[item for item in self._topological(version) if item in ancestors]; snapshots=[]
         for node_id in order:
-            review=self._accepted_review(project,links[node_id].task_id)
-            if review is None or not review.snapshot_commit: raise InvalidPlanTransition("dependency_not_accepted")
-            snapshots.append(review.snapshot_commit)
+            link=links.get(node_id)
+            if link is None: raise InvalidPlanTransition("plan_node_linkage_incomplete")
+            snapshot=accepted_snapshot(project,link.task_id)
+            if snapshot is None: raise InvalidPlanTransition("dependency_not_accepted_or_snapshot_invalid")
+            dependency=tasks.get_task(link.task_id).state
+            if link.reused_task_id:
+                recorded=link.accepted_snapshot or {}
+                if link.reused_task_id!=link.task_id or any(recorded.get(key)!=snapshot.get(key) for key in ("review_id","workspace_id","snapshot_commit","base_revision")):
+                    raise InvalidPlanTransition("reused_dependency_snapshot_invalid")
+            elif (dependency.goal_id,dependency.plan_id,dependency.plan_version_id,dependency.plan_version,dependency.plan_node_id)!=(version.goal_id,version.source_plan_id,version.version_id,version.version,node_id):
+                raise InvalidPlanTransition("dependency_plan_linkage_mismatch")
+            snapshots.append(snapshot["snapshot_commit"])
         return tuple(snapshots),tuple(order)
+    def requeue_linked_task(self,project_name,task_id,*,operation):
+        if operation not in {"retry","resume"}: raise ValueError("Unsupported plan task requeue operation")
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); tasks=TaskStore(project)
+        initial=tasks.get_task(task_id).state
+        if not all((initial.goal_id,initial.plan_id,initial.plan_version_id,initial.plan_version is not None,initial.plan_node_id)):
+            raise InvalidPlanTransition("plan_task_linkage_incomplete")
+        with store.operation_lock(initial.goal_id):
+            state=tasks.get_task(task_id).state
+            if (state.goal_id,state.plan_id,state.plan_version_id,state.plan_version,state.plan_node_id)!=(initial.goal_id,initial.plan_id,initial.plan_version_id,initial.plan_version,initial.plan_node_id):
+                raise InvalidPlanTransition("plan_task_linkage_changed")
+            versions,version_issues=store.versions(state.goal_id)
+            if version_issues or not versions: raise InvalidPlanTransition("plan_version_history_corrupt")
+            if len({item.version_id for item in versions})!=len(versions) or len({item.version for item in versions})!=len(versions):
+                raise InvalidPlanTransition("plan_version_history_corrupt")
+            current=max(versions,key=lambda item:item.version)
+            if current.version_id!=state.plan_version_id or current.version!=state.plan_version:
+                raise InvalidPlanTransition("plan_version_not_current")
+            if current.source_plan_id!=state.plan_id or current.project!=project_name:
+                raise InvalidPlanTransition("plan_task_version_identity_mismatch")
+            execution=store.get_execution(state.goal_id,current.version_id)
+            if execution.status not in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:
+                raise InvalidPlanTransition("plan_version_not_active")
+            validate_dag(current.nodes,current.edges)
+            node_ids={node.node_id for node in current.nodes}
+            links,link_issues=store.links(state.goal_id,current.version_id)
+            mapping={link.node_id:link for link in links}
+            if link_issues or set(mapping)!=node_ids or len(mapping)!=len(links) or len({item.task_id for item in links})!=len(links):
+                raise InvalidPlanTransition("plan_node_linkage_corrupt")
+            link=mapping.get(state.plan_node_id)
+            if link is None or link.task_id!=task_id:
+                raise InvalidPlanTransition("plan_node_task_link_mismatch")
+            if state.status==TaskStatus.BLOCKED and state.dependency_state in {"waiting","blocked"}:
+                raise InvalidPlanTransition("plan_node_is_dependency_blocked")
+            self.dependency_context(project_name,state)
+            return tasks.manual_retry(task_id) if operation=="retry" else tasks.resume(task_id)
     def details(self,project_name,goal_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
         proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id)
@@ -420,6 +471,14 @@ class PlanService:
         policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.read_conventions()[:16000]
         fingerprint=goal_fingerprint(goal.title,goal.description,policy.get("fingerprint"),1)
         return PlannerContext(goal.goal_id,project.project_name,goal.title,goal.description,policy,tuple(x.value for x in AgentTaskCapability),tuple(self.agent_registry.keys()),conventions,fingerprint,1)
+    @staticmethod
+    def _validate_generated_proposal(proposal,context,definition):
+        return validate_plan_proposal(
+            proposal,context,planner=definition.name,planner_version=definition.version,
+            max_nodes=definition.max_nodes,max_edges=definition.max_edges,
+            max_node_description_chars=definition.max_node_description_chars,
+            max_plan_bytes=definition.max_plan_bytes,
+        )
     def _replan_context(self,project,goal,source,request):
         base=self._context(project,goal); redactor=ConservativeContextRedactor(); details=self.details(project.project_name,goal.goal_id)
         selected=next(item for item in details["versions"] if item["version_id"]==source.version_id)

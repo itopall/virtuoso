@@ -158,7 +158,7 @@ def accepted_lineages(project, store, version):
     result = []
     for node in version.nodes:
         task_id = mapping.get(node.node_id)
-        if task_id and _accepted_snapshot(project, task_id) is not None:
+        if task_id and accepted_snapshot(project, task_id) is not None:
             result.append(lineage(node))
     return tuple(sorted(result))
 
@@ -190,7 +190,7 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
             actions[key] = PlanNodeAction(key, node.node_id, PlanNodeActionType.RERUN, "dependency_lineage_changed")
             continue
         link = source_links.get(source.node_id)
-        snapshot = _accepted_snapshot(project, link.task_id) if link else None
+        snapshot = accepted_snapshot(project, link.task_id) if link else None
         if snapshot is None:
             actions[key] = PlanNodeAction(key, node.node_id, PlanNodeActionType.RERUN, "accepted_snapshot_unavailable")
             continue
@@ -218,7 +218,7 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
     return tuple(actions[key] for key in sorted(actions))
 
 
-def _accepted_snapshot(project, task_id):
+def accepted_snapshot(project, task_id):
     try:
         TaskStore(project).get_task(task_id)
         reviews, issues = ReviewStore(project).scan(task_id)

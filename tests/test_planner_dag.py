@@ -1,4 +1,5 @@
 import json, subprocess, sys, tempfile, unittest
+from dataclasses import replace
 from pathlib import Path
 from fakes import FakeAdapter
 from virtuoso.agents.base import AgentCapability
@@ -8,7 +9,13 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Principal, PrincipalSource, PrincipalType
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.advisory_review import AdvisoryReviewer, parse_review_suggestion
-from virtuoso.core.planning import AdvisoryPlanner, PlannerResultError, parse_plan_output
+from virtuoso.core.planning import (
+    AdvisoryPlanner,
+    PlanEdge,
+    PlanProposalStatus,
+    PlannerResultError,
+    parse_plan_output,
+)
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways.telegram import build_application, _format_task
 from virtuoso.gateways.web import create_app
@@ -35,6 +42,17 @@ class FakePlanner(AdvisoryPlanner):
     def plan(self,context):
         self.calls+=1; value=self.outputs.pop(0)
         return parse_plan_output(value,context,planner=self.name,planner_version=self.version)
+
+class ConstructedPlanner(AdvisoryPlanner):
+    """Planner double that bypasses the CLI parser and returns typed state directly."""
+    name="fake"; version="1"
+    def __init__(self,mutator): self.mutator=mutator
+    def plan(self,context):
+        proposal=parse_plan_output(
+            plan_json([("a","A","a"),("b","B","b")]),context,
+            planner=self.name,planner_version=self.version,
+        )
+        return self.mutator(proposal)
 
 class DagReviewer(AdvisoryReviewer):
     name="dag-reviewer"; version="1"
@@ -80,6 +98,11 @@ class PlannerDagTests(unittest.TestCase):
     def proposal(self,raw):
         goal=self.service.create_goal("demo","Build feature", "Implement the approved DAG safely",principal=self.operator); self.fake.outputs.append(raw)
         return goal,self.service.generate_plan("demo",goal.goal_id,principal=self.operator)
+    def constructed_proposal(self,mutator):
+        goal=self.service.create_goal("demo","Build feature", "Implement the approved DAG safely",principal=self.operator)
+        definition=self.service.plan_service.planner_registry.definition("fake")
+        self.service.plan_service.planner_registry.register_instance(definition,ConstructedPlanner(mutator))
+        return goal,self.service.generate_plan("demo",goal.goal_id,principal=self.operator)
     def approve_activate(self,raw,decision="approved",modified_output=None):
         goal,proposal=self.proposal(raw); record,version=self.service.decide_plan("demo",goal.goal_id,proposal.plan_id,decision,principal=self.operator,modified_output=modified_output)
         self.service.activate_plan("demo",goal.goal_id,version.version_id,principal=self.operator); return goal,proposal,version
@@ -103,6 +126,73 @@ class PlannerDagTests(unittest.TestCase):
         invalid=["not json",plan_json([("a","A","a"),("b","B","b")],[('a','b'),('b','a')]),plan_json([("a","A","a")],[('a','missing')]),json.dumps({"schema_version":1,"summary":"x","confidence":2,"nodes":[],"edges":[]})]
         for raw in invalid:
             with self.assertRaises(PlannerResultError): parse_plan_output(raw,context,planner="fake",planner_version="1")
+    def test_service_boundary_rejects_constructed_cyclic_proposal(self):
+        def cyclic(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,edges=(PlanEdge(a.node_id,b.node_id),PlanEdge(b.node_id,a.node_id)))
+        _,proposal=self.constructed_proposal(cyclic)
+        self.assertEqual(proposal.status,PlanProposalStatus.FAILED)
+        self.assertIn("acyclic",proposal.failure_reason)
+        self.assertEqual(TaskStore(self.project).scan_tasks()[0],[])
+    def test_service_boundary_rejects_missing_dependency_endpoint(self):
+        def missing(proposal):
+            return replace(proposal,edges=(PlanEdge(proposal.nodes[0].node_id,"node_missing"),))
+        _,proposal=self.constructed_proposal(missing)
+        self.assertEqual(proposal.status,PlanProposalStatus.FAILED)
+        self.assertIn("edge",proposal.failure_reason.lower())
+    def test_service_boundary_rejects_duplicate_node_key(self):
+        def duplicate(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,nodes=(a,replace(b,node_key=a.node_key)))
+        _,proposal=self.constructed_proposal(duplicate)
+        self.assertEqual(proposal.status,PlanProposalStatus.FAILED)
+        self.assertIn("duplicate",proposal.failure_reason.lower())
+    def test_service_boundary_rejects_unknown_capability(self):
+        def unknown(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,nodes=(replace(a,required_capabilities=("unknown.capability",)),b))
+        _,proposal=self.constructed_proposal(unknown)
+        self.assertEqual(proposal.status,PlanProposalStatus.FAILED)
+        self.assertIn("capabil",proposal.failure_reason.lower())
+    def test_service_boundary_rejects_other_schema_v1_contract_violations(self):
+        def duplicate_edge(proposal):
+            a,b=proposal.nodes; edge=PlanEdge(a.node_id,b.node_id)
+            return replace(proposal,edges=(edge,edge))
+        def self_edge(proposal):
+            return replace(proposal,edges=(PlanEdge(proposal.nodes[0].node_id,proposal.nodes[0].node_id),))
+        def unknown_preferred(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,nodes=(replace(a,preferred_capabilities=("unknown.capability",)),b))
+        def overlap(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,nodes=(replace(a,preferred_capabilities=a.required_capabilities),b))
+        def unknown_agent(proposal):
+            a,b=proposal.nodes
+            return replace(proposal,nodes=(replace(a,requested_agent="missing-agent"),b))
+        def too_many_nodes(proposal):
+            source=proposal.nodes[0]
+            nodes=tuple(replace(source,node_id=f"node_extra_{index}",node_key=f"extra_{index}") for index in range(21))
+            return replace(proposal,nodes=nodes,edges=())
+        cases={
+            "duplicate edge":duplicate_edge,
+            "self edge":self_edge,
+            "unknown preferred capability":unknown_preferred,
+            "capability overlap":overlap,
+            "unknown requested agent":unknown_agent,
+            "schema identity":lambda proposal:replace(proposal,schema_version=2),
+            "planner identity":lambda proposal:replace(proposal,planner="other"),
+            "empty plan":lambda proposal:replace(proposal,nodes=(),edges=()),
+            "node limit":too_many_nodes,
+        }
+        for label,mutator in cases.items():
+            with self.subTest(label=label):
+                _,proposal=self.constructed_proposal(mutator)
+                self.assertEqual(proposal.status,PlanProposalStatus.FAILED)
+    def test_service_boundary_accepts_valid_constructed_proposal_without_tasks(self):
+        _,proposal=self.constructed_proposal(lambda proposal:proposal)
+        self.assertEqual(proposal.status,PlanProposalStatus.GENERATED)
+        self.assertEqual(len(proposal.nodes),2)
+        self.assertEqual(TaskStore(self.project).scan_tasks()[0],[])
     def test_confidence_one_is_advisory_and_reject_creates_no_task(self):
         goal,proposal=self.proposal(plan_json([("a","A","a")],confidence=1.0))
         self.assertEqual(TaskStore(self.project).scan_tasks()[0],[])
@@ -151,6 +241,43 @@ class PlannerDagTests(unittest.TestCase):
         downstream=TaskStore(self.project).get_task(tasks['b'].state.id)
         self.assertEqual(downstream.state.status,TaskStatus.BLOCKED); self.assertEqual(downstream.state.dependency_state,"blocked")
         self.assertEqual(PlanStore(self.project).get_execution(goal.goal_id,version.version_id).status.value,"blocked")
+    def test_dependency_blocked_plan_task_cannot_be_directly_retried(self):
+        goal,_,version=self.approve_activate(plan_json([("a","A","root"),("b","B","Requires A")],[('a','b')]))
+        node_tasks=self.node_tasks(goal,version); tasks=TaskStore(self.project)
+        tasks.claim_for_execution(node_tasks["a"].state.id); tasks.mark_failed(node_tasks["a"].state.id,"failed")
+        self.service.reconcile_plans("demo"); blocked=tasks.get_task(node_tasks["b"].state.id)
+        self.assertEqual(blocked.state.status,TaskStatus.BLOCKED)
+        self.assertEqual(blocked.state.dependency_state,"blocked")
+        with self.assertRaisesRegex(ValueError,"dependency"):
+            self.service.retry_task("demo",blocked.state.id,principal=self.operator)
+        self.assertEqual(TaskStore(self.project).get_task(blocked.state.id).state.status,TaskStatus.BLOCKED)
+    def test_dependency_blocked_plan_task_cannot_be_directly_resumed(self):
+        goal,_,version=self.approve_activate(plan_json([("a","A","root"),("b","B","Requires A")],[('a','b')]))
+        node_tasks=self.node_tasks(goal,version); tasks=TaskStore(self.project)
+        tasks.claim_for_execution(node_tasks["a"].state.id); tasks.mark_failed(node_tasks["a"].state.id,"failed")
+        self.service.reconcile_plans("demo"); blocked=tasks.get_task(node_tasks["b"].state.id)
+        self.assertEqual(blocked.state.status,TaskStatus.BLOCKED)
+        self.assertEqual(blocked.state.dependency_state,"blocked")
+        with self.assertRaisesRegex(ValueError,"dependency"):
+            self.service.resume_task("demo",blocked.state.id,principal=self.operator)
+        self.assertEqual(TaskStore(self.project).get_task(blocked.state.id).state.status,TaskStatus.BLOCKED)
+    def test_dependency_ready_failed_plan_task_can_be_retried(self):
+        goal,_,version=self.approve_activate(plan_json([("a","A","root")]))
+        task=self.node_tasks(goal,version)["a"]
+        tasks=TaskStore(self.project); tasks.claim_for_execution(task.state.id); tasks.mark_failed(task.state.id,"failed")
+        self.service.reconcile_plans("demo")
+        retried=self.service.retry_task("demo",task.state.id,principal=self.operator)
+        self.assertEqual(retried.state.status,TaskStatus.QUEUED)
+    def test_standalone_task_retry_and_resume_behavior_is_unchanged(self):
+        submission=self.service.submit_task("standalone",project_name="demo")
+        tasks=TaskStore(self.project)
+        tasks.claim_for_execution(submission.task_id)
+        tasks.mark_failed(submission.task_id,"failed")
+        retried=self.service.retry_task("demo",submission.task_id,principal=self.operator)
+        self.assertEqual(retried.state.status,TaskStatus.QUEUED)
+        tasks.mark_blocked(submission.task_id,"operator review")
+        resumed=self.service.resume_task("demo",submission.task_id,principal=self.operator)
+        self.assertEqual(resumed.state.status,TaskStatus.QUEUED)
     def test_activation_reconciles_task_created_before_link_without_duplicate(self):
         goal,_,version=self.approve_activate(plan_json([("a","A","root")]))
         task=self.node_tasks(goal,version)['a']; store=PlanStore(self.project)
