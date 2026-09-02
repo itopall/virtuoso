@@ -1721,8 +1721,64 @@ def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = Non
     unassigned=[value for key,value in node_cards.items() if key not in assigned]
     if unassigned:epic_sections.append(f'<section class="epic"><h2>{"Legacy plan" if int(selected.get("schema_version") or 1)==1 else "Unassigned"}</h2><div class="dag">{"".join(unassigned)}</div></section>')
     comparisons="".join(f'<li><a href="/goals/{project}/{goal_id}/comparisons/{html.escape(str(item["comparison_id"]))}">{html.escape(str(item["comparison_id"]))}</a> — impact {html.escape(str(item.get("impact") or "none"))}</li>' for item in details.get("comparisons") or []) or "<li>No comparisons</li>"
+    selected_plan_id=selected.get("source_plan_id") or selected.get("plan_id")
+    critic_records=selected.get("critic_results")
+    if critic_records is None:
+        critic_records=[item for item in details.get("critic_results") or [] if item.get("plan_id")==selected_plan_id]
+    critic=selected.get("critic") or (critic_records[-1] if critic_records else details.get("critic")) or {"status":"not_run","findings":[]}
+    finding_cards=[]
+    for finding in critic.get("findings") or []:
+        affected_tasks=", ".join(finding.get("affected_task_keys") or []) or "none"
+        affected_epics=", ".join(finding.get("affected_epic_keys") or []) or "none"
+        finding_cards.append(
+            f'<article class="card"><h3>{html.escape(str(finding.get("title") or "Finding"))}</h3>'
+            f'<p><strong>{html.escape(str(finding.get("severity") or "info"))}</strong> · '
+            f'{html.escape(str(finding.get("category") or "risk"))}</p>'
+            f'<p>{html.escape(str(finding.get("description") or ""))}</p>'
+            f'<p><strong>Affected tasks:</strong> {html.escape(affected_tasks)} · '
+            f'<strong>Epics:</strong> {html.escape(affected_epics)}</p>'
+            f'<p><strong>Recommendation:</strong> {html.escape(str(finding.get("recommendation") or ""))}</p></article>'
+        )
+    critic_stale=bool(critic.get("stale"))
+    finding_html="".join(finding_cards) or '<div class="card">No findings recorded.</div>'
+    critic_panel=(
+        f'<h2>Plan Review / Critic Findings</h2><p class="readonly">Advisory evidence only. '
+        f'Status: {html.escape(str(critic.get("status") or "not_run"))} · '
+        f'Provider: {html.escape(str(critic.get("provider_identity") or "not configured"))} / '
+        f'{html.escape(str(critic.get("provider_version") or "-"))} · '
+        f'Timestamp: {html.escape(str(critic.get("created_at") or "-"))} · '
+        f'Risk: {html.escape(str(critic.get("overall_risk") or "unknown"))} · '
+        f'Evidence: {"stale / historical" if critic_stale else "current"}.</p>'
+        f'<p><strong>Input fingerprint:</strong> <code>{html.escape(str(critic.get("input_fingerprint") or "-"))}</code></p>'
+        f'<p>{html.escape(str(critic.get("summary") or "No critic evidence is available."))}</p>'
+        f'<section class="dag">{finding_html}</section>'
+    )
+    historical_records=[
+        item for item in details.get("critic_results") or []
+        if item.get("stale") and item.get("critic_id")!=critic.get("critic_id")
+    ]
+    historical_items=[]
+    for record in historical_records:
+        titles=", ".join(
+            str(item.get("title") or "Finding")
+            for item in record.get("findings") or []
+        ) or "No findings"
+        historical_items.append(
+            f'<li><strong>{html.escape(str(record.get("provider_identity") or "unknown"))}</strong> / '
+            f'{html.escape(str(record.get("provider_version") or "-"))} · '
+            f'{html.escape(str(record.get("created_at") or "-"))} · '
+            f'{html.escape(str(record.get("status") or "unknown"))} · '
+            f'<code>{html.escape(str(record.get("input_fingerprint") or "-"))}</code><br>'
+            f'{html.escape(str(record.get("summary") or "No summary"))}<br>'
+            f'<strong>Findings:</strong> {html.escape(titles)}</li>'
+        )
+    historical_panel=(
+        f'<details><summary>Historical critic evidence ({len(historical_items)})</summary>'
+        f'<ul>{"".join(historical_items)}</ul></details>'
+        if historical_items else ""
+    )
     warnings=", ".join(selected.get("quality_warnings") or []) or "none"; confidence=selected.get("confidence")
-    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card,.epic{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.epic{{margin:1rem 0}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p><strong>Objective:</strong> {html.escape(str(details.get("objective") or goal.get("description") or ""))}</p><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it. Approval and activation are separate human actions.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>{graph_label}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or selected.get("status") or "unknown"))}</div><div class="card"><strong>Project status</strong><br>{html.escape(str(details.get("derived_status") or "draft"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{html.escape(mode)}</div><div class="card"><strong>Planner</strong><br>{html.escape(str(selected.get("planner") or "unknown"))} / {html.escape(str(selected.get("planner_version") or "unknown"))}</div><div class="card"><strong>Confidence / warnings</strong><br>{html.escape(str(confidence if confidence is not None else "unknown"))} / {html.escape(warnings)}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p>{"".join(epic_sections)}<h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card,.epic{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.epic{{margin:1rem 0}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p><strong>Objective:</strong> {html.escape(str(details.get("objective") or goal.get("description") or ""))}</p><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it. Approval and activation are separate human actions.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>{graph_label}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or selected.get("status") or "unknown"))}</div><div class="card"><strong>Project status</strong><br>{html.escape(str(details.get("derived_status") or "draft"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{html.escape(mode)}</div><div class="card"><strong>Planner</strong><br>{html.escape(str(selected.get("planner") or "unknown"))} / {html.escape(str(selected.get("planner_version") or "unknown"))}</div><div class="card"><strong>Confidence / warnings</strong><br>{html.escape(str(confidence if confidence is not None else "unknown"))} / {html.escape(warnings)}</div></section>{critic_panel}{historical_panel}<h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p>{"".join(epic_sections)}<h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
 
 
 def _comparison_page(details: dict, comparison_id: str) -> str:

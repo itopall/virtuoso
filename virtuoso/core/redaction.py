@@ -56,3 +56,25 @@ class ConservativeContextRedactor(ContextRedactor):
             if remaining <= 0:
                 break
         return result
+
+    def redact_structure(self, value: Any, *, max_string_chars: int) -> Any:
+        """Redact nested JSON-like data without flattening its plan structure."""
+        if isinstance(value, Mapping):
+            return {
+                str(key): (
+                    "[REDACTED]"
+                    if SECRET_KEY.search(str(key))
+                    else self.redact_structure(
+                        item, max_string_chars=max_string_chars,
+                    )
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [
+                self.redact_structure(item, max_string_chars=max_string_chars)
+                for item in value
+            ]
+        if isinstance(value, str):
+            return self.redact_text(value, max_chars=max_string_chars)
+        return value

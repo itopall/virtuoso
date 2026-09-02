@@ -81,6 +81,7 @@ class PlanningPolicy:
     allow_replanning: bool = True
     require_plan_approval: bool = True
     allow_parallel_nodes: bool = True
+    require_plan_critic: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +203,8 @@ class ProjectPolicy:
         value["profile"] = self.profile.value
         value["status"] = self.status.value
         value["override_fields"] = list(self.override_fields)
+        if not self.rules.planning.require_plan_critic:
+            value["rules"]["planning"].pop("require_plan_critic", None)
         return value
 
     @classmethod
@@ -389,6 +392,7 @@ HIGH_IMPACT_FIELDS = frozenset({
     "validation.required_validation_steps", "execution.allowed_agent_keys",
     "review.reviewer_allowlist", "replan.replanning_enabled",
     "publish.task_publish_enabled", "publish.plan_publish_enabled",
+    "planning.require_plan_critic",
 })
 
 MEDIUM_IMPACT_FIELDS = frozenset({
@@ -446,9 +450,12 @@ def rules_from_dict(value: Any) -> PolicyRules:
     for category, kind in RULE_TYPES.items():
         raw = value[category]
         expected = {item.name for item in fields(kind)}
-        if not isinstance(raw, Mapping) or set(raw) != expected:
+        accepted = (expected, expected - {"require_plan_critic"}) if category == "planning" else (expected,)
+        if not isinstance(raw, Mapping) or set(raw) not in accepted:
             raise PolicyValidationError(f"policy_{category}_schema_invalid")
         normalized = dict(raw)
+        if category == "planning":
+            normalized.setdefault("require_plan_critic", False)
         for item in fields(kind):
             if item.name.endswith("keys") or item.name in {
                 "required_validation_steps", "reviewer_allowlist", "reviewer_preference",
@@ -465,6 +472,13 @@ def rules_from_dict(value: Any) -> PolicyRules:
 
 def _rules_dict(rules: PolicyRules) -> dict:
     return asdict(rules)
+
+
+def _fingerprint_rules_dict(rules: PolicyRules) -> dict:
+    value=_rules_dict(rules)
+    if not rules.planning.require_plan_critic:
+        value["planning"].pop("require_plan_critic",None)
+    return value
 
 
 def apply_overrides(base: PolicyRules, overrides: Mapping[str, Any]) -> tuple[PolicyRules, Tuple[str, ...]]:
@@ -605,7 +619,7 @@ def validate_policy_record(record: ProjectPolicy) -> None:
 
 
 def policy_fingerprint(project: str, version: int, profile: WorkflowProfile, rules: PolicyRules) -> str:
-    return _canonical({"schema_version": 1, "project": project, "version": version, "profile": profile.value, "rules": _rules_dict(rules)})
+    return _canonical({"schema_version": 1, "project": project, "version": version, "profile": profile.value, "rules": _fingerprint_rules_dict(rules)})
 
 
 def build_policy(project: str, version: int, profile: str | WorkflowProfile, overrides: Mapping[str, Any], *, created_by: str, supersedes_policy_id: Optional[str]) -> ProjectPolicy:
@@ -641,7 +655,7 @@ def legacy_effective_policy(project: str) -> EffectiveProjectPolicy:
         PolicyRules(),
         remote_delivery=replace(PolicyRules().remote_delivery, remote_delivery_enabled=True, github_pr_enabled=True),
     )
-    fingerprint = _canonical({"schema_version": 1, "project": project, "legacy": True, "rules": _rules_dict(rules)})
+    fingerprint = _canonical({"schema_version": 1, "project": project, "legacy": True, "rules": _fingerprint_rules_dict(rules)})
     sources = {
         f"{category}.{item.name}": (
             "hard_invariant"
@@ -689,7 +703,7 @@ def apply_system_bounds(policy: EffectiveProjectPolicy, bounds: SystemPolicyBoun
         for item in fields(type(before)):
             if getattr(before, item.name) != getattr(after, item.name):
                 sources[f"{category}.{item.name}"] = "system_upper_bound"
-    fingerprint = _canonical({"policy_fingerprint": policy.fingerprint, "system_bounds": asdict(bounds), "rules": _rules_dict(resolved)})
+    fingerprint = _canonical({"policy_fingerprint": policy.fingerprint, "system_bounds": asdict(bounds), "rules": _fingerprint_rules_dict(resolved)})
     return replace(policy, rules=resolved, fingerprint=fingerprint, sources=sources)
 
 

@@ -20,6 +20,7 @@ from virtuoso.agents.roles import parse_agent_roles
 from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
+from virtuoso.critics.registry import CriticRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
@@ -463,6 +464,7 @@ class CoordinationService:
         analyzer_registry: Optional[AnalyzerRegistry] = None,
         reviewer_registry: Optional[ReviewerRegistry] = None,
         planner_registry: Optional[PlannerRegistry] = None,
+        critic_registry: Optional[CriticRegistry] = None,
         artifact_limits: Optional[ArtifactLimits] = None,
         delegation_limits: Optional[DelegationLimits] = None,
         usage_cost_rates: Optional[UsageCostRates] = None,
@@ -486,6 +488,7 @@ class CoordinationService:
             self.reviewer_registry, self.agent_registry
         )
         self.planner_registry = planner_registry or PlannerRegistry()
+        self.critic_registry = critic_registry or CriticRegistry()
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
@@ -588,6 +591,7 @@ class CoordinationService:
             event_retry_seconds=self.event_outbox_retry_seconds,
             policy_service=self.policy_service,
             validation_profile=(validation_pipeline.profile if validation_pipeline else None),
+            critic_registry=self.critic_registry,
         )
         self.artifact_service = ArtifactService(
             projects_root=self.projects_root,
@@ -797,6 +801,9 @@ class CoordinationService:
     def planner_names(self) -> tuple[str, ...]:
         return self.planner_registry.keys()
 
+    def critic_names(self) -> tuple[str, ...]:
+        return self.critic_registry.keys()
+
     def list_goals(self, project_name, *, principal=None):
         if principal is not None: self.require_capability(principal, Capability.PLAN_READ, project_name, resource_type="goals", resource_id=project_name)
         goals, issues = self.plan_service.list_goals(project_name); self.record_storage_issues(issues); return goals
@@ -806,6 +813,9 @@ class CoordinationService:
 
     def generate_plan(self, project_name, goal_id, *, principal, planner_name=None):
         return self.plan_service.generate(project_name, goal_id, principal=principal, planner_name=planner_name)
+
+    def review_plan(self, project_name, goal_id, plan_id, *, principal, critic_name=None):
+        return self.plan_service.review(project_name, goal_id, plan_id, principal=principal, critic_name=critic_name)
 
     def request_plan_replan(self, project_name, goal_id, source_version_id, reason, *, principal):
         return self.plan_service.request_replan(project_name, goal_id, source_version_id, reason, principal=principal)

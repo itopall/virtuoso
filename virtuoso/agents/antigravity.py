@@ -25,6 +25,15 @@ class AntigravityAdapter(BaseAgentAdapter):
 
     def detect(self) -> AgentCapability:
         """Verify the bounded, headless workspace contract before execution."""
+        return self._detect_modes(("plan", "accept-edits"), self._help_contract)
+
+    def detect_read_only(self) -> AgentCapability:
+        """Verify only the pinned plan-mode contract for advisory execution."""
+        return self._detect_modes(
+            ("plan",), ("--mode", "plan", "--print", "--sandbox"),
+        )
+
+    def _detect_modes(self, modes, help_contract) -> AgentCapability:
         executable = shutil.which(self.executable_name)
         if not executable:
             return AgentCapability(
@@ -48,7 +57,7 @@ class AntigravityAdapter(BaseAgentAdapter):
         help_output = f"{help_result.stdout}\n{help_result.stderr}"
         if (
             not help_result.success
-            or not all(token in help_output for token in self._help_contract)
+            or not all(token in help_output for token in help_contract)
         ):
             return self._unsupported(
                 executable,
@@ -56,7 +65,7 @@ class AntigravityAdapter(BaseAgentAdapter):
                 "Antigravity bounded workspace contract is unsupported",
             )
 
-        for mode in ("plan", "accept-edits"):
+        for mode in modes:
             parser_probe = self._probe(
                 executable,
                 "--output-format",

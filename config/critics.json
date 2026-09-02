@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "default_critic": null,
+  "critics": {
+    "antigravity-plan-critic": {
+      "adapter": "virtuoso.critics.antigravity:AntigravityPlanCritic",
+      "enabled": false,
+      "executable": "agy",
+      "timeout_seconds": 60,
+      "version": "1.1.12",
+      "capabilities": [
+        "plan.review",
+        "dependency.analyze",
+        "risk.analyze"
+      ],
+      "max_findings": 50,
+      "max_summary_chars": 2000,
+      "max_finding_chars": 2000,
+      "max_output_bytes": 262144
+    }
+  }
+}

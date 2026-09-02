@@ -8,6 +8,7 @@ from .agents.registry import default_agent_config_path
 from .analyzers.registry import AnalyzerRegistry
 from .reviewers.registry import ReviewerRegistry
 from .planners.registry import PlannerRegistry
+from .critics.registry import CriticRegistry
 from .configuration import Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
@@ -128,6 +129,11 @@ def create_service(
             PlannerRegistry.from_file(settings.planner_config)
             if settings.planner_config is not None
             else PlannerRegistry()
+        ),
+        critic_registry=(
+            CriticRegistry.from_file(settings.critic_config)
+            if settings.critic_config is not None
+            else CriticRegistry()
         ),
         artifact_limits=ArtifactLimits(
             settings.max_artifact_bytes,settings.max_artifact_summary_chars,

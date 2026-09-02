@@ -1,6 +1,7 @@
 """Project-local immutable goals/plans and mutable execution links."""
 import json, re
 from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeAction, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus, source_request_fingerprint, validate_approved_plan_version
+from virtuoso.core.plan_critic import PlanCriticResult, validate_plan_critic_result
 from .filesystem import atomic_create_json, atomic_write_json
 from .locking import FileLock
 from .project_store import ProjectBoundaryError, ProjectStore
@@ -53,6 +54,15 @@ class PlanStore:
     def get_proposal(self,goal_id,plan_id):
         value=PlanProposal.from_dict(self._read(self._goal_root(goal_id)/"plans"/f"{plan_id}.json")); self._identity(value.plan_id,plan_id); return value
     def proposals(self,goal_id): return self._scan(self._goal_root(goal_id)/"plans","plan_*.json",PlanProposal.from_dict,"plan_proposal")
+    def create_critic_result(self,value):
+        validate_plan_critic_result(value)
+        self._validate_critic_proposal_binding(value)
+        path=self._goal_root(value.goal_id)/"reviews"/f"{value.critic_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
+        if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.critic_id)
+        return value
+    def get_critic_result(self,goal_id,critic_id):
+        value=self._critic_result_from_dict(self._read(self._goal_root(goal_id)/"reviews"/f"{critic_id}.json")); self._identity(value.critic_id,critic_id); self._identity(value.goal_id,goal_id); return value
+    def critic_results(self,goal_id): return self._scan(self._goal_root(goal_id)/"reviews","critic_*.json",self._critic_result_from_dict,"plan_critic_result")
     def create_version(self,value):
         validate_approved_plan_version(value)
         path=self._goal_root(value.goal_id)/"approved"/f"{value.version_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
@@ -161,7 +171,7 @@ class PlanStore:
     def scan_issues(self):
         goals,issues=self.scan_goals()
         for goal in goals:
-            for scanner in (self.proposals,self.versions,self.decisions,self.replan_requests,self.comparisons,self.transitions,self.integrations,self.publishes):
+            for scanner in (self.proposals,self.critic_results,self.versions,self.decisions,self.replan_requests,self.comparisons,self.transitions,self.integrations,self.publishes):
                 _,selected=scanner(goal.goal_id); issues.extend(selected)
             versions,_=self.versions(goal.goal_id)
             for version in versions:
@@ -183,6 +193,20 @@ class PlanStore:
         if not isinstance(value,dict): raise ValueError("Planning record must be object")
         return value
     def _goal_root(self,goal_id): self._validate(goal_id); return (self.root/goal_id).resolve()
+    def _critic_result_from_dict(self,value):
+        result=PlanCriticResult.from_dict(value); self._validate_critic_proposal_binding(result); return result
+    def _validate_critic_proposal_binding(self,value):
+        proposal=self.get_proposal(value.goal_id,value.plan_id)
+        if proposal.goal_id!=value.goal_id or proposal.project!=self.project.project_name or proposal.schema_version!=2:
+            raise ValueError("Plan critic proposal binding mismatch")
+        task_keys={item.node_key for item in proposal.nodes}; epic_keys={item.epic_key for item in proposal.epics}
+        key_by_id={item.node_id:item.node_key for item in proposal.nodes}
+        edges={(key_by_id[item.from_node],key_by_id[item.to_node]) for item in proposal.edges}
+        for finding in value.findings:
+            if not set(finding.affected_task_keys)<=task_keys: raise ValueError("Plan critic task reference mismatch")
+            if not set(finding.affected_epic_keys)<=epic_keys: raise ValueError("Plan critic epic reference mismatch")
+            referenced={(item.prerequisite_task_key,item.dependent_task_key) for item in finding.affected_dependency_edges}
+            if not referenced<=edges: raise ValueError("Plan critic dependency reference mismatch")
     def _execution_path(self,goal_id,version_id): self._validate(version_id); return self._goal_root(goal_id)/"executions"/f"{version_id}.json"
     def _link_path(self,goal_id,version_id,node_id): self._validate(version_id); self._validate(node_id); return self._goal_root(goal_id)/"links"/version_id/f"{node_id}.json"
     @staticmethod

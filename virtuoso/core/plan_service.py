@@ -19,6 +19,14 @@ from virtuoso.core.plan_evolution import (
     lineage,
     version_fingerprint,
 )
+from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.plan_critic import (
+    PlanCriticContext,
+    PlanCriticError,
+    PlanCriticResult,
+    PlanCriticStatus,
+    validate_plan_critic_result,
+)
 from virtuoso.core.planning import (
     ApprovedPlanVersion,
     Goal,
@@ -50,6 +58,7 @@ from virtuoso.core.planning import (
     validate_plan_proposal,
 )
 from virtuoso.planners.registry import PlannerConfigError, PlannerRegistry
+from virtuoso.critics.registry import CriticRegistry
 from virtuoso.storage.outbox import OutboxRecord, OutboxStore
 from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.project_store import ProjectStore
@@ -61,9 +70,10 @@ PLAN_GENERATED="plan.generated"; PLAN_FAILED="plan.failed"; PLAN_APPROVED="plan.
 PLAN_MODIFIED="plan.modified"; PLAN_REJECTED="plan.rejected"; PLAN_ACTIVATED="plan.activated"
 PLAN_COMPLETED="plan.completed"; PLAN_BLOCKED="plan.blocked"
 PLAN_CANCELLED="plan.cancelled"
+PLAN_CRITIC_SUCCEEDED="plan.critic_succeeded"; PLAN_CRITIC_FAILED="plan.critic_failed"
 PLAN_REPLAN_REQUESTED="plan.replan_requested"; PLAN_COMPARISON_CREATED="plan.comparison_created"
 PLAN_TRANSITION_APPROVED="plan.transition_approved"; PLAN_TRANSITION_ACTIVATED="plan.transition_activated"; PLAN_TRANSITION_BLOCKED="plan.transition_blocked"
-PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED,PLAN_REPLAN_REQUESTED,PLAN_COMPARISON_CREATED,PLAN_TRANSITION_APPROVED,PLAN_TRANSITION_ACTIVATED,PLAN_TRANSITION_BLOCKED)
+PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED,PLAN_REPLAN_REQUESTED,PLAN_COMPARISON_CREATED,PLAN_TRANSITION_APPROVED,PLAN_TRANSITION_ACTIVATED,PLAN_TRANSITION_BLOCKED,PLAN_CRITIC_SUCCEEDED,PLAN_CRITIC_FAILED)
 
 class InvalidPlanTransition(ValueError): pass
 
@@ -85,9 +95,10 @@ def _rebind_schema_v2_ids(proposal,plan_id,context):
 class PlanService:
     def __init__(self,*,projects_root:Path,agent_registry,planner_registry:PlannerRegistry,
                  authorization:AuthorizationService,dispatcher_factory,event_retry_seconds=30,policy_service=None,
-                 validation_profile=None):
+                 validation_profile=None,critic_registry=None):
         self.projects_root=Path(projects_root); self.agent_registry=agent_registry
         self.planner_registry=planner_registry; self.authorization=authorization
+        self.critic_registry=critic_registry or CriticRegistry()
         self.dispatcher_factory=dispatcher_factory; self.event_retry_seconds=event_retry_seconds; self.policy_service=policy_service
         self.validation_profile_name=validation_profile.name if validation_profile else None
         self.validation_expectations=tuple(sorted({validation_profile.name,*[item.name for item in validation_profile.checks]})) if validation_profile else ()
@@ -119,6 +130,9 @@ class PlanService:
         except (PlannerConfigError,PlannerExecutionError,PlannerResultError,OSError,TypeError,ValueError) as error:
             proposal=PlanProposal.failed(context,definition.name,definition.version,error); event=PLAN_FAILED
         store.create_proposal(proposal); self._audit(project,event,proposal.event_id,goal_id,{"plan_id":proposal.plan_id,"status":proposal.status.value,"planner":proposal.planner,"principal_id":principal.principal_id})
+        if proposal.status==PlanProposalStatus.GENERATED and self.critic_registry.default_critic:
+            try:self.review(project_name,goal_id,proposal.plan_id,principal=principal)
+            except (OSError,ValueError,TypeError):pass
         return proposal
     def request_replan(self,project_name,goal_id,source_version_id,reason,*,principal):
         self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
@@ -158,6 +172,9 @@ class PlanService:
             proposal=replace(proposal,source_plan_version=source.version_id,replan_reason=request.reason,replan_request_id=request.request_id)
             event=PLAN_FAILED
         store.create_proposal(proposal); self._audit(project,event,proposal.event_id,goal_id,{"plan_id":proposal.plan_id,"status":proposal.status.value,"planner":proposal.planner,"principal_id":principal.principal_id,"replan_request_id":request_id})
+        if proposal.status==PlanProposalStatus.GENERATED and self.critic_registry.default_critic:
+            try:self.review(project_name,goal_id,proposal.plan_id,principal=principal)
+            except (OSError,ValueError,TypeError):pass
         if proposal.status==PlanProposalStatus.GENERATED:
             self.compare(project_name,goal_id,proposal.plan_id,principal=principal)
         return proposal
@@ -169,6 +186,36 @@ class PlanService:
         comparison=compare_plans(source,proposal,accepted_lineages(project,store,source)); store.create_comparison(comparison)
         self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,source.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value})
         return comparison
+    def critic_names(self): return self.critic_registry.keys()
+    def critic_context(self,project_name,goal_id,plan_id):
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        goal=store.get_goal(goal_id); proposal=store.get_proposal(goal_id,plan_id)
+        if proposal.schema_version!=2 or proposal.status!=PlanProposalStatus.GENERATED:
+            raise InvalidPlanTransition("critic_requires_generated_schema_v2_proposal")
+        return self._critic_context(project,goal,proposal)
+    def review(self,project_name,goal_id,plan_id,*,principal,critic_name=None):
+        self.authorization.require(principal,Capability.PLAN_GENERATE,project_name)
+        if principal.principal_type!=PrincipalType.OPERATOR:
+            raise InvalidPlanTransition("plan_critic_operator_required")
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        proposal=store.get_proposal(goal_id,plan_id); context=self.critic_context(project_name,goal_id,plan_id)
+        definition=self.critic_registry.definition(critic_name)
+        try:
+            result=self.critic_registry.get(critic_name).review(context)
+            validate_plan_critic_result(
+                result,context,max_findings=definition.max_findings,
+                max_summary_chars=definition.max_summary_chars,
+                max_finding_chars=definition.max_finding_chars,
+                max_output_bytes=definition.max_output_bytes,
+            )
+            if (result.provider_identity,result.provider_version)!=(definition.name,definition.version):
+                raise PlanCriticError("critic_provider_identity_mismatch")
+        except Exception as error:
+            result=PlanCriticResult.failed(context,definition.name,definition.version,error)
+        store.create_critic_result(result)
+        event=PLAN_CRITIC_SUCCEEDED if result.status==PlanCriticStatus.SUCCEEDED else PLAN_CRITIC_FAILED
+        self._audit(project,event,f"event_{uuid.uuid4().hex}",goal_id,{"goal_id":goal_id,"plan_id":proposal.plan_id,"critic_id":result.critic_id,"critic":definition.name,"status":result.status.value,"principal_id":principal.principal_id})
+        return result
     def decide(self,project_name,goal_id,plan_id,decision,*,principal,reason="",modified_output=None,high_impact_acknowledged=False):
         self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
         if principal.principal_type!=PrincipalType.OPERATOR:
@@ -228,6 +275,19 @@ class PlanService:
                     confidence,quality_warnings=parsed.confidence,parsed.quality_warnings
                 validate_dag(nodes,edges)
                 if policy and len(nodes)>policy.rules.planning.max_plan_nodes:raise InvalidPlanTransition("plan_node_limit_exceeded_by_project_policy")
+                if policy and policy.rules.planning.require_plan_critic and proposal.schema_version==2:
+                    approved_shape=replace(proposal,nodes=nodes,edges=edges,epics=epics,summary=summary,confidence=confidence,quality_warnings=quality_warnings)
+                    critic_context=self._critic_context(project,goal,approved_shape)
+                    critic_results,critic_issues=store.critic_results(goal_id)
+                    if critic_issues:
+                        raise InvalidPlanTransition("plan_critic_evidence_corrupt")
+                    if not any(
+                        item.plan_id==plan_id
+                        and item.status==PlanCriticStatus.SUCCEEDED
+                        and item.input_fingerprint==critic_context.input_fingerprint
+                        for item in critic_results
+                    ):
+                        raise InvalidPlanTransition("current_plan_critic_required")
                 versions,_=store.versions(goal_id); current=max(versions,key=lambda x:x.version,default=None)
                 if current and not proposal.source_plan_version:
                     raise InvalidPlanTransition("replan_request_required")
@@ -631,9 +691,9 @@ class PlanService:
     def details(self,project_name,goal_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
         proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id)
-        requests,request_issues=store.replan_requests(goal_id); comparisons,comparison_issues=store.comparisons(goal_id); transitions,transition_issues=store.transitions(goal_id)
+        requests,request_issues=store.replan_requests(goal_id); comparisons,comparison_issues=store.comparisons(goal_id); transitions,transition_issues=store.transitions(goal_id); critic_results,critic_issues=store.critic_results(goal_id)
         proposals=sorted(proposals,key=lambda item:(item.created_at,item.plan_id)); decisions=sorted(decisions,key=lambda item:(item.decided_at,item.decision_id)); versions=sorted(versions,key=lambda item:(item.version,item.version_id))
-        transition_by_version={item.to_version:item for item in transitions}; output=[]; issues=[*proposal_issues,*decision_issues,*version_issues,*request_issues,*comparison_issues,*transition_issues]
+        transition_by_version={item.to_version:item for item in transitions}; output=[]; issues=[*proposal_issues,*decision_issues,*version_issues,*request_issues,*comparison_issues,*transition_issues,*critic_issues]
         for version in versions:
             links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x for x in links}; tasks=TaskStore(project); nodes=[]
             transition=transition_by_version.get(version.version_id); action_by_node={item.node_id:item for item in transition.node_actions} if transition else {}
@@ -673,9 +733,36 @@ class PlanService:
                 }); nodes.append(item)
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
         proposal_values=[x.to_dict() for x in proposals]; decision_values=[x.to_dict() for x in decisions]
+        proposal_by_id={item.plan_id:item for item in proposals}
+        for version,value in zip(versions,output):
+            source=proposal_by_id.get(version.source_plan_id)
+            if source is None:
+                version_critic_values=[]
+                version_critic=self._empty_critic_projection(None,False)
+            else:
+                reviewed_shape=self._proposal_shape_for_version(source,version)
+                associated=[
+                    item for item in critic_results
+                    if item.plan_id==source.plan_id
+                ]
+                version_critic_values,version_critic=self._critic_projection(
+                    project,goal,reviewed_shape,associated,
+                )
+            value["critic_results"]=version_critic_values
+            value["critic"]=version_critic
         decided_ids={item.plan_id for item in decisions}; latest=proposals[-1] if proposals else None
-        current=output[-1] if output else None
+        current=output[-1] if output else None; current_version=versions[-1] if versions else None
         pending=latest if latest and latest.status==PlanProposalStatus.GENERATED and latest.plan_id not in decided_ids else None
+        critic_target=pending
+        if critic_target is None and current_version is not None:
+            source=proposal_by_id.get(current_version.source_plan_id)
+            if source is not None:
+                critic_target=self._proposal_shape_for_version(source,current_version)
+        if critic_target is None:
+            critic_target=latest
+        critic_values,current_critic=self._critic_projection(
+            project,goal,critic_target,critic_results,
+        )
         graph_source=pending or current or latest
         graph=self._graph_projection(
             schema_version=(graph_source["schema_version"] if isinstance(graph_source,dict) else graph_source.schema_version) if graph_source else goal.schema_version,
@@ -685,6 +772,7 @@ class PlanService:
             nodes=[item.to_dict(pending.schema_version) for item in pending.nodes] if pending else current.get("nodes",()) if current else [item.to_dict(latest.schema_version) for item in latest.nodes] if latest else (),
             edges=[item.to_dict() for item in pending.edges] if pending else current.get("edges",()) if current else [item.to_dict() for item in latest.edges] if latest else (),
         )
+        graph["critic"]=current_critic; graph["critic_results"]=critic_values
         derived=self._project_status(goal,latest,decided_ids,current,graph["nodes"])
         latest_value=latest.to_dict() if latest else None
         fingerprints={
@@ -711,6 +799,8 @@ class PlanService:
             "epics":graph["epics"],"planned_tasks":graph["nodes"],
             "dependency_edges":graph["edges"],
             "graph":graph,"proposals":proposal_values,"decisions":decision_values,
+            "critic":current_critic,"critic_status":current_critic["status"],
+            "critic_results":critic_values,
             "replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],
             "transitions":[x.to_dict() for x in transitions],"versions":output,"approved_versions":output,
             "activation":current.get("execution") if current else None,
@@ -724,9 +814,54 @@ class PlanService:
         if version_id is None:return details["graph"]
         selected=next((item for item in details["versions"] if item["version_id"]==version_id),None)
         if selected is None:raise KeyError("Plan version not found")
-        return self._graph_projection(
+        graph=self._graph_projection(
             schema_version=selected["schema_version"],source_type="approved_version",source_id=selected["version_id"],
             epics=selected.get("epics",()),nodes=selected.get("nodes",()),edges=selected.get("edges",()),
+        )
+        graph["critic_results"]=selected.get("critic_results",[])
+        graph["critic"]=selected.get("critic") or self._empty_critic_projection(None,False)
+        return graph
+
+    def _critic_projection(self,project,goal,target,results):
+        expected=None
+        if target is not None and target.schema_version==2:
+            try: expected=self._critic_context(project,goal,target).input_fingerprint
+            except (OSError,ValueError,KeyError,TypeError): expected=None
+        values=[]; current=None
+        for result in sorted(results,key=lambda item:(item.created_at,item.critic_id)):
+            value=result.to_dict()
+            value["current"]=bool(
+                target is not None and result.plan_id==target.plan_id
+                and expected and result.input_fingerprint==expected
+            )
+            value["stale"]=not value["current"]
+            values.append(value)
+            if value["current"]: current=value
+        if current is None:
+            current=self._empty_critic_projection(expected,bool(values))
+        return values,current
+
+    @staticmethod
+    def _empty_critic_projection(input_fingerprint,has_history):
+        return {
+            "status":"stale" if has_history else "not_run",
+            "provider_identity":None,"provider_version":None,"created_at":None,
+            "input_fingerprint":input_fingerprint,"overall_risk":None,
+            "summary":None,"findings":[],"current":False,
+            "stale":has_history,
+        }
+
+    @staticmethod
+    def _proposal_shape_for_version(proposal,version):
+        has_approval_evidence=version.confidence is not None
+        return replace(
+            proposal,nodes=version.nodes,edges=version.edges,epics=version.epics,
+            summary=version.summary,
+            confidence=(version.confidence if has_approval_evidence else proposal.confidence),
+            quality_warnings=(
+                version.quality_warnings
+                if has_approval_evidence else proposal.quality_warnings
+            ),
         )
 
     @staticmethod
@@ -831,6 +966,8 @@ class PlanService:
             "automatic_publish":workflow.rules.publish.automatic_publish if workflow else False,
             "deployment_execution_allowed":False,
         }
+        if workflow and workflow.rules.planning.require_plan_critic:
+            constraints["require_plan_critic"]=True
         context_fingerprint=canonical_fingerprint({
             "goal_id":goal.goal_id,"objective_revision":goal.revision,"objective_fingerprint":selected_objective_fingerprint,
             "routing_policy_fingerprint":routing_fingerprint,"workflow_policy_fingerprint":workflow_fingerprint,
@@ -848,6 +985,38 @@ class PlanService:
             planning_policy_constraints=constraints,legacy_known_capabilities=legacy_known_capabilities,
             legacy_known_agents=legacy_known_agents,
         )
+    def _critic_context(self,project,goal,proposal):
+        definition=self.planner_registry.definition(proposal.planner)
+        current=self._context(project,goal,definition)
+        proposal_record=proposal.to_dict()
+        for key in ("epics","nodes","edges"):
+            proposal_record.pop(key,None)
+        payload={
+            "schema_version":1,
+            "objective":goal.description,
+            "source_request":goal.source_request,
+            "proposal":proposal_record,
+            "epics":[item.to_dict() for item in proposal.epics],
+            "planned_tasks":[item.to_dict(proposal.schema_version) for item in proposal.nodes],
+            "dependency_dag":[item.to_dict() for item in proposal.edges],
+            "available_capabilities":list(current.known_capabilities),
+            "validation_expectations":list(current.known_validation_expectations),
+            "planner_warnings":list(proposal.quality_warnings),
+            "project_conventions":current.conventions,
+            "routing_policy":current.to_dict()["routing_policy"],
+            "planning_policy":current.to_dict()["planning_policy_constraints"],
+            "current_context_fingerprints":{
+                "objective":current.objective_fingerprint,
+                "routing_policy":current.routing_policy_fingerprint,
+                "workflow_policy":current.workflow_policy_fingerprint,
+                "validation_profile":current.validation_profile_fingerprint,
+                "planner_context":current.planner_context_fingerprint,
+            },
+        }
+        payload=ConservativeContextRedactor().redact_structure(
+            payload,max_string_chars=32000,
+        )
+        return PlanCriticContext.create(proposal,project.project_path,payload)
     @staticmethod
     def _validate_generated_proposal(proposal,context,definition):
         return validate_plan_proposal(

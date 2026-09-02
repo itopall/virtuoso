@@ -83,6 +83,7 @@ class Settings:
     analyzer_config: Optional[Path] = None
     reviewer_config: Optional[Path] = None
     planner_config: Optional[Path] = None
+    critic_config: Optional[Path] = None
     web_principal: str = "operator:local"
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
@@ -112,6 +113,7 @@ class Settings:
             "analyzer_configured": self.analyzer_config is not None,
             "reviewer_configured": self.reviewer_config is not None,
             "planner_configured": self.planner_config is not None,
+            "critic_configured": self.critic_config is not None,
         }
 
     def __post_init__(self) -> None:
@@ -225,6 +227,7 @@ class Settings:
         default_analyzers = configured_repository / "config" / "analyzers.json"
         default_reviewers = configured_repository / "config" / "reviewers.json"
         default_planners = configured_repository / "config" / "planners.json"
+        default_critics = configured_repository / "config" / "critics.json"
         return cls(
             repository_root=configured_repository,
             projects_root=Path(
@@ -388,6 +391,9 @@ class Settings:
             ).resolve(),
             planner_config=Path(
                 values.get("VIRTUOSO_PLANNER_CONFIG", str(default_planners))
+            ).resolve(),
+            critic_config=Path(
+                values.get("VIRTUOSO_CRITIC_CONFIG", str(default_critics))
             ).resolve(),
             telegram_token=values.get("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
