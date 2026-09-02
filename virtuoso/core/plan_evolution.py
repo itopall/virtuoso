@@ -5,7 +5,7 @@ import json
 import uuid
 from dataclasses import replace
 
-from virtuoso.core.models import ReviewStatus
+from virtuoso.core.models import ReviewStatus, TaskStatus, WorkspaceStatus
 from virtuoso.core.planning import (
     PlanAgentRequestChange,
     PlanCapabilityChange,
@@ -20,6 +20,7 @@ from virtuoso.core.planning import (
 )
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.validation_store import ValidationStore
 from virtuoso.storage.workspace_store import WorkspaceStore
 
 
@@ -220,9 +221,11 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
 
 def accepted_snapshot(project, task_id):
     try:
-        TaskStore(project).get_task(task_id)
+        task = TaskStore(project).get_task(task_id).state
         reviews, issues = ReviewStore(project).scan(task_id)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
+        return None
+    if task.status != TaskStatus.SUCCEEDED:
         return None
     if issues:
         return None
@@ -236,11 +239,26 @@ def accepted_snapshot(project, task_id):
     review = ordered[index]
     if not review.snapshot_commit or not review.workspace_id:
         return None
+    if not review.validation_id:
+        return None
     try:
         workspace = WorkspaceStore(project).get(task_id, review.workspace_id)
-    except (OSError, ValueError):
+        validation = ValidationStore(project).get(task_id, review.validation_id)
+    except (OSError, ValueError, TypeError):
         return None
-    if workspace.snapshot_commit != review.snapshot_commit or not workspace.base_revision:
+    if (
+        workspace.status != WorkspaceStatus.COMPLETED
+        or workspace.attempt != task.attempt
+        or review.workspace_generation != workspace.attempt
+        or workspace.review_id != review.review_id
+        or workspace.validation_id != review.validation_id
+        or validation.workspace_id != workspace.workspace_id
+        or not validation.allows_progression
+        or not validation.workspace_fingerprint
+        or review.snapshot_fingerprint != validation.workspace_fingerprint
+        or workspace.snapshot_commit != review.snapshot_commit
+        or not workspace.base_revision
+    ):
         return None
     return {
         "review_id": review.review_id,

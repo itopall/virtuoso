@@ -1717,6 +1717,8 @@ class CoordinationService:
                     stale_after_seconds=self.stale_lock_seconds,
                 ):
                     current = tasks.get_task(task_id)
+                    if not self._plan_execution_admitted(project_name,tasks,current.state):
+                        return self._not_runnable_outcome(tasks,task_id,current.state.agent or "auto")
                     execution_policy = self.policy_service.resolve(project_name).rules.execution
                     if current.state.attempt >= execution_policy.max_task_attempts:
                         if current.state.status == TaskStatus.QUEUED:
@@ -1766,6 +1768,8 @@ class CoordinationService:
                         finished_at=_utc_now(),
                     )
                     return OrchestrationOutcome(False, requested_agent, None, result, [result])
+                if not self._plan_execution_admitted(project_name,tasks,current.state):
+                    return self._not_runnable_outcome(tasks,task_id,current.state.agent or "auto")
                 claimed = tasks.claim_for_execution(task_id)
                 routed = self._route_claimed_task(
                     project, tasks, claimed, requested_agent, dispatcher
@@ -2355,6 +2359,21 @@ class CoordinationService:
             finished_at=_utc_now(),
         )
         return OrchestrationOutcome(False, agent_key, None, result, [result])
+
+    def _plan_execution_admitted(self,project_name,tasks,state):
+        if not state.plan_version_id or state.task_category!="primary_task":
+            return True
+        try:
+            self.plan_service.assert_task_admissible(project_name,state)
+            return True
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            current=tasks.get_task(state.id).state
+            reason=str(error) or "plan_task_admission_uncertain"
+            if current.status==TaskStatus.QUEUED and reason!="plan_parallel_task_limit":
+                tasks.mark_dependency_blocked(
+                    state.id,reason[:1000],
+                )
+            return False
 
     def _workspace(self, project: ProjectStore, workspace_id: str) -> WorkspaceState:
         records, issues = WorkspaceStore(project).scan()
@@ -3164,7 +3183,7 @@ class CoordinationService:
             self.plan_service.requeue_linked_task(
                 project_name, task_id, operation="retry"
             )
-            if state.plan_version_id is not None
+            if state.plan_version_id is not None and state.task_category=="primary_task"
             else tasks.manual_retry(task_id)
         )
         self._dispatcher(project).emit(
@@ -3701,7 +3720,7 @@ class CoordinationService:
             self.plan_service.requeue_linked_task(
                 project_name, task_id, operation="resume"
             )
-            if state.plan_version_id is not None
+            if state.plan_version_id is not None and state.task_category=="primary_task"
             else tasks.resume(task_id)
         )
         self._dispatcher(project).emit(
@@ -3733,6 +3752,12 @@ class CoordinationService:
             return False
         project = ProjectStore.from_name(self.projects_root, project_name)
         tasks = TaskStore(project)
+        state=tasks.get_task(task_id).state
+        if state.plan_version_id and state.task_category=="primary_task":
+            try:
+                self.plan_service.assert_task_requeue_eligible(project_name,state)
+            except (OSError,ValueError,KeyError,TypeError):
+                return False
         try:
             record = tasks.schedule_retry(
                 task_id,
@@ -3761,7 +3786,15 @@ class CoordinationService:
 
     def activate_retry(self, project_name: str, task_id: str):
         project = ProjectStore.from_name(self.projects_root, project_name)
-        record = TaskStore(project).activate_retry(task_id)
+        tasks=TaskStore(project); state=tasks.get_task(task_id).state
+        if state.plan_version_id and state.task_category=="primary_task":
+            try:
+                self.plan_service.assert_task_requeue_eligible(project_name,state)
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                return tasks.mark_dependency_blocked(
+                    task_id,(str(error) or "plan_task_retry_admission_uncertain")[:1000],
+                )
+        record = tasks.activate_retry(task_id)
         self._dispatcher(project).emit(
             Event(
                 TASK_RETRIED,

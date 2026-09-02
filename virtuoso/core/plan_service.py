@@ -431,29 +431,64 @@ class PlanService:
             if execution.status not in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:
                 return execution
             transition,_=store.transition_for_version(goal_id,version_id)
-            self._materialize(project,store,version,transition=transition); links={x.node_id:x for x in store.links(goal_id,version_id)[0]}; tasks=TaskStore(project)
-            states={node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state) for node in version.nodes}
-            incoming={node.node_id:[] for node in version.nodes}
-            for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
+            integrity_error=None
+            try:
+                self._materialize(project,store,version,transition=transition)
+                tasks,links=self._validated_links(project,store,version)
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                integrity_error=str(error) or "plan_scheduler_integrity_failure"
             blocked_reason=None
-            allow_parallel = (
-                self.policy_service.resolve(project_name).rules.planning.allow_parallel_nodes
-                if self.policy_service else True
-            )
-            active_states = {"ready", "running", "retry_wait", "cancel_requested", "review_pending"}
-            for node in sorted(version.nodes,key=lambda x:x.node_id):
-                task=tasks.get_task(links[node.node_id].task_id)
-                dependencies=incoming[node.node_id]
-                if any(states[item] in {"rejected","failed","blocked"} for item in dependencies):
-                    tasks.mark_dependency_blocked(task.state.id,"dependency_blocked"); states[node.node_id]="blocked"; blocked_reason="dependency_blocked"; continue
-                if all(states[item]=="accepted" for item in dependencies) and task.state.status==TaskStatus.BLOCKED and task.state.dependency_state in {"waiting","blocked"} and (allow_parallel or not any(value in active_states for value in states.values())):
-                    tasks.release_dependency_task(task.state.id); states[node.node_id]="ready"
-            states={node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state) for node in version.nodes}
-            if all(value=="accepted" for value in states.values()): new_status=PlanExecutionStatus.COMPLETED; reason=None
-            elif blocked_reason or any(value in {"rejected","failed","blocked"} for value in states.values()): new_status=PlanExecutionStatus.BLOCKED; reason=blocked_reason or "plan_node_blocked"
-            else: new_status=PlanExecutionStatus.ACTIVE; reason=None
+            states={}
+            if integrity_error is None:
+                states={
+                    node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state)
+                    for node in version.nodes
+                }
+                incoming={node.node_id:[] for node in version.nodes}
+                for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
+                policy=self.policy_service.resolve(project_name) if self.policy_service else None
+                allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
+                parallel_limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+                active_states={"ready","running","retry_wait","cancel_requested","review_pending"}
+                release_capacity=max(0,parallel_limit-sum(value in active_states for value in states.values()))
+                permanent={"rejected","failed","blocked","cancelled"}
+                ordered=sorted(version.nodes,key=lambda item:(-item.priority,item.node_key,item.node_id))
+                for node in ordered:
+                    task=tasks.get_task(links[node.node_id].task_id)
+                    dependencies=incoming[node.node_id]
+                    if any(states[item] in permanent for item in dependencies):
+                        tasks.mark_dependency_blocked(task.state.id,"dependency_blocked")
+                        states[node.node_id]="blocked"
+                        blocked_reason="dependency_blocked"
+                        continue
+                    if (
+                        release_capacity>0
+                        and all(states[item]=="accepted" for item in dependencies)
+                        and task.state.status==TaskStatus.BLOCKED
+                        and task.state.dependency_state in {"waiting","blocked"}
+                    ):
+                        tasks.release_dependency_task(task.state.id)
+                        states[node.node_id]="ready"
+                        release_capacity-=1
+                states={
+                    node.node_id:self._node_state(project,tasks.get_task(links[node.node_id].task_id).state)
+                    for node in version.nodes
+                }
+            if integrity_error is not None:
+                new_status=PlanExecutionStatus.BLOCKED; reason=integrity_error
+            elif states and all(value=="accepted" for value in states.values()):
+                new_status=PlanExecutionStatus.COMPLETED; reason=None
+            elif blocked_reason or any(value in {"rejected","failed","blocked","cancelled"} for value in states.values()):
+                new_status=PlanExecutionStatus.BLOCKED; reason=blocked_reason or "plan_node_blocked"
+            else:
+                new_status=PlanExecutionStatus.ACTIVE; reason=None
             terminal_changed=new_status in {PlanExecutionStatus.COMPLETED,PlanExecutionStatus.BLOCKED} and execution.status!=new_status
-            event_id=execution.terminal_event_id or (f"event_{uuid.uuid4().hex}" if terminal_changed else None)
+            event_id=(
+                execution.terminal_event_id
+                if new_status in {PlanExecutionStatus.COMPLETED,PlanExecutionStatus.BLOCKED} and execution.status==new_status
+                else f"event_{uuid.uuid4().hex}" if terminal_changed
+                else None
+            )
             execution=replace(execution,status=new_status,completed_at=(utc_now() if new_status==PlanExecutionStatus.COMPLETED else execution.completed_at),failure_reason=reason,terminal_event_id=event_id)
             store.update_execution(execution)
             if new_status==PlanExecutionStatus.COMPLETED and transition and transition.status==PlanTransitionStatus.ACTIVATED:
@@ -464,8 +499,7 @@ class PlanService:
         return execution
     def dependency_context(self,project_name,task_state):
         if not task_state.plan_version_id: return (),()
-        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); version=store.get_version(task_state.goal_id,task_state.plan_version_id)
-        validate_dag(version.nodes,version.edges)
+        project,store,version,tasks,links=self._plan_task_context(project_name,task_state)
         incoming={node.node_id:[] for node in version.nodes}
         for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
         if task_state.plan_node_id not in incoming: raise InvalidPlanTransition("plan_node_not_in_version")
@@ -473,10 +507,6 @@ class PlanService:
         def visit(node):
             for parent in incoming[node]: ancestors.add(parent); visit(parent)
         visit(task_state.plan_node_id)
-        raw_links,issues=store.links(task_state.goal_id,version.version_id)
-        links={x.node_id:x for x in raw_links}
-        if issues or len(links)!=len(raw_links): raise InvalidPlanTransition("plan_node_linkage_corrupt")
-        tasks=TaskStore(project)
         order=[item for item in self._topological(version) if item in ancestors]; snapshots=[]
         for node_id in order:
             link=links.get(node_id)
@@ -492,6 +522,77 @@ class PlanService:
                 raise InvalidPlanTransition("dependency_plan_linkage_mismatch")
             snapshots.append(snapshot["snapshot_commit"])
         return tuple(snapshots),tuple(order)
+
+    def _plan_task_context(self,project_name,task_state):
+        values=(task_state.goal_id,task_state.plan_id,task_state.plan_version_id,task_state.plan_version,task_state.plan_node_id)
+        if not all(item is not None for item in values):
+            raise InvalidPlanTransition("plan_task_linkage_incomplete")
+        project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
+        versions,issues=store.versions(task_state.goal_id)
+        if issues or not versions or len({item.version_id for item in versions})!=len(versions) or len({item.version for item in versions})!=len(versions):
+            raise InvalidPlanTransition("plan_version_history_corrupt")
+        current=max(versions,key=lambda item:item.version)
+        if current.version_id!=task_state.plan_version_id or current.version!=task_state.plan_version:
+            raise InvalidPlanTransition("plan_version_not_current")
+        if current.project!=project_name or current.source_plan_id!=task_state.plan_id:
+            raise InvalidPlanTransition("plan_task_version_identity_mismatch")
+        execution=store.get_execution(task_state.goal_id,current.version_id)
+        if execution.status not in {PlanExecutionStatus.ACTIVE,PlanExecutionStatus.BLOCKED}:
+            raise InvalidPlanTransition("plan_version_not_active")
+        validate_dag(current.nodes,current.edges)
+        tasks,links=self._validated_links(project,store,current)
+        link=links.get(task_state.plan_node_id)
+        if link is None:
+            raise InvalidPlanTransition("plan_node_task_link_mismatch")
+        if task_state.task_category=="support_task":
+            if not task_state.parent_task_id or link.task_id!=task_state.parent_task_id:
+                raise InvalidPlanTransition("plan_support_task_parent_link_mismatch")
+        elif link.task_id!=task_state.id:
+            raise InvalidPlanTransition("plan_node_task_link_mismatch")
+        persisted=tasks.get_task(task_state.id).state
+        identity=lambda item:(item.id,item.project,item.goal_id,item.plan_id,item.plan_version_id,item.plan_version,item.plan_node_id)
+        if identity(persisted)!=identity(task_state):
+            raise InvalidPlanTransition("plan_task_linkage_changed")
+        return project,store,current,tasks,links
+
+    def assert_task_admissible(self,project_name,task_state,*,enforce_capacity=True):
+        if not task_state.plan_version_id:
+            return
+        project,store,version,tasks,links=self._plan_task_context(project_name,task_state)
+        current=tasks.get_task(task_state.id).state
+        if current.status!=TaskStatus.QUEUED or current.dependency_state!="ready":
+            raise InvalidPlanTransition("plan_node_not_ready")
+        self.dependency_context(project_name,current)
+        if enforce_capacity:
+            policy=self.policy_service.resolve(project_name) if self.policy_service else None
+            allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
+            limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+            running=0
+            for link in links.values():
+                if link.task_id==current.id:
+                    continue
+                if tasks.get_task(link.task_id).state.status==TaskStatus.RUNNING:
+                    running+=1
+            if running>=limit:
+                raise InvalidPlanTransition("plan_parallel_task_limit")
+
+    def assert_task_requeue_eligible(self,project_name,task_state):
+        if not task_state.plan_version_id:
+            return
+        self._plan_task_context(project_name,task_state)
+        if task_state.dependency_state in {"waiting","blocked"}:
+            raise InvalidPlanTransition("plan_node_is_dependency_blocked")
+        self.dependency_context(project_name,task_state)
+
+    def scheduling_key(self,project_name,task_state):
+        if not task_state.plan_version_id or task_state.task_category!="primary_task":
+            return (0,task_state.id,task_state.id)
+        try:
+            _,_,version,_,_=self._plan_task_context(project_name,task_state)
+            node=next(item for item in version.nodes if item.node_id==task_state.plan_node_id)
+            return (-node.priority,node.node_key,node.node_id)
+        except (OSError,ValueError,KeyError,TypeError):
+            return (1,task_state.id,task_state.id)
     def requeue_linked_task(self,project_name,task_id,*,operation):
         if operation not in {"retry","resume"}: raise ValueError("Unsupported plan task requeue operation")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); tasks=TaskStore(project)
@@ -536,10 +637,40 @@ class PlanService:
         for version in versions:
             links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x for x in links}; tasks=TaskStore(project); nodes=[]
             transition=transition_by_version.get(version.version_id); action_by_node={item.node_id:item for item in transition.node_actions} if transition else {}
+            state_by_node={}; derived_by_node={}
             for node in version.nodes:
-                link=mapping.get(node.node_id); state=tasks.get_task(link.task_id).state if link else None; action=action_by_node.get(node.node_id)
-                reviews,_=ReviewStore(project).scan(link.task_id) if link else ([],[]); latest=max(reviews,key=lambda record:record.created_at,default=None)
-                item=node.to_dict(); item.update({"task_id":link.task_id if link else None,"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id],"migration_action":action.action.value if action else None,"migration_reason":action.reason if action else None,"reuse_provenance":link.to_dict() if link and link.reused_task_id else None,"blocked_reason":state.error if state and state.status==TaskStatus.BLOCKED else None,"implementer":(state.completed_by or state.selected_agent or state.agent) if state else None,"reviewer":latest.reviewer if latest else None,"human_review_status":latest.status.value if latest else "not_started"}); nodes.append(item)
+                link=mapping.get(node.node_id)
+                try: state=tasks.get_task(link.task_id).state if link else None
+                except OSError: state=None
+                state_by_node[node.node_id]=state
+                derived_by_node[node.node_id]=self._node_state(project,state) if state else "unmaterialized"
+            key_by_node={item.node_id:item.node_key for item in version.nodes}
+            for node in version.nodes:
+                link=mapping.get(node.node_id); state=state_by_node[node.node_id]; action=action_by_node.get(node.node_id)
+                reviews,_=ReviewStore(project).scan(link.task_id) if link and state else ([],[]); latest=max(reviews,key=lambda record:record.created_at,default=None)
+                dependencies=[e.from_node for e in version.edges if e.to_node==node.node_id]
+                blocking=[item for item in dependencies if derived_by_node.get(item)!="accepted"]
+                permanent=any(derived_by_node.get(item) in {"rejected","failed","blocked","cancelled"} for item in dependencies)
+                derived=derived_by_node[node.node_id]
+                item=node.to_dict(); item.update({
+                    "task_id":link.task_id if link else None,"derived_status":derived,"depends_on":dependencies,
+                    "migration_action":action.action.value if action else None,"migration_reason":action.reason if action else None,
+                    "reuse_provenance":link.to_dict() if link and link.reused_task_id else None,
+                    "blocked_reason":state.error if state and state.status==TaskStatus.BLOCKED else "plan_node_linked_task_missing" if link and not state else None,
+                    "current_attempt":state.attempt if state else None,
+                    "blocking_dependency_task_keys":[key_by_node[item] for item in blocking],
+                    "waiting_for_dependencies":bool(
+                        blocking and not permanent and state and state.status==TaskStatus.BLOCKED
+                    ),
+                    "ready":derived=="ready","queued":bool(state and state.status==TaskStatus.QUEUED),
+                    "running":derived=="running","review_pending":derived=="review_pending",
+                    "accepted":derived=="accepted","dependency_blocked":bool(
+                        permanent or state and state.status==TaskStatus.BLOCKED and state.dependency_state=="blocked"
+                    ),
+                    "failed":derived in {"failed","rejected"},"cancelled":derived=="cancelled",
+                    "implementer":(state.completed_by or state.selected_agent or state.agent) if state else None,
+                    "reviewer":latest.reviewer if latest else None,"human_review_status":latest.status.value if latest else "not_started",
+                }); nodes.append(item)
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
         proposal_values=[x.to_dict() for x in proposals]; decision_values=[x.to_dict() for x in decisions]
         decided_ids={item.plan_id for item in decisions}; latest=proposals[-1] if proposals else None
@@ -642,7 +773,7 @@ class PlanService:
             required=list(item.get("required_capabilities") or ()); preferred=list(item.get("preferred_capabilities") or ())
             mutation=requires_workspace_mutation(required)
             epic=epic_by_id.get(item.get("epic_id"))
-            projected.append({
+            value={
                 **item,"planned_task_id":item["node_id"],"task_key":item["node_key"],
                 "epic":{"epic_id":epic["epic_id"],"epic_key":epic["epic_key"],"title":epic["title"]} if epic else None,
                 "dependencies":list(incoming.get(item["node_id"],())),
@@ -651,7 +782,12 @@ class PlanService:
                 "mutation_required":mutation,"read_only":not mutation,
                 "linked_task_id":item.get("task_id"),
                 "derived_status":item.get("derived_status") or ("planned" if source_type=="proposal" else "unmaterialized"),
-            })
+            }
+            value.setdefault("current_attempt",None)
+            value.setdefault("blocking_dependency_task_keys",[])
+            for status in ("waiting_for_dependencies","ready","queued","running","review_pending","accepted","dependency_blocked","failed","cancelled"):
+                value.setdefault(status,False)
+            projected.append(value)
         members={item["epic_id"]:[] for item in epics}
         for item in projected:
             if item.get("epic_id") in members:members[item["epic_id"]].append(item)
@@ -659,7 +795,7 @@ class PlanService:
         for epic in sorted(epics,key=lambda item:(item.get("display_order",0),item["epic_key"])):
             selected=members.get(epic["epic_id"],[]); states=[item["derived_status"] for item in selected]
             if states and all(value=="accepted" for value in states):status="completed"
-            elif any(value in {"blocked","failed","rejected"} for value in states):status="blocked"
+            elif any(value in {"blocked","failed","rejected","cancelled"} for value in states):status="blocked"
             elif any(value in {"ready","running","waiting","retry_wait","cancel_requested"} for value in states):status="running"
             elif any(value=="review_pending" for value in states):status="awaiting_reviews"
             else:status="planned"
@@ -733,7 +869,13 @@ class PlanService:
         return replace(base,source_fingerprint=fingerprint,planner_context_version=2,replan_context=context,
                        planner_context_fingerprint=context_fingerprint,replan_node_ids=replan_node_ids)
     def _materialize(self,project,store,version,transition=None):
-        tasks=TaskStore(project); existing={x.node_id:x for x in store.links(version.goal_id,version.version_id)[0]}; goal=store.get_goal(version.goal_id)
+        tasks=TaskStore(project); raw_links,link_issues=store.links(version.goal_id,version.version_id)
+        if link_issues:
+            raise InvalidPlanTransition("plan_node_linkage_corrupt")
+        existing={x.node_id:x for x in raw_links}; node_ids={item.node_id for item in version.nodes}
+        if len(existing)!=len(raw_links) or not set(existing)<=node_ids or len({item.task_id for item in raw_links})!=len(raw_links):
+            raise InvalidPlanTransition("plan_node_linkage_corrupt")
+        goal=store.get_goal(version.goal_id)
         actions={item.node_id:item for item in transition.node_actions} if transition else {}
         if transition:
             source=store.get_version(version.goal_id,transition.from_version)
@@ -747,25 +889,84 @@ class PlanService:
             incoming[edge.to_node].append(edge.from_node)
         for node in version.nodes:
             digest=hashlib.sha256(f"{version.version_id}:{node.node_id}".encode()).hexdigest()[:24]; task_id=f"task_plan_{digest}"
-            if node.node_id not in existing:
-                action=actions.get(node.node_id)
-                if action and action.action==PlanNodeActionType.REUSE:
-                    if not action.reused_task_id or not action.accepted_snapshot: raise InvalidPlanTransition("reuse_provenance_incomplete")
-                    store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,action.reused_task_id,utc_now(),action.reused_from_plan_version,action.reused_task_id,action.accepted_snapshot))
-                    continue
-                dependencies = ", ".join(
-                    labels[item] for item in sorted(incoming[node.node_id])
-                ) or "none"
-                markdown=(
-                    f"# {node.title}\n\nGoal: {goal.title}\n\n"
-                    f"{node.description}\n\nDependencies: {dependencies}\n"
-                    f"Plan version: {version.version}\nNode: {node.node_id}\n"
-                )
-                try: tasks.create_task(markdown,node.requested_agent,task_id,0,routing_mode="automatic" if node.requested_agent=="auto" else "explicit",required_capabilities=node.required_capabilities,preferred_capabilities=node.preferred_capabilities,initial_status=TaskStatus.BLOCKED,goal_id=goal.goal_id,plan_id=version.source_plan_id,plan_version_id=version.version_id,plan_version=version.version,plan_node_id=node.node_id)
-                except FileExistsError:
-                    state=tasks.get_task(task_id).state
-                    if state.plan_version_id!=version.version_id or state.plan_node_id!=node.node_id: raise InvalidPlanTransition("plan_task_reconciliation_uncertain")
-                store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,task_id,utc_now()))
+            if node.node_id in existing:
+                link=existing[node.node_id]
+                if (link.goal_id,link.version_id,link.node_id)!=(goal.goal_id,version.version_id,node.node_id):
+                    raise InvalidPlanTransition("plan_node_linkage_corrupt")
+                try:
+                    state=tasks.get_task(link.task_id).state
+                except OSError as error:
+                    raise InvalidPlanTransition("plan_node_linked_task_missing") from error
+                if link.reused_task_id:
+                    snapshot=accepted_snapshot(project,link.task_id)
+                    if link.reused_task_id!=link.task_id or snapshot is None or any(
+                        (link.accepted_snapshot or {}).get(key)!=snapshot.get(key)
+                        for key in ("review_id","workspace_id","snapshot_commit","base_revision")
+                    ):
+                        raise InvalidPlanTransition("reused_dependency_snapshot_invalid")
+                elif link.task_id!=task_id or not self._task_matches_version(state,version,node.node_id):
+                    raise InvalidPlanTransition("plan_task_reconciliation_uncertain")
+                continue
+            action=actions.get(node.node_id)
+            if action and action.action==PlanNodeActionType.REUSE:
+                if not action.reused_task_id or not action.accepted_snapshot: raise InvalidPlanTransition("reuse_provenance_incomplete")
+                snapshot=accepted_snapshot(project,action.reused_task_id)
+                if snapshot is None or any(
+                    action.accepted_snapshot.get(key)!=snapshot.get(key)
+                    for key in ("review_id","workspace_id","snapshot_commit","base_revision")
+                ):
+                    raise InvalidPlanTransition("reuse_provenance_stale")
+                store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,action.reused_task_id,utc_now(),action.reused_from_plan_version,action.reused_task_id,action.accepted_snapshot))
+                continue
+            dependencies = ", ".join(
+                labels[item] for item in sorted(incoming[node.node_id])
+            ) or "none"
+            markdown=(
+                f"# {node.title}\n\nGoal: {goal.title}\n\n"
+                f"{node.description}\n\nDependencies: {dependencies}\n"
+                f"Plan version: {version.version}\nNode: {node.node_id}\n"
+            )
+            try: tasks.create_task(markdown,node.requested_agent,task_id,0,routing_mode="automatic" if node.requested_agent=="auto" else "explicit",required_capabilities=node.required_capabilities,preferred_capabilities=node.preferred_capabilities,initial_status=TaskStatus.BLOCKED,goal_id=goal.goal_id,plan_id=version.source_plan_id,plan_version_id=version.version_id,plan_version=version.version,plan_node_id=node.node_id)
+            except FileExistsError:
+                state=tasks.get_task(task_id).state
+                if not self._task_matches_version(state,version,node.node_id):
+                    raise InvalidPlanTransition("plan_task_reconciliation_uncertain")
+            store.create_link(PlanNodeTaskLink(1,version.version_id,goal.goal_id,node.node_id,task_id,utc_now()))
+
+    @staticmethod
+    def _task_matches_version(state,version,node_id):
+        return (
+            state.id.startswith("task_plan_")
+            and state.project==version.project
+            and (state.goal_id,state.plan_id,state.plan_version_id,state.plan_version,state.plan_node_id)
+            ==(version.goal_id,version.source_plan_id,version.version_id,version.version,node_id)
+        )
+
+    def _validated_links(self,project,store,version):
+        tasks=TaskStore(project); raw_links,issues=store.links(version.goal_id,version.version_id)
+        mapping={item.node_id:item for item in raw_links}; node_ids={item.node_id for item in version.nodes}
+        if issues or set(mapping)!=node_ids or len(mapping)!=len(raw_links) or len({item.task_id for item in raw_links})!=len(raw_links):
+            raise InvalidPlanTransition("plan_node_linkage_corrupt")
+        for node in version.nodes:
+            link=mapping[node.node_id]
+            if (link.goal_id,link.version_id,link.node_id)!=(version.goal_id,version.version_id,node.node_id):
+                raise InvalidPlanTransition("plan_node_linkage_corrupt")
+            try:
+                state=tasks.get_task(link.task_id).state
+            except OSError as error:
+                raise InvalidPlanTransition("plan_node_linked_task_missing") from error
+            if link.reused_task_id:
+                snapshot=accepted_snapshot(project,link.task_id)
+                if link.reused_task_id!=link.task_id or snapshot is None or any(
+                    (link.accepted_snapshot or {}).get(key)!=snapshot.get(key)
+                    for key in ("review_id","workspace_id","snapshot_commit","base_revision")
+                ):
+                    raise InvalidPlanTransition("reused_dependency_snapshot_invalid")
+            else:
+                digest=hashlib.sha256(f"{version.version_id}:{node.node_id}".encode()).hexdigest()[:24]
+                if link.task_id!=f"task_plan_{digest}" or not self._task_matches_version(state,version,node.node_id):
+                    raise InvalidPlanTransition("plan_node_task_link_mismatch")
+        return tasks,mapping
     def _activation_blocker(self,project,store,goal_id,source_version_id):
         source=store.get_version(goal_id,source_version_id)
         # Resolve through links so running and human review-pending work fail closed.
@@ -797,13 +998,14 @@ class PlanService:
     def _node_state(self,project,state):
         if state is None:return "unmaterialized"
         reviews,_=ReviewStore(project).scan(state.id); latest=max(reviews,key=lambda x:x.created_at,default=None)
-        if latest and latest.status==ReviewStatus.ACCEPTED:return "accepted"
+        if accepted_snapshot(project,state.id) is not None:return "accepted"
         if latest and latest.status==ReviewStatus.REJECTED:return "rejected"
         if latest and latest.status==ReviewStatus.REWORK_REQUESTED:return "waiting"
         if state.status==TaskStatus.QUEUED:return "ready"
         if state.status in {TaskStatus.RUNNING}:return "running"
         if state.status==TaskStatus.SUCCEEDED:return "review_pending"
-        if state.status in {TaskStatus.FAILED,TaskStatus.CANCELLED}:return "failed"
+        if state.status==TaskStatus.FAILED:return "failed"
+        if state.status==TaskStatus.CANCELLED:return "cancelled"
         if state.status==TaskStatus.BLOCKED:
             return "waiting" if state.dependency_state=="waiting" else "blocked"
         return state.status.value

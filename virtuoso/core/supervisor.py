@@ -270,6 +270,19 @@ class TaskSupervisor:
                 for record in records
                 if record.state.status == TaskStatus.QUEUED
             ]
+            group_order = {}
+            for index, record in enumerate(queued):
+                group = record.state.plan_version_id or f"task:{record.state.id}"
+                group_order.setdefault(group, index)
+            queued = sorted(
+                queued,
+                key=lambda record: (
+                    group_order[record.state.plan_version_id or f"task:{record.state.id}"],
+                    *self.coordination.plan_service.scheduling_key(
+                        project.project_name, record.state,
+                    ),
+                ),
+            )
             for record in queued:
                 if self._stop_event.is_set():
                     break

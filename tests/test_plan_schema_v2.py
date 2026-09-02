@@ -446,7 +446,10 @@ class PlanSchemaV2Tests(unittest.TestCase):
             "2026-01-01T00:00:00+00:00", completed_at="2026-01-01T00:00:01+00:00",
             decision="accepted",
         ))
-        self.assertEqual(self.service.get_plan_details("demo", goal.goal_id)["derived_status"], "completed")
+        self.assertEqual(
+            self.service.get_plan_details("demo", goal.goal_id)["derived_status"],
+            "awaiting_reviews",
+        )
 
         blocked_goal, blocked_proposal = self.generate()
         _, blocked_version = self.service.decide_plan(
