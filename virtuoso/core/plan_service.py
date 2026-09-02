@@ -4,7 +4,6 @@ import hashlib
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.authorization import AuthorizationService, Capability, Principal
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
@@ -27,6 +26,7 @@ from virtuoso.core.planning import (
     PlanDecisionStatus,
     PlanExecutionStatus,
     PlanImpact,
+    PlanEdge,
     PlanNodeActionType,
     PlanNodeTaskLink,
     PlanProposal,
@@ -41,6 +41,7 @@ from virtuoso.core.planning import (
     parse_plan_output,
     goal_fingerprint,
     epic_id_for,
+    node_id_for,
     objective_fingerprint,
     source_request_fingerprint,
     utc_now,
@@ -64,6 +65,21 @@ PLAN_TRANSITION_APPROVED="plan.transition_approved"; PLAN_TRANSITION_ACTIVATED="
 PLAN_EVENTS=(PLAN_GENERATED,PLAN_FAILED,PLAN_APPROVED,PLAN_MODIFIED,PLAN_REJECTED,PLAN_ACTIVATED,PLAN_COMPLETED,PLAN_BLOCKED,PLAN_CANCELLED,PLAN_REPLAN_REQUESTED,PLAN_COMPARISON_CREATED,PLAN_TRANSITION_APPROVED,PLAN_TRANSITION_ACTIVATED,PLAN_TRANSITION_BLOCKED)
 
 class InvalidPlanTransition(ValueError): pass
+
+
+def _rebind_schema_v2_ids(proposal,plan_id,context):
+    epic_ids={item.epic_id:epic_id_for(plan_id,item.epic_key) for item in proposal.epics}
+    replan_ids=dict(context.replan_node_ids)
+    node_ids={item.node_id:replan_ids.get(item.node_key) or node_id_for(plan_id,item.node_key) for item in proposal.nodes}
+    if len(set(epic_ids.values()))!=len(epic_ids) or len(set(node_ids.values()))!=len(node_ids):
+        raise PlannerResultError("Plan identity derivation collision")
+    return replace(
+        proposal,plan_id=plan_id,
+        epics=tuple(replace(item,epic_id=epic_ids[item.epic_id]) for item in proposal.epics),
+        nodes=tuple(replace(item,node_id=node_ids[item.node_id],epic_id=epic_ids[item.epic_id]) for item in proposal.nodes),
+        edges=tuple(PlanEdge(node_ids[item.from_node],node_ids[item.to_node],item.edge_type) for item in proposal.edges),
+    )
+
 
 class PlanService:
     def __init__(self,*,projects_root:Path,agent_registry,planner_registry:PlannerRegistry,
@@ -94,7 +110,7 @@ class PlanService:
     def generate(self,project_name,goal_id,*,principal,planner_name=None):
         self.authorization.require(principal,Capability.PLAN_GENERATE,project_name)
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
-        context=self._context(project,goal); definition=self.planner_registry.definition(planner_name)
+        definition=self.planner_registry.definition(planner_name); context=self._context(project,goal,definition)
         try:
             proposal=self.planner_registry.get(planner_name).plan(context)
             proposal=self._validate_generated_proposal(proposal,context,definition)
@@ -127,7 +143,8 @@ class PlanService:
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         request=store.get_replan_request(goal_id,request_id); source=store.get_version(goal_id,request.source_plan_version)
         if request.source_fingerprint!=version_fingerprint(source): raise InvalidPlanTransition("replan_source_fingerprint_mismatch")
-        context=self._replan_context(project,store.get_goal(goal_id),source,request); definition=self.planner_registry.definition(planner_name)
+        definition=self.planner_registry.definition(planner_name)
+        context=self._replan_context(project,store.get_goal(goal_id),source,request,definition)
         try:
             proposal=self.planner_registry.get(planner_name).plan(context)
             proposal=self._validate_generated_proposal(proposal,context,definition)
@@ -160,14 +177,14 @@ class PlanService:
         with store.operation_lock(goal_id):
             goal=store.get_goal(goal_id); proposal=store.get_proposal(goal_id,plan_id)
             if proposal.status!=PlanProposalStatus.GENERATED: raise InvalidPlanTransition("Only generated plans can be decided")
+            definition=self.planner_registry.definition(proposal.planner)
             proposal_context=(
-                self._replan_context(project,goal,store.get_version(goal_id,proposal.source_plan_version),store.get_replan_request(goal_id,proposal.replan_request_id))
-                if proposal.source_plan_version else self._context(project,goal)
+                self._replan_context(project,goal,store.get_version(goal_id,proposal.source_plan_version),store.get_replan_request(goal_id,proposal.replan_request_id),definition)
+                if proposal.source_plan_version else self._context(project,goal,definition)
             )
             expected_fingerprint=proposal_context.source_fingerprint
             if proposal.schema_version==2:
-                definition=self.planner_registry.definition(proposal.planner)
-                self._validate_generated_proposal(proposal,proposal_context,definition)
+                proposal=self._validate_generated_proposal(proposal,proposal_context,definition)
             elif proposal.source_fingerprint!=expected_fingerprint: raise InvalidPlanTransition("plan_proposal_stale")
             if any(item.plan_id==plan_id for item in store.decisions(goal_id)[0]): raise InvalidPlanTransition("Plan already decided")
             version=None; transition=None; comparison=None
@@ -179,9 +196,7 @@ class PlanService:
                     parsed=parse_plan_output(modified_output,proposal_context,planner="operator",planner_version="human",max_nodes=100,max_edges=1000,max_node_description_chars=20000,max_plan_bytes=2*1024*1024)
                     if parsed.schema_version!=proposal.schema_version: raise InvalidPlanTransition("modified_plan_schema_mismatch")
                     if parsed.schema_version==2:
-                        epic_ids={item.epic_id:epic_id_for(proposal.plan_id,item.epic_key) for item in parsed.epics}
-                        parsed=replace(parsed,epics=tuple(replace(item,epic_id=epic_ids[item.epic_id]) for item in parsed.epics),
-                                       nodes=tuple(replace(item,epic_id=epic_ids[item.epic_id]) for item in parsed.nodes))
+                        parsed=_rebind_schema_v2_ids(parsed,proposal.plan_id,proposal_context)
                     if proposal.source_plan_version:
                         parsed=align_proposal_to_source(parsed,store.get_version(goal_id,proposal.source_plan_version))
                     nodes,edges,epics,summary=parsed.nodes,parsed.edges,parsed.epics,parsed.summary
@@ -497,13 +512,35 @@ class PlanService:
                 item=node.to_dict(); item.update({"task_id":link.task_id if link else None,"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id],"migration_action":action.action.value if action else None,"migration_reason":action.reason if action else None,"reuse_provenance":link.to_dict() if link and link.reused_task_id else None,"blocked_reason":state.error if state and state.status==TaskStatus.BLOCKED else None,"implementer":(state.completed_by or state.selected_agent or state.agent) if state else None,"reviewer":latest.reviewer if latest else None,"human_review_status":latest.status.value if latest else "not_started"}); nodes.append(item)
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
         return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],"transitions":[x.to_dict() for x in transitions],"versions":output,"issues":[item.error for item in issues]}
-    def _context(self,project,goal):
+    def _context(self,project,goal,definition=None):
+        definition=definition or self.planner_registry.definition()
         policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.read_conventions()[:16000]
         routing_fingerprint=policy.get("fingerprint") or canonical_fingerprint({key:value for key,value in policy.items() if key!="fingerprint"})
-        workflow_fingerprint=self.policy_service.resolve(project.project_name).fingerprint if self.policy_service else canonical_fingerprint({"workflow_policy":None})
+        workflow=self.policy_service.resolve(project.project_name) if self.policy_service else None
+        workflow_fingerprint=workflow.fingerprint if workflow else canonical_fingerprint({"workflow_policy":None})
         selected_objective_fingerprint=objective_fingerprint(goal)
         fingerprint=goal_fingerprint(goal.title,goal.description,routing_fingerprint,1)
-        known_capabilities=tuple(x.value for x in AgentTaskCapability); known_agents=tuple(self.agent_registry.keys())
+        excluded=set(policy.get("excluded_agents") or ()); registry_definitions=self.agent_registry.definitions()
+        legacy_known_agents=tuple(sorted(item.key for item in registry_definitions))
+        legacy_known_capabilities=tuple(sorted({capability.value for item in registry_definitions for capability in item.capabilities}))
+        definitions=list(registry_definitions)
+        if workflow:
+            allowed=set(workflow.rules.execution.allowed_agent_keys)
+            denied=set(workflow.rules.execution.denied_agent_keys)
+            definitions=[item for item in definitions if (not allowed or item.key in allowed) and item.key not in denied]
+        definitions=[item for item in definitions if item.key not in excluded]
+        known_agents=tuple(sorted(item.key for item in definitions))
+        known_capabilities=tuple(sorted({capability.value for item in definitions for capability in item.capabilities}))
+        max_nodes=min(definition.max_nodes,workflow.rules.planning.max_plan_nodes if workflow else definition.max_nodes)
+        max_edges=definition.max_edges
+        constraints={
+            "max_nodes":max_nodes,"max_edges":max_edges,
+            "require_plan_approval":workflow.rules.planning.require_plan_approval if workflow else True,
+            "allow_parallel_nodes":workflow.rules.planning.allow_parallel_nodes if workflow else True,
+            "human_review_required":workflow.rules.review.human_review_required if workflow else True,
+            "automatic_publish":workflow.rules.publish.automatic_publish if workflow else False,
+            "deployment_execution_allowed":False,
+        }
         context_fingerprint=canonical_fingerprint({
             "goal_id":goal.goal_id,"objective_revision":goal.revision,"objective_fingerprint":selected_objective_fingerprint,
             "routing_policy_fingerprint":routing_fingerprint,"workflow_policy_fingerprint":workflow_fingerprint,
@@ -511,20 +548,26 @@ class PlanService:
             "known_capabilities":known_capabilities,"known_agents":known_agents,
             "known_validation_expectations":self.validation_expectations,
             "conventions_fingerprint":canonical_fingerprint({"conventions":conventions}),"planner_context_version":1,
+            "schema_version":2,"max_nodes":max_nodes,"max_edges":max_edges,"planning_policy_constraints":constraints,
         })
-        return PlannerContext(goal.goal_id,project.project_name,goal.title,goal.description,policy,known_capabilities,known_agents,
-                              conventions,fingerprint,1,None,goal.revision,selected_objective_fingerprint,routing_fingerprint,
-                              workflow_fingerprint,self.validation_profile_fingerprint,context_fingerprint,self.validation_expectations)
+        return PlannerContext(
+            goal.goal_id,project.project_name,goal.title,goal.description,policy,known_capabilities,known_agents,
+            conventions,fingerprint,1,None,goal.revision,selected_objective_fingerprint,routing_fingerprint,
+            workflow_fingerprint,self.validation_profile_fingerprint,context_fingerprint,self.validation_expectations,
+            schema_version=2,source_request=goal.source_request,max_nodes=max_nodes,max_edges=max_edges,
+            planning_policy_constraints=constraints,legacy_known_capabilities=legacy_known_capabilities,
+            legacy_known_agents=legacy_known_agents,
+        )
     @staticmethod
     def _validate_generated_proposal(proposal,context,definition):
         return validate_plan_proposal(
             proposal,context,planner=definition.name,planner_version=definition.version,
-            max_nodes=definition.max_nodes,max_edges=definition.max_edges,
+            max_nodes=context.max_nodes,max_edges=context.max_edges,
             max_node_description_chars=definition.max_node_description_chars,
             max_plan_bytes=definition.max_plan_bytes,
         )
-    def _replan_context(self,project,goal,source,request):
-        base=self._context(project,goal); redactor=ConservativeContextRedactor(); details=self.details(project.project_name,goal.goal_id)
+    def _replan_context(self,project,goal,source,request,definition=None):
+        base=self._context(project,goal,definition); redactor=ConservativeContextRedactor(); details=self.details(project.project_name,goal.goal_id)
         selected=next(item for item in details["versions"] if item["version_id"]==source.version_id)
         nodes=[]
         for item in selected["nodes"]:
@@ -532,7 +575,9 @@ class PlanService:
         context={"source_version_id":source.version_id,"source_version":source.version,"summary":redactor.redact_text(source.summary,max_chars=4000),"nodes":nodes,"edges":[edge.to_dict() for edge in source.edges],"operator_reason":redactor.redact_text(request.reason,max_chars=2000)}
         fingerprint="sha256:"+hashlib.sha256(f"{request.request_id}:{request.source_fingerprint}".encode()).hexdigest()
         context_fingerprint=canonical_fingerprint({"base":base.planner_context_fingerprint,"replan_context":context,"source_fingerprint":fingerprint,"planner_context_version":2})
-        return replace(base,source_fingerprint=fingerprint,planner_context_version=2,replan_context=context,planner_context_fingerprint=context_fingerprint)
+        replan_node_ids=tuple(sorted((node.node_key,node.node_id) for node in source.nodes))
+        return replace(base,source_fingerprint=fingerprint,planner_context_version=2,replan_context=context,
+                       planner_context_fingerprint=context_fingerprint,replan_node_ids=replan_node_ids)
     def _materialize(self,project,store,version,transition=None):
         tasks=TaskStore(project); existing={x.node_id:x for x in store.links(version.goal_id,version.version_id)[0]}; goal=store.get_goal(version.goal_id)
         actions={item.node_id:item for item in transition.node_actions} if transition else {}

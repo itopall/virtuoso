@@ -5,7 +5,7 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Iterable, Optional, Tuple
@@ -260,6 +260,48 @@ class PlannerContext:
     validation_profile_fingerprint: Optional[str] = None
     planner_context_fingerprint: Optional[str] = None
     known_validation_expectations: Tuple[str, ...] = ()
+    schema_version: int = 2
+    source_request: str = ""
+    max_nodes: int = 20
+    max_edges: int = 100
+    planning_policy_constraints: dict = field(default_factory=dict)
+    replan_node_ids: Tuple[Tuple[str, str], ...] = ()
+    legacy_known_capabilities: Tuple[str, ...] = ()
+    legacy_known_agents: Tuple[str, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(self,"routing_policy",_freeze_metadata(self.routing_policy))
+        object.__setattr__(self,"planning_policy_constraints",_freeze_metadata(self.planning_policy_constraints))
+        object.__setattr__(self,"replan_context",_freeze_metadata(self.replan_context))
+        object.__setattr__(self,"known_capabilities",tuple(self.known_capabilities))
+        object.__setattr__(self,"known_agents",tuple(self.known_agents))
+        object.__setattr__(self,"known_validation_expectations",tuple(self.known_validation_expectations))
+        object.__setattr__(self,"replan_node_ids",tuple(tuple(item) for item in self.replan_node_ids))
+        object.__setattr__(self,"legacy_known_capabilities",tuple(self.legacy_known_capabilities))
+        object.__setattr__(self,"legacy_known_agents",tuple(self.legacy_known_agents))
+
+    def to_dict(self):
+        return {
+            "schema_version":self.schema_version,"planner_context_version":self.planner_context_version,
+            "project":self.project,"goal_id":self.goal_id,"title":self.title,
+            "objective":self.description,"source_request":self.source_request,
+            "objective_revision":self.objective_revision,"objective_fingerprint":self.objective_fingerprint,
+            "project_conventions":self.conventions,
+            "known_capabilities":list(self.known_capabilities),"known_agents":list(self.known_agents),
+            "routing_policy":_thaw_metadata(self.routing_policy),
+            "routing_policy_fingerprint":self.routing_policy_fingerprint,
+            "workflow_policy_fingerprint":self.workflow_policy_fingerprint,
+            "validation_profile_fingerprint":self.validation_profile_fingerprint,
+            "known_validation_expectations":list(self.known_validation_expectations),
+            "planner_context_fingerprint":self.planner_context_fingerprint,
+            "source_fingerprint":self.source_fingerprint,
+            "max_nodes":self.max_nodes,"max_edges":self.max_edges,
+            "planning_policy_constraints":_thaw_metadata(self.planning_policy_constraints),
+            "replan_context":_thaw_metadata(self.replan_context),
+        }
+
+    def serialize(self):
+        return json.dumps(self.to_dict(),sort_keys=True,separators=(",",":"),ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -290,14 +332,16 @@ class PlanProposal:
     workflow_policy_fingerprint: Optional[str] = None
     validation_profile_fingerprint: Optional[str] = None
     planner_context_fingerprint: Optional[str] = None
+    quality_warnings: Tuple[str, ...] = ()
 
     def to_dict(self):
         value = asdict(self); value["status"] = self.status.value
         value["nodes"] = [item.to_dict(self.schema_version) for item in self.nodes]
         value["edges"] = [item.to_dict() for item in self.edges]
         value["epics"] = [item.to_dict() for item in self.epics]
+        value["quality_warnings"] = list(self.quality_warnings)
         if self.schema_version == 1:
-            for key in ("epics","objective_revision","objective_fingerprint","routing_policy_fingerprint","workflow_policy_fingerprint","validation_profile_fingerprint","planner_context_fingerprint"): value.pop(key)
+            for key in ("epics","objective_revision","objective_fingerprint","routing_policy_fingerprint","workflow_policy_fingerprint","validation_profile_fingerprint","planner_context_fingerprint","quality_warnings"): value.pop(key)
         return value
 
     @classmethod
@@ -311,6 +355,7 @@ class PlanProposal:
         value.setdefault("objective_revision",1); value.setdefault("objective_fingerprint",None)
         value.setdefault("routing_policy_fingerprint",None); value.setdefault("workflow_policy_fingerprint",None)
         value.setdefault("validation_profile_fingerprint",None); value.setdefault("planner_context_fingerprint",None)
+        value["quality_warnings"] = tuple(value.get("quality_warnings",()))
         return cls(**value)
 
     @classmethod
@@ -708,6 +753,10 @@ def epic_id_for(plan_id,epic_key) -> str:
     return "epic_"+hashlib.sha256(f"{plan_id}:{epic_key}".encode("utf-8")).hexdigest()[:32]
 
 
+def node_id_for(plan_id,node_key) -> str:
+    return "node_"+hashlib.sha256(f"{plan_id}:{node_key}".encode("utf-8")).hexdigest()[:32]
+
+
 def source_request_fingerprint(source_request) -> str:
     if not isinstance(source_request,str): raise ValueError("Goal source request is invalid")
     return canonical_fingerprint({"source_request":source_request})
@@ -765,7 +814,8 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
                       _text(raw["description"],"epic description",4000),order,
                       _bounded_metadata(raw["metadata"],"epic metadata"))
             epic_mapping[key]=epic.epic_id; epics.append(epic)
-    keys, nodes, mapping = set(), [], {}
+    keys, node_ids, nodes, mapping = set(), set(), [], {}
+    replan_node_ids=dict(context.replan_node_ids)
     node_fields = {"node_key", "title", "description", "required_capabilities", "preferred_capabilities", "requested_agent"}
     if schema==2:
         node_fields.update({"epic_key","execution_kind","validation_expectations","priority","metadata"})
@@ -773,7 +823,11 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
         if not isinstance(raw, dict) or set(raw) != node_fields: raise PlannerResultError("Planner node fields are invalid")
         key = raw["node_key"]
         if not isinstance(key, str) or not SAFE_KEY.fullmatch(key) or key in keys: raise PlannerResultError("Planner node key is invalid or duplicate")
-        keys.add(key); node_id = f"node_{uuid.uuid4().hex}"; mapping[key] = node_id
+        keys.add(key)
+        node_id = replan_node_ids.get(key) if schema==2 else None
+        node_id = node_id or (node_id_for(plan_id,key) if schema==2 else f"node_{uuid.uuid4().hex}")
+        if node_id in node_ids: raise PlannerResultError("Planner node ID derivation collision")
+        node_ids.add(node_id); mapping[key] = node_id
         try:
             required = parse_agent_capabilities(raw["required_capabilities"], field_name="plan required_capabilities", allow_empty=True)
             preferred = parse_agent_capabilities(raw["preferred_capabilities"], field_name="plan preferred_capabilities", allow_empty=True)
@@ -897,8 +951,10 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
         raise PlannerResultError("Planner returned mismatched proposal identity")
 
     node_ids, node_keys = set(), set()
-    known_capabilities = set(context.known_capabilities)
-    known_agents = set(context.known_agents)
+    selected_capabilities=(context.legacy_known_capabilities or context.known_capabilities) if proposal.schema_version==1 else context.known_capabilities
+    selected_agents=(context.legacy_known_agents or context.known_agents) if proposal.schema_version==1 else context.known_agents
+    known_capabilities = set(selected_capabilities)
+    known_agents = set(selected_agents)
     for node in proposal.nodes:
         if not isinstance(node, PlanNode):
             raise PlannerResultError("Planner node is invalid")
@@ -914,6 +970,10 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
             or node.node_key in node_keys
         ):
             raise PlannerResultError("Planner node key is invalid or duplicate")
+        if proposal.schema_version==2:
+            expected_node_id=dict(context.replan_node_ids).get(node.node_key) or node_id_for(proposal.plan_id,node.node_key)
+            if node.node_id!=expected_node_id:
+                raise PlannerResultError("Planner node identity is not authoritatively derived")
         node_ids.add(node.node_id); node_keys.add(node.node_key)
         _text(node.title, "node title", 300)
         _text(node.description, "node description", max_node_description_chars)
@@ -972,6 +1032,13 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
         ):
             raise PlannerResultError("Planner edge is invalid")
     validate_dag(proposal.nodes, proposal.edges)
+    expected_warnings=plan_quality_warnings(proposal,max_nodes=max_nodes)
+    if proposal.schema_version==1 and proposal.quality_warnings:
+        raise PlannerResultError("Schema-v1 proposal cannot contain quality warnings")
+    if proposal.schema_version==2:
+        if proposal.quality_warnings and tuple(proposal.quality_warnings)!=expected_warnings:
+            raise PlannerResultError("Planner quality warnings are not authoritative")
+        proposal=replace(proposal,quality_warnings=expected_warnings)
     try:
         serialized = json.dumps(
             proposal.to_dict(), sort_keys=True, separators=(",", ":")
@@ -1057,6 +1124,35 @@ def validate_approved_plan_version(record):
             raise PlannerResultError("Approved plan authority gates are invalid")
         _bounded_metadata(node.metadata,"node metadata")
     return record
+
+
+def plan_quality_warnings(proposal,max_nodes=20):
+    """Return deterministic advisory warnings without changing plan authority."""
+    if proposal.schema_version!=2:return ()
+    warnings=[]; nodes=tuple(proposal.nodes); edges=tuple(proposal.edges)
+    if len(nodes)==1:warnings.append("single_task_plan")
+    if len(nodes)==max_nodes:warnings.append("task_limit_reached")
+    epic_members={epic.epic_id:0 for epic in proposal.epics}
+    for node in nodes: epic_members[node.epic_id]=epic_members.get(node.epic_id,0)+1
+    for epic in proposal.epics:
+        if not epic_members.get(epic.epic_id):warnings.append(f"isolated_epic:{epic.epic_key}")
+    incoming={node.node_id:0 for node in nodes}; outgoing={node.node_id:0 for node in nodes}
+    for edge in edges:
+        if edge.from_node in outgoing:outgoing[edge.from_node]+=1
+        if edge.to_node in incoming:incoming[edge.to_node]+=1
+    for node in nodes:
+        if incoming[node.node_id]>=5:warnings.append(f"high_fan_in:{node.node_key}")
+        if outgoing[node.node_id]>=5:warnings.append(f"high_fan_out:{node.node_key}")
+        if len(node.title.strip())<8 or len(node.description.strip())<24:
+            warnings.append(f"vague_task:{node.node_key}")
+    if len(nodes)>=4 and len(edges)==len(nodes)-1 and sorted(incoming.values())==[0]+[1]*(len(nodes)-1) and sorted(outgoing.values())==[0]+[1]*(len(nodes)-1):
+        warnings.append("fully_linear_plan")
+    normalized={}
+    for node in nodes:
+        title=" ".join(re.findall(r"[a-z0-9]+",node.title.lower()))
+        if title in normalized:warnings.append(f"similar_task_titles:{normalized[title]}:{node.node_key}")
+        else:normalized[title]=node.node_key
+    return tuple(sorted(set(warnings)))
 
 
 def validate_dag(nodes: Iterable[PlanNode], edges: Iterable[PlanEdge]):
