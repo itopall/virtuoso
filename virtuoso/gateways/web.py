@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
-from virtuoso.agents.capabilities import AgentTaskCapability
+from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace_mutation
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
@@ -440,6 +440,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @application.get("/goals/{project}/{goal_id}/graph")
+    def goal_graph(project: str, goal_id: str, version_id: Optional[str] = None):
+        try:
+            return coordination.get_plan_graph(
+                project, goal_id, version_id, principal=principal,
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
     @application.get("/goals/{project}/{goal_id}/visual", response_class=HTMLResponse)
@@ -1676,20 +1687,42 @@ def _review_operation(
 
 def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = None) -> str:
     goal=details["goal"]; versions=sorted(details.get("versions") or [],key=lambda item:int(item["version"]))
-    if not versions: raise ValueError("Goal has no approved plan versions")
-    selected=next((item for item in versions if item["version_id"]==selected_version_id),versions[-1])
-    current=versions[-1]["version_id"]; project=html.escape(str(goal["project"])); goal_id=html.escape(str(goal["goal_id"]))
-    options="".join(f'<option value="{html.escape(str(item["version_id"]))}" {"selected" if item["version_id"]==selected["version_id"] else ""}>Plan v{int(item["version"])} — {html.escape(str((item.get("execution") or {}).get("status") or "unknown"))}{" (current)" if item["version_id"]==current else " (historical, read-only)"}</option>' for item in versions)
-    nodes=[]
+    proposal=details.get("latest_proposal")
+    if versions:
+        selected=next((item for item in versions if item["version_id"]==selected_version_id),versions[-1])
+        current=versions[-1]["version_id"]
+        options="".join(f'<option value="{html.escape(str(item["version_id"]))}" {"selected" if item["version_id"]==selected["version_id"] else ""}>Plan v{int(item["version"])} — {html.escape(str((item.get("execution") or {}).get("status") or "unknown"))}{" (current)" if item["version_id"]==current else " (historical, read-only)"}</option>' for item in versions)
+        mode="current" if selected["version_id"]==current else "historical / read-only"
+        graph_label=f'Plan v{int(selected["version"])}'
+    elif proposal and proposal.get("status")=="generated":
+        selected=dict(proposal); selected["version_id"]=proposal["plan_id"]
+        incoming={item["node_id"]:[] for item in selected.get("nodes") or []}
+        for edge in selected.get("edges") or []:incoming.setdefault(edge["to_node"],[]).append(edge["from_node"])
+        selected["nodes"]=[{**item,"depends_on":incoming.get(item["node_id"],[]),"derived_status":"planned","task_id":None,"human_review_status":"not_started"} for item in selected.get("nodes") or []]
+        current=proposal["plan_id"]; options=f'<option value="{html.escape(str(current))}" selected>Generated proposal — awaiting human approval</option>'
+        mode="proposal / read-only"; graph_label="Generated proposal"
+    else: raise ValueError("Goal has no reviewable plan proposal")
+    project=html.escape(str(goal["project"])); goal_id=html.escape(str(goal["goal_id"])); node_cards={}
     for node in selected.get("nodes") or []:
         dependencies=", ".join(str(item) for item in node.get("depends_on") or []) or "root"
         provenance=node.get("reuse_provenance") or {}; snapshot=(provenance.get("accepted_snapshot") or {}).get("snapshot_commit") or "-"
         state=str(node.get("derived_status") or "unmaterialized")
         artifact_relation=f'incoming {len(node.get("incoming_artifact_handoffs") or [])} · outgoing {len(node.get("outgoing_artifact_handoffs") or [])}'
         support=node.get("support_delegations") or []
-        nodes.append(f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Task:</strong> <code>{html.escape(str(node.get("task_id") or "-"))}</code></p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p><p><strong>Artifact relationships (information, not DAG edges):</strong> {html.escape(artifact_relation)}</p><p><strong>Support tasks (not DAG nodes/dependencies):</strong> {len(support)}</p></details></article>')
+        validation=", ".join(node.get("validation_expectations") or []) or "none"
+        mutation="mutation" if requires_workspace_mutation(node.get("required_capabilities") or []) else "read-only"
+        task_id=node.get("task_id"); task=(f'<a href="/tasks/{project}/{html.escape(str(task_id))}"><code>{html.escape(str(task_id))}</code></a>' if task_id else "not materialized")
+        node_cards[node["node_id"]]=f'<article class="node" data-state="{html.escape(state)}"><h3>{html.escape(str(node["node_key"]))}: {html.escape(str(node["title"]))}</h3><p><strong>Execution status:</strong> {html.escape(state)} · <strong>Authority:</strong> {html.escape(mutation)}</p><p><strong>Review status:</strong> {html.escape(str(node.get("human_review_status") or "not_started"))}</p><p><strong>Dependencies:</strong> {html.escape(dependencies)}</p><p><strong>Agent / implementer:</strong> {html.escape(str(node.get("implementer") or node.get("requested_agent") or "auto"))} · <strong>Reviewer:</strong> {html.escape(str(node.get("reviewer") or "human-authoritative / unassigned"))}</p><p><strong>Priority:</strong> {html.escape(str(node.get("priority",50)))} · <strong>Validation expectations:</strong> {html.escape(validation)}</p><p><strong>Migration:</strong> {html.escape(str(node.get("migration_action") or "original"))} — {html.escape(str(node.get("migration_reason") or "-"))}</p><p><strong>Blocked reason:</strong> {html.escape(str(node.get("blocked_reason") or "-"))}</p><details><summary>Node detail</summary><p>{html.escape(str(node.get("description") or ""))}</p><p><strong>Linked V1 task:</strong> {task}</p><p><strong>Requirements:</strong> required {html.escape(", ".join(node.get("required_capabilities") or []) or "none")}; preferred {html.escape(", ".join(node.get("preferred_capabilities") or []) or "none")}</p><p><strong>Routing/implementer:</strong> requested {html.escape(str(node.get("requested_agent") or "auto"))}</p><p><strong>Accepted snapshot:</strong> <code>{html.escape(snapshot)}</code></p><p><strong>Reuse provenance:</strong> {html.escape(str(provenance.get("reused_from_plan_version") or "not reused"))}</p><p><strong>Artifact relationships (information, not DAG edges):</strong> {html.escape(artifact_relation)}</p><p><strong>Support tasks (not DAG nodes/dependencies):</strong> {len(support)}</p></details></article>'
+    epic_sections=[]; assigned=set()
+    for epic in sorted(selected.get("epics") or [],key=lambda item:(item.get("display_order",0),str(item.get("epic_key")))):
+        members=[item for item in selected.get("nodes") or [] if item.get("epic_id")==epic.get("epic_id")]
+        assigned.update(item["node_id"] for item in members)
+        epic_sections.append(f'<section class="epic"><h2>Epic: {html.escape(str(epic.get("title") or epic.get("epic_key")))}</h2><p>{html.escape(str(epic.get("description") or ""))}</p><div class="dag">{"".join(node_cards[item["node_id"]] for item in members)}</div></section>')
+    unassigned=[value for key,value in node_cards.items() if key not in assigned]
+    if unassigned:epic_sections.append(f'<section class="epic"><h2>{"Legacy plan" if int(selected.get("schema_version") or 1)==1 else "Unassigned"}</h2><div class="dag">{"".join(unassigned)}</div></section>')
     comparisons="".join(f'<li><a href="/goals/{project}/{goal_id}/comparisons/{html.escape(str(item["comparison_id"]))}">{html.escape(str(item["comparison_id"]))}</a> — impact {html.escape(str(item.get("impact") or "none"))}</li>' for item in details.get("comparisons") or []) or "<li>No comparisons</li>"
-    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>Plan v{int(selected["version"])}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or "unknown"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{"current" if selected["version_id"]==current else "historical / read-only"}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p><section class="dag">{"".join(nodes)}</section><h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
+    warnings=", ".join(selected.get("quality_warnings") or []) or "none"; confidence=selected.get("confidence")
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card,.epic{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.epic{{margin:1rem 0}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p><strong>Objective:</strong> {html.escape(str(details.get("objective") or goal.get("description") or ""))}</p><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it. Approval and activation are separate human actions.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>{graph_label}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or selected.get("status") or "unknown"))}</div><div class="card"><strong>Project status</strong><br>{html.escape(str(details.get("derived_status") or "draft"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{html.escape(mode)}</div><div class="card"><strong>Planner</strong><br>{html.escape(str(selected.get("planner") or "unknown"))} / {html.escape(str(selected.get("planner_version") or "unknown"))}</div><div class="card"><strong>Confidence / warnings</strong><br>{html.escape(str(confidence if confidence is not None else "unknown"))} / {html.escape(warnings)}</div></section><h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p>{"".join(epic_sections)}<h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
 
 
 def _comparison_page(details: dict, comparison_id: str) -> str:
@@ -1725,8 +1758,9 @@ def _proposal_edit_json(proposal: dict) -> str:
         str(item["node_id"]): str(item["node_key"])
         for item in proposal.get("nodes") or []
     }
+    schema_version = int(proposal.get("schema_version") or 1)
     payload = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "summary": proposal.get("summary") or "Plan",
         "confidence": float(proposal.get("confidence") or 0.0),
         "nodes": [
@@ -1748,6 +1782,28 @@ def _proposal_edit_json(proposal: dict) -> str:
             for item in proposal.get("edges") or []
         ],
     }
+    if schema_version == 2:
+        epic_keys = {
+            str(item["epic_id"]): str(item["epic_key"])
+            for item in proposal.get("epics") or []
+        }
+        payload["epics"] = [
+            {
+                "epic_key": item["epic_key"], "title": item["title"],
+                "description": item["description"],
+                "display_order": item.get("display_order", 0),
+                "metadata": item.get("metadata") or {},
+            }
+            for item in proposal.get("epics") or []
+        ]
+        for raw, item in zip(payload["nodes"], proposal.get("nodes") or []):
+            raw.update({
+                "epic_key": epic_keys.get(str(item.get("epic_id")), ""),
+                "execution_kind": item.get("execution_kind") or "task",
+                "validation_expectations": item.get("validation_expectations") or [],
+                "priority": item.get("priority", 50),
+                "metadata": item.get("metadata") or {},
+            })
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
@@ -1757,7 +1813,8 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
     goal_id = html.escape(str(goal["goal_id"]))
     header = (
         f'<strong>{html.escape(str(goal["title"]))}</strong><br>'
-        f'<code>{goal_id}</code><br>{html.escape(str(goal["status"]))}<br>'
+        f'<code>{goal_id}</code><br>Project status: {html.escape(str(details.get("derived_status") or goal["status"]))}<br>'
+        f'Objective: {html.escape(str(details.get("objective") or goal.get("description") or ""))}<br>'
         f'<a href="/goals/{project}/{goal_id}/visual">Version selector / DAG</a>'
         + (f' · <a href="/goals/{project}/{goal_id}/observability">Timeline</a>'
            if _has(permissions, Capability.OBSERVABILITY_READ) else "")
@@ -1807,14 +1864,48 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
                 '<input name="reason" placeholder="Rejection reason">'
                 '<button type="submit">Reject</button></form>'
             )
+        warnings = ", ".join(proposal.get("quality_warnings") or []) or "none"
+        epic_groups = []
+        for epic in sorted(proposal.get("epics") or [], key=lambda item:(item.get("display_order",0),str(item.get("epic_key")))):
+            tasks = []
+            for node in proposal.get("nodes") or []:
+                if node.get("epic_id") != epic.get("epic_id"): continue
+                required = ", ".join(node.get("required_capabilities") or []) or "none"
+                preferred = ", ".join(node.get("preferred_capabilities") or []) or "none"
+                validation = ", ".join(node.get("validation_expectations") or []) or "none"
+                mutation = "mutation" if requires_workspace_mutation(node.get("required_capabilities") or []) else "read-only"
+                dependencies = [
+                    next((candidate.get("node_key") for candidate in proposal.get("nodes") or [] if candidate.get("node_id")==edge.get("from_node")),edge.get("from_node"))
+                    for edge in proposal.get("edges") or [] if edge.get("to_node")==node.get("node_id")
+                ]
+                tasks.append(
+                    f'<li><strong>{html.escape(str(node.get("title") or node.get("node_key")))}</strong> '
+                    f'[{html.escape(mutation)}] · depends on: {html.escape(", ".join(str(value) for value in dependencies) or "none")} · '
+                    f'required: {html.escape(required)} · preferred: {html.escape(preferred)} · '
+                    f'validation: {html.escape(validation)} · agent: {html.escape(str(node.get("requested_agent") or "auto"))} · '
+                    f'priority: {html.escape(str(node.get("priority",50)))}</li>'
+                )
+            epic_groups.append(f'<li><strong>Epic: {html.escape(str(epic.get("title") or epic.get("epic_key")))}</strong><ul>{"".join(tasks) or "<li>No tasks</li>"}</ul></li>')
+        proposal_detail = (
+            f'<details open><summary>{html.escape(str(proposal.get("summary") or "Plan proposal"))}</summary>'
+            f'<p>Schema v{int(proposal.get("schema_version") or 1)} · warnings: {html.escape(warnings)}</p>'
+            f'<ul>{"".join(epic_groups)}</ul></details>'
+        )
+        regenerate = ""
+        if _has(permissions, Capability.PLAN_GENERATE):
+            regenerate = (
+                f'<form method="post" action="/goals/{project}/{goal_id}/plans">'
+                f'<input type="hidden" name="planner_name" value="{html.escape(str(proposal.get("planner") or ""))}">'
+                '<button type="submit">Regenerate</button></form>'
+            )
         rows.append(
             f'<tr><td>{project}<br>{header}</td><td><code>{plan_id}</code><br>'
             f'{html.escape(str(proposal.get("planner") or "-"))} · '
             f'{float(proposal.get("confidence") or 0.0) * 100:.0f}%</td>'
-            f'<td>{len(proposal.get("nodes") or [])} nodes</td>'
+            f'<td>{len(proposal.get("nodes") or [])} nodes<br>{proposal_detail}</td>'
             f'<td>{len(proposal.get("edges") or [])} edges</td><td>-</td><td>-</td>'
             f'<td>{html.escape(str(proposal.get("status") or "-"))}</td>'
-            f'<td class="actions">{actions or "-"}</td></tr>'
+            f'<td class="actions">{actions}{regenerate or "" or "-"}</td></tr>'
         )
     for version in details.get("versions") or []:
         execution = version.get("execution") or {}
@@ -1867,13 +1958,22 @@ def _goal_rows(details: dict, permissions, planner_names) -> str:
             capabilities = ", ".join(
                 node.get("required_capabilities") or []
             ) or "code.modify (default)"
+            task_id = node.get("task_id")
+            task_link = (
+                f'<a href="/tasks/{project}/{html.escape(str(task_id))}"><code>{html.escape(str(task_id))}</code></a>'
+                if task_id else "-"
+            )
+            validation = ", ".join(node.get("validation_expectations") or []) or "none"
+            mutation = "mutation" if requires_workspace_mutation(node.get("required_capabilities") or []) else "read-only"
             rows.append(
                 f'<tr><td>{project}<br>{header}</td><td>v{int(version["version"])} '
                 f'<code>{html.escape(str(version["version_id"]))}</code></td>'
                 f'<td>{html.escape(str(node["node_key"]))}<br>'
                 f'{html.escape(str(node["title"]))}</td>'
-                f'<td>{html.escape(dependencies)}</td><td>{html.escape(capabilities)}</td>'
-                f'<td><code>{html.escape(str(node.get("task_id") or "-"))}</code></td>'
+                f'<td>{html.escape(dependencies)}</td><td>{html.escape(capabilities)}<br>'
+                f'validation: {html.escape(validation)} · {html.escape(mutation)} · '
+                f'agent: {html.escape(str(node.get("requested_agent") or "auto"))} · priority: {html.escape(str(node.get("priority",50)))}</td>'
+                f'<td>{task_link}</td>'
                 f'<td>{html.escape(str(node.get("derived_status") or "-"))}</td>'
                 f'<td>{activate}{cancel}{integrate}{replan}</td></tr>'
             )

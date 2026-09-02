@@ -395,19 +395,28 @@ class ApprovedPlanVersion:
     planner_context_fingerprint: Optional[str] = None
     planner: Optional[str] = None
     planner_version: Optional[str] = None
+    confidence: Optional[float] = None
+    quality_warnings: Tuple[str, ...] = ()
 
     def to_dict(self):
         value = asdict(self); value["decision"] = self.decision.value
         value["nodes"] = [item.to_dict(self.schema_version) for item in self.nodes]
         value["edges"] = [item.to_dict() for item in self.edges]
         value["epics"] = [item.to_dict() for item in self.epics]
+        value["quality_warnings"] = list(self.quality_warnings)
         if self.schema_version == 1:
-            for key in ("epics","objective_revision","objective_fingerprint","routing_policy_fingerprint","workflow_policy_fingerprint","validation_profile_fingerprint","planner_context_fingerprint","planner","planner_version"): value.pop(key)
+            for key in ("epics","objective_revision","objective_fingerprint","routing_policy_fingerprint","workflow_policy_fingerprint","validation_profile_fingerprint","planner_context_fingerprint","planner","planner_version","confidence","quality_warnings"): value.pop(key)
+        elif self.confidence is None:
+            # Phase B schema-v2 versions predate approval-evidence fields. Keep
+            # their canonical representation stable when projecting them.
+            value.pop("confidence")
+            value.pop("quality_warnings")
         return value
 
     @classmethod
     def from_dict(cls, value):
-        value = dict(value); value["decision"] = PlanDecisionStatus(value["decision"])
+        value = dict(value); legacy_evidence = "confidence" not in value and "quality_warnings" not in value
+        value["decision"] = PlanDecisionStatus(value["decision"])
         schema=value.get("schema_version",1)
         if schema not in {1,2}: raise ValueError("Unsupported approved plan schema_version")
         value["nodes"] = tuple(PlanNode.from_dict(item) for item in value["nodes"])
@@ -418,7 +427,10 @@ class ApprovedPlanVersion:
         value.setdefault("routing_policy_fingerprint",None); value.setdefault("workflow_policy_fingerprint",None)
         value.setdefault("validation_profile_fingerprint",None); value.setdefault("planner_context_fingerprint",None)
         value.setdefault("planner",None); value.setdefault("planner_version",None)
-        record=cls(**value); validate_approved_plan_version(record); return record
+        value.setdefault("confidence",None); value["quality_warnings"]=tuple(value.get("quality_warnings",()))
+        record=cls(**value)
+        validate_approved_plan_version(record, allow_legacy_evidence=legacy_evidence)
+        return record
 
 @dataclass(frozen=True)
 class PlanDecision:
@@ -1088,7 +1100,7 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
     return proposal
 
 
-def validate_approved_plan_version(record):
+def validate_approved_plan_version(record, *, allow_legacy_evidence=False):
     validate_dag(record.nodes,record.edges)
     if record.schema_version==1:return record
     if record.schema_version!=2: raise PlannerResultError("Approved plan schema_version is unsupported")
@@ -1102,6 +1114,14 @@ def validate_approved_plan_version(record):
         raise PlannerResultError("Approved plan workflow policy fingerprint mismatch")
     if not isinstance(record.planner,str) or not record.planner or not isinstance(record.planner_version,str) or not record.planner_version:
         raise PlannerResultError("Approved plan planner identity is invalid")
+    if allow_legacy_evidence and record.confidence is None and record.quality_warnings == ():
+        pass
+    else:
+        if not isinstance(record.confidence,(int,float)) or isinstance(record.confidence,bool) or not 0<=record.confidence<=1:
+            raise PlannerResultError("Approved plan confidence is invalid")
+        if (not isinstance(record.quality_warnings,tuple) or len(record.quality_warnings)!=len(set(record.quality_warnings))
+                or not all(isinstance(item,str) and item and len(item)<=200 for item in record.quality_warnings)):
+            raise PlannerResultError("Approved plan quality warnings are invalid")
     epic_ids=set(); epic_keys=set()
     if not record.epics: raise PlannerResultError("Approved plan epics are missing")
     for epic in record.epics:

@@ -4,7 +4,8 @@ import hashlib
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal
+from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
 from virtuoso.core.outbox import EventOutboxReconciler
@@ -170,37 +171,61 @@ class PlanService:
         return comparison
     def decide(self,project_name,goal_id,plan_id,decision,*,principal,reason="",modified_output=None,high_impact_acknowledged=False):
         self.authorization.require(principal,Capability.PLAN_DECIDE,project_name)
+        if principal.principal_type!=PrincipalType.OPERATOR:
+            raise InvalidPlanTransition("plan_decision_operator_required")
         try: selected=PlanDecisionStatus(decision)
         except ValueError as error: raise ValueError("Plan decision is invalid") from error
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
-        policy=self.policy_service.resolve(project_name) if self.policy_service else None
+        approval=selected in {PlanDecisionStatus.APPROVED,PlanDecisionStatus.MODIFIED}
+        policy=self.policy_service.resolve(project_name) if self.policy_service and approval else None
         with store.operation_lock(goal_id):
             goal=store.get_goal(goal_id); proposal=store.get_proposal(goal_id,plan_id)
             if proposal.status!=PlanProposalStatus.GENERATED: raise InvalidPlanTransition("Only generated plans can be decided")
-            definition=self.planner_registry.definition(proposal.planner)
-            proposal_context=(
-                self._replan_context(project,goal,store.get_version(goal_id,proposal.source_plan_version),store.get_replan_request(goal_id,proposal.replan_request_id),definition)
-                if proposal.source_plan_version else self._context(project,goal,definition)
-            )
-            expected_fingerprint=proposal_context.source_fingerprint
-            if proposal.schema_version==2:
-                proposal=self._validate_generated_proposal(proposal,proposal_context,definition)
-            elif proposal.source_fingerprint!=expected_fingerprint: raise InvalidPlanTransition("plan_proposal_stale")
-            if any(item.plan_id==plan_id for item in store.decisions(goal_id)[0]): raise InvalidPlanTransition("Plan already decided")
+            decisions,decision_issues=store.decisions(goal_id)
+            if decision_issues: raise InvalidPlanTransition("plan_decision_history_corrupt")
+            if any(item.plan_id==plan_id for item in decisions): raise InvalidPlanTransition("Plan already decided")
+            definition=None; proposal_context=None
+            if approval:
+                definition=self.planner_registry.definition(proposal.planner)
+                proposal_context=(
+                    self._replan_context(project,goal,store.get_version(goal_id,proposal.source_plan_version),store.get_replan_request(goal_id,proposal.replan_request_id),definition)
+                    if proposal.source_plan_version else self._context(project,goal,definition)
+                )
+                expected_fingerprint=proposal_context.source_fingerprint
+                if proposal.schema_version==2:
+                    try: proposal=self._validate_generated_proposal(proposal,proposal_context,definition)
+                    except PlannerResultError as error: raise InvalidPlanTransition(str(error)) from error
+                elif proposal.source_fingerprint!=expected_fingerprint: raise InvalidPlanTransition("plan_proposal_stale")
             version=None; transition=None; comparison=None
-            if selected in {PlanDecisionStatus.APPROVED,PlanDecisionStatus.MODIFIED}:
+            if approval:
                 nodes,edges,epics,summary=proposal.nodes,proposal.edges,proposal.epics,proposal.summary
                 approved_planner,approved_planner_version=proposal.planner,proposal.planner_version
+                confidence,quality_warnings=proposal.confidence,proposal.quality_warnings
                 if selected==PlanDecisionStatus.MODIFIED:
                     if not modified_output: raise ValueError("Modified approval requires plan JSON")
-                    parsed=parse_plan_output(modified_output,proposal_context,planner="operator",planner_version="human",max_nodes=100,max_edges=1000,max_node_description_chars=20000,max_plan_bytes=2*1024*1024)
+                    schema_v2=proposal.schema_version==2
+                    parsed=parse_plan_output(
+                        modified_output,proposal_context,planner="operator",planner_version="human",
+                        max_nodes=proposal_context.max_nodes if schema_v2 else 100,
+                        max_edges=proposal_context.max_edges if schema_v2 else 1000,
+                        max_node_description_chars=definition.max_node_description_chars if schema_v2 else 20000,
+                        max_plan_bytes=definition.max_plan_bytes if schema_v2 else 2*1024*1024,
+                    )
                     if parsed.schema_version!=proposal.schema_version: raise InvalidPlanTransition("modified_plan_schema_mismatch")
-                    if parsed.schema_version==2:
+                    if schema_v2:
                         parsed=_rebind_schema_v2_ids(parsed,proposal.plan_id,proposal_context)
                     if proposal.source_plan_version:
                         parsed=align_proposal_to_source(parsed,store.get_version(goal_id,proposal.source_plan_version))
+                    if schema_v2:
+                        parsed=validate_plan_proposal(
+                            parsed,proposal_context,planner="operator",planner_version="human",
+                            max_nodes=proposal_context.max_nodes,max_edges=proposal_context.max_edges,
+                            max_node_description_chars=definition.max_node_description_chars,
+                            max_plan_bytes=definition.max_plan_bytes,
+                        )
                     nodes,edges,epics,summary=parsed.nodes,parsed.edges,parsed.epics,parsed.summary
                     approved_planner,approved_planner_version=parsed.planner,parsed.planner_version
+                    confidence,quality_warnings=parsed.confidence,parsed.quality_warnings
                 validate_dag(nodes,edges)
                 if policy and len(nodes)>policy.rules.planning.max_plan_nodes:raise InvalidPlanTransition("plan_node_limit_exceeded_by_project_policy")
                 versions,_=store.versions(goal_id); current=max(versions,key=lambda x:x.version,default=None)
@@ -235,7 +260,7 @@ class PlanService:
                     copy.deepcopy(epics),proposal.objective_revision,proposal.objective_fingerprint,
                     proposal.routing_policy_fingerprint,proposal.workflow_policy_fingerprint,
                     proposal.validation_profile_fingerprint,proposal.planner_context_fingerprint,
-                    approved_planner,approved_planner_version)
+                    approved_planner,approved_planner_version,confidence,copy.deepcopy(quality_warnings))
                 version=replace(version,nodes=copy.deepcopy(nodes),edges=copy.deepcopy(edges))
                 store.create_version(version)
                 if current is None: store.update_goal(replace(goal,status=GoalStatus.OPEN,updated_at=utc_now() if goal.schema_version==2 else goal.updated_at))
@@ -253,6 +278,8 @@ class PlanService:
         return record,version
     def activate(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
+        if principal.principal_type!=PrincipalType.OPERATOR:
+            raise InvalidPlanTransition("plan_activation_operator_required")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
             version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
@@ -379,6 +406,8 @@ class PlanService:
                     decision_versions.add(version.version_id)
     def cancel(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
+        if principal.principal_type!=PrincipalType.OPERATOR:
+            raise InvalidPlanTransition("plan_cancel_operator_required")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
             version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
@@ -502,6 +531,7 @@ class PlanService:
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project); goal=store.get_goal(goal_id)
         proposals,proposal_issues=store.proposals(goal_id); decisions,decision_issues=store.decisions(goal_id); versions,version_issues=store.versions(goal_id)
         requests,request_issues=store.replan_requests(goal_id); comparisons,comparison_issues=store.comparisons(goal_id); transitions,transition_issues=store.transitions(goal_id)
+        proposals=sorted(proposals,key=lambda item:(item.created_at,item.plan_id)); decisions=sorted(decisions,key=lambda item:(item.decided_at,item.decision_id)); versions=sorted(versions,key=lambda item:(item.version,item.version_id))
         transition_by_version={item.to_version:item for item in transitions}; output=[]; issues=[*proposal_issues,*decision_issues,*version_issues,*request_issues,*comparison_issues,*transition_issues]
         for version in versions:
             links,link_issues=store.links(goal_id,version.version_id); issues.extend(link_issues); mapping={x.node_id:x for x in links}; tasks=TaskStore(project); nodes=[]
@@ -511,7 +541,131 @@ class PlanService:
                 reviews,_=ReviewStore(project).scan(link.task_id) if link else ([],[]); latest=max(reviews,key=lambda record:record.created_at,default=None)
                 item=node.to_dict(); item.update({"task_id":link.task_id if link else None,"derived_status":self._node_state(project,state) if state else "unmaterialized","depends_on":[e.from_node for e in version.edges if e.to_node==node.node_id],"migration_action":action.action.value if action else None,"migration_reason":action.reason if action else None,"reuse_provenance":link.to_dict() if link and link.reused_task_id else None,"blocked_reason":state.error if state and state.status==TaskStatus.BLOCKED else None,"implementer":(state.completed_by or state.selected_agent or state.agent) if state else None,"reviewer":latest.reviewer if latest else None,"human_review_status":latest.status.value if latest else "not_started"}); nodes.append(item)
             value=version.to_dict(); value.update({"execution":store.get_execution(goal_id,version.version_id).to_dict(),"nodes":nodes,"transition":transition.to_dict() if transition else None}); output.append(value)
-        return {"goal":goal.to_dict(),"proposals":[x.to_dict() for x in proposals],"decisions":[x.to_dict() for x in decisions],"replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],"transitions":[x.to_dict() for x in transitions],"versions":output,"issues":[item.error for item in issues]}
+        proposal_values=[x.to_dict() for x in proposals]; decision_values=[x.to_dict() for x in decisions]
+        decided_ids={item.plan_id for item in decisions}; latest=proposals[-1] if proposals else None
+        current=output[-1] if output else None
+        pending=latest if latest and latest.status==PlanProposalStatus.GENERATED and latest.plan_id not in decided_ids else None
+        graph_source=pending or current or latest
+        graph=self._graph_projection(
+            schema_version=(graph_source["schema_version"] if isinstance(graph_source,dict) else graph_source.schema_version) if graph_source else goal.schema_version,
+            source_type="proposal" if pending else "approved_version" if current else "proposal" if latest else "goal",
+            source_id=pending.plan_id if pending else current["version_id"] if current else latest.plan_id if latest else goal.goal_id,
+            epics=[item.to_dict() for item in pending.epics] if pending else current.get("epics",()) if current else [item.to_dict() for item in latest.epics] if latest else (),
+            nodes=[item.to_dict(pending.schema_version) for item in pending.nodes] if pending else current.get("nodes",()) if current else [item.to_dict(latest.schema_version) for item in latest.nodes] if latest else (),
+            edges=[item.to_dict() for item in pending.edges] if pending else current.get("edges",()) if current else [item.to_dict() for item in latest.edges] if latest else (),
+        )
+        derived=self._project_status(goal,latest,decided_ids,current,graph["nodes"])
+        latest_value=latest.to_dict() if latest else None
+        fingerprints={
+            "objective":latest.objective_fingerprint if latest else None,
+            "routing_policy":latest.routing_policy_fingerprint if latest else None,
+            "workflow_policy":latest.workflow_policy_fingerprint if latest else None,
+            "validation_profile":latest.validation_profile_fingerprint if latest else None,
+            "planner_context":latest.planner_context_fingerprint if latest else None,
+        }
+        return {
+            "project_plan_id":goal.goal_id,"goal_id":goal.goal_id,"project":goal.project,
+            "title":goal.title,"objective":goal.description,"source_request":goal.source_request,
+            "revision":goal.revision,"status":derived,"derived_status":derived,
+            "goal":goal.to_dict(),"latest_proposal":latest_value,
+            "planner_identity":latest.planner if latest else None,"planner_version":latest.planner_version if latest else None,
+            "schema_version":latest.schema_version if latest else goal.schema_version,
+            "proposal_warnings":list(latest.quality_warnings) if latest else [],
+            "confidence":latest.confidence if latest else None,"fingerprints":fingerprints,
+            "objective_fingerprint":fingerprints["objective"],
+            "routing_policy_fingerprint":fingerprints["routing_policy"],
+            "workflow_policy_fingerprint":fingerprints["workflow_policy"],
+            "validation_profile_fingerprint":fingerprints["validation_profile"],
+            "planner_context_fingerprint":fingerprints["planner_context"],
+            "epics":graph["epics"],"planned_tasks":graph["nodes"],
+            "dependency_edges":graph["edges"],
+            "graph":graph,"proposals":proposal_values,"decisions":decision_values,
+            "replan_requests":[x.to_dict() for x in requests],"comparisons":[x.to_dict() for x in comparisons],
+            "transitions":[x.to_dict() for x in transitions],"versions":output,"approved_versions":output,
+            "activation":current.get("execution") if current else None,
+            "activation_state":current.get("execution") if current else None,
+            "execution_state":current.get("execution") if current else None,
+            "issues":[item.error for item in issues],
+        }
+
+    def graph(self,project_name,goal_id,version_id=None):
+        details=self.details(project_name,goal_id)
+        if version_id is None:return details["graph"]
+        selected=next((item for item in details["versions"] if item["version_id"]==version_id),None)
+        if selected is None:raise KeyError("Plan version not found")
+        return self._graph_projection(
+            schema_version=selected["schema_version"],source_type="approved_version",source_id=selected["version_id"],
+            epics=selected.get("epics",()),nodes=selected.get("nodes",()),edges=selected.get("edges",()),
+        )
+
+    @staticmethod
+    def _project_status(goal,latest,decided_ids,current,nodes):
+        if latest and latest.plan_id not in decided_ids and latest.status==PlanProposalStatus.GENERATED:
+            return "awaiting_plan_approval"
+        if current:
+            execution=(current.get("execution") or {}).get("status")
+            states=[item.get("derived_status") for item in nodes]
+            if execution==PlanExecutionStatus.CANCELLED.value:return "cancelled"
+            if states and all(item=="accepted" for item in states):return "completed"
+            if execution==PlanExecutionStatus.COMPLETED.value:return "blocked"
+            if execution==PlanExecutionStatus.BLOCKED.value or any(item in {"blocked","failed","rejected"} for item in states):return "blocked"
+            if execution==PlanExecutionStatus.APPROVED.value:return "approved"
+            if execution==PlanExecutionStatus.ACTIVE.value:
+                runnable={"ready","running","retry_wait","cancel_requested"}
+                if not any(item in runnable for item in states) and any(item=="review_pending" for item in states):return "awaiting_reviews"
+                return "running"
+        if latest and latest.plan_id not in decided_ids:
+            return "failed"
+        if goal.status==GoalStatus.CANCELLED:return "cancelled"
+        if goal.status==GoalStatus.COMPLETED:return "completed"
+        if goal.status==GoalStatus.BLOCKED:return "blocked"
+        return "draft"
+
+    @staticmethod
+    def _graph_projection(*,schema_version,source_type,source_id,epics,nodes,edges):
+        epics=[dict(item) for item in epics]; nodes=[dict(item) for item in nodes]; edges=[dict(item) for item in edges]
+        if schema_version==1 and nodes:
+            epics=[{"epic_id":"legacy-default","epic_key":"legacy-default","title":"Legacy plan","description":"Schema-v1 plan nodes","display_order":0,"metadata":{}}]
+            for item in nodes:item["epic_id"]="legacy-default"
+        epic_by_id={item["epic_id"]:item for item in epics}; node_key={item["node_id"]:item["node_key"] for item in nodes}
+        incoming={item["node_id"]:[] for item in nodes}
+        normalized_edges=[]
+        for edge in edges:
+            incoming.setdefault(edge["to_node"],[]).append(edge["from_node"])
+            normalized_edges.append({
+                "prerequisite":edge["from_node"],"prerequisite_task_key":node_key.get(edge["from_node"]),
+                "dependent":edge["to_node"],"dependent_task_key":node_key.get(edge["to_node"]),
+                "type":edge.get("edge_type","completion"),
+            })
+        projected=[]
+        for item in nodes:
+            required=list(item.get("required_capabilities") or ()); preferred=list(item.get("preferred_capabilities") or ())
+            mutation=requires_workspace_mutation(required)
+            epic=epic_by_id.get(item.get("epic_id"))
+            projected.append({
+                **item,"planned_task_id":item["node_id"],"task_key":item["node_key"],
+                "epic":{"epic_id":epic["epic_id"],"epic_key":epic["epic_key"],"title":epic["title"]} if epic else None,
+                "dependencies":list(incoming.get(item["node_id"],())),
+                "dependency_task_keys":[node_key.get(value) for value in incoming.get(item["node_id"],())],
+                "capabilities":{"required":required,"preferred":preferred},
+                "mutation_required":mutation,"read_only":not mutation,
+                "linked_task_id":item.get("task_id"),
+                "derived_status":item.get("derived_status") or ("planned" if source_type=="proposal" else "unmaterialized"),
+            })
+        members={item["epic_id"]:[] for item in epics}
+        for item in projected:
+            if item.get("epic_id") in members:members[item["epic_id"]].append(item)
+        projected_epics=[]
+        for epic in sorted(epics,key=lambda item:(item.get("display_order",0),item["epic_key"])):
+            selected=members.get(epic["epic_id"],[]); states=[item["derived_status"] for item in selected]
+            if states and all(value=="accepted" for value in states):status="completed"
+            elif any(value in {"blocked","failed","rejected"} for value in states):status="blocked"
+            elif any(value in {"ready","running","waiting","retry_wait","cancel_requested"} for value in states):status="running"
+            elif any(value=="review_pending" for value in states):status="awaiting_reviews"
+            else:status="planned"
+            projected_epics.append({**epic,"planned_task_ids":[item["planned_task_id"] for item in selected],"task_keys":[item["task_key"] for item in selected],"derived_status":status})
+        return {"schema_version":schema_version,"source_type":source_type,"source_id":source_id,
+                "epics":projected_epics,"nodes":projected,"edges":normalized_edges}
     def _context(self,project,goal,definition=None):
         definition=definition or self.planner_registry.definition()
         policy=ProjectRoutingPolicyLoader(project,self.agent_registry).load().to_dict(); conventions=project.read_conventions()[:16000]

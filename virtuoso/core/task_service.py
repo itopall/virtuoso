@@ -866,6 +866,14 @@ class CoordinationService:
             details["issues"] = [*details.get("issues", []), *publish_details.get("issues", [])]
         return details
 
+    def get_plan_graph(self, project_name, goal_id, version_id=None, *, principal=None):
+        if principal is not None:
+            self.require_capability(
+                principal, Capability.PLAN_READ, project_name,
+                resource_type="goal", resource_id=goal_id,
+            )
+        return self.plan_service.graph(project_name, goal_id, version_id)
+
     def create_plan_integration(self, project_name, goal_id, version_id, target_branch=None, *, principal):
         if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
         return self.plan_publish_service.create_integration(project_name, goal_id, version_id, target_branch, principal=principal)
