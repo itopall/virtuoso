@@ -1,5 +1,6 @@
 """Config-driven workspace validation using the shared ProcessRunner."""
 
+import hashlib
 import json
 import os
 import re
@@ -94,6 +95,21 @@ class ValidationProfile:
         ]
         self.source_path = Path(source_path).resolve() if source_path else None
         self.allow_no_checks = allow_no_checks
+
+    @property
+    def fingerprint(self) -> str:
+        payload={
+            "name":self.name,
+            "allow_no_checks":self.allow_no_checks,
+            "checks":[{
+                "name":item.name,"command":list(item.command),
+                "timeout_seconds":item.timeout_seconds,"required":item.required,
+                "working_directory":item.working_directory,
+                "environment":dict(sorted(item.environment.items())),
+            } for item in self.checks],
+        }
+        raw=json.dumps(payload,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")
+        return "sha256:"+hashlib.sha256(raw).hexdigest()
 
     def test_generation_guidance(self) -> Optional[str]:
         required = [check for check in self.checks if check.required]

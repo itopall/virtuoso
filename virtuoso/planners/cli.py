@@ -25,7 +25,9 @@ class ConfiguredCliAdvisoryPlanner(AdvisoryPlanner):
             bounded = self.redactor.redact_mapping(context.replan_context, max_chars=32000)
             replan = ("\nThis is an operator-requested re-plan. Preserve provided node_key values for unchanged logical nodes; use new keys for new work. Accepted work is evidence, not authority to rewrite it. "
                       f"Bounded re-plan context: {json.dumps(bounded,sort_keys=True)}")
-        return ("Advisory planning only. Do not execute, approve, review, publish, or edit. Return exactly schema-v1 JSON with fields summary, confidence, nodes, edges. "
-                "Each node has node_key,title,description,required_capabilities,preferred_capabilities,requested_agent. Each edge has from,to. No hidden reasoning.\n"
+        return ("Advisory planning only. Do not execute, approve, review, publish, or edit. Return exactly schema-v2 JSON with fields summary, confidence, epics, nodes, edges. "
+                "Each epic has epic_key,title,description,display_order,metadata; do not invent epic_id. Each node has node_key,epic_key,title,description,execution_kind,required_capabilities,preferred_capabilities,requested_agent,validation_expectations,priority,metadata. "
+                "execution_kind must be task. validation_expectations may contain only the known identifiers below and never commands. priority is an integer from 0 through 100. Each edge has from,to. No hidden reasoning.\n"
                 f"Project: {context.project}\nGoal: {title}\nDescription:\n{description}\nRouting policy: {json.dumps(policy,sort_keys=True)}\n"
-                f"Known capabilities: {json.dumps(context.known_capabilities)}\nKnown agents: {json.dumps(context.known_agents)}\nConventions:\n{conventions}{replan}")
+                f"Objective revision: {context.objective_revision}\nKnown capabilities: {json.dumps(context.known_capabilities)}\nKnown agents: {json.dumps(context.known_agents)}\n"
+                f"Known validation expectations: {json.dumps(context.known_validation_expectations)}\nConventions:\n{conventions}{replan}")

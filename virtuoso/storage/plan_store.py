@@ -1,6 +1,6 @@
 """Project-local immutable goals/plans and mutable execution links."""
 import json, re
-from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeAction, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus
+from virtuoso.core.planning import Goal, PlanProposal, ApprovedPlanVersion, PlanExecution, PlanNodeAction, PlanNodeTaskLink, PlanDecision, PlanExecutionStatus, PlanIntegrationRecord, PlanIntegrationStatus, PlanPublishRecord, PlanPublishStatus, PlanReplanRequest, PlanComparison, PlanTransition, PlanTransitionStatus, source_request_fingerprint, validate_approved_plan_version
 from .filesystem import atomic_create_json, atomic_write_json
 from .locking import FileLock
 from .project_store import ProjectBoundaryError, ProjectStore
@@ -37,12 +37,15 @@ class PlanStoreIssue:
 class PlanStore:
     def __init__(self,project:ProjectStore): self.project=project; self.root=project.ai_dir/"goals"
     def create_goal(self,goal):
+        self._validate_goal(goal)
         path=self._goal_root(goal.goal_id)/"goal.json"; path.parent.mkdir(parents=True,exist_ok=True)
         if not atomic_create_json(path,goal.to_dict()): raise FileExistsError(goal.goal_id)
         return goal
     def get_goal(self,goal_id):
-        value=Goal.from_dict(self._read(self._goal_root(goal_id)/"goal.json")); self._identity(value.goal_id,goal_id); return value
-    def update_goal(self,goal): atomic_write_json(self._goal_root(goal.goal_id)/"goal.json",goal.to_dict()); return goal
+        value=Goal.from_dict(self._read(self._goal_root(goal_id)/"goal.json")); self._identity(value.goal_id,goal_id); self._validate_goal(value); return value
+    def update_goal(self,goal):
+        current=self.get_goal(goal.goal_id); self._validate_goal(goal,current)
+        atomic_write_json(self._goal_root(goal.goal_id)/"goal.json",goal.to_dict()); return goal
     def create_proposal(self,value):
         path=self._goal_root(value.goal_id)/"plans"/f"{value.plan_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
         if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.plan_id)
@@ -51,6 +54,7 @@ class PlanStore:
         value=PlanProposal.from_dict(self._read(self._goal_root(goal_id)/"plans"/f"{plan_id}.json")); self._identity(value.plan_id,plan_id); return value
     def proposals(self,goal_id): return self._scan(self._goal_root(goal_id)/"plans","plan_*.json",PlanProposal.from_dict,"plan_proposal")
     def create_version(self,value):
+        validate_approved_plan_version(value)
         path=self._goal_root(value.goal_id)/"approved"/f"{value.version_id}.json"; path.parent.mkdir(parents=True,exist_ok=True)
         if not atomic_create_json(path,value.to_dict()): raise FileExistsError(value.version_id)
         execution=PlanExecution(1,value.version_id,value.goal_id,value.project,PlanExecutionStatus.APPROVED)
@@ -187,3 +191,23 @@ class PlanStore:
     @staticmethod
     def _identity(value,expected):
         if value!=expected: raise ValueError("Planning identity mismatch")
+    @staticmethod
+    def _validate_goal(goal,current=None):
+        if goal.schema_version not in {1,2} or type(goal.revision) is not int or goal.revision<1:
+            raise ValueError("goal_schema_or_revision_invalid")
+        if not isinstance(goal.title,str) or not goal.title.strip() or len(goal.title)>300 or not isinstance(goal.description,str) or not goal.description.strip() or len(goal.description)>32000:
+            raise ValueError("goal_objective_invalid")
+        if goal.schema_version==2:
+            if not isinstance(goal.source_request,str) or not goal.source_request.strip() or len(goal.source_request)>32000 or goal.source_request_fingerprint!=source_request_fingerprint(goal.source_request) or not goal.updated_at:
+                raise ValueError("goal_source_request_invalid")
+        if current is None:return
+        if (goal.goal_id,goal.project,goal.created_by,goal.created_at)!=(current.goal_id,current.project,current.created_by,current.created_at):
+            raise ValueError("goal_identity_is_immutable")
+        objective_changed=(goal.title,goal.description,goal.source_request)!=(current.title,current.description,current.source_request)
+        expected_revision=current.revision+1 if objective_changed else current.revision
+        if goal.revision!=expected_revision:
+            raise ValueError("goal_revision_mismatch")
+        if objective_changed and goal.schema_version!=2:
+            raise ValueError("goal_objective_change_requires_schema_v2")
+        if goal.schema_version==2 and (objective_changed or goal.status!=current.status) and goal.updated_at==current.updated_at:
+            raise ValueError("goal_updated_at_mismatch")

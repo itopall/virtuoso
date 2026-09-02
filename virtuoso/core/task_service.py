@@ -587,6 +587,7 @@ class CoordinationService:
             dispatcher_factory=self._dispatcher,
             event_retry_seconds=self.event_outbox_retry_seconds,
             policy_service=self.policy_service,
+            validation_profile=(validation_pipeline.profile if validation_pipeline else None),
         )
         self.artifact_service = ArtifactService(
             projects_root=self.projects_root,
