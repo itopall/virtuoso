@@ -446,6 +446,8 @@ class PlanCriticTests(unittest.TestCase):
         self.assertIn("[REDACTED]", context.serialized_input)
         self.assertIn("available_capabilities", payload)
         self.assertIn("validation_expectations", payload)
+        self.assertIn("dependency_edges", payload)
+        self.assertNotIn("dependency_dag", payload)
         self.assertLessEqual(len(context.serialized_input.encode("utf-8")), 2 * 1024 * 1024)
 
     def test_modified_approval_marks_original_critic_evidence_stale(self):
@@ -777,17 +779,24 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            properties["affected_dependency_edges"]["items"]["oneOf"],
-            [{
+            properties["affected_dependency_edges"]["items"],
+            {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["prerequisite_task_key", "dependent_task_key"],
                 "properties": {
-                    "prerequisite_task_key": {"type": "string", "const": "database"},
-                    "dependent_task_key": {"type": "string", "const": "api"},
+                    "prerequisite_task_key": {
+                        "type": "string", "enum": ["api", "database"],
+                    },
+                    "dependent_task_key": {
+                        "type": "string", "enum": ["api", "database"],
+                    },
                 },
-            }],
+            },
         )
+        self.assertNotIn("from_node", properties["affected_dependency_edges"]["items"]["properties"])
+        self.assertNotIn("to_node", properties["affected_dependency_edges"]["items"]["properties"])
+        self.assertNotIn("edge_type", properties["affected_dependency_edges"]["items"]["properties"])
 
     def test_configured_timeout_reaches_existing_registry_maximum_but_not_beyond(self):
         context = self.context(); runner = ContractRunner()
@@ -833,9 +842,44 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
             "NOT allowed to modify", "NOT allowed to authorize", "Return JSON only",
             "Do not output code patches", "Do not output shell commands",
             "Do not select agents", "Do not approve or reject",
+            "prerequisite_task_key", "dependent_task_key",
+            "NEVER output node IDs", "from_node", "to_node", "edge_type",
         ):
             self.assertIn(phrase, prompt)
         self.assertIn(context.serialized_input, prompt)
+
+    def test_success_accepts_canonical_dependency_edge_and_rejects_nonexistent_pair(self):
+        context = replace(
+            self.context(),
+            known_task_keys=("backend-skeleton", "database"),
+            known_dependency_edges=(("backend-skeleton", "database"),),
+        )
+        payload = critic_payload()
+        payload["findings"][0]["affected_dependency_edges"] = [{
+            "prerequisite_task_key": "backend-skeleton",
+            "dependent_task_key": "database",
+        }]
+        result = self.review(
+            AntigravityPlanCritic(
+                self.definition(),
+                process_runner=ContractRunner(antigravity_envelope(payload)),
+            ),
+            context,
+        )
+        self.assertEqual(result.status, PlanCriticStatus.SUCCEEDED)
+
+        payload["findings"][0]["affected_dependency_edges"] = [{
+            "prerequisite_task_key": "database",
+            "dependent_task_key": "backend-skeleton",
+        }]
+        with self.assertRaises(PlanCriticError):
+            self.review(
+                AntigravityPlanCritic(
+                    self.definition(),
+                    process_runner=ContractRunner(antigravity_envelope(payload)),
+                ),
+                context,
+            )
 
     def test_unsupported_version_and_process_failure_are_fail_safe(self):
         context = self.context()

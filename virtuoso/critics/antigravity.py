@@ -135,27 +135,6 @@ class AntigravityPlanCritic(PlanCritic):
                 "dependent_task_key": task_reference,
             },
         }
-        if context.known_dependency_edges:
-            edge_shape = {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": [
-                            "prerequisite_task_key", "dependent_task_key",
-                        ],
-                        "properties": {
-                            "prerequisite_task_key": {
-                                "type": "string", "const": prerequisite,
-                            },
-                            "dependent_task_key": {
-                                "type": "string", "const": dependent,
-                            },
-                        },
-                    }
-                    for prerequisite, dependent in context.known_dependency_edges
-                ],
-            }
         finding = {
             "type": "object",
             "additionalProperties": False,
@@ -314,7 +293,12 @@ class AntigravityPlanCritic(PlanCritic):
             "Return JSON only using schema_version, summary, overall_risk, and findings. "
             "Each finding must contain severity, category, title, description, "
             "affected_epic_keys, affected_task_keys, optional affected_dependency_edges, "
-            "and recommendation. Do not rewrite the plan. Do not output code patches. "
+            "and recommendation. For affected_dependency_edges, use only objects "
+            "with prerequisite_task_key and dependent_task_key, referring to the "
+            "valid task-key pairs listed in the bound dependency_edges context. "
+            "NEVER output node IDs, from_node, to_node, or edge_type. "
+            "NEVER output a plan-native edge object. Do not rewrite the plan. "
+            "Do not output code patches. "
             "Do not output shell commands. Do not select agents. Do not approve or reject. "
             "Do not recommend autonomous publication. Virtuoso structural validation "
             "remains authoritative.\n\nBOUND INPUT:\n" + context.serialized_input

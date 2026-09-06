@@ -991,6 +991,7 @@ class PlanService:
         proposal_record=proposal.to_dict()
         for key in ("epics","nodes","edges"):
             proposal_record.pop(key,None)
+        node_keys_by_id={node.node_id:node.node_key for node in proposal.nodes}
         payload={
             "schema_version":1,
             "objective":goal.description,
@@ -998,7 +999,13 @@ class PlanService:
             "proposal":proposal_record,
             "epics":[item.to_dict() for item in proposal.epics],
             "planned_tasks":[item.to_dict(proposal.schema_version) for item in proposal.nodes],
-            "dependency_dag":[item.to_dict() for item in proposal.edges],
+            "dependency_edges":[
+                {
+                    "prerequisite_task_key": node_keys_by_id[item.from_node],
+                    "dependent_task_key": node_keys_by_id[item.to_node],
+                }
+                for item in proposal.edges
+            ],
             "available_capabilities":list(current.known_capabilities),
             "validation_expectations":list(current.known_validation_expectations),
             "planner_warnings":list(proposal.quality_warnings),
