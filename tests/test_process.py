@@ -1,12 +1,53 @@
+import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from virtuoso.process import ProcessControl, ProcessRunner
 
 
 class ProcessRunnerTests(unittest.TestCase):
+    def test_replacement_environment_does_not_inherit_parent_values(self):
+        with patch.dict(
+            os.environ,
+            {"VIRTUOSO_TEST_SECRET": "must-not-leak", "HOME": "/parent-home"},
+        ):
+            result = ProcessRunner().run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json,os; print(json.dumps(dict(os.environ)))",
+                ],
+                actor="sanitized-environment",
+                environment={"HOME": "/critic-home", "LANG": "C.UTF-8"},
+                inherit_environment=False,
+            )
+
+        self.assertTrue(result.success, result.stderr)
+        child = json.loads(result.stdout)
+        self.assertEqual(child["HOME"], "/critic-home")
+        self.assertEqual(child["LANG"], "C.UTF-8")
+        self.assertNotIn("VIRTUOSO_TEST_SECRET", child)
+
+    def test_strict_output_decoding_rejects_invalid_utf8_without_changing_default(self):
+        argv = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(bytes([255]))",
+        ]
+        strict = ProcessRunner().run(
+            argv, actor="strict-encoding", strict_output_encoding=True,
+        )
+        compatible = ProcessRunner().run(argv, actor="compatible-encoding")
+
+        self.assertFalse(strict.success)
+        self.assertEqual(strict.error_type, "invalid_encoding")
+        self.assertTrue(compatible.success)
+        self.assertEqual(compatible.stdout, "\ufffd")
+
     def test_success_output_and_timeout(self):
         runner = ProcessRunner()
         success = runner.run(

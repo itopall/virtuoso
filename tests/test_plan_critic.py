@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -6,10 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fakes import FakeAdapter
+from virtuoso.agents.antigravity import AntigravityAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.authorization import Principal
-from virtuoso.core.models import ExecutionResult
+from virtuoso.core.models import ExecutionResult, WorkspaceAccessPolicy
 from virtuoso.core.plan_critic import (
     PlanCritic,
     PlanCriticError,
@@ -24,7 +27,10 @@ from virtuoso.core.project_policy import (
     build_policy,
 )
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.critics.antigravity import AntigravityPlanCritic
+from virtuoso.critics.antigravity import (
+    ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST,
+    AntigravityPlanCritic,
+)
 from virtuoso.critics.registry import CriticConfigError, CriticDefinition, CriticRegistry
 from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
 from virtuoso.storage.plan_store import PlanStore
@@ -53,7 +59,7 @@ def plan_json(task_key="backend-skeleton"):
     })
 
 
-def critic_json(**changes):
+def critic_payload(**changes):
     payload = {
         "schema_version": 1,
         "summary": "The foundation is viable but persistence coverage is missing.",
@@ -66,6 +72,33 @@ def critic_json(**changes):
             "affected_task_keys": ["backend-skeleton"],
             "recommendation": "Add migration validation during human plan revision.",
         }],
+    }
+    payload.update(changes)
+    return payload
+
+
+def critic_json(**changes):
+    return json.dumps(critic_payload(**changes))
+
+
+def antigravity_envelope(structured_output=None, **changes):
+    payload = {
+        "conversation_id": "00000000-0000-4000-8000-000000000001",
+        "status": "SUCCESS",
+        "response": critic_json(),
+        "duration_seconds": 0.5,
+        "num_turns": 1,
+        "structured_output": (
+            critic_payload() if structured_output is None else structured_output
+        ),
+        "json_schema": {},
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "thinking_tokens": 10,
+            "cache_read_tokens": 0,
+            "total_tokens": 150,
+        },
     }
     payload.update(changes)
     return json.dumps(payload)
@@ -109,11 +142,16 @@ class FakeCritic(PlanCritic):
 
 
 class ContractRunner:
-    def __init__(self, output=critic_json(), *, failure=None, version="1.1.12"):
+    def __init__(
+        self, output=None, *, failure=None, version="1.1.12",
+        omit_help_token=None,
+    ):
         self.output = output
         self.failure = failure
         self.version = version
+        self.omit_help_token = omit_help_token
         self.calls = []
+        self.delivered_prompts = []
 
     def run(self, argv, **kwargs):
         arguments = list(argv)
@@ -121,15 +159,37 @@ class ContractRunner:
         if arguments[1:] == ["--version"]:
             return ExecutionResult(True, "critic", 0, stdout=self.version)
         if arguments[1:] == ["--help"]:
+            output = (
+                "--mode accept-edits plan --print --sandbox "
+                "--output-format text json stream-json --json-schema"
+            )
+            if self.omit_help_token:
+                output = output.replace(self.omit_help_token, "")
             return ExecutionResult(
-                True, "critic", 0,
-                stdout="--mode accept-edits plan --print --sandbox",
+                True, "critic", 0, stdout=output,
             )
         if arguments[-1] == "--version":
             return ExecutionResult(True, "critic", 0, stdout=self.version)
         if self.failure:
             return ExecutionResult(False, "critic", None, error_type=self.failure)
-        return ExecutionResult(True, "critic", 0, stdout=self.output)
+        prompt_index = arguments.index("--print") + 1
+        self.delivered_prompts.append(arguments[prompt_index])
+        output = self.output
+        if output is None:
+            envelope = json.loads(antigravity_envelope())
+        elif isinstance(output, str):
+            try:
+                envelope = json.loads(output)
+            except json.JSONDecodeError:
+                envelope = None
+        else:
+            envelope = None
+        if isinstance(envelope, dict) and envelope.get("json_schema") == {}:
+            envelope["json_schema"] = json.loads(
+                arguments[arguments.index("--json-schema") + 1]
+            )
+            output = json.dumps(envelope)
+        return ExecutionResult(True, "critic", 0, stdout=output)
 
 
 class PlanCriticTests(unittest.TestCase):
@@ -545,12 +605,226 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
         self.assertEqual(result.status, PlanCriticStatus.SUCCEEDED)
         execution = [(argv, opts) for argv, opts in runner.calls if argv[-1] != "--version" and argv[1:] not in (["--version"], ["--help"])][-1]
         argv, options = execution
-        self.assertEqual(argv[1:7], ["--output-format", "text", "--print", "--sandbox", "--mode", "plan"])
+        self.assertEqual(argv[1:3], ["--output-format", "json"])
+        self.assertEqual(argv[3], "--json-schema")
+        schema = json.loads(argv[4])
+        self.assertEqual(
+            argv[5:9], ["--sandbox", "--mode", "plan", "--print"],
+        )
+        prompt = critic.build_prompt(context)
+        self.assertEqual(argv[argv.index("--print") + 1], prompt)
+        self.assertEqual(argv[-1], prompt)
+        self.assertEqual(runner.delivered_prompts, [prompt])
+        self.assertEqual(schema["properties"]["findings"]["maxItems"], 50)
+        finding = schema["properties"]["findings"]["items"]
+        self.assertEqual(
+            finding["properties"]["severity"]["enum"],
+            ["high", "info", "warning"],
+        )
+        self.assertEqual(
+            finding["properties"]["affected_task_keys"]["items"]["enum"],
+            ["backend-skeleton"],
+        )
+        self.assertEqual(
+            finding["properties"]["affected_epic_keys"]["items"]["enum"],
+            ["foundation"],
+        )
         self.assertEqual(options["cwd"], Path(context.project_path).resolve())
-        self.assertNotIn("accept-edits", argv)
-        self.assertNotIn("--add-dir", argv)
-        self.assertTrue(all("accept-edits" not in call for call, _ in runner.calls))
+        for forbidden in (
+            "accept-edits", "--add-dir", "--dangerously-skip-permissions",
+        ):
+            self.assertNotIn(forbidden, argv)
         self.assertEqual(options["max_stdout_bytes"], self.definition().max_output_bytes)
+        self.assertTrue(options["strict_output_encoding"])
+        self.assertFalse(options["inherit_environment"])
+
+        parser_probe = [
+            call for call, _options in runner.calls
+            if call[-1] == "--version" and len(call) > 2
+        ]
+        self.assertEqual(len(parser_probe), 1)
+        self.assertEqual(
+            parser_probe[0][1:9],
+            [
+                "--output-format", "json", "--json-schema", '{"type":"object"}',
+                "--sandbox", "--mode", "plan", "--print",
+            ],
+        )
+        self.assertEqual(
+            parser_probe[0][parser_probe[0].index("--print") + 1],
+            "critic parser contract probe",
+        )
+
+    def test_critic_environment_is_allowlisted_for_probes_and_execution(self):
+        context = self.context(); runner = ContractRunner()
+        critic = AntigravityPlanCritic(self.definition(), process_runner=runner)
+        values = {
+            "HOME": "/provider-home",
+            "PATH": "/usr/local/bin:/usr/bin",
+            "LANG": "C.UTF-8",
+            "VIRTUOSO_SERVICE_SECRET": "must-not-leak",
+            "GEMINI_API_KEY": "must-not-be-inherited",
+        }
+        with patch.dict(os.environ, values, clear=True):
+            self.review(critic, context)
+        self.assertIn("HOME", ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST)
+        self.assertIn("PATH", ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST)
+        self.assertEqual(
+            ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST,
+            {
+                "HOME", "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+                "TMPDIR", "TMP", "TEMP", "SSL_CERT_FILE", "SSL_CERT_DIR",
+            },
+        )
+        for _argv, options in runner.calls:
+            self.assertFalse(options["inherit_environment"])
+            self.assertEqual(options["environment"]["HOME"], "/provider-home")
+            self.assertEqual(
+                options["environment"]["PATH"], "/usr/local/bin:/usr/bin",
+            )
+            self.assertNotIn("VIRTUOSO_SERVICE_SECRET", options["environment"])
+            self.assertNotIn("GEMINI_API_KEY", options["environment"])
+
+    def test_provider_envelope_status_and_shape_fail_closed(self):
+        context = self.context()
+        cases = {
+            "error": antigravity_envelope(status="ERROR"),
+            "canceled": antigravity_envelope(status="CANCELED"),
+            "missing": json.dumps({
+                key: value for key, value in json.loads(antigravity_envelope()).items()
+                if key != "structured_output"
+            }),
+            "malformed": "{",
+            "prose": "review looks fine",
+            "unknown": antigravity_envelope(unexpected="field"),
+            "invalid-utf8": b"\xff",
+        }
+        for name, output in cases.items():
+            with self.subTest(name=name), self.assertRaises(PlanCriticError):
+                self.review(
+                    AntigravityPlanCritic(
+                        self.definition(), process_runner=ContractRunner(output),
+                    ),
+                    context,
+                )
+
+    def test_structured_output_references_remain_authoritatively_validated(self):
+        context = self.context()
+        cases = []
+        for field in ("affected_task_keys", "affected_epic_keys"):
+            payload = critic_payload()
+            payload["findings"][0][field] = ["unknown"]
+            cases.append(payload)
+        payload = critic_payload()
+        payload["findings"][0]["affected_dependency_edges"] = [{
+            "prerequisite_task_key": "backend-skeleton",
+            "dependent_task_key": "backend-skeleton",
+        }]
+        cases.append(payload)
+        payload = critic_payload()
+        payload["command"] = "do-not-run"
+        cases.append(payload)
+        for payload in cases:
+            with self.assertRaises(PlanCriticError):
+                self.review(
+                    AntigravityPlanCritic(
+                        self.definition(),
+                        process_runner=ContractRunner(
+                            antigravity_envelope(payload),
+                        ),
+                    ),
+                    context,
+                )
+
+    def test_provider_output_limit_is_checked_before_envelope_use(self):
+        context = self.context()
+        definition = replace(self.definition(), max_output_bytes=128)
+        with self.assertRaisesRegex(PlanCriticError, "size"):
+            self.review(
+                AntigravityPlanCritic(
+                    definition,
+                    process_runner=ContractRunner(antigravity_envelope()),
+                ),
+                context,
+            )
+
+    def test_schema_carries_all_configured_limits_and_known_edge_shapes(self):
+        definition = replace(
+            self.definition(), max_findings=7, max_summary_chars=321,
+            max_finding_chars=654,
+        )
+        context = replace(
+            self.context(),
+            known_task_keys=("api", "database"),
+            known_epic_keys=("foundation", "service"),
+            known_dependency_edges=(("database", "api"),),
+        )
+        schema = AntigravityPlanCritic(definition).build_output_schema(context)
+        finding = schema["properties"]["findings"]["items"]
+        properties = finding["properties"]
+
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["properties"]["summary"]["maxLength"], 321)
+        self.assertEqual(schema["properties"]["findings"]["maxItems"], 7)
+        self.assertEqual(properties["title"]["maxLength"], 300)
+        self.assertEqual(properties["description"]["maxLength"], 654)
+        self.assertEqual(properties["recommendation"]["maxLength"], 654)
+        self.assertEqual(
+            properties["category"]["enum"],
+            [
+                "architecture", "concurrency", "decomposition", "dependency",
+                "maintainability", "risk", "validation",
+            ],
+        )
+        self.assertEqual(
+            properties["affected_dependency_edges"]["items"]["oneOf"],
+            [{
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["prerequisite_task_key", "dependent_task_key"],
+                "properties": {
+                    "prerequisite_task_key": {"type": "string", "const": "database"},
+                    "dependent_task_key": {"type": "string", "const": "api"},
+                },
+            }],
+        )
+
+    def test_configured_timeout_reaches_existing_registry_maximum_but_not_beyond(self):
+        context = self.context(); runner = ContractRunner()
+        definition = replace(self.definition(), timeout_seconds=300)
+        CriticRegistry([definition], default_critic=definition.name)
+        self.review(
+            AntigravityPlanCritic(definition, process_runner=runner), context,
+        )
+        execution = [
+            options for argv, options in runner.calls
+            if argv[-1] != "--version" and argv[1:] not in (["--version"], ["--help"])
+        ]
+        self.assertEqual(len(execution), 1)
+        self.assertEqual(execution[0]["timeout_seconds"], 300)
+        with self.assertRaises(CriticConfigError):
+            CriticRegistry([replace(definition, timeout_seconds=301)])
+
+    def test_mocked_critic_execution_leaves_target_git_tree_unchanged(self):
+        context = self.context()
+        project = Path(context.project_path)
+        subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+        subprocess.run(["git", "add", "."], cwd=project, check=True)
+        before = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+            cwd=project, check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout
+        self.review(
+            AntigravityPlanCritic(
+                self.definition(), process_runner=ContractRunner(),
+            ),
+            context,
+        )
+        after = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+            cwd=project, check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout
+        self.assertEqual(after, before)
 
     def test_prompt_is_advisory_json_only_and_contains_bounded_input(self):
         context = self.context()
@@ -579,6 +853,46 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
                 ),
                 context,
             )
+
+    def test_read_only_detection_requires_structured_output_help_contract(self):
+        context = self.context()
+        for token in ("json", "--json-schema"):
+            with self.subTest(token=token), self.assertRaises(PlanCriticError):
+                self.review(
+                    AntigravityPlanCritic(
+                        self.definition(),
+                        process_runner=ContractRunner(omit_help_token=token),
+                    ),
+                    context,
+                )
+
+    def test_installed_1112_parser_and_builder_deliver_prompt_after_print(self):
+        executable = Path("/usr/local/bin/agy")
+        if not executable.is_file():
+            self.skipTest("Pilot Antigravity runtime is not installed")
+        context = self.context()
+        definition = replace(self.definition(), executable=str(executable))
+        critic = AntigravityPlanCritic(definition)
+        environment = critic.sanitized_environment()
+        adapter = AntigravityAdapter(
+            definition.name, "Antigravity Plan Critic", str(executable),
+            definition.timeout_seconds,
+        )
+        capability = adapter.detect_read_only(
+            environment=environment, inherit_environment=False,
+        )
+        self.assertTrue(capability.supported, capability.reason)
+        self.assertEqual(capability.version, "1.1.12")
+        prompt = critic.build_prompt(context)
+        access = WorkspaceAccessPolicy.for_workspace(
+            Path(context.project_path), mutation_required=False,
+        )
+        argv = critic.build_structured_command(
+            str(executable), prompt, critic.build_output_schema(context),
+            Path(context.project_path), access,
+        )
+        self.assertEqual(argv[argv.index("--print") + 1], prompt)
+        self.assertEqual(argv[-1], prompt)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,8 @@ class ProcessRunner:
         cwd: Optional[Path] = None,
         timeout_seconds: Optional[float] = None,
         environment: Optional[Mapping[str, str]] = None,
+        inherit_environment: bool = True,
+        strict_output_encoding: bool = False,
         control: Optional[ProcessControl] = None,
         max_stdout_bytes: Optional[int] = None,
         max_stderr_bytes: Optional[int] = None,
@@ -49,9 +51,14 @@ class ProcessRunner:
                 raise ValueError(f"{name} must be a positive integer")
         started_at = _utc_now()
         started = monotonic()
-        env = dict(os.environ)
+        if not isinstance(inherit_environment, bool):
+            raise ValueError("inherit_environment must be a boolean")
+        if not isinstance(strict_output_encoding, bool):
+            raise ValueError("strict_output_encoding must be a boolean")
+        env = dict(os.environ) if inherit_environment else {}
         if environment:
             env.update(environment)
+        process = None
         try:
             process = subprocess.Popen(
                 list(argv),
@@ -66,6 +73,7 @@ class ProcessRunner:
                 process,
                 max_stdout_bytes=max_stdout_bytes,
                 max_stderr_bytes=max_stderr_bytes,
+                decode_errors=("strict" if strict_output_encoding else "replace"),
             )
             if control and control.on_started:
                 try:
@@ -197,6 +205,17 @@ class ProcessRunner:
                 finished_at=_utc_now(),
                 duration_seconds=monotonic() - started,
             )
+        except UnicodeDecodeError:
+            return ExecutionResult(
+                success=False,
+                agent=actor,
+                exit_code=process.returncode if process is not None else None,
+                stderr="Subprocess output is not valid UTF-8",
+                error_type="invalid_encoding",
+                started_at=started_at,
+                finished_at=_utc_now(),
+                duration_seconds=monotonic() - started,
+            )
         except OSError as error:
             return ExecutionResult(
                 success=False,
@@ -261,6 +280,7 @@ class _BoundedCapture:
         *,
         max_stdout_bytes: Optional[int],
         max_stderr_bytes: Optional[int],
+        decode_errors: str = "replace",
     ) -> None:
         self.process = process
         self.limits = {
@@ -271,6 +291,7 @@ class _BoundedCapture:
         self.totals = {"stdout": 0, "stderr": 0}
         self.completed = set()
         self.exceeded_stream: Optional[str] = None
+        self.decode_errors = decode_errors
         self.messages: queue.Queue[tuple[str, Optional[bytes]]] = queue.Queue()
         self.threads = []
         for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
@@ -328,6 +349,6 @@ class _BoundedCapture:
             thread.join(timeout=2)
         self.drain()
         return tuple(
-            bytes(self.buffers[name]).decode("utf-8", errors="replace")
+            bytes(self.buffers[name]).decode("utf-8", errors=self.decode_errors)
             for name in ("stdout", "stderr")
         )

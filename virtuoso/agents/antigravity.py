@@ -1,5 +1,6 @@
 """Antigravity CLI adapter."""
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -27,14 +28,32 @@ class AntigravityAdapter(BaseAgentAdapter):
         """Verify the bounded, headless workspace contract before execution."""
         return self._detect_modes(("plan", "accept-edits"), self._help_contract)
 
-    def detect_read_only(self) -> AgentCapability:
+    def detect_read_only(
+        self, *, environment=None, inherit_environment: bool = True,
+    ) -> AgentCapability:
         """Verify only the pinned plan-mode contract for advisory execution."""
         return self._detect_modes(
-            ("plan",), ("--mode", "plan", "--print", "--sandbox"),
+            ("plan",),
+            (
+                "--mode", "plan", "--print", "--sandbox",
+                "--output-format", "json", "--json-schema",
+            ),
+            environment=environment,
+            inherit_environment=inherit_environment,
+            structured_read_only=True,
+            strict_output_encoding=True,
         )
 
-    def _detect_modes(self, modes, help_contract) -> AgentCapability:
-        executable = shutil.which(self.executable_name)
+    def _detect_modes(
+        self, modes, help_contract, *, environment=None,
+        inherit_environment: bool = True,
+        structured_read_only: bool = False,
+        strict_output_encoding: bool = False,
+    ) -> AgentCapability:
+        search_path = None
+        if not inherit_environment:
+            search_path = (environment or {}).get("PATH", os.defpath)
+        executable = shutil.which(self.executable_name, path=search_path)
         if not executable:
             return AgentCapability(
                 False,
@@ -44,7 +63,11 @@ class AntigravityAdapter(BaseAgentAdapter):
                 f"Executable not found: {self.executable_name}",
                 self.bounded_workspace_write_supported,
             )
-        version_result = self._probe(executable, "--version")
+        version_result = self._probe(
+            executable, "--version", environment=environment,
+            inherit_environment=inherit_environment,
+            strict_output_encoding=strict_output_encoding,
+        )
         version = self._first_output_line(version_result)
         if not version_result.success or not self._supported_version.fullmatch(version):
             return self._unsupported(
@@ -53,7 +76,11 @@ class AntigravityAdapter(BaseAgentAdapter):
                 "Antigravity version output is unsupported or ambiguous",
             )
 
-        help_result = self._probe(executable, "--help")
+        help_result = self._probe(
+            executable, "--help", environment=environment,
+            inherit_environment=inherit_environment,
+            strict_output_encoding=strict_output_encoding,
+        )
         help_output = f"{help_result.stdout}\n{help_result.stderr}"
         if (
             not help_result.success
@@ -66,15 +93,25 @@ class AntigravityAdapter(BaseAgentAdapter):
             )
 
         for mode in modes:
+            arguments = [
+                "--output-format", "text", "--print", "--sandbox",
+                "--mode", mode, "--version",
+            ]
+            if structured_read_only:
+                # The trailing version flag exits before provider execution while
+                # still making the 1.1.12 parser consume the value after --print.
+                arguments = [
+                    "--output-format", "json",
+                    "--json-schema", '{"type":"object"}',
+                    "--sandbox", "--mode", mode,
+                    "--print", "critic parser contract probe", "--version",
+                ]
             parser_probe = self._probe(
                 executable,
-                "--output-format",
-                "text",
-                "--print",
-                "--sandbox",
-                "--mode",
-                mode,
-                "--version",
+                *arguments,
+                environment=environment,
+                inherit_environment=inherit_environment,
+                strict_output_encoding=strict_output_encoding,
             )
             if not parser_probe.success:
                 return self._unsupported(
@@ -91,13 +128,20 @@ class AntigravityAdapter(BaseAgentAdapter):
             workspace_write_supported=self.bounded_workspace_write_supported,
         )
 
-    def _probe(self, executable: str, *arguments: str):
+    def _probe(
+        self, executable: str, *arguments: str, environment=None,
+        inherit_environment: bool = True,
+        strict_output_encoding: bool = False,
+    ):
         return self.process_runner.run(
             [executable, *arguments],
             actor=f"{self.key}:contract-probe",
             timeout_seconds=10,
             max_stdout_bytes=65536,
             max_stderr_bytes=65536,
+            environment=environment,
+            inherit_environment=inherit_environment,
+            strict_output_encoding=strict_output_encoding,
         )
 
     @staticmethod
