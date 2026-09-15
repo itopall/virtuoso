@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from fakes import FakeAdapter
+from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.authorization import AuthorizationService, Principal
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
@@ -52,6 +53,11 @@ class WritingAdapter:
         cache.mkdir()
         (cache / "runtime.cpython-310.pyc").write_bytes(b"runtime")
         return ExecutionResult(True, "writer", 0, stdout="done")
+
+
+class ReadOnlyAdapter:
+    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+        return ExecutionResult(True, "reader", 0, stdout="inspected")
 
 
 class ReviewSnapshotTests(unittest.TestCase):
@@ -147,6 +153,43 @@ class ReviewSnapshotTests(unittest.TestCase):
         self.assertEqual(accepted_events[0].delivery_status, "delivered")
         audit = [item for item in read_audit_log(self.project.log_path) if item.get("event_id") == accepted.event_id]
         self.assertEqual(len(audit), 1)
+
+    def test_read_only_no_change_workspace_uses_head_as_immutable_snapshot(self):
+        definition = AgentDefinition(
+            "reader", "tests.fakes:FakeAdapter", "Reader", True, "fake", 5,
+            capabilities=(AgentTaskCapability.ARCHITECTURE_ANALYZE,),
+        )
+        registry = AgentRegistry([definition], default_agent="reader")
+        registry.register_instance(definition, ReadOnlyAdapter())
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=registry,
+            workspace_mode="worktree",
+            workspace_manager=self.manager,
+            validation_pipeline=self.service.validation_pipeline,
+            event_outbox_retry_seconds=0,
+        )
+        submission = service.submit_task(
+            "inspect only",
+            project_name="demo",
+            required_capabilities=[AgentTaskCapability.ARCHITECTURE_ANALYZE],
+        )
+        outcome = service.execute_task("demo", submission.task_id)
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        detail = service.get_task("demo", submission.task_id)
+        workspace = detail.workspaces[-1]
+        self.assertEqual(workspace.changed_files, [])
+
+        snapshot = service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+
+        updated = service.get_task("demo", submission.task_id)
+        self.assertFalse(snapshot.created)
+        self.assertEqual(snapshot.commit, self.main_head)
+        self.assertEqual(updated.workspaces[-1].snapshot_commit, self.main_head)
+        self.assertEqual(updated.reviews[-1].snapshot_commit, self.main_head)
 
     def test_required_validation_failure_blocks_accept_but_allows_rework_and_reject(self):
         failed_path = self.root / "failed-validation.json"
@@ -302,6 +345,63 @@ class ReviewSnapshotTests(unittest.TestCase):
         events, _ = OutboxStore(self.project).scan()
         accepted = [item for item in events if item.event_name == "review.accepted"]
         self.assertEqual(len(accepted), 1)
+
+    def test_concurrent_conflicting_review_decisions_have_one_authoritative_event(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        self.service.snapshot_workspace(
+            "demo", workspace.workspace_id, principal=self.principal
+        )
+        barrier = threading.Barrier(2)
+        reviews, errors = [], []
+
+        def decide(decision, reason=None):
+            try:
+                barrier.wait(timeout=5)
+                reviews.append(
+                    self.service.review_task(
+                        "demo",
+                        submission.task_id,
+                        decision,
+                        principal=self.principal,
+                        reason=reason,
+                    )
+                )
+            except Exception as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=decide, args=("accepted",)),
+            threading.Thread(
+                target=decide,
+                args=("rework_requested", "Needs a targeted correction"),
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], InvalidReviewTransition)
+        terminal, issues = ReviewStore(self.project).scan(submission.task_id)
+        self.assertFalse(issues)
+        self.assertEqual(len(terminal), 1)
+        self.assertIn(
+            terminal[0].status,
+            {ReviewStatus.ACCEPTED, ReviewStatus.REWORK_REQUESTED},
+        )
+        events, outbox_issues = OutboxStore(self.project).scan()
+        self.assertFalse(outbox_issues)
+        decisions = [
+            item
+            for item in events
+            if item.event_name in {"review.accepted", "review.rework_requested"}
+        ]
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].event_id, terminal[0].event_id)
 
     def test_validation_stale_blocks_snapshot_and_accept(self):
         submission, detail = self.execute()

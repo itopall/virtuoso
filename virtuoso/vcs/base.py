@@ -54,6 +54,7 @@ class PlanCompositionSource:
     node_id: str
     snapshot_commit: str
     base_revision: str
+    allow_noop: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,12 @@ class PublishVCS(ABC):
 
     @abstractmethod
     def snapshot_diff_summary(
-        self, repository: Path, base_revision: str, snapshot_commit: str
+        self,
+        repository: Path,
+        base_revision: str,
+        snapshot_commit: str,
+        *,
+        allow_noop: bool = False,
     ) -> Dict[str, object]:
         raise NotImplementedError
 
@@ -209,6 +215,14 @@ class VCSAdapter(ABC):
 
     def snapshot(self, message: str, paths: Sequence[Path]) -> VCSResult:
         return self.commit(message, paths)
+
+    def contains_paths(self, paths: Sequence[Path]) -> bool:
+        """Whether every path can be represented by this VCS adapter.
+
+        Adapters without a filesystem root retain the historical behavior.
+        Filesystem-backed adapters should override this boundary check.
+        """
+        return True
 
     def create_task_workspace(self, task_id: str, project_path: Path) -> Path:
         """Current safe minimum shares the project; worktrees are a future adapter."""

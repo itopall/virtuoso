@@ -157,6 +157,47 @@ class TaskStoreTests(unittest.TestCase):
                 finished[1].state.finalization_reason, "cancel_request_won"
             )
 
+    def test_late_orphan_result_cannot_finalize_a_new_active_run(self):
+        task = self.tasks.create_task("work", agent="fake")
+        _, expired = self.tasks.begin_run(task.state.id, "fake")
+        self.tasks.recover_orphan(
+            task.state.id,
+            policy="blocked",
+            max_retries=0,
+            retry_delay_seconds=0,
+        )
+        self.tasks.resume(task.state.id)
+        _, current = self.tasks.begin_run(task.state.id, "fake")
+
+        with self.assertRaisesRegex(InvalidTaskTransition, "no longer active"):
+            self.tasks.finish_run(
+                task.state.id,
+                expired.state.run_id,
+                ExecutionResult(True, "fake", 0, stdout="late success"),
+                task_status=TaskStatus.SUCCEEDED,
+            )
+
+        active = self.tasks.get_task(task.state.id).state
+        self.assertEqual(active.status, TaskStatus.RUNNING)
+        self.assertEqual(active.active_run_id, current.state.run_id)
+        self.assertEqual(
+            self.tasks.get_run(task.state.id, expired.state.run_id).state.status,
+            RunStatus.ORPHANED,
+        )
+        self.assertEqual(OutboxStore(self.project).scan()[0], [])
+
+        finished = self.tasks.finish_run(
+            task.state.id,
+            current.state.run_id,
+            ExecutionResult(True, "fake", 0, stdout="current success"),
+            task_status=TaskStatus.SUCCEEDED,
+        )
+        self.assertEqual(finished[2], TaskStatus.SUCCEEDED)
+        self.assertEqual(
+            self.tasks.get_task(task.state.id).state.result,
+            "current success",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

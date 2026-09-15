@@ -3876,7 +3876,7 @@ class CoordinationService:
             project_path=project.project_path,
             repository_path=self.repository_root,
         )
-        if self.vcs is not None:
+        if self.vcs is not None and self.vcs.contains_paths((project.state_dir,)):
             def snapshot(event: Event):
                 result = self.vcs.commit(
                     f"ai({event.agent}): {event.task_id} coordination snapshot",

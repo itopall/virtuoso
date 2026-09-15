@@ -216,9 +216,16 @@ class GitWorktreeManager(TaskWorkspaceManager):
                              dependency_conflicts=sorted(conflicts.stdout.splitlines()) if conflicts.success else [],
                              last_error="dependency_conflict")
                 raise WorkspaceError("dependency_conflict", error_type="dependency_conflict")
-        committed = self._git(destination, ["commit", "-m", f"virtuoso(plan): compose dependencies for {state.task_id}"], timeout_seconds=60)
-        if not committed.success:
-            raise WorkspaceError(committed.stderr or "Cannot commit composed dependency base", error_type="dependency_composition_failed")
+        staged = self._git(destination, ["diff", "--cached", "--quiet"])
+        if staged.exit_code not in {0, 1}:
+            raise WorkspaceError(
+                staged.stderr or "Cannot inspect composed dependency base",
+                error_type="dependency_composition_failed",
+            )
+        if staged.exit_code == 1:
+            committed = self._git(destination, ["commit", "-m", f"virtuoso(plan): compose dependencies for {state.task_id}"], timeout_seconds=60)
+            if not committed.success:
+                raise WorkspaceError(committed.stderr or "Cannot commit composed dependency base", error_type="dependency_composition_failed")
         resolved = self._git(destination, ["rev-parse", "HEAD"])
         commit = resolved.stdout.strip()
         if not resolved.success or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
@@ -490,6 +497,11 @@ class GitWorktreeManager(TaskWorkspaceManager):
             if not dirty.success:
                 raise WorkspaceError(dirty.stderr or "Cannot inspect snapshot", error_type="snapshot_failed")
             head = self._git(path, ["rev-parse", "HEAD"])
+            if not head.success:
+                raise WorkspaceError(
+                    head.stderr or "Cannot resolve snapshot commit",
+                    error_type="snapshot_failed",
+                )
             raw_dirty = self._status_paths(dirty.stdout)
             product_dirty = self.product_filter.filter_paths(raw_dirty)
             generated_dirty = tuple(sorted(raw_dirty - set(product_dirty)))
@@ -523,7 +535,15 @@ class GitWorktreeManager(TaskWorkspaceManager):
                         snapshot_commit=commit,
                     )
                     return SnapshotResult(commit, False)
-                raise WorkspaceError("Workspace has no changes to snapshot", error_type="snapshot_no_changes")
+                # A successful read-only task can legitimately have no product
+                # diff. Its current HEAD is still immutable review evidence.
+                commit = head.stdout.strip()
+                WorkspaceStore(project).update(
+                    workspace.task_id,
+                    workspace.workspace_id,
+                    snapshot_commit=commit,
+                )
+                return SnapshotResult(commit, False)
             for offset in range(0, len(generated_dirty), 100):
                 unstaged = self._git(
                     path,

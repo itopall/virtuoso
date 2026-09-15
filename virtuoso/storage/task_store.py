@@ -700,6 +700,10 @@ class TaskStore:
                     RunRecord(run.state, run.state_path),
                     TaskStatus(run.state.effective_outcome),
                 )
+            if task.state.active_run_id != run_id:
+                raise InvalidTaskTransition(
+                    f"Run is no longer active: {run_id}"
+                )
             now = _utc_now()
             resolved_status = task_status
             if task.state.status == TaskStatus.CANCEL_REQUESTED:

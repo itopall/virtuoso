@@ -7,6 +7,7 @@ from pathlib import Path
 
 from virtuoso.core.authorization import AuthorizationService, Capability, Principal
 from virtuoso.core.events import EventDispatcher
+from virtuoso.core.plan_evolution import accepted_snapshot
 from virtuoso.core.models import IntegrationWorkspaceState, ReviewStatus, TaskStatus, ValidationStatus
 from virtuoso.core.outbox import EventOutboxReconciler
 from virtuoso.core.planning import (
@@ -119,7 +120,17 @@ class PlanPublishService:
             integration.integration_id,
             target,
             tuple(
-                PlanCompositionSource(item.node_id, item.snapshot_commit, item.base_revision)
+                PlanCompositionSource(
+                    item.node_id,
+                    item.snapshot_commit,
+                    item.base_revision,
+                    allow_noop=(
+                        item.snapshot_commit == item.base_revision
+                        and not item.changed_files
+                        and item.insertions == 0
+                        and item.deletions == 0
+                    ),
+                )
                 for item in snapshots
             ),
         )
@@ -477,8 +488,52 @@ class PlanPublishService:
             workspace = workspaces.get(task.id, review.workspace_id)
             if workspace.snapshot_commit != review.snapshot_commit:
                 raise InvalidPlanPublishTransition("plan_snapshot_mismatch")
+            noop = review.snapshot_commit == workspace.base_revision
+            if noop:
+                ordered = sorted(
+                    reviews,
+                    key=lambda item: (
+                        item.completed_at or item.created_at,
+                        item.review_id,
+                    ),
+                )
+                evidence = accepted_snapshot(project, task.id)
+                attempt = tasks.get_attempt(task.id, workspace.attempt)
+                completion = attempt.get("completion_evidence") or {}
+                expected = {
+                    "review_id": review.review_id,
+                    "workspace_id": workspace.workspace_id,
+                    "snapshot_commit": review.snapshot_commit,
+                    "base_revision": workspace.base_revision,
+                }
+                if (
+                    not ordered
+                    or ordered[-1].review_id != review.review_id
+                    or ordered[-1].status != ReviewStatus.ACCEPTED
+                    or evidence != expected
+                    or workspace.changed_files
+                    or workspace.insertions != 0
+                    or workspace.deletions != 0
+                    or completion.get("mutation_required") is not False
+                    or completion.get("workspace_effect") != "no_changes"
+                    or completion.get("effective_outcome") != "completed"
+                    or completion.get("process_success") is not True
+                    or (
+                        link.reused_task_id
+                        and any(
+                            (link.accepted_snapshot or {}).get(key) != value
+                            for key, value in expected.items()
+                        )
+                    )
+                ):
+                    raise InvalidPlanPublishTransition(
+                        "plan_noop_snapshot_provenance_invalid"
+                    )
             summary = self.vcs.snapshot_diff_summary(
-                project.project_path, workspace.base_revision, review.snapshot_commit
+                project.project_path,
+                workspace.base_revision,
+                review.snapshot_commit,
+                allow_noop=noop,
             )
             snapshots.append(PlanNodeSnapshot(
                 node_id, task.id, workspace.workspace_id, review.review_id,

@@ -407,6 +407,25 @@ class WorktreeExecutionTests(unittest.TestCase):
             event_outbox_retry_seconds=0,
         )
 
+    def test_dependency_snapshot_equal_to_base_is_valid_noop_composition(self):
+        service = self.service(ParallelWritingAdapter(expected=1))
+        submission = service.submit_task("dependent", project_name="demo")
+        head = git(self.project.project_path, "rev-parse", "HEAD")
+
+        workspace = self.manager.create_workspace(
+            self.project,
+            submission.task_id,
+            1,
+            dependency_snapshots=(head,),
+            composition_order=("node_read_only",),
+        )
+
+        self.assertEqual(workspace.status, WorkspaceStatus.READY)
+        self.assertEqual(workspace.base_revision, head)
+        self.assertEqual(workspace.composed_base_commit, head)
+        self.assertEqual(git(self.manager.workspace_path(workspace), "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.manager.workspace_path(workspace), "status", "--porcelain"), "")
+
     def test_same_project_tasks_execute_in_parallel_in_distinct_worktrees(self):
         adapter = ParallelWritingAdapter(expected=2)
         service = self.service(adapter)
@@ -699,6 +718,68 @@ class WorktreeExecutionTests(unittest.TestCase):
             self.assertIn("Create calculator.py", vendor_prompt)
             self.assertIn("standard-library unittest", vendor_prompt)
             self.assertNotIn(str(self.project.ai_dir), vendor_prompt)
+
+    def test_rework_context_carries_rejected_snapshot_as_comparison_only(self):
+        adapter = ContextAwareWritingAdapter()
+        selected = definition(
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.TEST_WRITE,
+            )
+        )
+        registry = AgentRegistry([selected], default_agent=selected.key)
+        registry.register_instance(selected, adapter)
+        validation = ValidationPipeline(
+            ValidationProfile(
+                "rework-comparison",
+                [
+                    ValidationCheck(
+                        "python-unittest-discovery",
+                        [sys.executable, "-m", "unittest", "discover"],
+                        10,
+                        True,
+                        "task_workspace",
+                        {},
+                    )
+                ],
+            ),
+            self.manager,
+        )
+        service = self.service(None, registry=registry, validation_pipeline=validation)
+        submission = service.submit_task(
+            "Create a tested calculator.",
+            project_name="demo",
+            required_capabilities=["code.modify", "test.write"],
+        )
+
+        first = service.execute_task("demo", submission.task_id)
+        self.assertTrue(first.success, first.result.stderr)
+        first_workspace = service.get_task("demo", submission.task_id).workspaces[-1]
+        first_snapshot = service.snapshot_workspace(
+            "demo", first_workspace.workspace_id, principal=Principal.local_operator()
+        ).commit
+        decided = service.review_task(
+            "demo",
+            submission.task_id,
+            "rework_requested",
+            principal=Principal.local_operator(),
+            reason="Add a regression case without losing existing behavior.",
+        )
+
+        second = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(second.success, second.result.stderr)
+        self.assertEqual(decided.snapshot_commit, first_snapshot)
+        prompt = adapter.prompts[-1]
+        self.assertIn("### Prior rework snapshot", prompt)
+        self.assertIn("Comparison evidence only", prompt)
+        self.assertIn("not an accepted dependency", prompt)
+        self.assertIn(decided.review_id, prompt)
+        self.assertIn(first_workspace.workspace_id, prompt)
+        self.assertIn(first_snapshot, prompt)
+        second_workspace = service.get_task("demo", submission.task_id).workspaces[-1]
+        self.assertEqual(second_workspace.dependency_snapshots, [])
+        self.assertNotIn(first_snapshot, second_workspace.dependency_snapshots)
 
     def test_failed_codex_execution_stops_before_validation_review_or_publish(self):
         runner = CodexExecutionRunner(succeeds=False)

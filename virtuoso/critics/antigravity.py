@@ -36,6 +36,26 @@ _USAGE_FIELDS = frozenset({
 })
 
 
+class AntigravityCriticProviderError(PlanCriticError):
+    """Base class for failures at the Antigravity provider boundary."""
+
+
+class AntigravityCriticTimeoutError(AntigravityCriticProviderError):
+    """The bounded provider process exceeded its configured deadline."""
+
+
+class AntigravityCriticEmptyOutputError(AntigravityCriticProviderError):
+    """The provider completed without returning an envelope."""
+
+
+class AntigravityCriticEnvelopeError(AntigravityCriticProviderError):
+    """The provider envelope is malformed or violates its contract."""
+
+
+class AntigravityCriticStructuredOutputError(AntigravityCriticProviderError):
+    """The envelope's structured_output is absent or fails critic validation."""
+
+
 class AntigravityPlanCritic(PlanCritic):
     def __init__(self, definition, process_runner=None):
         self.definition = definition
@@ -91,23 +111,33 @@ class AntigravityPlanCritic(PlanCritic):
             strict_output_encoding=True,
         )
         if not result.success:
-            raise PlanCriticError(result.error_type or "critic_process_failure")
+            if result.error_type == "timeout":
+                raise AntigravityCriticTimeoutError("critic_provider_timeout")
+            raise AntigravityCriticProviderError(
+                "critic_provider_process_failure:"
+                + (result.error_type or "unknown")
+            )
         structured_output = self.parse_provider_envelope(
             result.stdout, schema, max_output_bytes=self.definition.max_output_bytes,
         )
-        return parse_plan_critic_output(
-            json.dumps(
-                structured_output, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=False,
-            ),
-            context,
-            provider_identity=self.definition.name,
-            provider_version=self.definition.version,
-            max_findings=self.definition.max_findings,
-            max_summary_chars=self.definition.max_summary_chars,
-            max_finding_chars=self.definition.max_finding_chars,
-            max_output_bytes=self.definition.max_output_bytes,
-        )
+        try:
+            return parse_plan_critic_output(
+                json.dumps(
+                    structured_output, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False,
+                ),
+                context,
+                provider_identity=self.definition.name,
+                provider_version=self.definition.version,
+                max_findings=self.definition.max_findings,
+                max_summary_chars=self.definition.max_summary_chars,
+                max_finding_chars=self.definition.max_finding_chars,
+                max_output_bytes=self.definition.max_output_bytes,
+            )
+        except PlanCriticError as error:
+            raise AntigravityCriticStructuredOutputError(
+                f"critic_provider_structured_output_invalid:{error}"
+            ) from error
 
     @staticmethod
     def sanitized_environment(source=None):
@@ -226,35 +256,66 @@ class AntigravityPlanCritic(PlanCritic):
             try:
                 output = output.decode("utf-8", errors="strict")
             except UnicodeDecodeError as error:
-                raise PlanCriticError("critic_output_encoding_invalid") from error
+                raise AntigravityCriticEnvelopeError(
+                    "critic_output_encoding_invalid"
+                ) from error
         if not isinstance(output, str):
-            raise PlanCriticError("critic_provider_output_must_be_text")
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_output_must_be_text"
+            )
         try:
             size = len(output.encode("utf-8", errors="strict"))
         except UnicodeEncodeError as error:
-            raise PlanCriticError("critic_output_encoding_invalid") from error
+            raise AntigravityCriticEnvelopeError(
+                "critic_output_encoding_invalid"
+            ) from error
         if size > max_output_bytes:
-            raise PlanCriticError("critic_output_size_exceeded")
+            raise AntigravityCriticEnvelopeError("critic_output_size_exceeded")
+        if not output.strip():
+            raise AntigravityCriticEmptyOutputError("critic_provider_output_empty")
         try:
             envelope = json.loads(
                 output,
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_json_constant,
             )
-        except PlanCriticError:
+        except AntigravityCriticEnvelopeError:
             raise
         except (json.JSONDecodeError, UnicodeError) as error:
-            raise PlanCriticError("critic_provider_envelope_json_invalid") from error
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_json_invalid"
+            ) from error
         if not isinstance(envelope, dict) or not isinstance(
             envelope.get("status"), str
         ):
-            raise PlanCriticError("critic_provider_envelope_schema_invalid")
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_schema_invalid"
+            )
         if envelope["status"] in {"ERROR", "CANCELED"}:
-            raise PlanCriticError(f"critic_provider_status_{envelope['status'].lower()}")
+            raise AntigravityCriticProviderError(
+                f"critic_provider_status_{envelope['status'].lower()}"
+            )
         if envelope["status"] != "SUCCESS":
-            raise PlanCriticError("critic_provider_envelope_schema_invalid")
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_schema_invalid"
+            )
         if set(envelope) != _ENVELOPE_FIELDS:
-            raise PlanCriticError("critic_provider_envelope_schema_invalid")
+            if "structured_output" not in envelope:
+                raise AntigravityCriticStructuredOutputError(
+                    "critic_provider_structured_output_missing"
+                )
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_schema_invalid"
+            )
+        structured_output = envelope["structured_output"]
+        if not isinstance(structured_output, dict):
+            raise AntigravityCriticStructuredOutputError(
+                "critic_provider_structured_output_invalid"
+            )
+        if not structured_output:
+            raise AntigravityCriticStructuredOutputError(
+                "critic_provider_structured_output_empty"
+            )
         if (
             not isinstance(envelope["conversation_id"], str)
             or not envelope["conversation_id"]
@@ -267,7 +328,6 @@ class AntigravityPlanCritic(PlanCritic):
             or isinstance(envelope["num_turns"], bool)
             or not isinstance(envelope["num_turns"], int)
             or envelope["num_turns"] < 1
-            or not isinstance(envelope["structured_output"], dict)
             or envelope["json_schema"] != expected_schema
             or not isinstance(envelope["usage"], dict)
             or set(envelope["usage"]) != _USAGE_FIELDS
@@ -276,8 +336,10 @@ class AntigravityPlanCritic(PlanCritic):
                 for value in envelope["usage"].values()
             )
         ):
-            raise PlanCriticError("critic_provider_envelope_schema_invalid")
-        return envelope["structured_output"]
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_schema_invalid"
+            )
+        return structured_output
 
     @staticmethod
     def build_prompt(context):
@@ -285,6 +347,8 @@ class AntigravityPlanCritic(PlanCritic):
             "You are reviewing a software implementation plan.\n\n"
             "You are NOT allowed to modify the plan.\n"
             "You are NOT allowed to authorize execution.\n\n"
+            "Use only the BOUND INPUT below. Do not inspect the filesystem, call "
+            "tools, or run commands.\n\n"
             "Evaluate missing architectural components, incorrect task dependencies, "
             "tasks that are too large or too small/noisy, hidden logical cycles, "
             "unnecessary serialization, unsafe assumed parallelism, validation gaps, "
@@ -309,10 +373,14 @@ def _unique_object(pairs):
     value = {}
     for key, item in pairs:
         if key in value:
-            raise PlanCriticError("critic_provider_envelope_duplicate_key")
+            raise AntigravityCriticEnvelopeError(
+                "critic_provider_envelope_duplicate_key"
+            )
         value[key] = item
     return value
 
 
 def _reject_json_constant(value):
-    raise PlanCriticError(f"critic_provider_envelope_constant_invalid:{value}")
+    raise AntigravityCriticEnvelopeError(
+        f"critic_provider_envelope_constant_invalid:{value}"
+    )

@@ -1,9 +1,12 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
-from test_planner_dag import PlannerDagTests, git, plan_json
+from test_planner_dag import DagAdapter, PlannerDagTests, git, plan_json
 from virtuoso.core.authorization import AuthorizationDenied, Principal, PrincipalSource, PrincipalType
+from virtuoso.core.models import ExecutionResult
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.plan_publish import PlanPublishService
 from virtuoso.core.cleanup import CleanupService
@@ -16,6 +19,18 @@ from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.retention import preserve_all_retention_policy
 from virtuoso.vcs.publish import GitPublishManager
+
+
+class NoChangeDagAdapter(DagAdapter):
+    def execute(self, task_path, project_path, *, control=None, execution_path=None):
+        if "# Inspect" in Path(task_path).read_text():
+            return ExecutionResult(True, self.key, 0, stdout="inspected")
+        return super().execute(
+            task_path,
+            project_path,
+            control=control,
+            execution_path=execution_path,
+        )
 
 
 class PlanPublishTests(PlannerDagTests):
@@ -49,6 +64,25 @@ class PlanPublishTests(PlannerDagTests):
         self.execute_accept(tasks["a"])
         self.execute_accept(tasks["b"])
         self.execute_accept(self.node_tasks(goal, version)["c"])
+        return goal, version, self.node_tasks(goal, version)
+
+    def completed_no_change_dag(self, *, downstream=True):
+        definition = self.service.agent_registry.get_definition("worker")
+        self.service.agent_registry.register_instance(
+            definition, NoChangeDagAdapter("worker", [])
+        )
+        nodes = [("inspect", "Inspect", "read only")]
+        edges = []
+        if downstream:
+            nodes.append(("a", "A", "implementation"))
+            edges.append(("inspect", "a"))
+        payload = json.loads(plan_json(nodes, edges))
+        payload["nodes"][0]["required_capabilities"] = ["architecture.analyze"]
+        goal, _, version = self.approve_activate(json.dumps(payload))
+        tasks = self.node_tasks(goal, version)
+        self.execute_accept(tasks["inspect"])
+        if downstream:
+            self.execute_accept(self.node_tasks(goal, version)["a"])
         return goal, version, self.node_tasks(goal, version)
 
     def ready_integration(self):
@@ -90,6 +124,148 @@ class PlanPublishTests(PlannerDagTests):
         )
         self.assertEqual(again.integration_id, record.integration_id)
         self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.main)
+
+    def test_accepted_no_change_root_snapshot_integrates_and_is_idempotent(self):
+        goal, version, tasks = self.completed_no_change_dag()
+        inspection = self.service.get_task("demo", tasks["inspect"].state.id)
+        inspection_workspace = inspection.workspaces[-1]
+        downstream = self.service.get_task("demo", tasks["a"].state.id)
+        self.assertEqual(inspection_workspace.snapshot_commit, self.main)
+        self.assertEqual(inspection_workspace.base_revision, self.main)
+        self.assertEqual(inspection_workspace.changed_files, [])
+
+        integration = self.service.create_plan_integration(
+            "demo", goal.goal_id, version.version_id, principal=self.operator
+        )
+        ready = self.service.validate_plan_integration(
+            "demo", goal.goal_id, integration.integration_id,
+            principal=self.operator,
+        )
+        again = self.service.create_plan_integration(
+            "demo", goal.goal_id, version.version_id, principal=self.operator
+        )
+
+        self.assertEqual(ready.status, PlanIntegrationStatus.READY)
+        self.assertEqual(again.integration_id, integration.integration_id)
+        self.assertEqual(
+            [item.snapshot_commit for item in integration.node_snapshots],
+            [self.main, downstream.reviews[-1].snapshot_commit],
+        )
+        workspace = self.publisher.integration_path(
+            self.service.plan_publish_service._workspace(
+                integration.integration_workspace
+            )
+        )
+        self.assertEqual((workspace / "a.py").read_text(), "A=1\n")
+        self.assertEqual(git(self.project.project_path, "rev-parse", "HEAD"), self.main)
+
+    def test_noop_provenance_rejects_parentless_different_commit_and_tree_mismatch(self):
+        tree = git(self.project.project_path, "rev-parse", "HEAD^{tree}")
+        different_root = git(
+            self.project.project_path,
+            "commit-tree", tree, "-m", "different root identity",
+        )
+        self.assertFalse(
+            self.publisher._verify_snapshot_parent(
+                self.project.project_path,
+                different_root,
+                self.main,
+                allow_noop=True,
+            )
+        )
+
+        fake_commit = "a" * 40
+        with mock.patch.object(
+            self.publisher,
+            "_git",
+            side_effect=(
+                SimpleNamespace(success=True, stdout=""),
+                SimpleNamespace(success=True, stdout="b" * 40),
+                SimpleNamespace(success=True, stdout="c" * 40),
+            ),
+        ):
+            self.assertFalse(
+                self.publisher._verify_snapshot_parent(
+                    self.project.project_path,
+                    fake_commit,
+                    fake_commit,
+                    allow_noop=True,
+                )
+            )
+
+    def test_no_change_snapshot_requires_current_accepted_review(self):
+        goal, version, tasks = self.completed_no_change_dag(downstream=False)
+        detail = self.service.get_task("demo", tasks["inspect"].state.id)
+        review = detail.reviews[-1]
+        review_path = (
+            self.project.tasks_dir / review.task_id / "reviews"
+            / f"{review.review_id}.json"
+        )
+        payload = json.loads(review_path.read_text())
+        payload["status"] = "rejected"
+        payload["decision"] = "rejected"
+        review_path.write_text(json.dumps(payload))
+
+        with self.assertRaisesRegex(
+            InvalidPlanPublishTransition, "plan_node_not_accepted"
+        ):
+            self.service.create_plan_integration(
+                "demo", goal.goal_id, version.version_id, principal=self.operator
+            )
+
+    def test_no_change_snapshot_requires_validation_record(self):
+        goal, version, tasks = self.completed_no_change_dag(downstream=False)
+        detail = self.service.get_task("demo", tasks["inspect"].state.id)
+        review = detail.reviews[-1]
+        validation_path = (
+            self.project.tasks_dir / review.task_id / "validations"
+            / f"{review.validation_id}.json"
+        )
+        validation_path.unlink()
+
+        with self.assertRaisesRegex(
+            InvalidPlanPublishTransition, "plan_noop_snapshot_provenance_invalid"
+        ):
+            self.service.create_plan_integration(
+                "demo", goal.goal_id, version.version_id, principal=self.operator
+            )
+
+    def test_no_change_snapshot_requires_matching_fingerprint(self):
+        goal, version, tasks = self.completed_no_change_dag(downstream=False)
+        detail = self.service.get_task("demo", tasks["inspect"].state.id)
+        review = detail.reviews[-1]
+        validation_path = (
+            self.project.tasks_dir / review.task_id / "validations"
+            / f"{review.validation_id}.json"
+        )
+        payload = json.loads(validation_path.read_text())
+        payload["workspace_fingerprint"] = "sha256:" + "0" * 64
+        validation_path.write_text(json.dumps(payload))
+
+        with self.assertRaisesRegex(
+            InvalidPlanPublishTransition, "plan_noop_snapshot_provenance_invalid"
+        ):
+            self.service.create_plan_integration(
+                "demo", goal.goal_id, version.version_id, principal=self.operator
+            )
+
+    def test_changed_snapshot_keeps_exact_parent_requirement(self):
+        changed = self.project.project_path / "changed.txt"
+        changed.write_text("changed\n")
+        git(self.project.project_path, "add", "changed.txt")
+        git(self.project.project_path, "commit", "-m", "changed snapshot")
+        child = git(self.project.project_path, "rev-parse", "HEAD")
+
+        self.assertTrue(
+            self.publisher._verify_snapshot_parent(
+                self.project.project_path, child, self.main
+            )
+        )
+        self.assertFalse(
+            self.publisher._verify_snapshot_parent(
+                self.project.project_path, child, child
+            )
+        )
 
     def test_plan_validation_failure_blocks_publish(self):
         goal, version, _ = self.completed_dag()

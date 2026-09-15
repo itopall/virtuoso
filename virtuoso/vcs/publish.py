@@ -264,7 +264,10 @@ class GitPublishManager(PublishVCS):
                     )
                 for source in sources:
                     if not self._verify_snapshot_parent(
-                        repository, source.snapshot_commit, source.base_revision
+                        repository,
+                        source.snapshot_commit,
+                        source.base_revision,
+                        allow_noop=source.allow_noop,
                     ):
                         workspace = self._plan_workspace(
                             integration_id, destination, target, source.snapshot_commit,
@@ -274,6 +277,8 @@ class GitPublishManager(PublishVCS):
                             False, workspace=workspace,
                             reason="plan_snapshot_provenance_invalid",
                         )
+                    if source.allow_noop:
+                        continue
                     applied = self._git(
                         destination,
                         ["cherry-pick", "--no-commit", source.snapshot_commit],
@@ -359,16 +364,40 @@ class GitPublishManager(PublishVCS):
         digest.update(status.stdout.encode("utf-8", errors="surrogateescape"))
         return f"sha256:{digest.hexdigest()}"
 
-    def snapshot_diff_summary(self, repository, base_revision, snapshot_commit):
+    def snapshot_diff_summary(
+        self, repository, base_revision, snapshot_commit, *, allow_noop=False
+    ):
         repository = self._repository(repository)
-        if not self._verify_snapshot_parent(repository, snapshot_commit, base_revision):
+        if not self._verify_snapshot_parent(
+            repository,
+            snapshot_commit,
+            base_revision,
+            allow_noop=allow_noop,
+        ):
             raise ValueError("plan_snapshot_provenance_invalid")
         return self._diff_summary(repository, base_revision, snapshot_commit)
 
-    def _verify_snapshot_parent(self, repository, snapshot_commit, base_revision):
+    def _verify_snapshot_parent(
+        self, repository, snapshot_commit, base_revision, *, allow_noop=False
+    ):
         if not COMMIT.fullmatch(snapshot_commit) or not COMMIT.fullmatch(base_revision):
             return False
         exists = self._git(repository, ["cat-file", "-e", f"{snapshot_commit}^{{commit}}"])
+        if allow_noop:
+            if snapshot_commit != base_revision or not exists.success:
+                return False
+            snapshot_tree = self._git(
+                repository, ["rev-parse", f"{snapshot_commit}^{{tree}}"]
+            )
+            base_tree = self._git(
+                repository, ["rev-parse", f"{base_revision}^{{tree}}"]
+            )
+            return bool(
+                snapshot_tree.success
+                and base_tree.success
+                and COMMIT.fullmatch(snapshot_tree.stdout.strip())
+                and snapshot_tree.stdout.strip() == base_tree.stdout.strip()
+            )
         parent = self._git(repository, ["show", "-s", "--format=%P", snapshot_commit])
         return bool(
             exists.success and parent.success

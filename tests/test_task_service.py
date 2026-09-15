@@ -1,6 +1,8 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
@@ -11,6 +13,7 @@ from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.locking import LockManager
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.vcs.git import GitAdapter
 
 
 def registry_with(result=None):
@@ -117,6 +120,25 @@ class CoordinationServiceTests(unittest.TestCase):
         self.assertIn("başarısız", project.handoff_path.read_text(encoding="utf-8"))
         events = read_audit_log(project.log_path, project="demo")
         self.assertIn("task.failed", [event["event"] for event in events])
+
+    def test_external_coordination_state_is_not_sent_to_source_vcs(self):
+        source = self.root / "source"
+        source.mkdir()
+        subprocess.run(["git", "init"], cwd=source, check=True, capture_output=True)
+        vcs = GitAdapter.discover(source)
+        vcs.commit = Mock(side_effect=AssertionError("external state reached source VCS"))
+        service = CoordinationService(
+            repository_root=source,
+            projects_root=self.root / "external-projects",
+            agent_registry=registry_with(ExecutionResult(True, "fake", 0)),
+            vcs=vcs,
+        )
+        submission = service.submit_task("inspect", project_name="demo")
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        vcs.commit.assert_not_called()
 
     def test_project_lock_collision_blocks_queued_task(self):
         service = self.service(lock_timeout_seconds=0.02)

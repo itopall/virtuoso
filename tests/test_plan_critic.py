@@ -29,6 +29,10 @@ from virtuoso.core.project_policy import (
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.critics.antigravity import (
     ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST,
+    AntigravityCriticEmptyOutputError,
+    AntigravityCriticEnvelopeError,
+    AntigravityCriticStructuredOutputError,
+    AntigravityCriticTimeoutError,
     AntigravityPlanCritic,
 )
 from virtuoso.critics.registry import CriticConfigError, CriticDefinition, CriticRegistry
@@ -710,6 +714,69 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
                     context,
                 )
 
+    def test_provider_failures_have_explicit_error_classes(self):
+        context = self.context()
+        cases = (
+            (
+                "empty-output",
+                ContractRunner(""),
+                AntigravityCriticEmptyOutputError,
+                "critic_provider_output_empty",
+            ),
+            (
+                "malformed-envelope",
+                ContractRunner("{"),
+                AntigravityCriticEnvelopeError,
+                "critic_provider_envelope_json_invalid",
+            ),
+            (
+                "timeout",
+                ContractRunner(failure="timeout"),
+                AntigravityCriticTimeoutError,
+                "critic_provider_timeout",
+            ),
+            (
+                "missing-structured-output",
+                ContractRunner(json.dumps({
+                    key: value
+                    for key, value in json.loads(antigravity_envelope()).items()
+                    if key != "structured_output"
+                })),
+                AntigravityCriticStructuredOutputError,
+                "critic_provider_structured_output_missing",
+            ),
+            (
+                "empty-structured-output",
+                ContractRunner(antigravity_envelope({})),
+                AntigravityCriticStructuredOutputError,
+                "critic_provider_structured_output_empty",
+            ),
+            (
+                "invalid-structured-output-type",
+                ContractRunner(antigravity_envelope([])),
+                AntigravityCriticStructuredOutputError,
+                "critic_provider_structured_output_invalid",
+            ),
+            (
+                "invalid-structured-output-schema",
+                ContractRunner(antigravity_envelope(
+                    critic_payload(overall_risk="unsupported")
+                )),
+                AntigravityCriticStructuredOutputError,
+                "critic_provider_structured_output_invalid",
+            ),
+        )
+        for name, runner, error_class, message in cases:
+            with self.subTest(name=name), self.assertRaisesRegex(
+                error_class, message
+            ):
+                self.review(
+                    AntigravityPlanCritic(
+                        self.definition(), process_runner=runner,
+                    ),
+                    context,
+                )
+
     def test_structured_output_references_remain_authoritatively_validated(self):
         context = self.context()
         cases = []
@@ -841,6 +908,8 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
         for phrase in (
             "NOT allowed to modify", "NOT allowed to authorize", "Return JSON only",
             "Do not output code patches", "Do not output shell commands",
+            "Use only the BOUND INPUT", "Do not inspect the filesystem",
+            "call tools, or run commands",
             "Do not select agents", "Do not approve or reject",
             "prerequisite_task_key", "dependent_task_key",
             "NEVER output node IDs", "from_node", "to_node", "edge_type",

@@ -69,6 +69,13 @@ class GitAdapter(VCSAdapter):
             pathspecs.append(relative.as_posix())
         return pathspecs
 
+    def contains_paths(self, paths: Sequence[Path]) -> bool:
+        try:
+            self._pathspecs(paths)
+        except ValueError:
+            return False
+        return True
+
     def status(self) -> VCSResult:
         result = self._run(["status", "--porcelain"])
         return VCSResult(

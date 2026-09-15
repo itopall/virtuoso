@@ -170,6 +170,8 @@ class PlanEvolutionTests(unittest.TestCase):
         page = _plan_evolution_page(details, selected_version_id=v1.version_id)
         self.assertIn("historical / read-only", page); self.assertIn("Dependencies:", page)
         self.assertIn("Execution status:", page); self.assertIn("&lt;script&gt;A&lt;/script&gt;", page)
+        self.assertIn("Current checkpoint", page)
+        self.assertIn("Select the current version to act.", page)
         self.assertNotIn("<script>A</script>", page)
         comparison = details["comparisons"][-1]
         compared = _comparison_page(details, comparison["comparison_id"])
@@ -179,6 +181,27 @@ class PlanEvolutionTests(unittest.TestCase):
         self.assertIn("/goals/{project}/{goal_id}/visual", paths)
         self.assertIn("/issues/reviewer-routing", paths)
         self.assertIn("/reviewer-routing/{project}/{task_id}/preview", paths)
+
+    def test_visualization_distinguishes_scheduler_work_from_human_review(self):
+        goal, _, version = self.approve_activate(
+            plan_json([("a", "A", "root"), ("b", "B", "Requires A")], [("a", "b")])
+        )
+        tasks = self.node_tasks(goal, version)
+        ready_page = _plan_evolution_page(
+            self.service.get_plan_details("demo", goal.goal_id)
+        )
+        self.assertIn("No human decision is currently required.", ready_page)
+        self.assertIn(tasks["a"].state.id, ready_page)
+        self.assertIn("Run scheduler reconciliation/execution", ready_page)
+
+        self.assertTrue(self.service.execute_task("demo", tasks["a"].state.id).success)
+        review_page = _plan_evolution_page(
+            self.service.get_plan_details("demo", goal.goal_id)
+        )
+        self.assertIn("Human task review required", review_page)
+        self.assertIn(tasks["a"].state.id, review_page)
+        self.assertIn("Accept, request rework, or reject", review_page)
+        self.assertIn("Run scheduler reconciliation", review_page)
 
     def test_controlled_replan_smoke_completes_without_auto_publish(self):
         goal, _, v1 = self.approve_activate(plan_json(

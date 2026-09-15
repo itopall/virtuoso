@@ -1778,7 +1778,54 @@ def _plan_evolution_page(details: dict, selected_version_id: Optional[str] = Non
         if historical_items else ""
     )
     warnings=", ".join(selected.get("quality_warnings") or []) or "none"; confidence=selected.get("confidence")
-    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card,.epic{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.epic{{margin:1rem 0}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p><strong>Objective:</strong> {html.escape(str(details.get("objective") or goal.get("description") or ""))}</p><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it. Approval and activation are separate human actions.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select><section class="legend"><div class="card"><strong>{graph_label}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or selected.get("status") or "unknown"))}</div><div class="card"><strong>Project status</strong><br>{html.escape(str(details.get("derived_status") or "draft"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{html.escape(mode)}</div><div class="card"><strong>Planner</strong><br>{html.escape(str(selected.get("planner") or "unknown"))} / {html.escape(str(selected.get("planner_version") or "unknown"))}</div><div class="card"><strong>Confidence / warnings</strong><br>{html.escape(str(confidence if confidence is not None else "unknown"))} / {html.escape(warnings)}</div></section>{critic_panel}{historical_panel}<h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p>{"".join(epic_sections)}<h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
+    checkpoint=_plan_checkpoint(details,selected,mode,critic)
+    checkpoint_panel=(
+        '<section class="card checkpoint"><h2>Current checkpoint</h2>'
+        f'<p><strong>State summary:</strong> {html.escape(checkpoint["summary"])}</p>'
+        f'<p><strong>Decision required:</strong> {html.escape(checkpoint["decision"])}</p>'
+        f'<p><strong>Exact next action:</strong> {html.escape(checkpoint["action"])}</p>'
+        f'<p><strong>After that:</strong> {html.escape(checkpoint["after"])}</p></section>'
+    )
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Plan evolution</title><style>body{{font-family:system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b1020;color:#eef2ff}}a{{color:#7dd3fc}}select{{padding:.6rem;width:100%;margin:.5rem 0 1rem}}.legend,.dag{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}}.node,.card,.epic{{border:1px solid #64748b;border-radius:.7rem;padding:1rem;background:#172033}}.epic{{margin:1rem 0}}.node:before{{content:"DAG NODE • " attr(data-state);font-weight:700}}code{{word-break:break-all}}.readonly{{border-left:5px solid #fbbf24;padding:.7rem}}.checkpoint{{border-left:5px solid #38bdf8;margin:1rem 0}}</style></head><body><h1>{html.escape(str(goal["title"]))}</h1><p><strong>Objective:</strong> {html.escape(str(details.get("objective") or goal.get("description") or ""))}</p><p class="readonly">Versioned plan history. Historical versions are read-only; selecting a version never executes it. Approval and activation are separate human actions.</p><label for="version">Version selector</label><select id="version" onchange="location.href='?version_id='+encodeURIComponent(this.value)">{options}</select>{checkpoint_panel}<section class="legend"><div class="card"><strong>{graph_label}</strong><br>{html.escape(str((selected.get("execution") or {}).get("status") or selected.get("status") or "unknown"))}</div><div class="card"><strong>Project status</strong><br>{html.escape(str(details.get("derived_status") or "draft"))}</div><div class="card"><strong>Graph size</strong><br>{len(selected.get("nodes") or [])} nodes · {len(selected.get("edges") or [])} dependencies</div><div class="card"><strong>Mode</strong><br>{html.escape(mode)}</div><div class="card"><strong>Planner</strong><br>{html.escape(str(selected.get("planner") or "unknown"))} / {html.escape(str(selected.get("planner_version") or "unknown"))}</div><div class="card"><strong>Confidence / warnings</strong><br>{html.escape(str(confidence if confidence is not None else "unknown"))} / {html.escape(warnings)}</div></section>{critic_panel}{historical_panel}<h2>Dependency DAG</h2><p>Each card names its incoming dependency lineage; state is always shown as text and never by color alone.</p>{"".join(epic_sections)}<h2>Version comparisons</h2><ul>{comparisons}</ul></body></html>'''
+
+
+def _plan_checkpoint(details,selected,mode,critic):
+    nodes=selected.get("nodes") or []
+    counts={}
+    for node in nodes:
+        state=str(node.get("derived_status") or "unmaterialized")
+        counts[state]=counts.get(state,0)+1
+    summary=", ".join(f"{key}={counts[key]}" for key in sorted(counts)) or "no materialized tasks"
+    if mode.startswith("historical"):
+        return {"summary":summary,"decision":"None; this version is historical and read-only.","action":"Select the current version to act.","after":"No state changes are available from this view."}
+    if mode.startswith("proposal"):
+        critic_current=critic.get("status")=="succeeded" and not critic.get("stale")
+        if not critic_current:
+            return {"summary":summary,"decision":"No plan decision yet.","action":"Run the configured read-only critic for this proposal.","after":"A human must approve, revise, or reject the current proposal."}
+        return {"summary":summary,"decision":"Human plan decision required: approve, revise, or reject.","action":"Record the decision for the current proposal.","after":"If approved, activate the version separately; activation materializes tasks."}
+    execution=str((selected.get("execution") or {}).get("status") or "unknown")
+    if execution=="approved":
+        return {"summary":summary,"decision":"Human activation decision required.","action":"Activate this approved plan version.","after":"Run scheduler reconciliation; only dependency-ready tasks will execute."}
+    pending=[node for node in nodes if node.get("human_review_status") in {"pending","in_review"}]
+    if pending:
+        identities=", ".join(str(node.get("task_id") or node.get("node_key")) for node in pending)
+        return {"summary":summary,"decision":f"Human task review required for {identities}.","action":"Accept, request rework, or reject each current snapshot-bound review.","after":"Run scheduler reconciliation to release only prerequisites with accepted current evidence."}
+    ready=[node for node in nodes if node.get("derived_status")=="ready"]
+    if ready:
+        identities=", ".join(str(node.get("task_id") or node.get("node_key")) for node in ready)
+        return {"summary":summary,"decision":"No human decision is currently required.","action":f"Run scheduler reconciliation/execution for ready task(s): {identities}.","after":"Validation and a snapshot-bound human review will be required after execution."}
+    if any(node.get("derived_status")=="running" for node in nodes):
+        return {"summary":summary,"decision":"No human decision while execution is active.","action":"Monitor the supervisor and wait for the bounded run to settle.","after":"Inspect validation and the current review evidence."}
+    if execution=="completed" or nodes and all(node.get("derived_status")=="accepted" for node in nodes):
+        return {"summary":summary,"decision":"Explicit integration/publish authorization remains required.","action":"Create and validate an integration workspace from accepted node snapshots.","after":"Run publish preflight, then issue a separate explicit publish decision; deploy is not implied."}
+    blocked=[node for node in nodes if node.get("derived_status") in {"waiting","blocked","failed","rejected"}]
+    if blocked:
+        reasons=", ".join(
+            f"{node.get('node_key')}: {node.get('blocked_reason') or ', '.join(node.get('blocking_dependency_task_keys') or []) or node.get('derived_status')}"
+            for node in blocked
+        )
+        return {"summary":summary,"decision":"Resolve the stated evidence or failure blocker; do not bypass it.","action":reasons,"after":"Reconcile only after the blocker has a canonical resolution."}
+    return {"summary":summary,"decision":"No explicit human decision is identified.","action":"Inspect canonical task, outbox, and supervisor state.","after":"Use the supported reconciliation path after evidence is consistent."}
 
 
 def _comparison_page(details: dict, comparison_id: str) -> str:

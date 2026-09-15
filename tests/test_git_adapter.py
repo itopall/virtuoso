@@ -56,6 +56,8 @@ class GitAdapterTests(unittest.TestCase):
             repository = Path(directory)
             git(repository, "init")
             adapter = GitAdapter.discover(repository)
+            self.assertTrue(adapter.contains_paths([repository]))
+            self.assertFalse(adapter.contains_paths([Path(outside)]))
             with self.assertRaises(ValueError):
                 adapter.commit("invalid", [Path(outside)])
 
