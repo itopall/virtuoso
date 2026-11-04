@@ -260,6 +260,30 @@ class DagPanel(QWidget):
         self.node_items.clear()
         self.warning_banner.setVisible(False)
 
+        # Explicit error check (e.g. 403 authorization error or API/network error)
+        if self.graph_data.get("error"):
+            err_msg = str(self.graph_data["error"])
+            self.lbl_stats.setText("(Hata)")
+            self.warning_banner.setText(f"❌ {err_msg}")
+            self.warning_banner.setStyleSheet(
+                "background-color: #f8d7da; color: #842029; padding: 6px 10px; border-radius: 4px; font-weight: bold; border: 1px solid #f5c2c7;"
+            )
+            self.warning_banner.setVisible(True)
+
+            err_item = QGraphicsSimpleTextItem(f"Bağımlılık grafiği yüklenemedi:\n{err_msg}")
+            err_font = QFont("SansSerif", 11)
+            err_font.setBold(True)
+            err_item.setFont(err_font)
+            err_item.setBrush(QBrush(QColor("#dc3545")))
+            err_item.setPos(20, 40)
+            self.scene.addItem(err_item)
+            return
+
+        # Restore default styling for warning banner if no error
+        self.warning_banner.setStyleSheet(
+            "background-color: #fff3cd; color: #664d03; padding: 4px 8px; border-radius: 4px; font-weight: bold; border: 1px solid #ffe69c;"
+        )
+
         nodes = list(self.graph_data.get("nodes", []))
         edges = list(self.graph_data.get("edges", []))
         has_cycle = bool(self.graph_data.get("has_cycle"))

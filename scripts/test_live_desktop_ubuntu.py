@@ -594,7 +594,8 @@ def run_verification(
 
         smoke_proj_inst = ProjectStore.from_name(active_projects_root, smoke_proj_name)
         live_task_store = TaskStore(smoke_proj_inst)
-        with live_task_store._task_lock(smoke_task_id, "test_transition"):
+        # 1. Negative check: SUCCEEDED status MUST NOT enable Accept/Rework/Reject
+        with live_task_store._task_lock(smoke_task_id, "test_transition_succeeded"):
             rec = live_task_store.get_task(smoke_task_id)
             rec.state.status = TaskStatus.SUCCEEDED
             atomic_write_json(rec.state_path, rec.state.to_dict())
@@ -607,10 +608,27 @@ def run_verification(
                 break
 
         assert "SUCCEEDED" in window.lbl_status.text()
-        assert window.btn_accept.isEnabled() is True, "Accept button must be enabled for review pending (SUCCEEDED)!"
-        print("Status Transition (SUCCEEDED / REVIEW_PENDING): VERIFIED (Accept enabled)")
+        assert window.btn_accept.isEnabled() is False, "Accept button must be disabled for SUCCEEDED!"
+        assert window.btn_rework.isEnabled() is False, "Rework button must be disabled for SUCCEEDED!"
+        assert window.btn_reject.isEnabled() is False, "Reject button must be disabled for SUCCEEDED!"
+        print("Status Transition (SUCCEEDED Negative Test):   VERIFIED (Accept disabled)")
 
-        # Transition to terminal failed/closed
+        # 2. Positive check: Only REVIEW_PENDING enables Accept/Rework/Reject
+        review_mock_detail = {
+            "state": {
+                "id": smoke_task_id,
+                "project": smoke_proj_name,
+                "status": "review_pending",
+                "agent": "codex",
+            }
+        }
+        window._handle_task_detail_loaded((review_mock_detail, {"content": "", "returned_lines": 0}, smoke_proj_name, smoke_task_id, window._task_request_id))
+        assert window.btn_accept.isEnabled() is True, "Accept button must be enabled for review pending!"
+        assert window.btn_rework.isEnabled() is True, "Rework button must be enabled for review pending!"
+        assert window.btn_reject.isEnabled() is True, "Reject button must be enabled for review pending!"
+        print("Status Transition (REVIEW_PENDING):            VERIFIED (Accept enabled)")
+
+        # 3. Transition to terminal failed/closed
         with live_task_store._task_lock(smoke_task_id, "test_complete"):
             rec = live_task_store.get_task(smoke_task_id)
             rec.state.status = TaskStatus.FAILED
@@ -625,6 +643,8 @@ def run_verification(
 
         assert "FAILED" in window.lbl_status.text()
         assert window.btn_accept.isEnabled() is False, "Accept button must be disabled for failed/terminal!"
+        assert window.btn_rework.isEnabled() is False, "Rework button must be disabled for failed/terminal!"
+        assert window.btn_reject.isEnabled() is False, "Reject button must be disabled for failed/terminal!"
         print("Status Transition (FAILED / TERMINAL):        VERIFIED (Accept disabled)")
 
         screen_dag_path = screenshot_dir / "virtuoso_desktop_m1b_real_dag.png"

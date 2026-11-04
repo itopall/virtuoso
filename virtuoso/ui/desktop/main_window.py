@@ -338,12 +338,18 @@ class VirtuosoMainWindow(QMainWindow):
             health = self.client.health()
             projects = self.client.list_projects()
             tasks = self.client.list_tasks(project=selected_proj)
-            dag_data = {}
+            dag_data = None
             if selected_proj:
                 try:
                     dag_data = self.client.get_project_dag(selected_proj)
-                except Exception:
-                    dag_data = {"nodes": [], "edges": [], "empty": True}
+                except ApiError as ae:
+                    if ae.status_code == 403:
+                        err_msg = f"Yetki Hatası (403): DAG görüntüleme yetkiniz yok ({ae.message or 'Erişim reddedildi'})"
+                    else:
+                        err_msg = f"API Hatası ({ae.status_code}): {ae.message}"
+                    dag_data = {"error": err_msg, "status_code": ae.status_code, "nodes": [], "edges": []}
+                except Exception as e:
+                    dag_data = {"error": f"Bağlantı/Grafik Hatası: {str(e)}", "nodes": [], "edges": []}
             return health, projects, tasks, dag_data, gen_id
 
         worker = AsyncWorker(fetch)
@@ -384,6 +390,8 @@ class VirtuosoMainWindow(QMainWindow):
         # Update DAG view with new graph data
         if dag_data:
             self.dag_panel.set_graph_data(dag_data)
+            if dag_data.get("error"):
+                self.status_bar.showMessage(f"DAG Hatası: {dag_data['error']}", 5000)
         elif self.selected_project:
             # Construct fallback graph from tasks_cache
             nodes = []
@@ -582,8 +590,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.lbl_error.setText("-")
 
         # Update Review & Decisions Buttons
-        status_norm = str(status).lower()
-        is_review_pending = "review_pending" in status_norm or status_norm == "succeeded"
+        status_norm = str(status).lower().strip()
+        is_review_pending = status_norm == "review_pending" or status_norm.endswith(".review_pending")
 
         self.lbl_review_status.setText(f"Durum: {status_norm.upper()}")
         if is_review_pending:

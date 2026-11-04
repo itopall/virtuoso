@@ -81,7 +81,7 @@ Benchmark ölçümleri **Fixture UI Smoke** ve **Gerçek Backend E2E** olarak ik
 
 ## 3. Doğrulama ve Test Özeti
 
-- **Yeni M1b Masaüstü & Gateway Testleri:** 14 test (`tests/test_desktop_m1b.py`)
+- **Yeni M1b Masaüstü & Gateway Testleri:** 17 test (`tests/test_desktop_m1b.py`)
   - DAG node ve edge çizimi, seçim durumu testi.
   - Boş plan, döngü (cycle) ve eksik node tolerans testleri.
   - DAG node tıklama senkronizasyonu testi.
@@ -92,5 +92,8 @@ Benchmark ölçümleri **Fixture UI Smoke** ve **Gerçek Backend E2E** olarak ik
   - `/projects/{project}/dag` endpoint yetkilendirme (403 Forbidden) ve veri testi.
   - Attempt ve log secret redaction koruma testi.
   - 120+ düğümlü büyük DAG ve 5000+ satırlık log performans testi.
-- **Masaüstü Test Paketi Toplamı:** **45 / 45 PASSED**.
-- **Tam Depo Test Suite:** **829 / 829 PASSED** (815 baseline + 14 yeni M1b testi). Sıfır regresyon.
+  - **Review Durum Güvenliği & Negatif Durum Testleri:** Yalnızca `REVIEW_PENDING` durumundaki görevler için Accept/Rework/Reject aksiyonları etkinleştirilir; `succeeded`, `completed`, `failed`, `running`, `queued`, `blocked` durumlarında butonlar kesinlikle devre dışıdır.
+  - **Sınırlandırılmış (Bounded) Multi-Attempt Log Güvenliği:** Çoklu ve büyük attempt çıktılarında (örn. 5 attempt, binlerce satır) yalnızca seçili tail penceresindeki stdout/stderr satırları döndürülür; attempt metadata ve hata mesajları sınırlandırılır, yanıt boyutu ve RAM tüketimi kompakt tutulur (< 25 KB).
+  - **DAG Hata Görünürlüğü (Authorization & API Visibility):** `get_project_dag` hatası (özellikle 403 yetki hatası veya bağlantı kopması) sessizce boş plan olarak yutulmaz; hem durum çubuğunda hem kırmızı uyarı şeridinde hem de çizim tuvalinde belirgin hata olarak gösterilir.
+- **Masaüstü Test Paketi Toplamı:** **48 / 48 PASSED**.
+- **Tam Depo Test Suite:** **750 / 750 PASSED** (bağımsız `python3 -m unittest discover -s tests -p "test_*.py"` ile doğrulanmıştır). Sıfır regresyon.

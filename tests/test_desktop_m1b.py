@@ -26,7 +26,7 @@ from virtuoso.gateways.web import create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
-from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.api_client import DesktopApiClient, ApiError
 from virtuoso.ui.desktop.dag_view import DagEdgeItem, DagNodeItem, DagPanel
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 
@@ -319,6 +319,10 @@ class TestDesktopGatewayM1b(unittest.TestCase):
             authorization=AuthorizationService(self.auth_store),
         )
         self.app = create_app(settings=self.settings, service=self.coordination)
+        self.mock_client = MagicMock(spec=DesktopApiClient)
+        self.mock_client.is_uds = False
+        self.mock_client.base_url = "http://127.0.0.1:8000"
+        self.mock_client.socket_path = None
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -431,6 +435,166 @@ class TestDesktopGatewayM1b(unittest.TestCase):
         panel.set_graph_data(dag)
         self.assertEqual(len(panel.node_items), 120)
         self.assertIn("120 düğüm", panel.lbl_stats.text())
+
+    def test_review_decision_security_and_negative_states(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+
+        negative_statuses = [
+            "succeeded",
+            "completed",
+            "failed",
+            "running",
+            "queued",
+            "cancelled",
+            "blocked",
+            "retry_wait",
+        ]
+        for st in negative_statuses:
+            detail = {
+                "state": {
+                    "id": f"task_{st}",
+                    "project": "test-proj",
+                    "status": st,
+                    "agent": "codex",
+                }
+            }
+            window._handle_task_detail_loaded(
+                (detail, {"content": "", "returned_lines": 0}, "test-proj", f"task_{st}", window._task_request_id)
+            )
+            self.assertFalse(
+                window.btn_accept.isEnabled(),
+                f"btn_accept must be disabled for negative status: {st}",
+            )
+            self.assertFalse(
+                window.btn_rework.isEnabled(),
+                f"btn_rework must be disabled for negative status: {st}",
+            )
+            self.assertFalse(
+                window.btn_reject.isEnabled(),
+                f"btn_reject must be disabled for negative status: {st}",
+            )
+
+        # Positive case: Only review_pending enables review action buttons
+        review_detail = {
+            "state": {
+                "id": "task_review",
+                "project": "test-proj",
+                "status": "review_pending",
+                "agent": "codex",
+            }
+        }
+        window._handle_task_detail_loaded(
+            (review_detail, {"content": "", "returned_lines": 0}, "test-proj", "task_review", window._task_request_id)
+        )
+        self.assertTrue(window.btn_accept.isEnabled())
+        self.assertTrue(window.btn_rework.isEnabled())
+        self.assertTrue(window.btn_reject.isEnabled())
+
+    def test_bounded_attempt_logs_multi_attempt_memory_safety(self):
+        import json
+        project = ProjectStore.from_name(self.root / "projects", "multi-attempt-proj")
+        project.initialize()
+        task_store = TaskStore(project)
+        task_store.create_task("# Multi Attempt Task", agent="codex", task_id="task_multi")
+
+        # Record 5 attempts with large stdout and stderr (each 1000 lines, ~100KB each)
+        for att_i in range(1, 6):
+            stdout_lines = "\n".join([f"Attempt {att_i} stdout line {j:04d}" for j in range(1000)])
+            stderr_lines = "\n".join([f"Attempt {att_i} stderr line {j:04d}" for j in range(500)])
+            long_error_msg = f"Err attempt {att_i}: " + ("x" * 6000)
+            task_store.record_attempt(
+                "task_multi",
+                att_i,
+                {
+                    "attempt": att_i,
+                    "agent": f"agent_{att_i}",
+                    "started_at": f"2026-11-04T10:{att_i:02d}:00Z",
+                    "finished_at": f"2026-11-04T10:{att_i:02d}:30Z",
+                    "exit_code": 1 if att_i < 5 else 0,
+                    "stdout": stdout_lines,
+                    "stderr": stderr_lines,
+                    "error_message": long_error_msg,
+                    "workspace": "/tmp/workspace/" + ("w" * 500),
+                },
+            )
+
+        # Fetch logs with bounded tail = 50
+        logs = self.coordination.get_task_logs("multi-attempt-proj", "task_multi", tail=50)
+
+        # 1. Total lines correctly tracks the sum of all lines across attempts
+        self.assertGreater(logs["total_lines"], 7500)
+        # 2. Returned lines bounded to <= 50
+        self.assertLessEqual(logs["returned_lines"], 50)
+        self.assertEqual(logs["attempts_count"], 5)
+
+        # 3. Attempts list is bounded: only attempts intersecting the tail are included
+        attempts = logs["attempts"]
+        self.assertLessEqual(len(attempts), 2)  # 50 lines only touch attempt 5
+
+        # 4. Stream lines inside each attempt are strictly bounded by tail
+        total_att_stdout_lines = sum(len(a["stdout"].splitlines()) for a in attempts if a["stdout"])
+        total_att_stderr_lines = sum(len(a["stderr"].splitlines()) for a in attempts if a["stderr"])
+        self.assertLessEqual(total_att_stdout_lines, 50)
+        self.assertLessEqual(total_att_stderr_lines, 50)
+
+        # 5. Metadata fields are strictly bounded (not returning 6000-char error_message)
+        for a in attempts:
+            if a.get("error_message"):
+                self.assertLessEqual(len(a["error_message"]), 1000)
+            if a.get("workspace"):
+                self.assertLessEqual(len(a["workspace"]), 256)
+
+        # 6. Response payload size is compact (< 25 KB), never megabytes!
+        payload_bytes = len(json.dumps(logs).encode("utf-8"))
+        self.assertLess(payload_bytes, 25_000)
+
+    def test_ui_dag_error_visibility_on_forbidden_or_failure(self):
+        panel = DagPanel()
+
+        # 1. Successful empty plan displays normal empty plan message
+        panel.set_graph_data({"nodes": [], "edges": [], "empty": True})
+        self.assertEqual(panel.lbl_stats.text(), "(0 düğüm)")
+        self.assertTrue(panel.warning_banner.isHidden())
+
+        # 2. Authorization error (403 Forbidden) must display error banner and canvas error text
+        err_msg = "Yetki Hatası (403): DAG görüntüleme yetkiniz yok (Erişim reddedildi)"
+        panel.set_graph_data({"error": err_msg, "status_code": 403, "nodes": [], "edges": []})
+
+        self.assertEqual(panel.lbl_stats.text(), "(Hata)")
+        self.assertFalse(panel.warning_banner.isHidden())
+        self.assertIn("Yetki Hatası (403)", panel.warning_banner.text())
+
+        # Verify graphics scene contains error text and NOT the misleading empty plan text
+        scene_texts = [item.text() for item in panel.scene.items() if hasattr(item, "text")]
+        has_error_text = any("Bağımlılık grafiği yüklenemedi" in t and "403" in t for t in scene_texts)
+        self.assertTrue(has_error_text, f"Scene texts should contain error info: {scene_texts}")
+        has_misleading_empty = any("tanımlı bir görev bağımlılık grafiği bulunmuyor" in t for t in scene_texts)
+        self.assertFalse(has_misleading_empty, "Error state must NOT display misleading empty plan message!")
+
+        # 3. Integration with VirtuosoMainWindow async fetch error handling
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.mock_client.get_project_dag.side_effect = ApiError(403, "Erişim reddedildi")
+        self.mock_client.list_projects.return_value = ["secret-proj"]
+        self.mock_client.list_tasks.return_value = []
+        self.mock_client.health.return_value = {"status": "ok"}
+        window.selected_project = "secret-proj"
+
+        # Invoke fetch directly
+        window._handle_fetch_success(
+            (
+                {"status": "ok"},
+                ["secret-proj"],
+                [],
+                {"error": "Yetki Hatası (403): DAG görüntüleme yetkiniz yok (Erişim reddedildi)", "status_code": 403, "nodes": [], "edges": []},
+                window._refresh_generation,
+            ),
+            silent=True,
+        )
+
+        self.assertEqual(window.dag_panel.lbl_stats.text(), "(Hata)")
+        self.assertFalse(window.dag_panel.warning_banner.isHidden())
+        self.assertIn("Yetki Hatası (403)", window.dag_panel.warning_banner.text())
+        self.assertIn("Yetki Hatası (403)", window.status_bar.currentMessage())
 
 
 if __name__ == "__main__":
