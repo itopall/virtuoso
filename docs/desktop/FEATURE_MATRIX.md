@@ -93,7 +93,7 @@ Bu belge, Virtuoso'nun mevcut yeteneklerini ve hedeflenen masaüstü orkestrasyo
 ### 1.4. Herdr (`herdrdev/herdr`)
 - **Açıklama:** Kodlama ajanlarının çalıştığı dayanıklı çalışma zamanı (durable runtime).
 - **Depo:** [herdrdev/herdr](https://github.com/herdrdev/herdr)
-- **Lisans Kanıtı:** Depo seviyesinde GNU General Public License v3.0 ([`LICENSE`](https://github.com/herdrdev/herdr/blob/main/LICENSE)); alt bileşenlerde (örn. herdr-core) Apache-2.0 çift lisanslama.
+- **Lisans Kanıtı:** Apache License 2.0 ([`LICENSE`](https://github.com/herdrdev/herdr/blob/main/LICENSE) ve `Cargo.toml` `license = "Apache-2.0"`)
 - **Diller:** Rust
 
 1. **Virtuoso'da Zaten Mevcut Olanlar:**
@@ -104,12 +104,12 @@ Bu belge, Virtuoso'nun mevcut yeteneklerini ve hedeflenen masaüstü orkestrasyo
    - Ajan oturumlarına soket üzerinden kopmadan bağlanabilme ve oturumu geri alabilme (reattach).
    - Çoklu ana makine süreç görünürlüğü.
 3. **Doğrudan Entegre Edilebilecekler ve Lisans Uyumluluğu:**
-   - **KOD DÜZEYİNDE BİRLEŞTİRME YAPILAMAZ.** Herdr ana deposu GPL-3.0 lisanslıdır; Apache-2.0 lisanslı kütüphaneler dahi kullanılsa Section 3 patent şartları ve NOTICE dosyası yükümlülükleri devreye girer. Virtuoso tamamen Python standard kütüphaneleriyle (`pty`, `termios`, `os`) yazılacağı için Rust kodu kopyalanmayacak; Herdr'in oturum yaşam döngüsü ve reattach durum makinesi prensipleri temiz oda yöntemiyle modellenecektir.
+   - Apache-2.0 lisansı serbest dağıtım ve kod entegrasyonuna izin verir; kod kullanımını kategorik olarak yasaklamaz. Kod entegrasyonu veya doğrudan uyarlaması durumunda telif hakkı atfı, `NOTICE` dosyası gereksinimleri, lisans metninin korunması ve Madde 3 patent hükümleri geçerlidir. Bununla birlikte dil farklılığı nedeniyle (Rust -> Python) Rust kod tabanı doğrudan kopyalanmak yerine; Herdr'in oturum yaşam döngüsü, reattach durum makineleri ve PTY protokolü prensipleri Virtuoso'nun yerel Python mimarisine uyarlanacaktır.
 4. **Kendi Mimarimizle Geliştirilecekler:**
    - Linux `pty` kütüphanelerini kullanan Python tabanlı dayanıklı PTY yöneticisi.
    - Masaüstü arayüzü kapandığında bağımsız çalışmaya devam eden `virtuoso-daemon` mimarisi.
 5. **Lisans, Güvenlik, Performans ve Bakım Riskleri:**
-   - *Lisans:* GPL-3.0 copyleft hükümleri nedeniyle bağımsız temiz oda geliştirmesi zorunludur.
+   - *Lisans:* Apache-2.0 (Uyumlu; telif, NOTICE ve lisans bildirim şartları geçerlidir).
    - *Güvenlik:* PTY soketlerinin yerel kullanıcı izolasyonu ihlali riski (`SO_PEERCRED` ile engellenecektir).
    - *Performans:* Açık kalan zombi PTY süreçlerinin işletim sistemi dosya tanıtıcılarını tüketmesi.
 
@@ -216,7 +216,7 @@ Bu belge, Virtuoso'nun mevcut yeteneklerini ve hedeflenen masaüstü orkestrasyo
 | **Vicoa** | [`vicoa-ai/vicoa`](https://github.com/vicoa-ai/vicoa) | AGPL-3.0 | **Kod Alınamaz**: AGPL-3.0 copyleft hükümleri nedeniyle sıfır kod kopyalama; yalnızca UX kalıpları referans alınır. | ✅ | ⚠️ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | **Paradev** | [`ParadevAI/Paradev`](https://github.com/ParadevAI/Paradev) | ELv2 (Elastic License 2.0) | **Kod Alınamaz**: Ticari barındırma kısıtlamalı, OSI-onaylı değil; yasal risk nedeniyle sıfır kod kopyalama. | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | **Paperclip** | [`paperclipai/paperclip`](https://github.com/paperclipai/paperclip) | MIT | **Şema Uyarlanabilir**: Orijinal telif ve lisans bildirimleri korunarak bütçe modelleri Python'a uyarlanabilir. | ❌ | ❌ | ⚠️ | ❌ | ✅ | ❌ | ✅ |
-| **Herdr** | [`herdrdev/herdr`](https://github.com/herdrdev/herdr) | GPL-3.0 / Apache-2.0 | **Kod Alınamaz**: GPL-3.0 ve Apache bildirim/patent yükümlülükleri nedeniyle temiz oda Python implementasyonu. | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
+| **Herdr** | [`herdrdev/herdr`](https://github.com/herdrdev/herdr) | Apache-2.0 | **Uyumlu / Şema Uyarlanabilir**: Apache-2.0 kod kullanımını yasaklamaz; telif atfı, NOTICE ve patent şartları korunarak mimari modeller Python'a uyarlanır. | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | **Happy** | [`slopus/happy`](https://github.com/slopus/happy) | MIT | **Fikir Referansı**: MIT bildirimleri korunarak D-Bus bildirim mantığı geliştirilir. | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Codewhale** | [`codewhale-hq/Codewhale`](https://github.com/codewhale-hq/Codewhale) | MIT | **Algoritma Uyarlanabilir**: Makbuz formatı ve ön kontrol algoritmaları bildirim atfı ile Python'a aktarılabilir. | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **OpenHuman** | [`tinyhumansai/openhuman`](https://github.com/tinyhumansai/openhuman) | GPL-3.0 | **Kod Alınamaz**: Katı GPL-3.0 copyleft nedeniyle sıfır kod kopyalama; bağlam algoritmaları sıfırdan yazılır. | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
