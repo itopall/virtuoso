@@ -1671,12 +1671,16 @@ class CoordinationService:
                     ),
                 )
 
-    def list_workspaces(self, project_name: Optional[str] = None):
+    def list_workspaces(
+        self,
+        project_name: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ):
         projects = [project_name] if project_name else self.list_projects()
         records = []
         for name in projects:
             project = ProjectStore.from_name(self.projects_root, name)
-            selected, issues = WorkspaceStore(project).scan()
+            selected, issues = WorkspaceStore(project).scan(task_id=task_id)
             self.record_storage_issues(issues)
             records.extend(selected)
         return sorted(
@@ -1684,6 +1688,322 @@ class CoordinationService:
             key=lambda item: (item.created_at, item.workspace_id),
             reverse=True,
         )
+
+    def list_agent_sessions(
+        self,
+        project_name: Optional[str] = None,
+        *,
+        principal: Optional[Principal] = None,
+        task_id: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict:
+        if limit <= 0:
+            limit = 100
+        limit = min(limit, 500)
+        offset = max(offset, 0)
+
+        if project_name:
+            if principal is not None:
+                self.require_capability(
+                    principal,
+                    Capability.TASK_READ,
+                    project_name,
+                    resource_type="sessions",
+                    resource_id=project_name,
+                )
+            projects = [project_name]
+        else:
+            projects = self.list_projects()
+            if principal is not None:
+                projects = [p for p in projects if self.can(principal, Capability.TASK_READ, p)]
+
+        from virtuoso.core.redaction import ConservativeContextRedactor
+        redactor = ConservativeContextRedactor()
+
+        all_sessions = []
+        for name in projects:
+            try:
+                project = ProjectStore.from_name(self.projects_root, name)
+                tasks = TaskStore(project)
+                if task_id:
+                    try:
+                        task_records = [tasks.get_task(task_id)]
+                    except TaskNotFoundError:
+                        continue
+                else:
+                    task_records, t_issues = tasks.scan_tasks()
+                    self.record_storage_issues(t_issues)
+
+                for trec in task_records:
+                    tid = trec.state.id
+                    runs, r_issues = tasks.scan_runs(tid)
+                    attempts, a_issues = tasks.scan_attempts(tid)
+                    self.record_storage_issues(r_issues)
+                    self.record_storage_issues(a_issues)
+
+                    att_map = {}
+                    for a in attempts:
+                        att_num = a.get("attempt")
+                        if att_num is not None:
+                            att_map[att_num] = a
+
+                    seen_attempts = set()
+                    for r in runs:
+                        st = r.state
+                        att_num = st.attempt
+                        seen_attempts.add(att_num)
+                        matching_att = att_map.get(att_num, {})
+
+                        status_val = st.status.value if hasattr(st.status, "value") else str(st.status)
+                        is_active = status_val in {"starting", "running"}
+                        if is_active and trec.state.status.value not in {"running", "starting"}:
+                            is_active = False
+
+                        log_preview = ""
+                        stdout_str = matching_att.get("stdout") or ""
+                        stderr_str = matching_att.get("stderr") or ""
+                        combined_recent = (stderr_str or stdout_str).strip().splitlines()
+                        if combined_recent:
+                            log_preview = "\n".join(combined_recent[-3:])
+                            log_preview = redactor.redact_text(log_preview, max_chars=300)
+
+                        err_msg = matching_att.get("error_message") or (f"exit {st.exit_code}" if st.exit_code not in (None, 0) else "")
+                        if err_msg:
+                            err_msg = redactor.redact_text(str(err_msg)[:300], max_chars=300)
+
+                        all_sessions.append({
+                            "session_id": st.run_id,
+                            "run_id": st.run_id,
+                            "task_id": tid,
+                            "project": name,
+                            "agent": st.agent or matching_att.get("agent") or trec.state.agent or "unknown",
+                            "attempt": att_num,
+                            "status": status_val,
+                            "is_active": is_active,
+                            "started_at": st.started_at or matching_att.get("started_at") or "",
+                            "completed_at": getattr(st, "finished_at", None) or getattr(st, "finalized_at", None) or matching_att.get("finished_at") or "",
+                            "exit_code": st.exit_code,
+                            "error": err_msg or st.error_type or "",
+                            "workspace_id": st.workspace_id or "",
+                            "workspace_path": st.workspace_path or matching_att.get("workspace") or "",
+                            "log_preview": log_preview,
+                        })
+
+                    for att_num, a in att_map.items():
+                        if att_num in seen_attempts:
+                            continue
+                        exit_code = a.get("exit_code")
+                        is_active = a.get("finished_at") is None and trec.state.status.value == "running"
+                        if is_active:
+                            status_val = "running"
+                        elif exit_code == 0:
+                            status_val = "succeeded"
+                        elif exit_code is not None:
+                            status_val = "failed"
+                        else:
+                            status_val = "completed"
+
+                        log_preview = ""
+                        combined_recent = (a.get("stderr") or a.get("stdout") or "").strip().splitlines()
+                        if combined_recent:
+                            log_preview = "\n".join(combined_recent[-3:])
+                            log_preview = redactor.redact_text(log_preview, max_chars=300)
+
+                        err_msg = a.get("error_message") or (f"exit {exit_code}" if exit_code not in (None, 0) else "")
+                        if err_msg:
+                            err_msg = redactor.redact_text(str(err_msg)[:300], max_chars=300)
+
+                        all_sessions.append({
+                            "session_id": f"{tid}#att_{att_num}",
+                            "run_id": a.get("run_id") or "",
+                            "task_id": tid,
+                            "project": name,
+                            "agent": a.get("agent") or trec.state.agent or "unknown",
+                            "attempt": att_num,
+                            "status": status_val,
+                            "is_active": is_active,
+                            "started_at": a.get("started_at") or "",
+                            "completed_at": a.get("finished_at") or "",
+                            "exit_code": exit_code,
+                            "error": err_msg or a.get("error_type") or "",
+                            "workspace_id": "",
+                            "workspace_path": a.get("workspace") or "",
+                            "log_preview": log_preview,
+                        })
+
+                    if not runs and not attempts and trec.state.status.value == "running":
+                        all_sessions.append({
+                            "session_id": f"{tid}#active",
+                            "run_id": trec.state.active_run_id or "",
+                            "task_id": tid,
+                            "project": name,
+                            "agent": trec.state.agent or "unknown",
+                            "attempt": trec.state.attempt,
+                            "status": "running",
+                            "is_active": True,
+                            "started_at": trec.state.started_at or "",
+                            "completed_at": "",
+                            "exit_code": None,
+                            "error": "",
+                            "workspace_id": "",
+                            "workspace_path": "",
+                            "log_preview": "",
+                        })
+            except Exception as e:
+                logging.getLogger("virtuoso.sessions").warning("Session scan error on %s: %s", name, e)
+
+        def _sort_key(s):
+            return (
+                1 if s.get("is_active") else 0,
+                s.get("started_at") or "",
+                s.get("attempt") or 0,
+            )
+        all_sessions.sort(key=_sort_key, reverse=True)
+
+        total = len(all_sessions)
+        paged = all_sessions[offset : offset + limit]
+
+        return {
+            "sessions": paged,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "project": project_name,
+            "task_id": task_id,
+        }
+
+    def get_project_pr_and_reviews(
+        self,
+        project_name: str,
+        *,
+        principal: Optional[Principal] = None,
+        task_id: Optional[str] = None,
+    ) -> dict:
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_READ,
+                project_name,
+                resource_type="project_reviews",
+                resource_id=project_name,
+            )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+
+        reviews = []
+        task_store = TaskStore(project)
+        review_store = ReviewStore(project)
+        from virtuoso.core.redaction import ConservativeContextRedactor
+        redactor = ConservativeContextRedactor()
+
+        if task_id:
+            task_ids = [task_id]
+        else:
+            task_records, t_issues = task_store.scan_tasks()
+            self.record_storage_issues(t_issues)
+            task_ids = [t.state.id for t in task_records]
+
+        for tid in task_ids:
+            task_reviews, r_issues = review_store.scan(tid)
+            self.record_storage_issues(r_issues)
+            for r in task_reviews:
+                r_dict = r.to_dict()
+                if r_dict.get("reason"):
+                    r_dict["reason"] = redactor.redact_text(r_dict["reason"], max_chars=1000)
+                if r_dict.get("validation_summary"):
+                    r_dict["validation_summary"] = redactor.redact_text(r_dict["validation_summary"], max_chars=1000)
+                reviews.append(r_dict)
+
+        reviews.sort(key=lambda x: (x.get("created_at") or "", x.get("review_id") or ""), reverse=True)
+
+        pull_requests = []
+        deliveries = []
+        enabled = False
+        github_pr_enabled = False
+        provider_status = {
+            "available": False,
+            "reason": "disabled",
+            "message": "GitHub PR entegrasyonu sistem ayarlarında devre dışı veya yetkisiz.",
+        }
+
+        can_remote = principal is None or self.can(principal, Capability.REMOTE_READ, project_name)
+        if can_remote:
+            try:
+                remote_data = self.get_remote_delivery_records(project_name, principal=principal)
+                enabled = bool(remote_data.get("enabled", False))
+                github_pr_enabled = bool(remote_data.get("github_pr_enabled", False))
+                deliveries = remote_data.get("deliveries", [])
+                raw_prs = remote_data.get("pull_requests", [])
+
+                if task_id:
+                    task_deliv_ids = {
+                        d.get("delivery_id")
+                        for d in deliveries
+                        if (d.get("source_provenance") or {}).get("task_id") == task_id
+                    }
+                    pull_requests = [
+                        pr for pr in raw_prs if pr.get("delivery_id") in task_deliv_ids
+                    ]
+                else:
+                    pull_requests = raw_prs
+
+                for pr in pull_requests:
+                    if pr.get("body_summary"):
+                        pr["body_summary"] = redactor.redact_text(pr["body_summary"], max_chars=2000)
+                    if pr.get("failure_reason"):
+                        pr["failure_reason"] = redactor.redact_text(pr["failure_reason"], max_chars=500)
+
+                if github_pr_enabled:
+                    try:
+                        provider = getattr(self.remote_delivery_service, "pr_provider", None)
+                        if provider is not None:
+                            contract = provider.verify_contract("github.com")
+                            if getattr(contract, "success", False):
+                                provider_status = {
+                                    "available": True,
+                                    "reason": "ok",
+                                    "message": "GitHub CLI sağlayıcısı hazır ve kimlik doğrulandı.",
+                                }
+                            else:
+                                reason_code = getattr(contract, "reason", "unavailable")
+                                provider_status = {
+                                    "available": False,
+                                    "reason": reason_code or "unavailable",
+                                    "message": f"GitHub sağlayıcısı bağlanılamadı: {reason_code or 'kimlik doğrulanamadı'}",
+                                }
+                        else:
+                            provider_status = {
+                                "available": False,
+                                "reason": "github_provider_unconfigured",
+                                "message": "GitHub PR sağlayıcısı yapılandırılmamış.",
+                            }
+                    except Exception as pe:
+                        provider_status = {
+                            "available": False,
+                            "reason": "provider_error",
+                            "message": f"GitHub sağlayıcı kontrolü başarısız: {str(pe)[:100]}",
+                        }
+                else:
+                    provider_status = {
+                        "available": False,
+                        "reason": "github_pr_disabled",
+                        "message": "GitHub PR özelliği devre dışı (VIRTUOSO_GITHUB_PR_ENABLED=false). Sahte veri sunulmaz.",
+                    }
+            except Exception as e:
+                logging.getLogger("virtuoso.pr").warning("Remote delivery records failed: %s", e)
+
+        return {
+            "project": project_name,
+            "task_id": task_id,
+            "enabled": enabled,
+            "github_pr_enabled": github_pr_enabled,
+            "provider_status": provider_status,
+            "pull_requests": pull_requests,
+            "reviews": reviews,
+            "deliveries_count": len(deliveries),
+            "prs_count": len(pull_requests),
+            "reviews_count": len(reviews),
+        }
 
     def validate_run_workspace(
         self, project: ProjectStore, run: RunState

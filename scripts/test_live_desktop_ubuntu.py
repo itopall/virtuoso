@@ -337,6 +337,59 @@ class SafeSmokeWorkspace:
             rec = smoke_task_store.get_task(smoke_task_id)
             rec.state.parent_task_id = smoke_prereq_id
             atomic_write_json(rec.state_path, rec.state.to_dict())
+
+        # Seed M2 Canonical Run, Workspace and Review records for E2E verification
+        from virtuoso.core.models import WorkspaceState, WorkspaceStatus, ReviewRecord, ReviewStatus
+        smoke_run_id = "run_" + "a" * 32
+        smoke_ws_id = "workspace_" + "b" * 32
+
+        smoke_task_store.begin_run(
+            smoke_task_id,
+            agent="codex",
+            run_id=smoke_run_id,
+            workspace_id=smoke_ws_id,
+            workspace_path=str(smoke_project.tasks_dir / smoke_task_id / "worktrees" / smoke_ws_id),
+        )
+
+        from virtuoso.storage.workspace_store import WorkspaceStore
+        ws_store = WorkspaceStore(smoke_project)
+        ws_store.create(
+            WorkspaceState(
+                schema_version=1,
+                workspace_id=smoke_ws_id,
+                project=self.smoke_project_name,
+                task_id=smoke_task_id,
+                attempt=1,
+                repository=self.smoke_project_name,
+                path=str(smoke_project.tasks_dir / smoke_task_id / "worktrees" / smoke_ws_id),
+                branch="feat/smoke-e2e",
+                base_revision="abc1234567890",
+                created_at="2026-11-04T13:30:00Z",
+                status=WorkspaceStatus.READY,
+                git_status="clean",
+                changed_files=[],
+            )
+        )
+
+        from virtuoso.storage.review_store import ReviewStore
+        rev_store = ReviewStore(smoke_project)
+        rev_store.create(
+            ReviewRecord(
+                schema_version=1,
+                review_id="review_smoke_001",
+                task_id=smoke_task_id,
+                workspace_id=smoke_ws_id,
+                workspace_generation=1,
+                status=ReviewStatus.ACCEPTED,
+                reviewer_type="human",
+                reviewer="operator",
+                created_at="2026-11-04T13:35:00Z",
+                decision="accepted",
+                reason="Smoke E2E test verification review approved",
+                validation_summary="45 assertion checks verified successfully.",
+            )
+        )
+
         return self.projects_root, self.smoke_project_name
 
     def verify_seed_integrity(self) -> None:
@@ -523,7 +576,7 @@ def run_verification(
                 break
 
         assert window.lbl_task_id.text() == smoke_task_id
-        assert "QUEUED" in window.lbl_status.text()
+        assert "RUNNING" in window.lbl_status.text() or "QUEUED" in window.lbl_status.text()
         print(f"Task ID:          {window.lbl_task_id.text()}")
         print(f"Task Status:      {window.lbl_status.text()}")
         print(f"Accept Enabled:   {window.btn_accept.isEnabled()} (disabled as expected for non-review status)")
@@ -654,6 +707,93 @@ def run_verification(
         screen_dag_path = screenshot_dir / "virtuoso_desktop_m1b_real_dag.png"
         window.grab().save(str(screen_dag_path))
         print(f"Captured screenshot: {screen_dag_path.name} ({screen_dag_path.stat().st_size} bytes)")
+
+        # Step 4c: M2 Multi-View Operator Panels (Agent Sessions, Worktrees, PR Reviews)
+        print("\n[Step 4c] Verifying M2 Multi-View Operator Panels (Sessions, Worktrees, PRs)...")
+        assert window.center_tabs.count() == 4, "Window does not have 4 operator view tabs!"
+
+        # 1. Verify Agent Sessions View (Tab 1)
+        window.center_tabs.setCurrentIndex(1)
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.sessions_panel.table.rowCount() >= 1:
+                break
+
+        print(f"Sessions count in table: {window.sessions_panel.table.rowCount()}")
+        assert window.sessions_panel.table.rowCount() >= 1, "Agent sessions table is empty!"
+        session_agent = window.sessions_panel.table.item(0, 1).text()
+        print(f"Session agent:    {session_agent}")
+        assert "codex" in session_agent.lower() or "claude" in session_agent.lower()
+
+        # Test Jump Navigation from Sessions
+        window.sessions_panel.table.selectRow(0)
+        assert window.sessions_panel.btn_jump_to_task.isEnabled(), "Jump to task button must be enabled!"
+        window.sessions_panel.btn_jump_to_task.click()
+        app.processEvents()
+        print(f"Jump to Task from Sessions: VERIFIED (Task {window.selected_task_id})")
+
+        screen_m2_sessions = screenshot_dir / "virtuoso_desktop_m2_sessions.png"
+        window.grab().save(str(screen_m2_sessions))
+        print(f"Captured screenshot: {screen_m2_sessions.name} ({screen_m2_sessions.stat().st_size} bytes)")
+
+        # 2. Verify Worktree Management View (Tab 2)
+        window.center_tabs.setCurrentIndex(2)
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.worktree_panel.table.rowCount() >= 1:
+                break
+
+        print(f"Worktrees count in table: {window.worktree_panel.table.rowCount()}")
+        assert window.worktree_panel.table.rowCount() >= 1, "Worktrees table is empty!"
+        wt_branch = window.worktree_panel.table.item(0, 6).text()
+        print(f"Worktree branch:  {wt_branch}")
+        assert "feat/smoke-e2e" in wt_branch
+
+        # Test Jump Navigation from Worktrees
+        window.worktree_panel.table.selectRow(0)
+        assert window.worktree_panel.btn_jump_to_task.isEnabled()
+        window.worktree_panel.btn_jump_to_task.click()
+        app.processEvents()
+        print(f"Jump to Task from Worktrees: VERIFIED (Task {window.selected_task_id})")
+
+        screen_m2_worktrees = screenshot_dir / "virtuoso_desktop_m2_worktrees.png"
+        window.grab().save(str(screen_m2_worktrees))
+        print(f"Captured screenshot: {screen_m2_worktrees.name} ({screen_m2_worktrees.stat().st_size} bytes)")
+
+        # 3. Verify PR & Review Panel (Tab 3)
+        window.center_tabs.setCurrentIndex(3)
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.pr_panel.review_table.rowCount() >= 1:
+                break
+
+        print(f"Canonical reviews in table: {window.pr_panel.review_table.rowCount()}")
+        assert window.pr_panel.review_table.rowCount() >= 1, "Review records table is empty!"
+        assert "Kabul" in window.pr_panel.review_table.item(0, 2).text()
+        assert "GitHub Entegrasyonu:" in window.pr_panel.provider_banner.text()
+        from PySide6.QtWidgets import QPushButton
+        for btn in window.pr_panel.findChildren(QPushButton):
+            assert "merge" not in btn.text().lower(), "Merge button detected in PR review panel!"
+        print("PR Review Security & Evidence: VERIFIED (Honest status, canonical reviews, zero auto-merge)")
+
+        screen_m2_pr = screenshot_dir / "virtuoso_desktop_m2_pr_review.png"
+        window.grab().save(str(screen_m2_pr))
+        print(f"Captured screenshot: {screen_m2_pr.name} ({screen_m2_pr.stat().st_size} bytes)")
+
+        # 4. Verify Detail Panel quick navigation shortcuts
+        print("Testing Details Panel quick navigation buttons...")
+        window._jump_to_current_session()
+        assert window.center_tabs.currentIndex() == 1
+        window._jump_to_current_worktree()
+        assert window.center_tabs.currentIndex() == 2
+        window._jump_to_current_pr()
+        assert window.center_tabs.currentIndex() == 3
+        window.center_tabs.setCurrentIndex(0)
+        assert window.center_tabs.currentIndex() == 0
+        print("Cross-View Quick Navigation Buttons: VERIFIED")
 
         # Disconnect Behavior
         print("\n[Step 5] Testing Disconnect Behavior (Terminating Backend Server)...")
