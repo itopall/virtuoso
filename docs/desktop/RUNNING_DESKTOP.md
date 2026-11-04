@@ -106,6 +106,7 @@ python3 scripts/benchmark_desktop.py
 
 # Canlı daemon ile uçtan uca (E2E) read-only doğrulama:
 python3 scripts/verify_desktop_e2e.py
-```
-python3 scripts/benchmark_desktop.py
+
+# Gerçek Ubuntu masaüstü (X11 / Wayland veya offscreen) canlı E2E doğrulama betiği:
+python3 scripts/test_live_desktop_ubuntu.py [--offscreen]
 ```
