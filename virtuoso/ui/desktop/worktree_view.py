@@ -162,6 +162,9 @@ class WorktreePanel(QWidget):
             self.disconnect_banner.setText(f"⚠ {txt}")
             self.disconnect_banner.setVisible(True)
 
+    def reset_pagination(self) -> None:
+        self.current_page = 1
+
     def set_workspaces(self, workspaces_data: List[Dict[str, Any]]) -> None:
         self.raw_workspaces = list(workspaces_data or [])
         self._apply_filters()

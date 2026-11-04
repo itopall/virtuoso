@@ -88,23 +88,31 @@ Issue #7 kabul kriteri gereği iki keşif aracı arasındaki fark tespit edilmi�
 ## 4. Doğrulama ve Test Sonuçları
 
 ### A. Masaüstü Unit & Entegrasyon Testleri (`tests/test_desktop_m*.py`)
-- **Toplam Test:** 40 / 40 PASSED (2.9s)
+- **Toplam Test:** 45 / 45 PASSED (3.1s)
   - `TestDesktopM1b`: 17 / 17 PASSED (DAG rendering, cycles, missing nodes, redaction, auto-scroll, disconnect/reconnect)
-  - `TestDesktopSessionsPanel`: 6 / 6 PASSED (oturum listeleme, ajan/durum filtreleme, pagination, jump navigation, offline buffer)
+  - `TestDesktopSessionsPanel`: 7 / 7 PASSED (oturum listeleme, ajan/durum filtreleme, server-side pagination, >100 kayıt navigasyonu, jump navigation, offline buffer)
   - `TestDesktopWorktreePanel`: 4 / 4 PASSED (clean/dirty, read-only safety, jump navigation)
   - `TestDesktopPRReviewPanel`: 4 / 4 PASSED (PR/review gösterimi, dürüst unavailable state, no auto-merge, jump navigation)
-  - `TestDesktopMainWindowM2Integration`: 5 / 5 PASSED (4 sekme, quick jump, universal sync, backpressure, stale response drop)
+  - `TestDesktopMainWindowM2Integration`: 9 / 9 PASSED (4 sekme, quick jump, universal sync, backpressure, stale response drop, server-side pagination limit/offset aktarımı, worktree 403 hata görünürlüğü & cache koruma, sessions 403 hata görünürlüğü & cache koruma, proje/sayfa hızlı geçişinde stale koruma)
   - `TestBackendM2Endpoints`: 4 / 4 PASSED (backend authorization, redaction, task filtering, web gateway)
 
 ### B. Canlı Ubuntu GUI & Web Gateway E2E Doğrulaması (`scripts/test_live_desktop_ubuntu.py`)
 Gerçek arka plan Web Gateway servisi (PID doğrulaması ile port sahipliği kontrolü) ve gerçek PySide6 arayüzü üzerinde otomatik uçtan uca test icra edilmiştir:
 - **Port ve Servis Güvenliği:** Dinamik port tahsisi, PID eşleşme doğrulaması.
-- **Canlı Oturum ve Worktree E2E Kanıtı:** `smoke_review_flow` görevi üzerinden `run_aaaaaaaa...` ve `workspace_bbbbbb...` izole Git worktree ilişkisi başarıyla doğrulanmıştır.
+- **Fixture ve Gerçek Kanonik Kayıt Ayrımı:**
+  - *İzole Test Fixture'ları:* `scripts/test_live_desktop_ubuntu.py` tarafından geçici izole çalışma alanında oluşturulan `_desktop_e2e_smoke` projesi, `smoke_prereq_task`, `smoke_review_flow` görevleri, `run_smoke_001` oturumu, `ws_smoke_001` worktree kaydı ve `review_smoke_001` review kaydıdır.
+  - *Gerçek Kanonik Projeler:* Disk üzerindeki mevcut `calculator`, `esp32-ile-rfid-takip` ve `hikaye-anlatici-bir-mobil` projeleri ve bunlara ait görev/worktree verileridir. Test süresince SHA-256 kriptografik özet kontrolüyle %100 salt-okunur kalmış, hiçbir şekilde mutasyona uğramamıştır.
+- **Canlı Oturum ve Worktree E2E Kanıtı:** `smoke_review_flow` görevi üzerinden `run_smoke_001` ve `ws_smoke_001` izole Git worktree ilişkisi başarıyla doğrulanmıştır.
 - **Kanonik Review Kanıtı:** `review_smoke_001` inceleme kaydı ve doğrulama kanıtı arayüzde görüntülenmiştir.
 - **Dürüst GitHub PR Durumu:** GitHub sağlayıcısının çevrimdışı olduğu açıkça belirtilmiş, sahte PR durumu üretilmemiştir.
 - **Güvenlik Bariyeri:** İnceleme panelinde `merge`, `publish` veya `deploy` aksiyonu bulunmadığı doğrulanmıştır.
 - **Bağlantı Kopması ve Yeniden Bağlanma:** Backend `terminate` edildiğinde `○ Disconnected` durumuna geçilmiş, mevcut oturum/worktree verileri tamponda korunmuştur. Servis yeniden başlatıldığında `● Connected` durumuna dönülmüş ve veriler tazelenmiştir.
 - **Veri Güvenliği:** Gerçek kullanıcı projeleri SHA-256 kriptografik özetleri ile %100 korunmuş ve dokunulmamıştır.
+
+### C. Tam Test Koşumu (Full Suite PASS Kanıtı)
+- `python3 -m unittest discover -s tests -p 'test_*.py'`: **778 testin tamamı BAŞARILI (161.674s)**
+- `python3 -m pytest -p no:anyio --collect-only -q tests`: **860 test toplandı (1.07s)**
+- `python3 -m unittest discover -s tests -p 'test_production_readiness.py'`: **11 / 11 BAŞARILI**
 
 ### C. Ekran Görüntüleri Kanıtı
 

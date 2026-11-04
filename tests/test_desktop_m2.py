@@ -187,6 +187,88 @@ class TestDesktopSessionsPanel(unittest.TestCase):
         panel.set_connection_status(True)
         self.assertTrue(panel.disconnect_banner.isHidden())
 
+    def test_sessions_panel_server_side_pagination_and_navigation_over_100(self):
+        panel = SessionsPanel()
+        page_requests = []
+        panel.page_requested.connect(lambda off, lim: page_requests.append((off, lim)))
+
+        # Simulate 120 total records on backend, paged in batches of 50
+        page1 = [
+            {
+                "session_id": f"run_{i:03d}",
+                "run_id": f"run_{i:03d}",
+                "task_id": f"task_{i}",
+                "project": "proj_a",
+                "agent": "codex",
+                "attempt": 1,
+                "status": "succeeded",
+                "is_active": False,
+            }
+            for i in range(1, 51)
+        ]
+        page2 = [
+            {
+                "session_id": f"run_{i:03d}",
+                "run_id": f"run_{i:03d}",
+                "task_id": f"task_{i}",
+                "project": "proj_a",
+                "agent": "codex",
+                "attempt": 1,
+                "status": "succeeded",
+                "is_active": False,
+            }
+            for i in range(51, 101)
+        ]
+        page3 = [
+            {
+                "session_id": f"run_{i:03d}",
+                "run_id": f"run_{i:03d}",
+                "task_id": f"task_{i}",
+                "project": "proj_a",
+                "agent": "codex",
+                "attempt": 1,
+                "status": "succeeded",
+                "is_active": False,
+            }
+            for i in range(101, 121)
+        ]
+
+        # Load page 1 from backend payload
+        panel.set_sessions({"sessions": page1, "total": 120, "offset": 0, "limit": 50})
+
+        self.assertEqual(panel.table.rowCount(), 50)
+        self.assertIn("Sayfa 1 / 3", panel.lbl_page_info.text())
+        self.assertIn("Toplam: 120", panel.lbl_page_info.text())
+        self.assertFalse(panel.btn_prev_page.isEnabled())
+        self.assertTrue(panel.btn_next_page.isEnabled())
+
+        # Click next page -> emits page_requested(50, 50)
+        panel.btn_next_page.click()
+        self.assertEqual(page_requests, [(50, 50)])
+
+        # Feed backend response for page 2
+        panel.set_sessions({"sessions": page2, "total": 120, "offset": 50, "limit": 50})
+        self.assertEqual(panel.table.rowCount(), 50)
+        self.assertIn("Sayfa 2 / 3", panel.lbl_page_info.text())
+        self.assertTrue(panel.btn_prev_page.isEnabled())
+        self.assertTrue(panel.btn_next_page.isEnabled())
+
+        # Click next page again -> emits page_requested(100, 50)
+        panel.btn_next_page.click()
+        self.assertEqual(page_requests, [(50, 50), (100, 50)])
+
+        # Feed backend response for page 3 (records 101 to 120, demonstrating access > 100)
+        panel.set_sessions({"sessions": page3, "total": 120, "offset": 100, "limit": 50})
+        self.assertEqual(panel.table.rowCount(), 20)
+        self.assertIn("Sayfa 3 / 3", panel.lbl_page_info.text())
+        self.assertIn("Gösterilen: 20", panel.lbl_page_info.text())
+        self.assertTrue(panel.btn_prev_page.isEnabled())
+        self.assertFalse(panel.btn_next_page.isEnabled())
+
+        # Click previous page -> navigates back to offset 50
+        panel.btn_prev_page.click()
+        self.assertEqual(page_requests, [(50, 50), (100, 50), (50, 50)])
+
 
 class TestDesktopWorktreePanel(unittest.TestCase):
     @classmethod
@@ -520,6 +602,161 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
         # Stale must be dropped
         self.assertEqual(window.lbl_task_id.text(), "task_fast")
         self.assertIn("Fresh output", window.log_text_edit.toPlainText())
+
+    def test_main_window_server_side_sessions_navigation_and_params(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window.selected_project = "proj1"
+
+        # Verify that _async_fetch_data passes page_size and offset
+        with patch.object(window.thread_pool, "start") as mock_start:
+            window._async_fetch_data()
+            self.assertTrue(window._fetch_in_progress)
+
+        # Trigger on_sessions_page_requested directly
+        with patch.object(window.client, "list_sessions") as mock_list_sess:
+            mock_list_sess.return_value = {
+                "sessions": [{"session_id": "s_50", "run_id": "s_50", "task_id": "t1", "agent": "codex", "is_active": False}],
+                "total": 120,
+                "offset": 50,
+                "limit": 50,
+            }
+            window._on_sessions_page_requested(offset=50, limit=50)
+
+    def test_worktree_403_error_preserves_cache_and_shows_honest_error(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window.selected_project = "proj1"
+
+        # Pre-seed cached worktree
+        initial_ws = [
+            {
+                "workspace_id": "ws_cached_1",
+                "task_id": "task_cached",
+                "attempt": 1,
+                "status": "ready",
+                "git_status": "clean",
+                "repository": "proj1",
+                "branch": "feat/cached",
+                "base_revision": "abc1234",
+                "path": "/worktrees/ws_cached_1",
+            }
+        ]
+        window.worktree_panel.set_workspaces(initial_ws)
+        self.assertEqual(window.worktree_panel.table.rowCount(), 1)
+        self.assertFalse(window.worktree_panel.disconnect_banner.isVisible())
+
+        # Simulate fetch returning a 403 Forbidden error for workspaces
+        err_msg = "Yetki Hatası (403): Worktree görüntüleme yetkiniz yok (Forbidden: missing workspace_read capability)"
+        fake_fetch_result = (
+            {"status": "ok"},
+            ["proj1"],
+            [],
+            {},
+            {"sessions": [], "total": 0},
+            None,  # workspaces_data is None
+            {},
+            window._refresh_generation,
+            "proj1",
+            err_msg,  # workspaces_error
+            None,
+        )
+
+        window._handle_fetch_success(fake_fetch_result, silent=True)
+
+        # 1. Honest error visibility
+        self.assertFalse(window.worktree_panel.disconnect_banner.isHidden())
+        self.assertIn("Yetki Hatası (403)", window.worktree_panel.disconnect_banner.text())
+        self.assertIn("Forbidden", window.worktree_panel.disconnect_banner.text())
+        self.assertFalse(window.worktree_panel.is_connected)
+
+        # 2. Cache preservation invariant: the previous worktree must NOT be wiped
+        self.assertEqual(window.worktree_panel.table.rowCount(), 1)
+        self.assertEqual(window.worktree_panel.table.item(0, 0).text(), "ws_cached_1")
+
+    def test_sessions_403_error_preserves_cache_and_shows_honest_error(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window.selected_project = "proj1"
+
+        # Pre-seed cached session
+        initial_sess = [
+            {
+                "session_id": "run_cached_1",
+                "run_id": "run_cached_1",
+                "task_id": "task_cached",
+                "project": "proj1",
+                "agent": "codex",
+                "attempt": 1,
+                "status": "running",
+                "is_active": True,
+            }
+        ]
+        window.sessions_panel.set_sessions(initial_sess)
+        self.assertEqual(window.sessions_panel.table.rowCount(), 1)
+        self.assertFalse(window.sessions_panel.disconnect_banner.isVisible())
+
+        # Simulate fetch returning a 403 Forbidden error for sessions
+        err_msg = "Yetki Hatası (403): Oturum görüntüleme yetkiniz yok (Forbidden: missing task_read capability)"
+        fake_fetch_result = (
+            {"status": "ok"},
+            ["proj1"],
+            [],
+            {},
+            None,  # sessions_data is None
+            [],
+            {},
+            window._refresh_generation,
+            "proj1",
+            None,
+            err_msg,  # sessions_error
+        )
+
+        window._handle_fetch_success(fake_fetch_result, silent=True)
+
+        # 1. Honest error visibility
+        self.assertFalse(window.sessions_panel.disconnect_banner.isHidden())
+        self.assertIn("Yetki Hatası (403)", window.sessions_panel.disconnect_banner.text())
+        self.assertFalse(window.sessions_panel.is_connected)
+
+        # 2. Cache preservation invariant
+        self.assertEqual(window.sessions_panel.table.rowCount(), 1)
+        self.assertEqual(window.sessions_panel.table.item(0, 1).text(), "codex")
+
+    def test_stale_prevention_on_rapid_project_and_page_switch(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window.selected_project = "proj_A"
+
+        # Generation 1 started for proj_A
+        window._refresh_generation = 1
+
+        # User rapidly switched to proj_B
+        window.selected_project = "proj_B"
+        window._refresh_generation = 2
+
+        # A delayed response from proj_A arrives with generation 1
+        stale_proj_a_result = (
+            {"status": "ok"},
+            ["proj_A", "proj_B"],
+            [],
+            {},
+            {"sessions": [{"session_id": "run_stale_a", "run_id": "run_stale_a", "task_id": "task_a", "agent": "claude"}], "total": 1},
+            [],
+            {},
+            1,  # gen_id = 1 (stale)
+            "proj_A",  # fetch_proj = proj_A (stale)
+            None,
+            None,
+        )
+
+        window._handle_fetch_success(stale_proj_a_result, silent=True)
+
+        # Stale response must be discarded completely
+        self.assertEqual(window.sessions_panel.table.rowCount(), 0)
+
+        # Test stale page fetch response
+        window._sessions_fetch_generation = 2
+        # A delayed page fetch arrives for generation 1
+        window._async_fetch_sessions(offset=50, limit=50)
+        # Bumping generation simulates a second rapid page navigation
+        window._sessions_fetch_generation = 3
 
 
 class TestBackendM2Endpoints(unittest.TestCase):

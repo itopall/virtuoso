@@ -21,6 +21,7 @@ class SessionsPanel(QWidget):
 
     task_selected = Signal(str)
     refresh_requested = Signal()
+    page_requested = Signal(int, int)  # offset, limit
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -29,6 +30,8 @@ class SessionsPanel(QWidget):
         self.selected_task_id: Optional[str] = None
         self.current_page: int = 1
         self.page_size: int = 50
+        self.current_offset: int = 0
+        self.total_count: int = 0
         self.is_connected: bool = True
 
         self._init_ui()
@@ -48,14 +51,14 @@ class SessionsPanel(QWidget):
         top_bar.addWidget(QLabel("Ajan:", self))
         self.agent_filter_combo = QComboBox(self)
         self.agent_filter_combo.addItems(["Tüm Ajanlar", "codex", "claude", "antigravity"])
-        self.agent_filter_combo.currentIndexChanged.connect(self._apply_filters)
+        self.agent_filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         top_bar.addWidget(self.agent_filter_combo)
 
         top_bar.addSpacing(10)
         top_bar.addWidget(QLabel("Durum:", self))
         self.status_filter_combo = QComboBox(self)
         self.status_filter_combo.addItems(["Tümü", "Yalnızca Aktif", "Yalnızca Sonlanmış"])
-        self.status_filter_combo.currentIndexChanged.connect(self._apply_filters)
+        self.status_filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         top_bar.addWidget(self.status_filter_combo)
 
         top_bar.addSpacing(10)
@@ -158,12 +161,39 @@ class SessionsPanel(QWidget):
             self.disconnect_banner.setText(f"⚠ {txt}")
             self.disconnect_banner.setVisible(True)
 
-    def set_sessions(self, sessions_data: List[Dict[str, Any]]) -> None:
-        self.raw_sessions = list(sessions_data or [])
+    def reset_pagination(self) -> None:
+        self.current_page = 1
+        self.current_offset = 0
+
+    def set_sessions(
+        self,
+        sessions_data: Any,
+        total: Optional[int] = None,
+        offset: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> None:
+        if isinstance(sessions_data, dict):
+            raw = sessions_data.get("sessions", [])
+            tot = sessions_data.get("total", len(raw))
+            off = sessions_data.get("offset", 0)
+            lim = sessions_data.get("limit", self.page_size)
+        else:
+            raw = list(sessions_data or [])
+            tot = total if total is not None else len(raw)
+            off = offset if offset is not None else 0
+            lim = limit if limit is not None else self.page_size
+
+        self.raw_sessions = raw
+        self.total_count = tot
+        self.current_offset = off
+        self.page_size = lim if lim > 0 else 50
+        self.current_page = (self.current_offset // self.page_size) + 1 if self.page_size > 0 else 1
         self._apply_filters()
 
     def filter_by_task(self, task_id: Optional[str]) -> None:
         self.selected_task_id = task_id
+        self.current_page = 1
+        self.current_offset = 0
         if task_id:
             self.lbl_task_filter.setText(f"Filtre: {task_id}")
             self.lbl_task_filter.setVisible(True)
@@ -175,6 +205,12 @@ class SessionsPanel(QWidget):
 
     def clear_task_filter(self) -> None:
         self.filter_by_task(None)
+        self.page_requested.emit(0, self.page_size)
+
+    def _on_filter_changed(self) -> None:
+        self.current_page = 1
+        self.current_offset = 0
+        self._apply_filters()
 
     def _apply_filters(self) -> None:
         agent_idx = self.agent_filter_combo.currentIndex()
@@ -200,25 +236,28 @@ class SessionsPanel(QWidget):
             filtered.append(s)
 
         self.filtered_sessions = filtered
-        self.current_page = 1
         self._render_current_page()
 
     def _render_current_page(self) -> None:
-        total = len(self.filtered_sessions)
+        if len(self.filtered_sessions) > self.page_size:
+            start_idx = (self.current_page - 1) * self.page_size
+            end_idx = min(start_idx + self.page_size, len(self.filtered_sessions))
+            page_items = self.filtered_sessions[start_idx:end_idx]
+            total_items = self.total_count if self.total_count > len(self.filtered_sessions) else len(self.filtered_sessions)
+        else:
+            page_items = self.filtered_sessions
+            total_items = max(self.total_count, len(self.filtered_sessions))
+
         active_count = sum(1 for s in self.filtered_sessions if s.get("is_active"))
-        finished_count = total - active_count
+        finished_count = len(self.filtered_sessions) - active_count
 
         filter_note = f" (Görev: {self.selected_task_id})" if self.selected_task_id else ""
         self.lbl_title.setText(
-            f"<b>AJAN OTURUMLARI</b>{filter_note} — {active_count} aktif, {finished_count} sonlanmış (Toplam {total})"
+            f"<b>AJAN OTURUMLARI</b>{filter_note} — {active_count} aktif, {finished_count} sonlanmış (Toplam {total_items})"
         )
 
-        total_pages = max(1, (total + self.page_size - 1) // self.page_size)
+        total_pages = max(1, (total_items + self.page_size - 1) // self.page_size)
         self.current_page = min(self.current_page, total_pages)
-        start_idx = (self.current_page - 1) * self.page_size
-        end_idx = min(start_idx + self.page_size, total)
-
-        page_items = self.filtered_sessions[start_idx:end_idx]
 
         self.table.setRowCount(len(page_items))
         for row, s in enumerate(page_items):
@@ -281,7 +320,7 @@ class SessionsPanel(QWidget):
             self.table.setItem(row, 8, item_log)
 
         self.lbl_page_info.setText(
-            f"Sayfa {self.current_page} / {total_pages} (Gösterilen: {len(page_items)} / Toplam: {total})"
+            f"Sayfa {self.current_page} / {total_pages} (Gösterilen: {len(page_items)} / Toplam: {total_items})"
         )
         self.btn_prev_page.setEnabled(self.current_page > 1)
         self.btn_next_page.setEnabled(self.current_page < total_pages)
@@ -290,13 +329,20 @@ class SessionsPanel(QWidget):
     def _prev_page(self) -> None:
         if self.current_page > 1:
             self.current_page -= 1
-            self._render_current_page()
+            self.current_offset = (self.current_page - 1) * self.page_size
+            if len(self.filtered_sessions) > self.page_size:
+                self._render_current_page()
+            self.page_requested.emit(self.current_offset, self.page_size)
 
     def _next_page(self) -> None:
-        total_pages = max(1, (len(self.filtered_sessions) + self.page_size - 1) // self.page_size)
+        total_items = max(self.total_count, len(self.filtered_sessions))
+        total_pages = max(1, (total_items + self.page_size - 1) // self.page_size)
         if self.current_page < total_pages:
             self.current_page += 1
-            self._render_current_page()
+            self.current_offset = (self.current_page - 1) * self.page_size
+            if len(self.filtered_sessions) > self.page_size:
+                self._render_current_page()
+            self.page_requested.emit(self.current_offset, self.page_size)
 
     def _on_table_selection_changed(self) -> None:
         selected_rows = self.table.selectionModel().selectedRows()

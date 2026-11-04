@@ -63,6 +63,8 @@ class VirtuosoMainWindow(QMainWindow):
         # Concurrency & Race condition / Stale response guards
         self._fetch_in_progress: bool = False
         self._refresh_generation: int = 0
+        self._refresh_pending: bool = False
+        self._sessions_fetch_generation: int = 0
         self._task_request_id: int = 0
 
         self._init_ui()
@@ -142,6 +144,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.sessions_panel = SessionsPanel(self)
         self.sessions_panel.task_selected.connect(self._on_jump_to_task)
         self.sessions_panel.refresh_requested.connect(self.refresh_all)
+        self.sessions_panel.page_requested.connect(self._on_sessions_page_requested)
         self.center_tabs.addTab(self.sessions_panel, "🤖 Ajan Oturumları")
 
         # Tab 2: Worktree Management (M2)
@@ -376,7 +379,8 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _async_fetch_data(self, silent: bool = False) -> None:
         if self._fetch_in_progress:
-            # Polling backpressure: skip this cycle if a fetch is already in flight
+            # Polling backpressure: record that another refresh was requested
+            self._refresh_pending = True
             return
 
         self._refresh_generation += 1
@@ -384,6 +388,9 @@ class VirtuosoMainWindow(QMainWindow):
         self._fetch_in_progress = True
 
         selected_proj = self.selected_project
+        sessions_offset = self.sessions_panel.current_offset
+        sessions_limit = self.sessions_panel.page_size
+        sessions_task_id = self.sessions_panel.selected_task_id
 
         def fetch():
             health = self.client.health()
@@ -403,26 +410,57 @@ class VirtuosoMainWindow(QMainWindow):
                 except Exception as e:
                     dag_data = {"error": f"Bağlantı/Grafik Hatası: {str(e)}", "nodes": [], "edges": []}
 
-            sessions_data = {}
-            workspaces_data = []
-            pr_data = {}
+            sessions_data = None
+            sessions_error = None
             try:
-                sessions_data = self.client.list_sessions(project=selected_proj)
+                sessions_data = self.client.list_sessions(
+                    project=selected_proj,
+                    task_id=sessions_task_id,
+                    limit=sessions_limit,
+                    offset=sessions_offset,
+                )
+            except ApiError as ae:
+                detail_text = getattr(ae, "detail", getattr(ae, "message", str(ae)))
+                if ae.status_code == 403:
+                    sessions_error = f"Yetki Hatası (403): Oturum görüntüleme yetkiniz yok ({detail_text or 'Erişim reddedildi'})"
+                else:
+                    sessions_error = f"API Hatası ({ae.status_code}): {detail_text}"
             except Exception as e:
-                sessions_data = {"sessions": [], "error": str(e)}
+                sessions_error = f"Oturum Listeleme Hatası: {str(e)}"
 
+            workspaces_data = None
+            workspaces_error = None
             try:
                 workspaces_data = self.client.list_workspaces(project=selected_proj)
+            except ApiError as ae:
+                detail_text = getattr(ae, "detail", getattr(ae, "message", str(ae)))
+                if ae.status_code == 403:
+                    workspaces_error = f"Yetki Hatası (403): Worktree görüntüleme yetkiniz yok ({detail_text or 'Erişim reddedildi'})"
+                else:
+                    workspaces_error = f"API Hatası ({ae.status_code}): {detail_text}"
             except Exception as e:
-                workspaces_data = []
+                workspaces_error = f"Worktree Listeleme Hatası: {str(e)}"
 
+            pr_data = {}
             if selected_proj:
                 try:
                     pr_data = self.client.get_project_prs_and_reviews(selected_proj)
                 except Exception as e:
                     pr_data = {"error": str(e), "provider_status": {"available": False, "message": str(e)}}
 
-            return health, projects, tasks, dag_data, sessions_data, workspaces_data, pr_data, gen_id
+            return (
+                health,
+                projects,
+                tasks,
+                dag_data,
+                sessions_data,
+                workspaces_data,
+                pr_data,
+                gen_id,
+                selected_proj,
+                workspaces_error,
+                sessions_error,
+            )
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(lambda res: self._handle_fetch_success(res, silent))
@@ -435,13 +473,19 @@ class VirtuosoMainWindow(QMainWindow):
         projects = result[1]
         tasks = result[2]
         dag_data = result[3] if len(result) > 3 else {}
-        sessions_data = result[4] if len(result) > 4 else {}
-        workspaces_data = result[5] if len(result) > 5 else []
+        sessions_data = result[4] if len(result) > 4 else None
+        workspaces_data = result[5] if len(result) > 5 else None
         pr_data = result[6] if len(result) > 6 else {}
-        gen_id = result[7] if len(result) > 7 else (result[4] if len(result) == 5 else self._refresh_generation)
+        gen_id = result[7] if len(result) > 7 else self._refresh_generation
+        fetch_proj = result[8] if len(result) > 8 else self.selected_project
+        workspaces_error = result[9] if len(result) > 9 else None
+        sessions_error = result[10] if len(result) > 10 else None
 
-        # Stale response guard
-        if gen_id != self._refresh_generation:
+        # Stale response guard: check generation and project mismatch
+        if gen_id != self._refresh_generation or fetch_proj != self.selected_project:
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self._async_fetch_data(silent=True)
             return
 
         self.projects = projects
@@ -453,14 +497,28 @@ class VirtuosoMainWindow(QMainWindow):
         self.status_indicator.setStyleSheet("font-weight: bold; color: #28a745;")
 
         # Update M2 operator views
-        if isinstance(sessions_data, dict):
-            self.sessions_panel.set_sessions(sessions_data.get("sessions", []))
-        elif isinstance(sessions_data, list):
-            self.sessions_panel.set_sessions(sessions_data)
-        self.sessions_panel.set_connection_status(True)
+        if sessions_error is not None:
+            self.sessions_panel.set_connection_status(False, message=sessions_error)
+            self.status_bar.showMessage(sessions_error, 5000)
+        else:
+            if isinstance(sessions_data, dict):
+                self.sessions_panel.set_sessions(
+                    sessions_data.get("sessions", []),
+                    total=sessions_data.get("total"),
+                    offset=sessions_data.get("offset", self.sessions_panel.current_offset),
+                    limit=sessions_data.get("limit", self.sessions_panel.page_size),
+                )
+            elif isinstance(sessions_data, list):
+                self.sessions_panel.set_sessions(sessions_data)
+            self.sessions_panel.set_connection_status(True)
 
-        self.worktree_panel.set_workspaces(workspaces_data or [])
-        self.worktree_panel.set_connection_status(True)
+        if workspaces_error is not None:
+            # Preserve existing worktrees cache; never wipe with empty list on error!
+            self.worktree_panel.set_connection_status(False, message=workspaces_error)
+            self.status_bar.showMessage(workspaces_error, 5000)
+        else:
+            self.worktree_panel.set_workspaces(workspaces_data or [])
+            self.worktree_panel.set_connection_status(True)
 
         if isinstance(pr_data, dict):
             self.pr_panel.set_pr_data(pr_data)
@@ -511,6 +569,10 @@ class VirtuosoMainWindow(QMainWindow):
         if not silent:
             self.status_bar.showMessage(f"Güncellendi: {len(self.projects)} proje, {len(self.tasks_cache)} görev", 3000)
 
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._async_fetch_data(silent=True)
+
     def _handle_fetch_error(self, error_message: str, silent: bool) -> None:
         self._fetch_in_progress = False
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
@@ -523,6 +585,10 @@ class VirtuosoMainWindow(QMainWindow):
         self.worktree_panel.set_connection_status(False, error_message)
         self.pr_panel.set_connection_status(False, error_message)
 
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._async_fetch_data(silent=True)
+
         if not silent:
             QMessageBox.warning(
                 self,
@@ -531,8 +597,75 @@ class VirtuosoMainWindow(QMainWindow):
                 "Lütfen daemon/servisin arka planda çalıştığını kontrol edin (start_system.sh veya server.py)."
             )
 
+    def _on_sessions_page_requested(self, offset: int, limit: int) -> None:
+        self._async_fetch_sessions(offset, limit)
+
+    def _async_fetch_sessions(self, offset: int, limit: int) -> None:
+        self._sessions_fetch_generation += 1
+        sess_gen = self._sessions_fetch_generation
+        selected_proj = self.selected_project
+        task_id = self.sessions_panel.selected_task_id
+
+        def fetch():
+            try:
+                data = self.client.list_sessions(
+                    project=selected_proj,
+                    task_id=task_id,
+                    limit=limit,
+                    offset=offset,
+                )
+                return data, None
+            except ApiError as ae:
+                detail_text = getattr(ae, "detail", getattr(ae, "message", str(ae)))
+                if ae.status_code == 403:
+                    err_msg = f"Yetki Hatası (403): Oturum görüntüleme yetkiniz yok ({detail_text or 'Erişim reddedildi'})"
+                else:
+                    err_msg = f"API Hatası ({ae.status_code}): {detail_text}"
+                return None, err_msg
+            except Exception as e:
+                return None, f"Oturum Listeleme Hatası: {str(e)}"
+
+        def on_success(res):
+            data, err = res
+            if sess_gen != self._sessions_fetch_generation:
+                return
+            if selected_proj != self.selected_project:
+                return
+            if err is not None:
+                self.sessions_panel.set_connection_status(False, message=err)
+                self.status_bar.showMessage(err, 5000)
+                return
+
+            if isinstance(data, dict):
+                self.sessions_panel.set_sessions(
+                    data.get("sessions", []),
+                    total=data.get("total"),
+                    offset=data.get("offset", offset),
+                    limit=data.get("limit", limit),
+                )
+            elif isinstance(data, list):
+                self.sessions_panel.set_sessions(data, offset=offset, limit=limit)
+            self.sessions_panel.set_connection_status(True)
+
+        def on_error(err_msg, trace):
+            if sess_gen != self._sessions_fetch_generation:
+                return
+            if selected_proj != self.selected_project:
+                return
+            self.sessions_panel.set_connection_status(False, message=err_msg)
+
+        worker = AsyncWorker(fetch)
+        worker.signals.result.connect(on_success)
+        worker.signals.error.connect(on_error)
+        self.thread_pool.start(worker)
+
     def _on_project_changed(self) -> None:
         self.selected_project = self.project_combo.currentData()
+        self.sessions_panel.reset_pagination()
+        self.worktree_panel.reset_pagination()
+        self._sessions_fetch_generation += 1
+        self._refresh_generation += 1
+        self._fetch_in_progress = False
         self.refresh_all()
 
     def _populate_tree(self) -> None:
@@ -593,6 +726,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.center_tabs.setCurrentIndex(1)
         if self.selected_task_id:
             self.sessions_panel.filter_by_task(self.selected_task_id)
+            self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
     def _jump_to_current_worktree(self) -> None:
         self.center_tabs.setCurrentIndex(2)
@@ -640,6 +774,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         if self.selected_project:
             self._async_load_task_detail(self.selected_project, task_id)
+            self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
     def _on_dag_node_selected(self, task_id: str) -> None:
         """Handle user clicking a node on the visual DAG."""
