@@ -1,4 +1,4 @@
-"""Main window of Virtuoso Desktop (PySide6 M1b Operations & Visual DAG)."""
+"""Main window of Virtuoso Desktop (PySide6 M1b / M2 Operations & Unified Operator Screen)."""
 
 import os
 from typing import Any, Dict, List, Optional
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -29,7 +30,10 @@ from PySide6.QtWidgets import (
 from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
 from .dag_view import DagPanel
 from .dialogs import PublishDialog, ReworkDialog
+from .pr_review_view import PRReviewPanel
+from .sessions_view import SessionsPanel
 from .worker import AsyncWorker
+from .worktree_view import WorktreePanel
 
 
 class VirtuosoMainWindow(QMainWindow):
@@ -74,9 +78,9 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _init_ui(self) -> None:
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
-        self.setWindowTitle(f"Virtuoso Desktop [M1b] - Daemon: {target_str}")
-        self.resize(1200, 780)
-        self.setMinimumSize(950, 650)
+        self.setWindowTitle(f"Virtuoso Desktop [M2] - Daemon: {target_str}")
+        self.resize(1280, 820)
+        self.setMinimumSize(980, 680)
 
         central_widget = QWidget(self)
         self.setCentralWidget(central_widget)
@@ -105,7 +109,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         main_layout.addLayout(header_bar)
 
-        # 2. Main Vertical Splitter: Top (3 panels: Tree | DAG | Details) / Bottom (Logs)
+        # 2. Main Vertical Splitter: Top (3 panels: Tree | Multi-View Tabs | Details) / Bottom (Logs)
         vertical_splitter = QSplitter(Qt.Vertical, self)
         vertical_splitter.setChildrenCollapsible(False)
 
@@ -126,15 +130,33 @@ class VirtuosoMainWindow(QMainWindow):
         left_layout.addWidget(self.tree_widget)
         top_splitter.addWidget(left_widget)
 
-        # --- Center Panel: Visual DAG (Qt Graphics View M1b) ---
-        center_widget = QWidget(self)
-        center_layout = QVBoxLayout(center_widget)
-        center_layout.setContentsMargins(0, 0, 0, 0)
+        # --- Center Panel: Unified Multi-View Tabs (DAG, Sessions, Worktrees, PR Reviews) ---
+        self.center_tabs = QTabWidget(self)
 
+        # Tab 0: Visual DAG (M1b)
         self.dag_panel = DagPanel(self)
-        self.dag_panel.task_selected.connect(self._on_dag_node_selected)
-        center_layout.addWidget(self.dag_panel)
-        top_splitter.addWidget(center_widget)
+        self.dag_panel.task_selected.connect(self._on_jump_to_task)
+        self.center_tabs.addTab(self.dag_panel, "📊 Görsel DAG")
+
+        # Tab 1: Agent Sessions (M2)
+        self.sessions_panel = SessionsPanel(self)
+        self.sessions_panel.task_selected.connect(self._on_jump_to_task)
+        self.sessions_panel.refresh_requested.connect(self.refresh_all)
+        self.center_tabs.addTab(self.sessions_panel, "🤖 Ajan Oturumları")
+
+        # Tab 2: Worktree Management (M2)
+        self.worktree_panel = WorktreePanel(self)
+        self.worktree_panel.task_selected.connect(self._on_jump_to_task)
+        self.worktree_panel.refresh_requested.connect(self.refresh_all)
+        self.center_tabs.addTab(self.worktree_panel, "📁 Worktree Yönetimi")
+
+        # Tab 3: PR Review Panel (M2)
+        self.pr_panel = PRReviewPanel(self)
+        self.pr_panel.task_selected.connect(self._on_jump_to_task)
+        self.pr_panel.refresh_requested.connect(self.refresh_all)
+        self.center_tabs.addTab(self.pr_panel, "🔀 PR & İnceleme")
+
+        top_splitter.addWidget(self.center_tabs)
 
         # --- Right Panel: Task Details & Live Agent Sessions & Decisions ---
         right_widget = QWidget(self)
@@ -173,6 +195,31 @@ class VirtuosoMainWindow(QMainWindow):
         self.form_layout.addRow("Hata Özeti:", self.lbl_error)
 
         right_layout.addWidget(detail_group)
+
+        # Operator Quick Jump Navigation Bar
+        nav_group = QGroupBox("GÖREV BAĞLANTILARI VE GEÇİŞ", self)
+        nav_layout = QHBoxLayout(nav_group)
+
+        self.btn_nav_dag = QPushButton("📊 DAG", self)
+        self.btn_nav_dag.clicked.connect(lambda: self.center_tabs.setCurrentIndex(0))
+        nav_layout.addWidget(self.btn_nav_dag)
+
+        self.btn_nav_session = QPushButton("🤖 Oturum", self)
+        self.btn_nav_session.setEnabled(False)
+        self.btn_nav_session.clicked.connect(self._jump_to_current_session)
+        nav_layout.addWidget(self.btn_nav_session)
+
+        self.btn_nav_worktree = QPushButton("📁 Worktree", self)
+        self.btn_nav_worktree.setEnabled(False)
+        self.btn_nav_worktree.clicked.connect(self._jump_to_current_worktree)
+        nav_layout.addWidget(self.btn_nav_worktree)
+
+        self.btn_nav_pr = QPushButton("🔀 PR & Review", self)
+        self.btn_nav_pr.setEnabled(False)
+        self.btn_nav_pr.clicked.connect(self._jump_to_current_pr)
+        nav_layout.addWidget(self.btn_nav_pr)
+
+        right_layout.addWidget(nav_group)
 
         # Plan Actions Box
         self.plan_group = QGroupBox("PLAN AKSİYONLARI", self)
@@ -233,8 +280,8 @@ class VirtuosoMainWindow(QMainWindow):
         right_layout.addStretch()
         top_splitter.addWidget(right_widget)
 
-        # Splitter sizing (Tree 22% : DAG 48% : Detail/Review 30%)
-        top_splitter.setSizes([260, 520, 380])
+        # Splitter sizing (Tree 20% : Multi-View Tabs 52% : Detail/Review 28%)
+        top_splitter.setSizes([260, 560, 380])
         vertical_splitter.addWidget(top_splitter)
 
         # --- Bottom Panel: Logs Viewer (M1b Read-Only Terminal-like Log Viewer) ---
@@ -328,6 +375,10 @@ class VirtuosoMainWindow(QMainWindow):
             self._async_load_task_detail(self.selected_project, self.selected_task_id)
 
     def _async_fetch_data(self, silent: bool = False) -> None:
+        if self._fetch_in_progress:
+            # Polling backpressure: skip this cycle if a fetch is already in flight
+            return
+
         self._refresh_generation += 1
         gen_id = self._refresh_generation
         self._fetch_in_progress = True
@@ -343,14 +394,35 @@ class VirtuosoMainWindow(QMainWindow):
                 try:
                     dag_data = self.client.get_project_dag(selected_proj)
                 except ApiError as ae:
+                    detail_text = getattr(ae, "detail", getattr(ae, "message", str(ae)))
                     if ae.status_code == 403:
-                        err_msg = f"Yetki Hatası (403): DAG görüntüleme yetkiniz yok ({ae.message or 'Erişim reddedildi'})"
+                        err_msg = f"Yetki Hatası (403): DAG görüntüleme yetkiniz yok ({detail_text or 'Erişim reddedildi'})"
                     else:
-                        err_msg = f"API Hatası ({ae.status_code}): {ae.message}"
+                        err_msg = f"API Hatası ({ae.status_code}): {detail_text}"
                     dag_data = {"error": err_msg, "status_code": ae.status_code, "nodes": [], "edges": []}
                 except Exception as e:
                     dag_data = {"error": f"Bağlantı/Grafik Hatası: {str(e)}", "nodes": [], "edges": []}
-            return health, projects, tasks, dag_data, gen_id
+
+            sessions_data = {}
+            workspaces_data = []
+            pr_data = {}
+            try:
+                sessions_data = self.client.list_sessions(project=selected_proj)
+            except Exception as e:
+                sessions_data = {"sessions": [], "error": str(e)}
+
+            try:
+                workspaces_data = self.client.list_workspaces(project=selected_proj)
+            except Exception as e:
+                workspaces_data = []
+
+            if selected_proj:
+                try:
+                    pr_data = self.client.get_project_prs_and_reviews(selected_proj)
+                except Exception as e:
+                    pr_data = {"error": str(e), "provider_status": {"available": False, "message": str(e)}}
+
+            return health, projects, tasks, dag_data, sessions_data, workspaces_data, pr_data, gen_id
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(lambda res: self._handle_fetch_success(res, silent))
@@ -359,9 +431,14 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _handle_fetch_success(self, result: tuple, silent: bool) -> None:
         self._fetch_in_progress = False
-        health, projects, tasks = result[0], result[1], result[2]
+        health = result[0]
+        projects = result[1]
+        tasks = result[2]
         dag_data = result[3] if len(result) > 3 else {}
-        gen_id = result[4] if len(result) > 4 else self._refresh_generation
+        sessions_data = result[4] if len(result) > 4 else {}
+        workspaces_data = result[5] if len(result) > 5 else []
+        pr_data = result[6] if len(result) > 6 else {}
+        gen_id = result[7] if len(result) > 7 else (result[4] if len(result) == 5 else self._refresh_generation)
 
         # Stale response guard
         if gen_id != self._refresh_generation:
@@ -374,6 +451,20 @@ class VirtuosoMainWindow(QMainWindow):
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"● Connected ({target_str})")
         self.status_indicator.setStyleSheet("font-weight: bold; color: #28a745;")
+
+        # Update M2 operator views
+        if isinstance(sessions_data, dict):
+            self.sessions_panel.set_sessions(sessions_data.get("sessions", []))
+        elif isinstance(sessions_data, list):
+            self.sessions_panel.set_sessions(sessions_data)
+        self.sessions_panel.set_connection_status(True)
+
+        self.worktree_panel.set_workspaces(workspaces_data or [])
+        self.worktree_panel.set_connection_status(True)
+
+        if isinstance(pr_data, dict):
+            self.pr_panel.set_pr_data(pr_data)
+        self.pr_panel.set_connection_status(True)
 
         # Update project combo without clobbering selection
         current_data = self.project_combo.currentData()
@@ -426,6 +517,12 @@ class VirtuosoMainWindow(QMainWindow):
         self.status_indicator.setText(f"○ Disconnected ({target_str})")
         self.status_indicator.setStyleSheet("font-weight: bold; color: #dc3545;")
         self.status_bar.showMessage(f"Bağlantı hatası: {error_message}")
+
+        # Update connection status across all panels while preserving buffer/cache
+        self.sessions_panel.set_connection_status(False, error_message)
+        self.worktree_panel.set_connection_status(False, error_message)
+        self.pr_panel.set_connection_status(False, error_message)
+
         if not silent:
             QMessageBox.warning(
                 self,
@@ -492,25 +589,61 @@ class VirtuosoMainWindow(QMainWindow):
             return "[✕]"
         return "[-]"
 
-    def _on_dag_node_selected(self, task_id: str) -> None:
-        """Handle user clicking a node on the visual DAG."""
+    def _jump_to_current_session(self) -> None:
+        self.center_tabs.setCurrentIndex(1)
+        if self.selected_task_id:
+            self.sessions_panel.filter_by_task(self.selected_task_id)
+
+    def _jump_to_current_worktree(self) -> None:
+        self.center_tabs.setCurrentIndex(2)
+        if self.selected_task_id:
+            self.worktree_panel.filter_by_task(self.selected_task_id)
+
+    def _jump_to_current_pr(self) -> None:
+        self.center_tabs.setCurrentIndex(3)
+        if self.selected_task_id:
+            self.pr_panel.filter_by_task(self.selected_task_id)
+
+    def _on_jump_to_task(self, task_id: str) -> None:
+        """Universal synchronization across Tree, DAG, Sessions, Worktrees, PRs, and Details."""
         self.selected_task_id = task_id
 
         # Find matching item in tree and select it
+        found_project = None
         for i in range(self.tree_widget.topLevelItemCount()):
             proj_item = self.tree_widget.topLevelItem(i)
             for j in range(proj_item.childCount()):
                 child = proj_item.child(j)
                 data = child.data(0, Qt.UserRole)
                 if data and data.get("task_id") == task_id:
-                    self.selected_project = data["project"]
+                    found_project = data["project"]
+                    self.selected_project = found_project
                     self.tree_widget.blockSignals(True)
                     self.tree_widget.setCurrentItem(child)
                     self.tree_widget.blockSignals(False)
                     break
+            if found_project:
+                break
+
+        # Sync DAG node highlight
+        self.dag_panel.select_node(task_id)
+
+        # Sync filter in multi-view panels
+        self.sessions_panel.filter_by_task(task_id)
+        self.worktree_panel.filter_by_task(task_id)
+        self.pr_panel.filter_by_task(task_id)
+
+        # Enable navigation buttons
+        self.btn_nav_session.setEnabled(True)
+        self.btn_nav_worktree.setEnabled(True)
+        self.btn_nav_pr.setEnabled(True)
 
         if self.selected_project:
             self._async_load_task_detail(self.selected_project, task_id)
+
+    def _on_dag_node_selected(self, task_id: str) -> None:
+        """Handle user clicking a node on the visual DAG."""
+        self._on_jump_to_task(task_id)
 
     def _on_tree_selection_changed(self) -> None:
         items = self.tree_widget.selectedItems()
@@ -527,6 +660,16 @@ class VirtuosoMainWindow(QMainWindow):
 
         # Sync DAG node highlight
         self.dag_panel.select_node(task_id)
+
+        # Sync filter in multi-view panels
+        self.sessions_panel.filter_by_task(task_id)
+        self.worktree_panel.filter_by_task(task_id)
+        self.pr_panel.filter_by_task(task_id)
+
+        # Enable navigation buttons
+        self.btn_nav_session.setEnabled(True)
+        self.btn_nav_worktree.setEnabled(True)
+        self.btn_nav_pr.setEnabled(True)
 
         self._async_load_task_detail(project, task_id)
 
@@ -616,6 +759,11 @@ class VirtuosoMainWindow(QMainWindow):
             self.lbl_plan_info.setText("İlişkili bağımsız plan kaydı yok.")
             self.btn_approve_plan.setEnabled(False)
             self.btn_replan.setEnabled(False)
+
+        # Enable navigation buttons
+        self.btn_nav_session.setEnabled(True)
+        self.btn_nav_worktree.setEnabled(True)
+        self.btn_nav_pr.setEnabled(True)
 
         # Update Logs Viewer
         content = logs.get("content", "")

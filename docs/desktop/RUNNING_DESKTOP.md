@@ -1,6 +1,6 @@
-# Virtuoso Desktop [M1a / M1b] Çalıştırma ve Kurulum Kılavuzu
+# Virtuoso Desktop [M1a / M1b / M2] Çalıştırma ve Kurulum Kılavuzu
 
-Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kurulumunu, görsel operasyon katmanını (DAG), arka plan daemon/gateway bağlantısını ve test adımlarını açıklar.
+Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kurulumunu, görsel operasyon katmanını (DAG), ajan oturumlarını, izole Git worktree yönetimini, PR inceleme panelini, arka plan daemon/gateway bağlantısını ve test adımlarını açıklar.
 
 ---
 
@@ -70,7 +70,9 @@ Yeni bir terminal sekmesinde:
 
 ---
 
-## 4. Kullanım ve Temel Akışlar
+## 4. Kullanım ve Temel Operatör Akışları
+
+Virtuoso Desktop M2 ile arayüz operatörün tüm ihtiyaçlarını karşılayan tek merkezli bir operasyon ekranına dönüştürülmüştür:
 
 1. **Projeler ve Görev Listesi (Sol Panel):**
    - Sol taraftaki ağaç görünümünde projeler ve projeye ait görevler listelenir.
@@ -79,16 +81,16 @@ Yeni bir terminal sekmesinde:
      - `[!]` İnceleme Bekleyen (Review Pending / Succeeded)
      - `[>]` Çalışmakta olan (Running)
      - `[-]` Sırada / Engellenmiş (Queued / Blocked)
-2. **Görsel Bağımlılık Grafiği - DAG (Orta Panel):**
-   - PySide6 / Qt Graphics View üzerinde görev bağımlılıkları yönlü eğriler ve düğümlerle deterministik katmanlarda çizilir.
-   - Durum rozetleri ve renkleri (Queued, Running, Review Pending, Succeeded, Failed, Cancelled).
-   - **Tıklama ile Senkronizasyon:** Herhangi bir DAG düğümüne tıklandığında görev ağacı, görev detayı ve log paneli anında o göreve odaklanır.
-   - **Tolerans:** Planda döngü (cycle) veya eksik bağımlılık düğümü (missing node) tespit edildiğinde çökmeden sarı uyarı şeridi gösterilir.
-3. **Görev Detayı, Canlı Ajan Oturumu ve Plan Aksiyonları (Sağ Panel):**
+2. **Sekmeli Çoklu Operatör Görünümü (Orta Panel):**
+   - **Sekme 1 — Görsel DAG (M1b):** PySide6 / Qt Graphics View üzerinde görev bağımlılıkları yönlü eğriler ve düğümlerle deterministik katmanlarda çizilir. Düğüme tıklandığında görev ağacı, görev detayı ve log paneli anında o göreve odaklanır.
+   - **Sekme 2 — Ajan Oturumları (SessionsPanel, M2):** Codex, Claude, Antigravity vb. ajanların canlı ve sonlanmış oturumlarını listeler. Ajan adı, durum (`● AKTİF`, `✓ Başarılı`, `✕ Hata`), deneme (attempt), Run ID, zamanlar, bağlı workspace ve ConservativeContextRedactor ile sansürlenmiş son log/hata özetini gösterir. `➔ Göreve Git` butonu veya çift tıklama ile doğrudan göreve geçilir.
+   - **Sekme 3 — Worktree Yönetimi (WorktreePanel, M2):** İzole Git worktree çalışma alanlarını listeler. Repository, branch, base revision, generation, clean/dirty durumu ve dizin yolu gösterilir. Salt okunur güvenlik sınırı korunur (shell komutu oluşturulmaz/çalıştırılmaz, worktree'ler otomatik silinmez).
+   - **Sekme 4 — PR İnceleme Paneli (PRReviewPanel, M2):** GitHub Pull Request kayıtları ve kanonik operatör/advisory review geçmişini listeler. GitHub entegrasyonu yoksa açıkça *"Bağlanılamadı / Çevrimdışı"* durumu sunulur; sahte PR verisi üretilmez. İnceleme kararları (`Kabul`, `Rework`, `Red`), gerekçeler ve doğrulama özetleri şeffafça izlenir. UI'dan otomatik merge/publish yapılmaz.
+3. **Görev Detayı, Canlı Ajan Oturumu ve Geçiş Kısayolları (Sağ Panel):**
    - Görev seçildiğinde durum, canlı ajan (`codex`, `claude`, vb.), attempt, aktif Run ID, başlangıç/bitiş zamanları, çalışma alanı (worktree) ve hata özeti gösterilir.
-   - Eğer görev bir planla ilişkiliyse "Planı Onayla" veya "Revizyon İste" butonları kullanılabilir.
+   - **Geçiş Kısayolları:** `[📊 DAG]`, `[🤖 Oturum]`, `[📁 Worktree]`, `[🔀 PR & Review]` butonları ile seçili görevin ilgili sekmedeki kaydına anında odaklanılır.
    - **İnceleme ve Karar Verme:**
-     - Görev `REVIEW_PENDING` / `SUCCEEDED` durumundayken `Accept Task`, `Request Rework` (zorunlu gerekçe formu) ve `Reject Task` aksiyonları aktiftir.
+     - Görev `REVIEW_PENDING` durumundayken `Accept Task`, `Request Rework` (zorunlu gerekçe formu) ve `Reject Task` aksiyonları aktiftir.
      - **Publish Modal (Korumalı Yayınlama):** Ayrı ve korumalı modal pencere açar. Preflight kontrolü yapılmadan ve operatör onay kutusu işaretlenmeden yayınlama yapılamaz.
 4. **Görev ve Ajan Logları (Alt Panel):**
    - Seçili görevin attempt logları formatlanmış ve `ConservativeContextRedactor` ile hassas verilerden arındırılmış (redacted) olarak gösterilir.
@@ -98,8 +100,9 @@ Yeni bir terminal sekmesinde:
    - **Bağlantı Dayanıklılığı:** Daemon bağlantısı kesildiğinde log tamponu korunur; yeniden bağlanıldığında log akışı sürer.
 
 > [!IMPORTANT]
-> **Kapsam Dışı Beyanı (PTY):**
-> Gerçek PTY (pseudo-terminal) ve terminal komut çalıştırma yetkisi ilk aşamada **kapsam dışıdır**. Arayüzde *"● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)"* uyarısı açıkça gösterilir. Masaüstü istemcisine yeni terminal çalıştırma veya kabuk yetkisi verilmemiştir.
+> **Kapsam Dışı Beyanı ve Güvenlik Bariyerleri:**
+> 1. Gerçek PTY (pseudo-terminal) ve terminal komut çalıştırma yetkisi ilk aşamada **kapsam dışıdır**. Arayüzde *"● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)"* uyarısı açıkça gösterilir.
+> 2. Masaüstü istemcisinden asla doğrudan Git `merge`, `publish` veya `deploy` tetiklenmez. Token'lar loglara ve arayüze sızdırılmaz.
 
 ---
 
@@ -108,7 +111,7 @@ Yeni bir terminal sekmesinde:
 Masaüstü istemcisi, gateway uçları ve UI smoke testlerini çalıştırmak için:
 
 ```bash
-# Tüm masaüstü testleri (istemci, ağaç, DAG, diyaloglar, gateway uçları ve gerçek daemon E2E):
+# Tüm masaüstü testleri (M1b ve M2 operatör panelleri, filtreler, navigasyon, backend yetkilendirme):
 python3 -m unittest discover -s tests -p "test_desktop*.py"
 
 # Fixture verisi ile UI smoke ve ilk çizim ölçümü:
@@ -118,5 +121,5 @@ python3 scripts/benchmark_desktop.py
 python3 scripts/test_live_desktop_ubuntu.py [--offscreen]
 
 # Tam depo test paketini çalıştırmak için:
-python3 -m pytest -p no:anyio
+python3 -m unittest discover -s tests -p "test_*.py"
 ```

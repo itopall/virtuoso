@@ -741,7 +741,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.get("/workspaces")
-    def workspace_status(project: Optional[str] = None):
+    def workspace_status(
+        project: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ):
         try:
             if project:
                 _require(
@@ -751,12 +754,48 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             return {
                 "workspaces": [
                     item.to_dict()
-                    for item in coordination.list_workspaces(project)
+                    for item in coordination.list_workspaces(project, task_id=task_id)
                     if coordination.can(
                         principal, Capability.WORKSPACE_READ, item.project
                     )
                 ]
             }
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/sessions")
+    def list_sessions(
+        project: Optional[str] = None,
+        task_id: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ):
+        try:
+            return coordination.list_agent_sessions(
+                project,
+                principal=principal,
+                task_id=task_id,
+                limit=limit,
+                offset=offset,
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/projects/{project}/pull-requests")
+    def project_pull_requests(
+        project: str,
+        task_id: Optional[str] = None,
+    ):
+        try:
+            return coordination.get_project_pr_and_reviews(
+                project,
+                principal=principal,
+                task_id=task_id,
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:

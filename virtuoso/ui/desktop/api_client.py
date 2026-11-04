@@ -156,6 +156,57 @@ class DesktopApiClient:
         params = {"goal_id": goal_id} if goal_id else None
         return self.request("GET", f"/projects/{project}/dag", params=params)
 
+    def list_sessions(
+        self,
+        project: Optional[str] = None,
+        task_id: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Fetch canonical agent sessions, optionally filtered by project or task."""
+        params: Dict[str, Any] = {"limit": limit, "offset": offset}
+        if project:
+            params["project"] = project
+        if task_id:
+            params["task_id"] = task_id
+        res = self.request("GET", "/sessions", params=params)
+        if isinstance(res, dict):
+            return res
+        return {"sessions": [], "total": 0, "limit": limit, "offset": offset}
+
+    def list_workspaces(
+        self,
+        project: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch canonical isolated workspace / worktree records."""
+        params: Dict[str, Any] = {}
+        if project:
+            params["project"] = project
+        if task_id:
+            params["task_id"] = task_id
+        res = self.request("GET", "/workspaces", params=params or None)
+        if isinstance(res, dict) and "workspaces" in res:
+            return res["workspaces"]
+        return []
+
+    def get_project_prs_and_reviews(
+        self,
+        project: str,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch GitHub pull request records and canonical review history."""
+        params = {"task_id": task_id} if task_id else None
+        res = self.request("GET", f"/projects/{project}/pull-requests", params=params)
+        if isinstance(res, dict):
+            return res
+        return {
+            "project": project,
+            "provider_status": {"available": False, "reason": "invalid_response"},
+            "pull_requests": [],
+            "reviews": [],
+        }
+
     def accept_task(self, project: str, task_id: str) -> Dict[str, Any]:
         """Canonical review action: accept task."""
         return self.request("POST", f"/tasks/{project}/{task_id}/accept", data={})
