@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QFont, QColor
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,

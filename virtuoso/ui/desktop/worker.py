@@ -17,6 +17,8 @@ class WorkerSignals(QObject):
 class AsyncWorker(QRunnable):
     """Worker thread for non-blocking backend network calls."""
 
+    _active_workers = set()
+
     def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         super().__init__()
         self.fn = fn
@@ -24,6 +26,10 @@ class AsyncWorker(QRunnable):
         self.kwargs = kwargs
         self.signals = WorkerSignals()
         self.setAutoDelete(True)
+
+        # Retain reference to prevent premature Python GC before thread completion
+        AsyncWorker._active_workers.add(self)
+        self.signals.finished.connect(lambda: AsyncWorker._active_workers.discard(self))
 
     @Slot()
     def run(self) -> None:

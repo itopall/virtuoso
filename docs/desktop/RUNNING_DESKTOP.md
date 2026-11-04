@@ -10,6 +10,10 @@ Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kur
 - **Python Sürümü:** Python 3.10 veya üzeri
 - **Grafik / Ekran:** Fiziksel monitör veya headless/offscreen (`QT_QPA_PLATFORM=offscreen`)
 
+> [!NOTE]
+> Ubuntu üzerinde yerel X11 pencere yöneticisi kullanılıyorsa `libxcb-cursor0` sistem paketinin kurulu olması gerekebilir:
+> `sudo apt-get install -y libxcb-cursor0`
+
 ---
 
 ## 2. Kurulum Adımları

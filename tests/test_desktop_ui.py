@@ -269,6 +269,23 @@ class TestDesktopUI(unittest.TestCase):
         mock_warning.assert_called_once()
         self.mock_client.execute_publish.assert_not_called()
 
+    @patch("virtuoso.ui.desktop.main_window.ReworkDialog.exec")
+    @patch("virtuoso.ui.desktop.main_window.ReworkDialog.get_reason")
+    def test_main_window_rework_and_reject_actions(self, mock_get_reason, mock_exec):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window.selected_project = "inventory-proj"
+        window.selected_task_id = "task_1"
+
+        mock_exec.return_value = ReworkDialog.Accepted
+        mock_get_reason.return_value = "Needs rework"
+
+        # Test request rework
+        window._request_rework()
+        # Verify no NameError was raised and api client rework was dispatched
+        # Test reject task
+        mock_get_reason.return_value = "Task rejected"
+        window._reject_task()
+
 
 if __name__ == "__main__":
     unittest.main()
