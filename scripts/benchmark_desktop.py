@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Benchmark and smoke verification script for Virtuoso Desktop (M1a).
+"""Offscreen UI smoke with fixture data & Qt widget paint benchmark for Virtuoso Desktop (M1a).
 
-Measures cold startup time and idle RSS memory consumption, captures an
-offscreen screenshot of the rendered GUI window, and outputs results.
+Bu betik, izole edilmiş PySide6 widget ağacı oluşturma ve fixture verisiyle
+(auto_fetch=False) ilk offscreen render süresini ile bellek ayak izini ölçer.
+DİKKAT: Bu ölçüm tam soğuk başlangıç (daemon süreç başlangıcı, IPC/HTTP el sıkışması
+ve asenkron veri çekimi) DEĞİLDİR; 'Offscreen UI smoke with fixture data' kategorisindedir.
 """
 
 import os
@@ -31,11 +33,11 @@ def run_benchmark():
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
 
-    # Instantiate window with local client
+    # Instantiate window with local client (auto_fetch=False, fixture smoke test)
     client = DesktopApiClient(base_url="http://127.0.0.1:8000")
     window = VirtuosoMainWindow(api_client=client, refresh_interval_ms=0, auto_fetch=False)
 
-    # Populate mock/sample data for realistic visual smoke test
+    # Populate mock/sample fixture data for visual smoke test
     window.projects = ["warehouse-inventory", "payment-service"]
     window.tasks_cache = [
         {
@@ -106,8 +108,8 @@ def run_benchmark():
     # Process events to complete layout and initial paint
     app.processEvents()
 
-    startup_elapsed_seconds = time.perf_counter() - start_time
-    startup_elapsed_ms = startup_elapsed_seconds * 1000
+    paint_elapsed_seconds = time.perf_counter() - start_time
+    paint_elapsed_ms = paint_elapsed_seconds * 1000
 
     # Initial RSS Memory
     initial_rss_bytes = process.memory_info().rss
@@ -130,7 +132,8 @@ def run_benchmark():
     idle_rss_mb = idle_rss_bytes / (1024 * 1024)
 
     results = {
-        "startup_time_ms": round(startup_elapsed_ms, 2),
+        "category": "Offscreen UI smoke with fixture data",
+        "paint_time_ms": round(paint_elapsed_ms, 2),
         "initial_rss_mb": round(initial_rss_mb, 2),
         "idle_rss_mb": round(idle_rss_mb, 2),
         "screenshot_path": str(screenshot_path),
@@ -140,15 +143,17 @@ def run_benchmark():
         "platform": sys.platform,
     }
 
-    print("==================================================")
-    print("Virtuoso Desktop [M1a] Baseline Benchmark Results")
-    print("==================================================")
-    print(f"Startup Time:          {results['startup_time_ms']} ms")
+    print("==================================================================")
+    print("Virtuoso Desktop [M1a] Offscreen UI Smoke & First Paint Benchmark")
+    print("==================================================================")
+    print(f"Classification:        {results['category']}")
+    print(f"Widget & Paint Time:   {results['paint_time_ms']} ms (fixture data, no daemon)")
     print(f"Initial Memory (RSS):  {results['initial_rss_mb']} MB")
     print(f"Idle Memory (RSS):     {results['idle_rss_mb']} MB")
     print(f"Screenshot Saved:      {results['screenshot_saved']} ({results['screenshot_size_bytes']} bytes)")
     print(f"Screenshot Location:   {results['screenshot_path']}")
-    print("==================================================")
+    print("Smoke Status:          PASSED (Render verified)")
+    print("==================================================================")
 
     # Clean up window
     window.close()

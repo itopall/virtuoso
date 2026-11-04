@@ -204,6 +204,71 @@ class TestDesktopUI(unittest.TestCase):
         dialog.confirm_checkbox.setChecked(False)
         self.assertFalse(dialog.publish_btn.isEnabled())
 
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_publish_dialog_preflight_failure_negative(self, mock_warning):
+        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_fail_1"}
+        self.mock_client.preflight_publish.return_value = {
+            "status": "conflict",
+            "preflight_passed": False,
+            "preflight_details": {"mergeable": False, "conflicts": ["file1.py"]},
+        }
+
+        dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        dialog.confirm_checkbox.setChecked(True)
+        dialog._run_preflight()
+
+        # Invariant: publish_id and preflight_passed MUST be cleared
+        self.assertIsNone(dialog.publish_id)
+        self.assertFalse(dialog.preflight_passed)
+        # Publish button MUST remain disabled even when checkbox is checked
+        self.assertFalse(dialog.publish_btn.isEnabled())
+        mock_warning.assert_called_once()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical")
+    def test_publish_dialog_preflight_exception_negative(self, mock_critical):
+        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_err_1"}
+        self.mock_client.preflight_publish.side_effect = RuntimeError("Daemon network drop")
+
+        dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        dialog.confirm_checkbox.setChecked(True)
+        dialog._run_preflight()
+
+        self.assertIsNone(dialog.publish_id)
+        self.assertFalse(dialog.preflight_passed)
+        self.assertFalse(dialog.publish_btn.isEnabled())
+        mock_critical.assert_called_once()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_publish_dialog_target_branch_change_invalidates(self, mock_warning):
+        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_ok_1"}
+        self.mock_client.preflight_publish.return_value = {
+            "status": "preflighted",
+            "preflight_passed": True,
+            "preflight_details": {"mergeable": True},
+        }
+
+        dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        dialog.confirm_checkbox.setChecked(True)
+        dialog._run_preflight()
+
+        # Initially enabled because preflight succeeded for 'master'
+        self.assertTrue(dialog.publish_btn.isEnabled())
+        self.assertEqual(dialog.publish_id, "pub_ok_1")
+
+        # Operator modifies the target branch
+        dialog.target_branch_input.setText("staging-branch")
+
+        # Invariant: publish_id and preflight_passed MUST be immediately invalidated
+        self.assertIsNone(dialog.publish_id)
+        self.assertFalse(dialog.preflight_passed)
+        self.assertFalse(dialog.publish_btn.isEnabled())
+        self.assertIn("Hedef dal değiştirildi", dialog.preflight_status.toPlainText())
+
+        # Calling _execute_publish directly must fail GUI invariant check
+        dialog._execute_publish()
+        mock_warning.assert_called_once()
+        self.mock_client.execute_publish.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

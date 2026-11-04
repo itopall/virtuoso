@@ -1061,6 +1061,12 @@ class CoordinationService:
         principal: Optional[Principal] = None,
         tail: int = 1000,
     ) -> dict:
+        if not isinstance(tail, int) or tail <= 0:
+            raise ValueError("tail parametresi pozitif bir tam sayı olmalıdır.")
+
+        max_log_tail = 5000
+        bounded_tail = min(tail, max_log_tail)
+
         if principal is not None:
             self.require_capability(
                 principal,
@@ -1075,59 +1081,81 @@ class CoordinationService:
         attempts, issues = tasks.scan_attempts(task_id)
         self.record_storage_issues(issues)
 
-        from virtuoso.core.redaction import ConservativeContextRedactor
-        redactor = ConservativeContextRedactor()
+        sections: List[str] = []
+        if attempts:
+            for idx, item in enumerate(attempts):
+                if idx > 0:
+                    sections.append("")  # blank separator between attempts
+                att_num = item.get("attempt", 1)
+                agent = item.get("agent", "unknown")
+                started = item.get("started_at", "")
+                finished = item.get("finished_at", "")
+                exit_code = item.get("exit_code")
+                error_type = item.get("error_type")
+                stdout = item.get("stdout") or ""
+                stderr = item.get("stderr") or ""
 
-        log_blocks = []
-        for item in attempts:
-            att_num = item.get("attempt", 1)
-            agent = item.get("agent", "unknown")
-            started = item.get("started_at", "")
-            finished = item.get("finished_at", "")
-            exit_code = item.get("exit_code")
-            error_type = item.get("error_type")
-            stdout = item.get("stdout") or ""
-            stderr = item.get("stderr") or ""
-
-            header = f"=== Attempt {att_num} | Agent: {agent} | Started: {started} | Exit: {exit_code} ==="
-            parts = [header]
-            if stdout:
-                parts.append(stdout)
-            if stderr:
-                parts.append(f"STDERR:\n{stderr}")
-            if error_type:
-                parts.append(f"ERROR: {error_type}")
-            log_blocks.append("\n".join(parts))
-
-        if not log_blocks:
+                header = f"=== Attempt {att_num} | Agent: {agent} | Started: {started} | Exit: {exit_code} ==="
+                sections.append(header)
+                if stdout:
+                    sections.append(stdout)
+                if stderr:
+                    sections.append(f"STDERR:\n{stderr}")
+                if error_type:
+                    sections.append(f"ERROR: {error_type}")
+        else:
             state = task.state
             status_text = state.status.value if hasattr(state.status, "value") else str(state.status)
             header = f"=== Task: {state.id} | Status: {status_text} ==="
-            parts = [header]
+            sections.append(header)
             if state.agent:
-                parts.append(f"Agent: {state.agent}")
+                sections.append(f"Agent: {state.agent}")
             if state.started_at:
-                parts.append(f"Started at: {state.started_at}")
+                sections.append(f"Started at: {state.started_at}")
             if state.completed_at:
-                parts.append(f"Completed at: {state.completed_at}")
+                sections.append(f"Completed at: {state.completed_at}")
             if state.result:
-                parts.append(f"Result: {state.result}")
+                sections.append(f"Result: {state.result}")
             if state.error:
-                parts.append(f"Error: {state.error}")
-            log_blocks.append("\n".join(parts))
+                sections.append(f"Error: {state.error}")
 
-        raw_content = "\n\n".join(log_blocks)
-        redacted = redactor.redact_text(raw_content, max_chars=1_000_000)
-        lines = redacted.splitlines()
-        bounded_lines = lines[-tail:] if len(lines) > tail else lines
+        total_lines = 0
+        collected_lines_reversed: List[str] = []
+        remaining_needed = bounded_tail
+
+        for sec in reversed(sections):
+            clean = sec.rstrip("\r\n")
+            if not clean:
+                total_lines += 1
+                if remaining_needed > 0:
+                    collected_lines_reversed.append("")
+                    remaining_needed -= 1
+                continue
+
+            sec_total = clean.count("\n") + 1
+            total_lines += sec_total
+
+            if remaining_needed > 0:
+                parts = clean.rsplit("\n", remaining_needed)
+                chosen = parts[1:] if len(parts) > remaining_needed else parts
+                collected_lines_reversed.extend(reversed(chosen))
+                remaining_needed -= len(chosen)
+
+        tail_lines = list(reversed(collected_lines_reversed))
+        bounded_content = "\n".join(tail_lines)
+
+        from virtuoso.core.redaction import ConservativeContextRedactor
+        redactor = ConservativeContextRedactor()
+        redacted = redactor.redact_text(bounded_content, max_chars=1_000_000)
+        final_lines = redacted.splitlines()
 
         return {
             "task_id": task_id,
             "project": project_name,
-            "total_lines": len(lines),
-            "returned_lines": len(bounded_lines),
+            "total_lines": total_lines,
+            "returned_lines": len(final_lines),
             "attempts_count": len(attempts),
-            "content": "\n".join(bounded_lines),
+            "content": redacted,
         }
 
     def get_task_artifacts(

@@ -78,6 +78,8 @@ class PublishDialog(QDialog):
         self.project = project
         self.task_id = task_id
         self.publish_id: Optional[str] = None
+        self.preflight_passed: bool = False
+        self.preflight_target_branch: Optional[str] = None
 
         self.setWindowTitle(f"Korumalı Yayınlama (Publish) - {project} / {task_id}")
         self.setMinimumWidth(550)
@@ -96,6 +98,7 @@ class PublishDialog(QDialog):
 
         form_layout = QFormLayout()
         self.target_branch_input = QLineEdit("master", self)
+        self.target_branch_input.textChanged.connect(self._on_target_branch_changed)
         form_layout.addRow("Hedef Dal (Target Branch):", self.target_branch_input)
         layout.addLayout(form_layout)
 
@@ -132,44 +135,88 @@ class PublishDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         layout.addWidget(cancel_btn)
 
+    def _on_target_branch_changed(self) -> None:
+        """Hedef dal değiştiğinde önceki preflight kanıtını ve publish_id'yi derhal geçersiz kıl."""
+        if self.publish_id is not None or self.preflight_passed:
+            self.publish_id = None
+            self.preflight_passed = False
+            self.preflight_target_branch = None
+            self.preflight_status.setPlainText(
+                "⚠️ Hedef dal değiştirildi. Yayınlama yapabilmek için lütfen yeniden preflight çalıştırın."
+            )
+            self._update_publish_button_state()
+
     def _run_preflight(self) -> None:
+        # Preflight işlem başında publish_id ve başarı kanıtını derhal sıfırla
+        self.publish_id = None
+        self.preflight_passed = False
+        self.preflight_target_branch = None
+        self._update_publish_button_state()
+
         target_branch = self.target_branch_input.text().strip() or None
         self.preflight_status.setPlainText("Teklif oluşturuluyor ve preflight kontrolleri yapılıyor...")
         self.preflight_btn.setEnabled(False)
 
         try:
             proposal = self.client.create_publish_proposal(self.project, self.task_id, target_branch)
-            self.publish_id = proposal.get("publish_id")
-            if not self.publish_id:
+            candidate_id = proposal.get("publish_id")
+            if not candidate_id:
                 raise ValueError("Sunucu publish_id döndürmedi.")
 
-            preflight_res = self.client.preflight_publish(self.project, self.task_id, self.publish_id)
+            preflight_res = self.client.preflight_publish(self.project, self.task_id, candidate_id)
             status = preflight_res.get("status", "unknown")
-            passed = preflight_res.get("preflight_passed", False)
+            passed = bool(preflight_res.get("preflight_passed", False))
             details = preflight_res.get("preflight_details", {})
 
             summary = (
-                f"Teklif ID: {self.publish_id}\n"
+                f"Teklif ID: {candidate_id}\n"
                 f"Durum: {status}\n"
                 f"Preflight Başarılı: {'EVET' if passed else 'HAYIR'}\n"
+                f"Hedef Dal: {target_branch or 'default'}\n"
                 f"Detaylar: {details}\n"
             )
             self.preflight_status.setPlainText(summary)
-            self._update_publish_button_state()
+
+            if passed:
+                self.publish_id = candidate_id
+                self.preflight_passed = True
+                self.preflight_target_branch = target_branch
+            else:
+                self.publish_id = None
+                self.preflight_passed = False
+                self.preflight_target_branch = None
+                QMessageBox.warning(
+                    self,
+                    "Preflight Başarısız",
+                    f"Ön kontrol geçilemedi ({status}). Yayınlama yapılamaz:\n{details}"
+                )
         except (ApiError, DaemonConnectionError, ValueError, Exception) as err:
+            self.publish_id = None
+            self.preflight_passed = False
+            self.preflight_target_branch = None
             self.preflight_status.setPlainText(f"Preflight hatası: {err}")
             QMessageBox.critical(self, "Preflight Hatası", f"Ön kontrol başarısız oldu:\n{err}")
         finally:
             self.preflight_btn.setEnabled(True)
+            self._update_publish_button_state()
 
     def _update_publish_button_state(self) -> None:
-        has_id = bool(self.publish_id)
-        is_checked = self.confirm_checkbox.isChecked()
-        self.publish_btn.setEnabled(has_id and is_checked)
+        current_branch = self.target_branch_input.text().strip() or None
+        is_branch_matched = (current_branch == self.preflight_target_branch)
+        can_publish = bool(self.publish_id) and self.preflight_passed and is_branch_matched and self.confirm_checkbox.isChecked()
+        self.publish_btn.setEnabled(can_publish)
 
     def _execute_publish(self) -> None:
-        if not self.publish_id:
+        current_branch = self.target_branch_input.text().strip() or None
+        # GUI invariant doğrulaması: publish_id, başarılı preflight ve dal eşleşmesi zorunludur
+        if not self.publish_id or not self.preflight_passed or current_branch != self.preflight_target_branch:
+            QMessageBox.warning(
+                self,
+                "Ön Kontrol Gerekli",
+                "Yayınlama işlemi için geçerli hedef dal ile başarılı bir preflight tamamlanmış olmalıdır."
+            )
             return
+
         if not self.confirm_checkbox.isChecked():
             QMessageBox.warning(self, "Onay Gerekli", "Lütfen yayınlama onay kutusunu işaretleyin.")
             return
@@ -177,7 +224,7 @@ class PublishDialog(QDialog):
         confirm = QMessageBox.question(
             self,
             "Kesin Yayınlama Onayı",
-            f"Görev '{self.task_id}' kalıcı olarak hedef dala yayınlanacaktır. Devam edilsin mi?",
+            f"Görev '{self.task_id}' kalıcı olarak hedef dala ({current_branch or 'default'}) yayınlanacaktır. Devam edilsin mi?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )

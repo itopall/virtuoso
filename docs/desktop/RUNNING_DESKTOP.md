@@ -94,9 +94,14 @@ Yeni bir terminal sekmesinde:
 Masaüstü istemcisi, gateway uçları ve UI smoke testlerini çalıştırmak için:
 
 ```bash
-# Tüm masaüstü testleri (istemci, ağaç, diyaloglar ve gateway uçları):
+# Tüm masaüstü testleri (istemci, ağaç, diyaloglar, gateway uçları ve gerçek daemon E2E):
 python3 -m unittest discover -s tests -p "test_desktop*.py"
 
-# Başlangıç ve bellek tüketimi ölçümü (offscreen benchmark):
+# Fixture verisi ile UI smoke ve ilk çizim ölçümü:
+python3 scripts/benchmark_desktop.py
+
+# Canlı daemon ile uçtan uca (E2E) read-only doğrulama:
+python3 scripts/verify_desktop_e2e.py
+```
 python3 scripts/benchmark_desktop.py
 ```
