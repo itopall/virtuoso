@@ -373,6 +373,25 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             "task_file": f"{submission.task_id}/task.md",
         }
 
+    @application.get("/health")
+    def health():
+        return {
+            "status": "ok",
+            "service": "virtuoso-daemon",
+            "principal": str(principal.principal_id),
+        }
+
+    @application.get("/projects")
+    def list_projects_endpoint():
+        try:
+            projects = [
+                name for name in coordination.list_projects()
+                if coordination.can(principal, Capability.TASK_READ, name)
+            ]
+            return {"projects": projects}
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+
     @application.get("/tasks")
     def list_tasks(project: Optional[str] = None):
         try:
@@ -817,6 +836,19 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                     "status_url": f"/remote/{project}",
                 }
             return payload
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/tasks/{project}/{task_id}/logs")
+    def task_logs(project: str, task_id: str, tail: int = 1000):
+        try:
+            return coordination.get_task_logs(
+                project, task_id, principal=principal, tail=tail
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except TaskNotFoundError as error:

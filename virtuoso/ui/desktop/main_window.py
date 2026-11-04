@@ -1,0 +1,576 @@
+"""Main window of Virtuoso Desktop (PySide6 M1a Vertical Slice)."""
+
+import os
+from typing import Any, Dict, List, Optional
+from PySide6.QtCore import Qt, QTimer, QThreadPool
+from PySide6.QtGui import QFont, QColor
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QStatusBar,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
+from .dialogs import PublishDialog, ReworkDialog
+from .worker import AsyncWorker
+
+
+class VirtuosoMainWindow(QMainWindow):
+    """Virtuoso Desktop primary window adhering to M1a specifications."""
+
+    def __init__(
+        self,
+        api_client: Optional[DesktopApiClient] = None,
+        refresh_interval_ms: int = 5000,
+        auto_fetch: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.client = api_client or DesktopApiClient()
+        self.thread_pool = QThreadPool.globalInstance()
+        self.refresh_interval_ms = refresh_interval_ms
+
+        self.projects: List[str] = []
+        self.tasks_cache: List[Dict[str, Any]] = []
+        self.selected_project: Optional[str] = None
+        self.selected_task_id: Optional[str] = None
+        self.current_task_detail: Optional[Dict[str, Any]] = None
+        self.timer = None
+
+        self._init_ui()
+        if refresh_interval_ms > 0:
+            self._init_timer()
+        if auto_fetch:
+            self.refresh_all()
+
+    def closeEvent(self, event) -> None:
+        if self.timer and self.timer.isActive():
+            self.timer.stop()
+        super().closeEvent(event)
+
+    def _init_ui(self) -> None:
+        target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
+        self.setWindowTitle(f"Virtuoso Desktop [M1a] - Daemon: {target_str}")
+        self.resize(1150, 750)
+        self.setMinimumSize(900, 600)
+
+        central_widget = QWidget(self)
+        self.setCentralWidget(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(6)
+
+        # 1. Top Header Bar
+        header_bar = QHBoxLayout()
+        self.status_indicator = QLabel("● Başlatılıyor...", self)
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #6c757d;")
+        header_bar.addWidget(self.status_indicator)
+
+        header_bar.addSpacing(15)
+        header_bar.addWidget(QLabel("Proje:", self))
+        self.project_combo = QComboBox(self)
+        self.project_combo.addItem("Tüm Projeler", None)
+        self.project_combo.currentIndexChanged.connect(self._on_project_changed)
+        header_bar.addWidget(self.project_combo)
+
+        header_bar.addStretch()
+
+        self.refresh_btn = QPushButton("Yenile (Refresh)", self)
+        self.refresh_btn.clicked.connect(self.refresh_all)
+        header_bar.addWidget(self.refresh_btn)
+
+        main_layout.addLayout(header_bar)
+
+        # 2. Main Vertical Splitter: Top (3 panels) / Bottom (Logs)
+        vertical_splitter = QSplitter(Qt.Vertical, self)
+        vertical_splitter.setChildrenCollapsible(False)
+
+        # Top Horizontal Splitter (Projects & Tasks Tree | Task Details | Review & Decisions)
+        top_splitter = QSplitter(Qt.Horizontal, self)
+        top_splitter.setChildrenCollapsible(False)
+
+        # --- Left Panel: Projects & Tasks Tree ---
+        left_widget = QWidget(self)
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(QLabel("<b>PROJELER VE GÖREVLER</b>", self))
+
+        self.tree_widget = QTreeWidget(self)
+        self.tree_widget.setHeaderLabels(["İsim / Görev", "Durum", "Ajan"])
+        self.tree_widget.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree_widget.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        left_layout.addWidget(self.tree_widget)
+        top_splitter.addWidget(left_widget)
+
+        # --- Center Panel: Task / Plan Details ---
+        center_widget = QWidget(self)
+        center_layout = QVBoxLayout(center_widget)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+
+        detail_group = QGroupBox("GÖREV / PLAN DETAYI", self)
+        self.form_layout = QFormLayout(detail_group)
+
+        self.lbl_task_id = QLabel("-", self)
+        self.lbl_project = QLabel("-", self)
+        self.lbl_status = QLabel("-", self)
+        self.lbl_agent = QLabel("-", self)
+        self.lbl_attempt = QLabel("-", self)
+        self.lbl_created = QLabel("-", self)
+        self.lbl_fingerprint = QLabel("-", self)
+        self.lbl_worktree = QLabel("-", self)
+
+        self.form_layout.addRow("Görev ID:", self.lbl_task_id)
+        self.form_layout.addRow("Proje:", self.lbl_project)
+        self.form_layout.addRow("Durum:", self.lbl_status)
+        self.form_layout.addRow("Ajan:", self.lbl_agent)
+        self.form_layout.addRow("Deneme (Attempt):", self.lbl_attempt)
+        self.form_layout.addRow("Tarih:", self.lbl_created)
+        self.form_layout.addRow("Parmak İzi:", self.lbl_fingerprint)
+        self.form_layout.addRow("Worktree:", self.lbl_worktree)
+
+        center_layout.addWidget(detail_group)
+
+        # Plan Actions Box
+        self.plan_group = QGroupBox("PLAN AKSİYONLARI", self)
+        plan_layout = QVBoxLayout(self.plan_group)
+        self.lbl_plan_info = QLabel("İlişkili plan bulunmuyor.", self)
+        plan_layout.addWidget(self.lbl_plan_info)
+
+        plan_btn_layout = QHBoxLayout()
+        self.btn_approve_plan = QPushButton("Planı Onayla", self)
+        self.btn_approve_plan.setEnabled(False)
+        self.btn_approve_plan.clicked.connect(self._approve_plan)
+        plan_btn_layout.addWidget(self.btn_approve_plan)
+
+        self.btn_replan = QPushButton("Revizyon İste", self)
+        self.btn_replan.setEnabled(False)
+        self.btn_replan.clicked.connect(self._request_replan)
+        plan_btn_layout.addWidget(self.btn_replan)
+
+        plan_layout.addLayout(plan_btn_layout)
+        center_layout.addWidget(self.plan_group)
+        center_layout.addStretch()
+        top_splitter.addWidget(center_widget)
+
+        # --- Right Panel: Review & Decisions ---
+        right_widget = QWidget(self)
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        review_group = QGroupBox("İNCELEME VE KARAR", self)
+        review_layout = QVBoxLayout(review_group)
+
+        self.lbl_review_status = QLabel("Seçim bekleniyor", self)
+        self.lbl_review_status.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px;")
+        review_layout.addWidget(self.lbl_review_status)
+
+        review_layout.addSpacing(10)
+
+        self.btn_accept = QPushButton("✓ Görevi Kabul Et (Accept)", self)
+        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #28a745; color: white; font-weight: bold; padding: 6px; }")
+        self.btn_accept.setEnabled(False)
+        self.btn_accept.clicked.connect(self._accept_task)
+        review_layout.addWidget(self.btn_accept)
+
+        self.btn_rework = QPushButton("↺ Yeniden Çalışma İste (Rework)", self)
+        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #ffc107; color: black; font-weight: bold; padding: 6px; }")
+        self.btn_rework.setEnabled(False)
+        self.btn_rework.clicked.connect(self._request_rework)
+        review_layout.addWidget(self.btn_rework)
+
+        self.btn_reject = QPushButton("✕ Görevi Reddet (Reject)", self)
+        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc3545; color: white; padding: 6px; }")
+        self.btn_reject.setEnabled(False)
+        self.btn_reject.clicked.connect(self._reject_task)
+        review_layout.addWidget(self.btn_reject)
+
+        review_layout.addSpacing(20)
+        review_layout.addWidget(QLabel("<b>Korumalı Yayınlama:</b>", self))
+
+        self.btn_publish = QPushButton("🚀 Yayınla... (Publish Modal)", self)
+        self.btn_publish.setEnabled(False)
+        self.btn_publish.clicked.connect(self._open_publish_dialog)
+        review_layout.addWidget(self.btn_publish)
+
+        review_layout.addStretch()
+        right_layout.addWidget(review_group)
+        top_splitter.addWidget(right_widget)
+
+        # Set ratio for top panels (35% : 35% : 30%)
+        top_splitter.setSizes([350, 350, 300])
+        vertical_splitter.addWidget(top_splitter)
+
+        # --- Bottom Panel: Logs Viewer ---
+        bottom_widget = QWidget(self)
+        bottom_layout = QVBoxLayout(bottom_widget)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+
+        log_header = QHBoxLayout()
+        self.lbl_logs_title = QLabel("<b>GÖREV LOGLARI</b> (Seçili görev yok)", self)
+        log_header.addWidget(self.lbl_logs_title)
+        log_header.addStretch()
+
+        self.log_filter_input = QLineEdit(self)
+        self.log_filter_input.setPlaceholderText("Loglarda ara...")
+        self.log_filter_input.setMaximumWidth(200)
+        self.log_filter_input.textChanged.connect(self._filter_logs)
+        log_header.addWidget(self.log_filter_input)
+
+        bottom_layout.addLayout(log_header)
+
+        self.log_text_edit = QPlainTextEdit(self)
+        self.log_text_edit.setReadOnly(True)
+        self.log_text_edit.setFont(QFont("Monospace", 9))
+        self.log_text_edit.setPlaceholderText("Seçili görevin logları burada gösterilecektir...")
+        bottom_layout.addWidget(self.log_text_edit)
+
+        vertical_splitter.addWidget(bottom_widget)
+        vertical_splitter.setSizes([450, 250])
+
+        main_layout.addWidget(vertical_splitter)
+
+        # Status Bar
+        self.status_bar = QStatusBar(self)
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("Hazır")
+
+    def _init_timer(self) -> None:
+        self.timer = QTimer(self)
+        self.timer.setInterval(self.refresh_interval_ms)
+        self.timer.timeout.connect(self._on_timer_tick)
+        self.timer.start()
+
+    def _on_timer_tick(self) -> None:
+        # Periodic background poll without blocking UI
+        self._async_fetch_data(silent=True)
+
+    def refresh_all(self) -> None:
+        self.status_bar.showMessage("Veriler güncelleniyor...")
+        self._async_fetch_data(silent=False)
+
+    def _async_fetch_data(self, silent: bool = False) -> None:
+        def fetch():
+            health = self.client.health()
+            projects = self.client.list_projects()
+            selected = self.selected_project
+            tasks = self.client.list_tasks(project=selected)
+            return health, projects, tasks
+
+        worker = AsyncWorker(fetch)
+        worker.signals.result.connect(lambda res: self._handle_fetch_success(res, silent))
+        worker.signals.error.connect(lambda msg, trace: self._handle_fetch_error(msg, silent))
+        self.thread_pool.start(worker)
+
+    def _handle_fetch_success(self, result: tuple, silent: bool) -> None:
+        health, projects, tasks = result
+        self.projects = projects
+        self.tasks_cache = tasks
+
+        target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
+        self.status_indicator.setText(f"● Connected ({target_str})")
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #28a745;")
+
+        # Update project combo without resetting current selection
+        current_idx = self.project_combo.currentIndex()
+        current_data = self.project_combo.currentData()
+        self.project_combo.blockSignals(True)
+        self.project_combo.clear()
+        self.project_combo.addItem("Tüm Projeler", None)
+        for proj in self.projects:
+            self.project_combo.addItem(proj, proj)
+        if current_data in self.projects:
+            idx = self.project_combo.findData(current_data)
+            self.project_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.project_combo.blockSignals(False)
+
+        self._populate_tree()
+
+        # If a task was selected, re-fetch its detail and logs
+        if self.selected_task_id and self.selected_project:
+            self._async_load_task_detail(self.selected_project, self.selected_task_id)
+
+        if not silent:
+            self.status_bar.showMessage(f"Güncellendi: {len(self.projects)} proje, {len(self.tasks_cache)} görev", 3000)
+
+    def _handle_fetch_error(self, error_message: str, silent: bool) -> None:
+        target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
+        self.status_indicator.setText(f"○ Disconnected ({target_str})")
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #dc3545;")
+        self.status_bar.showMessage(f"Bağlantı hatası: {error_message}")
+        if not silent:
+            QMessageBox.warning(
+                self,
+                "Virtuoso Daemon Bağlantı Hatası",
+                f"Virtuoso servisine ulaşılamıyor:\n\n{error_message}\n\n"
+                "Lütfen daemon/servisin arka planda çalıştığını kontrol edin (start_system.sh veya server.py)."
+            )
+
+    def _on_project_changed(self) -> None:
+        self.selected_project = self.project_combo.currentData()
+        self.refresh_all()
+
+    def _populate_tree(self) -> None:
+        selected_task = self.selected_task_id
+        self.tree_widget.blockSignals(True)
+        self.tree_widget.clear()
+
+        # Group tasks by project
+        project_map: Dict[str, List[Dict[str, Any]]] = {}
+        for p in self.projects:
+            project_map[p] = []
+        for t in self.tasks_cache:
+            proj = t.get("state", {}).get("project") or t.get("project") or "unknown"
+            project_map.setdefault(proj, []).append(t)
+
+        item_to_select = None
+        for proj_name, task_list in project_map.items():
+            if self.selected_project and proj_name != self.selected_project:
+                continue
+            proj_item = QTreeWidgetItem(self.tree_widget)
+            proj_item.setText(0, f"📁 {proj_name} ({len(task_list)})")
+            proj_item.setData(0, Qt.UserRole, {"type": "project", "name": proj_name})
+            proj_item.setExpanded(True)
+
+            for t in task_list:
+                state = t.get("state", t)
+                task_id = state.get("id") or "unknown"
+                status = state.get("status") or "queued"
+                agent = state.get("agent") or state.get("requested_agent") or "-"
+
+                icon_str = self._status_icon(status)
+                task_item = QTreeWidgetItem(proj_item)
+                task_item.setText(0, f"{icon_str} {task_id}")
+                task_item.setText(1, str(status).upper())
+                task_item.setText(2, str(agent))
+                task_item.setData(0, Qt.UserRole, {"type": "task", "project": proj_name, "task_id": task_id})
+
+                if task_id == selected_task:
+                    item_to_select = task_item
+
+        self.tree_widget.blockSignals(False)
+        if item_to_select:
+            self.tree_widget.setCurrentItem(item_to_select)
+
+    def _status_icon(self, status: str) -> str:
+        s = str(status).lower()
+        if "accepted" in s or "succeeded" in s or "completed" in s:
+            return "[✓]"
+        if "review" in s:
+            return "[!]"
+        if "running" in s or "in_progress" in s:
+            return "[>]"
+        if "failed" in s or "error" in s:
+            return "[✕]"
+        return "[-]"
+
+    def _on_tree_selection_changed(self) -> None:
+        items = self.tree_widget.selectedItems()
+        if not items:
+            return
+        data = items[0].data(0, Qt.UserRole)
+        if not data or data.get("type") != "task":
+            return
+
+        project = data["project"]
+        task_id = data["task_id"]
+        self.selected_project = project
+        self.selected_task_id = task_id
+        self._async_load_task_detail(project, task_id)
+
+    def _async_load_task_detail(self, project: str, task_id: str) -> None:
+        def fetch():
+            detail = self.client.get_task(project, task_id)
+            logs = self.client.get_task_logs(project, task_id)
+            return detail, logs
+
+        worker = AsyncWorker(fetch)
+        worker.signals.result.connect(self._handle_task_detail_loaded)
+        worker.signals.error.connect(lambda msg, trace: self.status_bar.showMessage(f"Detay yükleme hatası: {msg}"))
+        self.thread_pool.start(worker)
+
+    def _handle_task_detail_loaded(self, result: tuple) -> None:
+        detail, logs = result
+        self.current_task_detail = detail
+        state = detail.get("state", detail)
+
+        task_id = state.get("id", "-")
+        project = state.get("project", "-")
+        status = state.get("status", "-")
+        agent = state.get("agent") or state.get("requested_agent") or "-"
+        attempt = state.get("attempt", 0)
+        created = state.get("created_at", "-")
+        fingerprint = state.get("requirement_resolution_id") or state.get("routing_decision_id") or "MATCH"
+        worktree = state.get("active_run_id") or "-"
+
+        self.lbl_task_id.setText(str(task_id))
+        self.lbl_project.setText(str(project))
+        self.lbl_status.setText(f"<b>{str(status).upper()}</b>")
+        self.lbl_agent.setText(str(agent))
+        self.lbl_attempt.setText(str(attempt))
+        self.lbl_created.setText(str(created))
+        self.lbl_fingerprint.setText(str(fingerprint))
+        self.lbl_worktree.setText(str(worktree))
+
+        # Update Review & Decisions Buttons
+        status_norm = str(status).lower()
+        is_review_pending = "review_pending" in status_norm or status_norm == "review_pending"
+
+        self.lbl_review_status.setText(f"Durum: {status_norm.upper()}")
+        if is_review_pending:
+            self.lbl_review_status.setStyleSheet("background-color: #fff3cd; color: #856404; font-weight: bold; padding: 4px; border-radius: 3px;")
+        else:
+            self.lbl_review_status.setStyleSheet("background-color: #e9ecef; color: #495057; font-weight: bold; padding: 4px; border-radius: 3px;")
+
+        self.btn_accept.setEnabled(is_review_pending)
+        self.btn_rework.setEnabled(is_review_pending)
+        self.btn_reject.setEnabled(is_review_pending)
+        self.btn_publish.setEnabled(True)  # Protected dialog handles internal state
+
+        # Plan Info and Buttons
+        goal_id = state.get("goal_id")
+        plan_id = state.get("plan_id")
+        plan_version_id = state.get("plan_version_id")
+        if goal_id and plan_id:
+            self.lbl_plan_info.setText(f"Goal: {goal_id} | Plan: {plan_id}")
+            self.btn_approve_plan.setEnabled(True)
+            self.btn_replan.setEnabled(bool(plan_version_id))
+        else:
+            self.lbl_plan_info.setText("İlişkili bağımsız plan kaydı yok.")
+            self.btn_approve_plan.setEnabled(False)
+            self.btn_replan.setEnabled(False)
+
+        # Update Logs Viewer
+        content = logs.get("content", "")
+        self.raw_logs_content = content
+        self.lbl_logs_title.setText(f"<b>GÖREV LOGLARI</b> ({task_id} - {logs.get('returned_lines', 0)} satır)")
+        self._filter_logs()
+
+    def _filter_logs(self) -> None:
+        query = self.log_filter_input.text().strip().lower()
+        content = getattr(self, "raw_logs_content", "")
+        if not query:
+            self.log_text_edit.setPlainText(content)
+        else:
+            lines = [l for l in content.splitlines() if query in l.lower()]
+            self.log_text_edit.setPlainText("\n".join(lines))
+
+    # --- Actions ---
+    def _accept_task(self) -> None:
+        if not self.selected_project or not self.selected_task_id:
+            return
+        confirm = QMessageBox.question(
+            self,
+            "Görevi Kabul Et",
+            f"Görev '{self.selected_task_id}' kabul edilsin mi?\n\nNot: Bu işlem ASLA otomatik yayınlama yapmaz.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        def do_accept():
+            return self.client.accept_task(self.selected_project, self.selected_task_id)
+
+        worker = AsyncWorker(do_accept)
+        worker.signals.result.connect(lambda res: self._on_action_success("Görev başarıyla kabul edildi."))
+        worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Kabul Hatası", f"İşlem başarısız:\n{msg}"))
+        self.thread_pool.start(worker)
+
+    def _request_rework(self) -> None:
+        if not self.selected_project or not self.selected_task_id:
+            return
+        dialog = ReworkDialog(self.selected_task_id, self)
+        if dialog.exec() == QDialog.Accepted:
+            reason = dialog.get_reason()
+
+            def do_rework():
+                return self.client.rework_task(self.selected_project, self.selected_task_id, reason)
+
+            worker = AsyncWorker(do_rework)
+            worker.signals.result.connect(lambda res: self._on_action_success("Yeniden çalışma talebi iletildi."))
+            worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Rework Hatası", f"İşlem başarısız:\n{msg}"))
+            self.thread_pool.start(worker)
+
+    def _reject_task(self) -> None:
+        if not self.selected_project or not self.selected_task_id:
+            return
+        dialog = ReworkDialog(self.selected_task_id, self)
+        dialog.setWindowTitle(f"Görevi Reddet - {self.selected_task_id}")
+        if dialog.exec() == QDialog.Accepted:
+            reason = dialog.get_reason()
+
+            def do_reject():
+                return self.client.reject_task(self.selected_project, self.selected_task_id, reason)
+
+            worker = AsyncWorker(do_reject)
+            worker.signals.result.connect(lambda res: self._on_action_success("Görev reddedildi."))
+            worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Red Hatası", f"İşlem başarısız:\n{msg}"))
+            self.thread_pool.start(worker)
+
+    def _approve_plan(self) -> None:
+        if not self.current_task_detail:
+            return
+        state = self.current_task_detail.get("state", self.current_task_detail)
+        goal_id = state.get("goal_id")
+        plan_id = state.get("plan_id")
+        project = state.get("project")
+        if not (goal_id and plan_id and project):
+            return
+
+        def do_approve():
+            return self.client.approve_plan(project, goal_id, plan_id)
+
+        worker = AsyncWorker(do_approve)
+        worker.signals.result.connect(lambda res: self._on_action_success("Plan başarıyla onaylandı."))
+        worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Plan Onay Hatası", f"İşlem başarısız:\n{msg}"))
+        self.thread_pool.start(worker)
+
+    def _request_replan(self) -> None:
+        if not self.current_task_detail:
+            return
+        state = self.current_task_detail.get("state", self.current_task_detail)
+        goal_id = state.get("goal_id")
+        version_id = state.get("plan_version_id")
+        project = state.get("project")
+        if not (goal_id and version_id and project):
+            return
+
+        dialog = ReworkDialog(f"Plan-{version_id}", self)
+        dialog.setWindowTitle("Plan Revizyon Talebi")
+        if dialog.exec() == QDialog.Accepted:
+            reason = dialog.get_reason()
+
+            def do_replan():
+                return self.client.request_replan(project, goal_id, version_id, reason)
+
+            worker = AsyncWorker(do_replan)
+            worker.signals.result.connect(lambda res: self._on_action_success("Plan revizyon talebi iletildi."))
+            worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Revizyon Hatası", f"İşlem başarısız:\n{msg}"))
+            self.thread_pool.start(worker)
+
+    def _open_publish_dialog(self) -> None:
+        if not self.selected_project or not self.selected_task_id:
+            QMessageBox.information(self, "Görev Seçimi Gerekli", "Lütfen önce bir görev seçiniz.")
+            return
+        dialog = PublishDialog(self.client, self.selected_project, self.selected_task_id, self)
+        dialog.exec()
+        self.refresh_all()
+
+    def _on_action_success(self, message: str) -> None:
+        QMessageBox.information(self, "İşlem Başarılı", message)
+        self.refresh_all()

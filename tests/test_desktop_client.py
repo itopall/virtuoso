@@ -1,0 +1,125 @@
+"""Unit tests for Virtuoso Desktop API Client."""
+
+import unittest
+from unittest.mock import MagicMock, patch
+
+from virtuoso.ui.desktop.api_client import DesktopApiClient, DaemonConnectionError, ApiError
+
+
+class TestDesktopApiClient(unittest.TestCase):
+    def test_client_initialization_tcp(self):
+        client = DesktopApiClient(base_url="http://127.0.0.1:8000")
+        self.assertFalse(client.is_uds)
+        self.assertEqual(client.host, "127.0.0.1")
+        self.assertEqual(client.port, 8000)
+        self.assertEqual(client.base_url, "http://127.0.0.1:8000")
+
+    def test_client_initialization_uds(self):
+        client = DesktopApiClient(socket_path="/run/user/1000/virtuoso.sock")
+        self.assertTrue(client.is_uds)
+        self.assertEqual(client.socket_path, "/run/user/1000/virtuoso.sock")
+        self.assertEqual(client.base_url, "unix:///run/user/1000/virtuoso.sock")
+
+    def test_connection_error_on_unreachable_host(self):
+        # Choose a port that is guaranteed not to have a server
+        client = DesktopApiClient(base_url="http://127.0.0.1:59999", timeout=0.5)
+        with self.assertRaises(DaemonConnectionError) as ctx:
+            client.health()
+        self.assertIn("Virtuoso daemon", str(ctx.exception))
+        self.assertIn("start_system.sh", str(ctx.exception))
+
+    @patch.object(DesktopApiClient, "request")
+    def test_api_client_methods(self, mock_request):
+        client = DesktopApiClient()
+
+        # health
+        mock_request.return_value = {"status": "ok"}
+        res = client.health()
+        self.assertEqual(res, {"status": "ok"})
+        mock_request.assert_called_with("GET", "/health")
+
+        # list_projects
+        mock_request.return_value = {"projects": ["proj1", "proj2"]}
+        projects = client.list_projects()
+        self.assertEqual(projects, ["proj1", "proj2"])
+        mock_request.assert_called_with("GET", "/projects")
+
+        # list_tasks
+        mock_request.return_value = {"tasks": [{"id": "task-1"}]}
+        tasks = client.list_tasks(project="proj1")
+        self.assertEqual(tasks, [{"id": "task-1"}])
+        mock_request.assert_called_with("GET", "/tasks", params={"project": "proj1"})
+
+        # get_task
+        mock_request.return_value = {"state": {"id": "task-1"}}
+        task = client.get_task("proj1", "task-1")
+        self.assertEqual(task["state"]["id"], "task-1")
+        mock_request.assert_called_with("GET", "/tasks/proj1/task-1")
+
+        # get_task_logs
+        mock_request.return_value = {"content": "log output", "returned_lines": 1}
+        logs = client.get_task_logs("proj1", "task-1", tail=50)
+        self.assertEqual(logs["content"], "log output")
+        mock_request.assert_called_with("GET", "/tasks/proj1/task-1/logs", params={"tail": 50})
+
+        # accept_task
+        mock_request.return_value = {"status": "accepted"}
+        res = client.accept_task("proj1", "task-1")
+        self.assertEqual(res, {"status": "accepted"})
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/accept", data={})
+
+        # rework_task
+        mock_request.return_value = {"status": "rework_requested"}
+        res = client.rework_task("proj1", "task-1", "Fix tests")
+        self.assertEqual(res, {"status": "rework_requested"})
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/rework", data={"reason": "Fix tests"})
+
+        # rework_task validation
+        with self.assertRaises(ValueError):
+            client.rework_task("proj1", "task-1", "   ")
+
+        # reject_task
+        mock_request.return_value = {"status": "rejected"}
+        res = client.reject_task("proj1", "task-1", "Not acceptable")
+        self.assertEqual(res, {"status": "rejected"})
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/reject", data={"reason": "Not acceptable"})
+
+        # approve_plan
+        mock_request.return_value = {"status": "approved"}
+        res = client.approve_plan("proj1", "goal-1", "plan-1")
+        self.assertEqual(res, {"status": "approved"})
+        mock_request.assert_called_with(
+            "POST",
+            "/goals/proj1/goal-1/plans/plan-1/approved",
+            data={"reason": "Approved via Virtuoso Desktop", "high_impact_acknowledged": "true"}
+        )
+
+        # request_replan
+        mock_request.return_value = {"status": "replan_requested"}
+        res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")
+        self.assertEqual(res, {"status": "replan_requested"})
+        mock_request.assert_called_with(
+            "POST",
+            "/goals/proj1/goal-1/versions/v1/replans",
+            data={"reason": "Scope changed"}
+        )
+
+        # publish proposal & preflight & execute
+        mock_request.return_value = {"publish_id": "pub-1"}
+        res = client.create_publish_proposal("proj1", "task-1", target_branch="master")
+        self.assertEqual(res, {"publish_id": "pub-1"})
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/publishes", data={"target_branch": "master"})
+
+        mock_request.return_value = {"preflight_passed": True}
+        res = client.preflight_publish("proj1", "task-1", "pub-1")
+        self.assertEqual(res, {"preflight_passed": True})
+        mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/preflight", data={})
+
+        mock_request.return_value = {"status": "published"}
+        res = client.execute_publish("proj1", "task-1", "pub-1")
+        self.assertEqual(res, {"status": "published"})
+        mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/publish", data={})
+
+
+if __name__ == "__main__":
+    unittest.main()

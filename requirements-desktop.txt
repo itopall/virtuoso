@@ -1,0 +1,3 @@
+# Virtuoso Desktop Client Dependencies (Linux / Ubuntu)
+PySide6>=6.5.0
+psutil>=5.9.0
