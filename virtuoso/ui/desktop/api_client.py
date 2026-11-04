@@ -1,0 +1,228 @@
+"""HTTP and Unix Domain Socket (UDS) API Client for Virtuoso Desktop."""
+
+import http.client
+import json
+import os
+import socket
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+class DaemonConnectionError(Exception):
+    """Raised when the desktop client cannot establish communication with the daemon."""
+    pass
+
+
+class ApiError(Exception):
+    """Raised when the daemon returns an HTTP error status code."""
+    def __init__(self, status_code: int, detail: str, payload: Optional[dict] = None) -> None:
+        super().__init__(f"API error ({status_code}): {detail}")
+        self.status_code = status_code
+        self.detail = detail
+        self.payload = payload or {}
+
+
+class UDSHTTPConnection(http.client.HTTPConnection):
+    """HTTP Connection over a Unix Domain Socket."""
+    def __init__(self, socket_path: str, timeout: float = 10.0):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.socket_path)
+        self.sock = sock
+
+
+class DesktopApiClient:
+    """Client for Virtuoso daemon web gateway via TCP HTTP or UDS socket."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8000",
+        socket_path: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.socket_path = socket_path
+        self.timeout = timeout
+        if socket_path:
+            self.base_url = f"unix://{socket_path}"
+            self.is_uds = True
+            self.host = "localhost"
+            self.port = 80
+        else:
+            self.is_uds = False
+            self.base_url = base_url.rstrip("/")
+            parsed = urllib.parse.urlparse(self.base_url)
+            self.host = parsed.hostname or "127.0.0.1"
+            self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            self.is_https = parsed.scheme == "https"
+
+    def _get_connection(self) -> http.client.HTTPConnection:
+        try:
+            if self.is_uds:
+                return UDSHTTPConnection(self.socket_path, timeout=self.timeout)
+            if hasattr(self, "is_https") and self.is_https:
+                return http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+            return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        except OSError as err:
+            target = self.socket_path if self.is_uds else self.base_url
+            raise DaemonConnectionError(
+                f"Virtuoso daemon servisine bağlanılamadı ({target}): {err}. "
+                "Lütfen daemon/servisin çalıştığından emin olun (start_system.sh veya server.py)."
+            ) from err
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        data: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Any] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Any:
+        conn = self._get_connection()
+        req_headers = dict(headers or {})
+        query = urllib.parse.urlencode(params) if params else ""
+        request_path = f"{path}?{query}" if query else path
+
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        elif json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+
+        try:
+            conn.request(method, request_path, body=body, headers=req_headers)
+            response = conn.getresponse()
+            raw = response.read().decode("utf-8", errors="replace")
+        except (http.client.HTTPException, OSError) as err:
+            target = self.socket_path if self.is_uds else self.base_url
+            raise DaemonConnectionError(
+                f"Virtuoso daemon bağlantı hatası ({target}): {err}. "
+                "Servis kapalı veya yanıt vermiyor olabilir. Lütfen start_system.sh veya server.py ile servisi başlatın."
+            ) from err
+        finally:
+            conn.close()
+
+        status = response.status
+        if status >= 400:
+            detail = raw
+            payload = {}
+            try:
+                payload = json.loads(raw)
+                detail = payload.get("detail", raw)
+            except Exception:
+                pass
+            raise ApiError(status_code=status, detail=detail, payload=payload)
+
+        try:
+            return json.loads(raw)
+        except Exception:
+            return raw
+
+    def health(self) -> Dict[str, Any]:
+        """Check daemon health status."""
+        return self.request("GET", "/health")
+
+    def list_projects(self) -> List[str]:
+        """Fetch list of accessible project slugs."""
+        res = self.request("GET", "/projects")
+        if isinstance(res, dict) and "projects" in res:
+            return res["projects"]
+        return []
+
+    def list_tasks(self, project: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetch tasks, optionally filtered by project."""
+        params = {"project": project} if project else None
+        res = self.request("GET", "/tasks", params=params)
+        if isinstance(res, dict) and "tasks" in res:
+            return res["tasks"]
+        return []
+
+    def get_task(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Fetch full details of a specific task."""
+        return self.request("GET", f"/tasks/{project}/{task_id}")
+
+    def get_task_logs(self, project: str, task_id: str, tail: int = 1000) -> Dict[str, Any]:
+        """Fetch formatted and redacted logs for a task."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/logs", params={"tail": tail})
+
+    def accept_task(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Canonical review action: accept task."""
+        return self.request("POST", f"/tasks/{project}/{task_id}/accept", data={})
+
+    def rework_task(self, project: str, task_id: str, reason: str) -> Dict[str, Any]:
+        """Canonical review action: request rework with mandatory reason."""
+        if not reason or not reason.strip():
+            raise ValueError("Rework gerekçesi zorunludur.")
+        return self.request("POST", f"/tasks/{project}/{task_id}/rework", data={"reason": reason.strip()})
+
+    def reject_task(self, project: str, task_id: str, reason: str) -> Dict[str, Any]:
+        """Canonical review action: reject task with mandatory reason."""
+        if not reason or not reason.strip():
+            raise ValueError("Red gerekçesi zorunludur.")
+        return self.request("POST", f"/tasks/{project}/{task_id}/reject", data={"reason": reason.strip()})
+
+    def approve_plan(
+        self,
+        project: str,
+        goal_id: str,
+        plan_id: str,
+        reason: str = "Approved via Virtuoso Desktop",
+    ) -> Dict[str, Any]:
+        """Plan decision: approve plan."""
+        return self.request(
+            "POST",
+            f"/goals/{project}/{goal_id}/plans/{plan_id}/approved",
+            data={"reason": reason, "high_impact_acknowledged": "true"},
+        )
+
+    def request_replan(
+        self,
+        project: str,
+        goal_id: str,
+        version_id: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Plan decision: request replanning with reason."""
+        if not reason or not reason.strip():
+            raise ValueError("Revizyon gerekçesi zorunludur.")
+        return self.request(
+            "POST",
+            f"/goals/{project}/{goal_id}/versions/{version_id}/replans",
+            data={"reason": reason.strip()},
+        )
+
+    def create_publish_proposal(
+        self,
+        project: str,
+        task_id: str,
+        target_branch: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a publish proposal for a task."""
+        data = {}
+        if target_branch:
+            data["target_branch"] = target_branch
+        return self.request("POST", f"/tasks/{project}/{task_id}/publishes", data=data)
+
+    def preflight_publish(
+        self,
+        project: str,
+        task_id: str,
+        publish_id: str,
+    ) -> Dict[str, Any]:
+        """Run preflight check on a publish proposal."""
+        return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/preflight", data={})
+
+    def execute_publish(
+        self,
+        project: str,
+        task_id: str,
+        publish_id: str,
+    ) -> Dict[str, Any]:
+        """Execute publish with explicit approval."""
+        return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/publish", data={})

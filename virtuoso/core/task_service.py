@@ -1053,6 +1053,83 @@ class CoordinationService:
         project = ProjectStore.from_name(self.projects_root, project_name)
         return self._task_details(TaskStore(project), task_id)
 
+    def get_task_logs(
+        self,
+        project_name: str,
+        task_id: str,
+        *,
+        principal: Optional[Principal] = None,
+        tail: int = 1000,
+    ) -> dict:
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_READ,
+                project_name,
+                resource_type="task_logs",
+                resource_id=task_id,
+            )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        tasks = TaskStore(project)
+        task = tasks.get_task(task_id)
+        attempts, issues = tasks.scan_attempts(task_id)
+        self.record_storage_issues(issues)
+
+        from virtuoso.core.redaction import ConservativeContextRedactor
+        redactor = ConservativeContextRedactor()
+
+        log_blocks = []
+        for item in attempts:
+            att_num = item.get("attempt", 1)
+            agent = item.get("agent", "unknown")
+            started = item.get("started_at", "")
+            finished = item.get("finished_at", "")
+            exit_code = item.get("exit_code")
+            error_type = item.get("error_type")
+            stdout = item.get("stdout") or ""
+            stderr = item.get("stderr") or ""
+
+            header = f"=== Attempt {att_num} | Agent: {agent} | Started: {started} | Exit: {exit_code} ==="
+            parts = [header]
+            if stdout:
+                parts.append(stdout)
+            if stderr:
+                parts.append(f"STDERR:\n{stderr}")
+            if error_type:
+                parts.append(f"ERROR: {error_type}")
+            log_blocks.append("\n".join(parts))
+
+        if not log_blocks:
+            state = task.state
+            status_text = state.status.value if hasattr(state.status, "value") else str(state.status)
+            header = f"=== Task: {state.id} | Status: {status_text} ==="
+            parts = [header]
+            if state.agent:
+                parts.append(f"Agent: {state.agent}")
+            if state.started_at:
+                parts.append(f"Started at: {state.started_at}")
+            if state.completed_at:
+                parts.append(f"Completed at: {state.completed_at}")
+            if state.result:
+                parts.append(f"Result: {state.result}")
+            if state.error:
+                parts.append(f"Error: {state.error}")
+            log_blocks.append("\n".join(parts))
+
+        raw_content = "\n\n".join(log_blocks)
+        redacted = redactor.redact_text(raw_content, max_chars=1_000_000)
+        lines = redacted.splitlines()
+        bounded_lines = lines[-tail:] if len(lines) > tail else lines
+
+        return {
+            "task_id": task_id,
+            "project": project_name,
+            "total_lines": len(lines),
+            "returned_lines": len(bounded_lines),
+            "attempts_count": len(attempts),
+            "content": "\n".join(bounded_lines),
+        }
+
     def get_task_artifacts(
         self, project_name: str, task_id: str, *, principal: Principal
     ) -> dict:
