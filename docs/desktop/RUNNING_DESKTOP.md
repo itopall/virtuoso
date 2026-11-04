@@ -1,6 +1,6 @@
-# Virtuoso Desktop [M1a] Çalıştırma ve Kurulum Kılavuzu
+# Virtuoso Desktop [M1a / M1b] Çalıştırma ve Kurulum Kılavuzu
 
-Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kurulumunu, arka plan daemon/gateway bağlantısını ve test adımlarını açıklar.
+Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kurulumunu, görsel operasyon katmanını (DAG), arka plan daemon/gateway bağlantısını ve test adımlarını açıklar.
 
 ---
 
@@ -76,20 +76,30 @@ Yeni bir terminal sekmesinde:
    - Sol taraftaki ağaç görünümünde projeler ve projeye ait görevler listelenir.
    - Durum ikonları:
      - `[✓]` Tamamlanmış (Completed / Accepted)
-     - `[!]` İnceleme Bekleyen (Review Pending)
+     - `[!]` İnceleme Bekleyen (Review Pending / Succeeded)
      - `[>]` Çalışmakta olan (Running)
      - `[-]` Sırada / Engellenmiş (Queued / Blocked)
-2. **Görev Detayı ve Plan Aksiyonları (Orta Panel):**
-   - Görev seçildiğinde durum, ajan, attempt ve çalışma alanı (worktree) bilgisi gösterilir.
+2. **Görsel Bağımlılık Grafiği - DAG (Orta Panel):**
+   - PySide6 / Qt Graphics View üzerinde görev bağımlılıkları yönlü eğriler ve düğümlerle deterministik katmanlarda çizilir.
+   - Durum rozetleri ve renkleri (Queued, Running, Review Pending, Succeeded, Failed, Cancelled).
+   - **Tıklama ile Senkronizasyon:** Herhangi bir DAG düğümüne tıklandığında görev ağacı, görev detayı ve log paneli anında o göreve odaklanır.
+   - **Tolerans:** Planda döngü (cycle) veya eksik bağımlılık düğümü (missing node) tespit edildiğinde çökmeden sarı uyarı şeridi gösterilir.
+3. **Görev Detayı, Canlı Ajan Oturumu ve Plan Aksiyonları (Sağ Panel):**
+   - Görev seçildiğinde durum, canlı ajan (`codex`, `claude`, vb.), attempt, aktif Run ID, başlangıç/bitiş zamanları, çalışma alanı (worktree) ve hata özeti gösterilir.
    - Eğer görev bir planla ilişkiliyse "Planı Onayla" veya "Revizyon İste" butonları kullanılabilir.
-3. **İnceleme ve Karar Verme (Sağ Panel):**
-   - Görev `REVIEW_PENDING` durumundayken:
-     - **Accept Task:** Görevi kabul eder. Kesinlikle otomatik publish yapmaz.
-     - **Request Rework:** Ajanın yapması gereken revizyon gerekçesini sorar ve yeniden çalışma kuyruğuna alır.
+   - **İnceleme ve Karar Verme:**
+     - Görev `REVIEW_PENDING` / `SUCCEEDED` durumundayken `Accept Task`, `Request Rework` (zorunlu gerekçe formu) ve `Reject Task` aksiyonları aktiftir.
      - **Publish Modal (Korumalı Yayınlama):** Ayrı ve korumalı modal pencere açar. Preflight kontrolü yapılmadan ve operatör onay kutusu işaretlenmeden yayınlama yapılamaz.
-4. **Görev Logları (Alt Panel):**
-   - Seçili görevin gerçek attempt logları formatlanmış ve hassas verilerden arındırılmış (redacted) olarak gösterilir.
-   - Metin arama/filtreleme kutusu ile loglar içinde hızlı filtreleme yapılabilir.
+4. **Görev ve Ajan Logları (Alt Panel):**
+   - Seçili görevin attempt logları formatlanmış ve `ConservativeContextRedactor` ile hassas verilerden arındırılmış (redacted) olarak gösterilir.
+   - **Tail Seçici:** 100, 500, 1000, 2000 veya 5000 satır sınırı seçilebilir.
+   - **Akış Filtresi:** Tümü / Yalnızca STDOUT / Yalnızca STDERR ayrımı yapılabilir.
+   - **Canlı Filtreleme & Auto-scroll:** Metin arama kutusu ve otomatik aşağı kaydırma seçeneği mevcuttur.
+   - **Bağlantı Dayanıklılığı:** Daemon bağlantısı kesildiğinde log tamponu korunur; yeniden bağlanıldığında log akışı sürer.
+
+> [!IMPORTANT]
+> **Kapsam Dışı Beyanı (PTY):**
+> Gerçek PTY (pseudo-terminal) ve terminal komut çalıştırma yetkisi ilk aşamada **kapsam dışıdır**. Arayüzde *"● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)"* uyarısı açıkça gösterilir. Masaüstü istemcisine yeni terminal çalıştırma veya kabuk yetkisi verilmemiştir.
 
 ---
 
@@ -98,15 +108,15 @@ Yeni bir terminal sekmesinde:
 Masaüstü istemcisi, gateway uçları ve UI smoke testlerini çalıştırmak için:
 
 ```bash
-# Tüm masaüstü testleri (istemci, ağaç, diyaloglar, gateway uçları ve gerçek daemon E2E):
+# Tüm masaüstü testleri (istemci, ağaç, DAG, diyaloglar, gateway uçları ve gerçek daemon E2E):
 python3 -m unittest discover -s tests -p "test_desktop*.py"
 
 # Fixture verisi ile UI smoke ve ilk çizim ölçümü:
 python3 scripts/benchmark_desktop.py
 
-# Canlı daemon ile uçtan uca (E2E) read-only doğrulama:
-python3 scripts/verify_desktop_e2e.py
-
 # Gerçek Ubuntu masaüstü (X11 / Wayland veya offscreen) canlı E2E doğrulama betiği:
 python3 scripts/test_live_desktop_ubuntu.py [--offscreen]
+
+# Tam depo test paketini çalıştırmak için:
+python3 -m pytest -p no:anyio
 ```

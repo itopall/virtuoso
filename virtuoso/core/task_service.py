@@ -46,6 +46,7 @@ from virtuoso.storage.routing_policy import (
     ProjectRoutingPolicyLoader,
 )
 from virtuoso.storage.publish_store import PublishStore
+from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.task_store import (
     InvalidTaskTransition,
     TaskNotFoundError,
@@ -884,6 +885,136 @@ class CoordinationService:
             )
         return self.plan_service.graph(project_name, goal_id, version_id)
 
+    def get_project_dag(
+        self,
+        project_name: str,
+        *,
+        principal: Optional[Principal] = None,
+        goal_id: Optional[str] = None,
+    ) -> dict:
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_READ,
+                project_name,
+                resource_type="project_dag",
+                resource_id=project_name,
+            )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        store = PlanStore(project)
+        goals, issues = store.scan_goals()
+        self.record_storage_issues(issues)
+
+        target_goal_id = goal_id
+        if not target_goal_id and goals:
+            target_goal_id = goals[-1].goal_id
+
+        if target_goal_id:
+            try:
+                graph_data = self.plan_service.graph(project_name, target_goal_id)
+                nodes = list(graph_data.get("nodes", []))
+                edges = list(graph_data.get("edges", []))
+
+                node_ids = {n.get("planned_task_id") or n.get("node_id") for n in nodes if (n.get("planned_task_id") or n.get("node_id"))}
+                missing_nodes = []
+                for edge in edges:
+                    prereq = edge.get("prerequisite") or edge.get("from_node")
+                    dep = edge.get("dependent") or edge.get("to_node")
+                    if prereq and prereq not in node_ids and prereq not in missing_nodes:
+                        missing_nodes.append(prereq)
+                    if dep and dep not in node_ids and dep not in missing_nodes:
+                        missing_nodes.append(dep)
+
+                # Cycle detection using Kahn's algorithm
+                in_degree = {nid: 0 for nid in node_ids}
+                adj = {nid: [] for nid in node_ids}
+                for edge in edges:
+                    prereq = edge.get("prerequisite") or edge.get("from_node")
+                    dep = edge.get("dependent") or edge.get("to_node")
+                    if prereq in adj and dep in in_degree:
+                        adj[prereq].append(dep)
+                        in_degree[dep] += 1
+
+                queue = [nid for nid, deg in in_degree.items() if deg == 0]
+                visited_count = 0
+                while queue:
+                    curr = queue.pop(0)
+                    visited_count += 1
+                    for neighbor in adj.get(curr, []):
+                        in_degree[neighbor] -= 1
+                        if in_degree[neighbor] == 0:
+                            queue.append(neighbor)
+
+                has_cycle = visited_count < len(node_ids)
+                cycle_nodes = [nid for nid, deg in in_degree.items() if deg > 0] if has_cycle else []
+
+                return {
+                    "project": project_name,
+                    "goal_id": target_goal_id,
+                    "nodes": nodes,
+                    "edges": edges,
+                    "epics": graph_data.get("epics", []),
+                    "has_cycle": has_cycle,
+                    "cycle_nodes": cycle_nodes,
+                    "missing_nodes": missing_nodes,
+                    "empty": len(nodes) == 0,
+                }
+            except Exception as e:
+                logging.getLogger("virtuoso.dag").warning("Plan graph failed: %s", e)
+
+        # Fallback to projecting canonical tasks as DAG
+        task_store = TaskStore(project)
+        task_records, task_issues = task_store.scan_tasks()
+        self.record_storage_issues(task_issues)
+
+        nodes = []
+        edges = []
+        node_ids = set()
+
+        for record in task_records:
+            st = record.state
+            status_val = st.status.value if hasattr(st.status, "value") else str(st.status)
+            nid = st.id
+            node_ids.add(nid)
+            nodes.append({
+                "planned_task_id": nid,
+                "node_id": nid,
+                "node_key": nid,
+                "task_id": nid,
+                "linked_task_id": nid,
+                "title": f"Task: {nid}",
+                "description": f"Status: {status_val}",
+                "derived_status": status_val,
+                "status": status_val,
+                "agent": st.agent or st.requested_agent or "-",
+                "attempt": st.attempt,
+                "active_run_id": st.active_run_id,
+                "dependencies": [st.parent_task_id] if st.parent_task_id else [],
+            })
+            if st.parent_task_id:
+                edges.append({
+                    "prerequisite": st.parent_task_id,
+                    "dependent": nid,
+                    "type": "parent",
+                })
+
+        missing_nodes = []
+        for edge in edges:
+            if edge["prerequisite"] not in node_ids and edge["prerequisite"] not in missing_nodes:
+                missing_nodes.append(edge["prerequisite"])
+
+        return {
+            "project": project_name,
+            "goal_id": None,
+            "nodes": nodes,
+            "edges": edges,
+            "epics": [],
+            "has_cycle": False,
+            "cycle_nodes": [],
+            "missing_nodes": missing_nodes,
+            "empty": len(nodes) == 0,
+        }
+
     def create_plan_integration(self, project_name, goal_id, version_id, target_branch=None, *, principal):
         if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
         return self.plan_publish_service.create_integration(project_name, goal_id, version_id, target_branch, principal=principal)
@@ -1081,71 +1212,142 @@ class CoordinationService:
         attempts, issues = tasks.scan_attempts(task_id)
         self.record_storage_issues(issues)
 
-        sections: List[str] = []
+        from virtuoso.core.redaction import ConservativeContextRedactor
+        redactor = ConservativeContextRedactor()
+        redacted_attempts: List[dict] = []
+        total_lines = 0
+        tail_lines: List[str] = []
+
         if attempts:
-            for idx, item in enumerate(attempts):
-                if idx > 0:
-                    sections.append("")  # blank separator between attempts
-                att_num = item.get("attempt", 1)
-                agent = item.get("agent", "unknown")
-                started = item.get("started_at", "")
-                finished = item.get("finished_at", "")
+            remaining_tail = bounded_tail
+            tail_lines_reversed: List[str] = []
+            tail_attempts_map: Dict[int, Dict[str, Any]] = {}
+
+            # Process in reverse chronological order
+            for idx in reversed(range(len(attempts))):
+                item = attempts[idx]
+                att_num = item.get("attempt", idx + 1)
+                agent = str(item.get("agent") or "unknown")[:128]
+                started = str(item.get("started_at") or "")[:64]
                 exit_code = item.get("exit_code")
                 error_type = item.get("error_type")
-                stdout = item.get("stdout") or ""
-                stderr = item.get("stderr") or ""
+                raw_stdout = item.get("stdout") or ""
+                raw_stderr = item.get("stderr") or ""
 
-                header = f"=== Attempt {att_num} | Agent: {agent} | Started: {started} | Exit: {exit_code} ==="
-                sections.append(header)
-                if stdout:
-                    sections.append(stdout)
-                if stderr:
-                    sections.append(f"STDERR:\n{stderr}")
+                att_header = f"=== Attempt {att_num} | Agent: {agent} | Started: {started} | Exit: {exit_code} ==="
+
+                s_lines = raw_stdout.splitlines() if raw_stdout else []
+                e_lines = raw_stderr.splitlines() if raw_stderr else []
+
+                # Count lines accurately for total_lines
+                att_line_count = 1 + len(s_lines)
+                if e_lines:
+                    att_line_count += 1 + len(e_lines)
                 if error_type:
-                    sections.append(f"ERROR: {error_type}")
+                    att_line_count += 1
+                if idx > 0:
+                    att_line_count += 1
+                total_lines += att_line_count
+
+                touched = False
+                matched_stdout: List[str] = []
+                matched_stderr: List[str] = []
+
+                # 1. Error line
+                if error_type:
+                    err_line = f"ERROR: {error_type}"
+                    if remaining_tail > 0:
+                        tail_lines_reversed.append(err_line)
+                        remaining_tail -= 1
+                        touched = True
+
+                # 2. Stderr lines + "STDERR:" line
+                if e_lines:
+                    take_e = min(len(e_lines), remaining_tail) if remaining_tail > 0 else 0
+                    if take_e > 0:
+                        matched_stderr = e_lines[len(e_lines) - take_e:]
+                        tail_lines_reversed.extend(reversed(matched_stderr))
+                        remaining_tail -= take_e
+                        touched = True
+                    if remaining_tail > 0:
+                        tail_lines_reversed.append("STDERR:")
+                        remaining_tail -= 1
+                        touched = True
+
+                # 3. Stdout lines
+                if s_lines:
+                    take_s = min(len(s_lines), remaining_tail) if remaining_tail > 0 else 0
+                    if take_s > 0:
+                        matched_stdout = s_lines[len(s_lines) - take_s:]
+                        tail_lines_reversed.extend(reversed(matched_stdout))
+                        remaining_tail -= take_s
+                        touched = True
+
+                # 4. Attempt Header
+                if remaining_tail > 0:
+                    tail_lines_reversed.append(att_header)
+                    remaining_tail -= 1
+                    touched = True
+
+                # 5. Separator between attempts (if idx > 0)
+                if idx > 0 and remaining_tail > 0:
+                    tail_lines_reversed.append("")
+                    remaining_tail -= 1
+
+                # If this attempt was touched by the tail, record its bounded stream lines
+                if touched or (idx == len(attempts) - 1 and not tail_attempts_map):
+                    tail_attempts_map[idx] = {
+                        "stdout_lines": matched_stdout,
+                        "stderr_lines": matched_stderr,
+                    }
+
+            tail_lines = list(reversed(tail_lines_reversed))
+
+            max_stream_chars = max(50_000, bounded_tail * 2000)
+            for idx in sorted(tail_attempts_map.keys()):
+                item = attempts[idx]
+                tinfo = tail_attempts_map[idx]
+                st_text = "\n".join(tinfo["stdout_lines"])
+                se_text = "\n".join(tinfo["stderr_lines"])
+
+                err_msg = item.get("error_message")
+                bounded_err_msg = (
+                    redactor.redact_text(str(err_msg)[:1000], max_chars=1000)
+                    if err_msg else None
+                )
+
+                redacted_attempts.append({
+                    "attempt": item.get("attempt", idx + 1),
+                    "agent": str(item.get("agent") or "unknown")[:128],
+                    "started_at": str(item.get("started_at") or "")[:64],
+                    "finished_at": str(item.get("finished_at") or "")[:64],
+                    "exit_code": item.get("exit_code"),
+                    "error_type": str(item.get("error_type"))[:128] if item.get("error_type") else None,
+                    "error_message": bounded_err_msg,
+                    "stdout": redactor.redact_text(st_text, max_chars=max_stream_chars) if st_text else "",
+                    "stderr": redactor.redact_text(se_text, max_chars=max_stream_chars) if se_text else "",
+                    "run_id": str(item.get("run_id") or "")[:128],
+                    "workspace": str(item.get("workspace") or item.get("workspace_path") or "")[:256],
+                })
         else:
             state = task.state
             status_text = state.status.value if hasattr(state.status, "value") else str(state.status)
-            header = f"=== Task: {state.id} | Status: {status_text} ==="
-            sections.append(header)
+            sec_lines = [f"=== Task: {state.id} | Status: {status_text} ==="]
             if state.agent:
-                sections.append(f"Agent: {state.agent}")
+                sec_lines.append(f"Agent: {state.agent}")
             if state.started_at:
-                sections.append(f"Started at: {state.started_at}")
+                sec_lines.append(f"Started at: {state.started_at}")
             if state.completed_at:
-                sections.append(f"Completed at: {state.completed_at}")
+                sec_lines.append(f"Completed at: {state.completed_at}")
             if state.result:
-                sections.append(f"Result: {state.result}")
+                sec_lines.append(f"Result: {state.result}")
             if state.error:
-                sections.append(f"Error: {state.error}")
+                sec_lines.append(f"Error: {state.error}")
 
-        total_lines = 0
-        collected_lines_reversed: List[str] = []
-        remaining_needed = bounded_tail
+            total_lines = len(sec_lines)
+            tail_lines = sec_lines[-bounded_tail:]
 
-        for sec in reversed(sections):
-            clean = sec.rstrip("\r\n")
-            if not clean:
-                total_lines += 1
-                if remaining_needed > 0:
-                    collected_lines_reversed.append("")
-                    remaining_needed -= 1
-                continue
-
-            sec_total = clean.count("\n") + 1
-            total_lines += sec_total
-
-            if remaining_needed > 0:
-                parts = clean.rsplit("\n", remaining_needed)
-                chosen = parts[1:] if len(parts) > remaining_needed else parts
-                collected_lines_reversed.extend(reversed(chosen))
-                remaining_needed -= len(chosen)
-
-        tail_lines = list(reversed(collected_lines_reversed))
         bounded_content = "\n".join(tail_lines)
-
-        from virtuoso.core.redaction import ConservativeContextRedactor
-        redactor = ConservativeContextRedactor()
         redacted = redactor.redact_text(bounded_content, max_chars=1_000_000)
         final_lines = redacted.splitlines()
 
@@ -1156,6 +1358,7 @@ class CoordinationService:
             "returned_lines": len(final_lines),
             "attempts_count": len(attempts),
             "content": redacted,
+            "attempts": redacted_attempts,
         }
 
     def get_task_artifacts(

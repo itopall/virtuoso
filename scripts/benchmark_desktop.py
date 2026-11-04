@@ -88,6 +88,50 @@ def run_benchmark():
     ]
 
     window._populate_tree()
+
+    sample_dag = {
+        "project": "warehouse-inventory",
+        "goal_id": "goal_inventory_v1",
+        "has_cycle": False,
+        "nodes": [
+            {
+                "node_id": "inspect_project",
+                "title": "Inspect Repository",
+                "derived_status": "succeeded",
+                "agent": "claude",
+                "attempt": 1,
+            },
+            {
+                "node_id": "build_foundation",
+                "title": "Build Foundation",
+                "derived_status": "succeeded",
+                "agent": "codex",
+                "attempt": 1,
+            },
+            {
+                "node_id": "stock_levels_api",
+                "title": "Stock Levels API",
+                "derived_status": "review_pending",
+                "agent": "codex",
+                "attempt": 1,
+            },
+            {
+                "node_id": "audit_logging",
+                "title": "Audit Logging",
+                "derived_status": "queued",
+                "agent": "auto",
+                "attempt": 0,
+            },
+        ],
+        "edges": [
+            {"prerequisite": "inspect_project", "dependent": "build_foundation", "type": "completion"},
+            {"prerequisite": "build_foundation", "dependent": "stock_levels_api", "type": "completion"},
+            {"prerequisite": "stock_levels_api", "dependent": "audit_logging", "type": "completion"},
+        ],
+    }
+    window.dag_panel.set_graph_data(sample_dag)
+    window.dag_panel.select_node("stock_levels_api")
+
     sample_logs = {
         "task_id": "stock_levels_api",
         "project": "warehouse-inventory",
@@ -118,10 +162,12 @@ def run_benchmark():
     # Offscreen Screenshot
     screenshot_dir = REPO_ROOT / "docs" / "desktop" / "screenshots"
     screenshot_dir.mkdir(parents=True, exist_ok=True)
-    screenshot_path = screenshot_dir / "virtuoso_desktop_m1a.png"
+    screenshot_path = screenshot_dir / "virtuoso_desktop_m1b.png"
+    screenshot_m1a_path = screenshot_dir / "virtuoso_desktop_m1a.png"
 
     pixmap = window.grab()
     pixmap.save(str(screenshot_path))
+    pixmap.save(str(screenshot_m1a_path))
     screenshot_saved = screenshot_path.exists() and screenshot_path.stat().st_size > 0
 
     # Simulate brief idle (process events)
