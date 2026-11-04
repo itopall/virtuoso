@@ -392,6 +392,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
 
+    @application.get("/projects/{project}/dag")
+    def project_dag(project: str, goal_id: Optional[str] = None):
+        try:
+            return coordination.get_project_dag(
+                project, principal=principal, goal_id=goal_id
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.get("/tasks")
     def list_tasks(project: Optional[str] = None):
         try:

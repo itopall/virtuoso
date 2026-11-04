@@ -289,6 +289,25 @@ class SafeSmokeWorkspace:
             self.created_paths.append(virtuoso_smoke)
 
         smoke_task_store = TaskStore(smoke_project)
+        smoke_prereq_id = "smoke_prereq_task"
+        smoke_task_store.create_task(
+            "# Smoke prerequisite task",
+            agent="claude",
+            task_id=smoke_prereq_id,
+        )
+        smoke_task_store.record_attempt(
+            smoke_prereq_id,
+            1,
+            {
+                "attempt": 1,
+                "agent": "claude",
+                "started_at": "2026-11-04T13:20:00Z",
+                "finished_at": "2026-11-04T13:25:00Z",
+                "exit_code": 0,
+                "stdout": "Prerequisite setup completed successfully.",
+                "stderr": "",
+            },
+        )
         smoke_task_id = "smoke_review_flow"
         smoke_task_store.create_task(
             "# Smoke test verification task",
@@ -313,6 +332,11 @@ class SafeSmokeWorkspace:
                 "stderr": "",
             },
         )
+        from virtuoso.storage.filesystem import atomic_write_json
+        with smoke_task_store._task_lock(smoke_task_id, "link_parent"):
+            rec = smoke_task_store.get_task(smoke_task_id)
+            rec.state.parent_task_id = smoke_prereq_id
+            atomic_write_json(rec.state_path, rec.state.to_dict())
         return self.projects_root, self.smoke_project_name
 
     def verify_seed_integrity(self) -> None:
@@ -479,7 +503,16 @@ def run_verification(
 
         # Verify Task Details and Live Logs Redaction
         print("\n[Step 4] Verifying Task Details and Live Logs Redaction...")
-        window.selected_project = smoke_proj_name
+        smoke_idx = window.project_combo.findData(smoke_proj_name)
+        assert smoke_idx >= 0, f"Smoke project {smoke_proj_name} not found in combobox!"
+        window.project_combo.setCurrentIndex(smoke_idx)
+
+        for _ in range(40):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.selected_project == smoke_proj_name and len(window.dag_panel.node_items) >= 2:
+                break
+
         window.selected_task_id = smoke_task_id
         window._async_load_task_detail(smoke_proj_name, smoke_task_id)
 
@@ -515,6 +548,88 @@ def run_verification(
         screen2_path = screenshot_dir / "virtuoso_desktop_task_logs_redacted.png"
         window.grab().save(str(screen2_path))
         print(f"Captured screenshot: {screen2_path.name} ({screen2_path.stat().st_size} bytes)")
+
+        # Step 4b: Visual DAG and Live Agent Session Synchronization (M1b)
+        print("\n[Step 4b] Verifying Visual DAG & Live Agent Session Synchronization (M1b)...")
+        # Ensure DAG rendered both nodes
+        assert len(window.dag_panel.node_items) >= 2, "Visual DAG did not render expected nodes!"
+        assert "smoke_prereq_task" in window.dag_panel.node_items
+        assert smoke_task_id in window.dag_panel.node_items
+        print(f"DAG Node count:   {len(window.dag_panel.node_items)} items verified in graphics scene")
+
+        # 1. Click smoke_prereq_task on visual DAG
+        window._on_dag_node_selected("smoke_prereq_task")
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.lbl_task_id.text() == "smoke_prereq_task":
+                break
+
+        assert window.lbl_task_id.text() == "smoke_prereq_task"
+        assert window.selected_task_id == "smoke_prereq_task"
+        assert "claude" in window.lbl_agent.text()
+        print("DAG Node Click -> Task Detail sync: VERIFIED (smoke_prereq_task loaded)")
+
+        # 2. Click back to smoke_review_flow on visual DAG
+        window._on_dag_node_selected(smoke_task_id)
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.05)
+            if window.lbl_task_id.text() == smoke_task_id:
+                break
+
+        assert window.lbl_task_id.text() == smoke_task_id
+        assert window.selected_task_id == smoke_task_id
+        assert "codex" in window.lbl_agent.text()
+        assert "Salt Okunur" in window.lbl_session_mode.text()
+        assert "PTY kapsam dışıdır" in window.lbl_session_mode.text()
+        print("Live Agent Session Card: VERIFIED (read-only mode explicitly indicated)")
+
+        # 3. Test Running -> review_pending and completed state transitions safely
+        print("Testing Running -> review_pending / completed transitions...")
+        from virtuoso.core.models import TaskStatus
+        from virtuoso.storage.project_store import ProjectStore
+        from virtuoso.storage.task_store import TaskStore
+        from virtuoso.storage.filesystem import atomic_write_json
+
+        smoke_proj_inst = ProjectStore.from_name(active_projects_root, smoke_proj_name)
+        live_task_store = TaskStore(smoke_proj_inst)
+        with live_task_store._task_lock(smoke_task_id, "test_transition"):
+            rec = live_task_store.get_task(smoke_task_id)
+            rec.state.status = TaskStatus.SUCCEEDED
+            atomic_write_json(rec.state_path, rec.state.to_dict())
+
+        window.refresh_all()
+        for _ in range(40):
+            app.processEvents()
+            time.sleep(0.05)
+            if "SUCCEEDED" in window.lbl_status.text():
+                break
+
+        assert "SUCCEEDED" in window.lbl_status.text()
+        assert window.btn_accept.isEnabled() is True, "Accept button must be enabled for review pending (SUCCEEDED)!"
+        print("Status Transition (SUCCEEDED / REVIEW_PENDING): VERIFIED (Accept enabled)")
+
+        # Transition to terminal failed/closed
+        with live_task_store._task_lock(smoke_task_id, "test_complete"):
+            rec = live_task_store.get_task(smoke_task_id)
+            rec.state.status = TaskStatus.FAILED
+            atomic_write_json(rec.state_path, rec.state.to_dict())
+
+        window.refresh_all()
+        for _ in range(40):
+            app.processEvents()
+            time.sleep(0.05)
+            if "FAILED" in window.lbl_status.text():
+                break
+
+        assert "FAILED" in window.lbl_status.text()
+        assert window.btn_accept.isEnabled() is False, "Accept button must be disabled for failed/terminal!"
+        print("Status Transition (FAILED / TERMINAL):        VERIFIED (Accept disabled)")
+
+        screen_dag_path = screenshot_dir / "virtuoso_desktop_m1b_real_dag.png"
+        window.grab().save(str(screen_dag_path))
+        print(f"Captured screenshot: {screen_dag_path.name} ({screen_dag_path.stat().st_size} bytes)")
 
         # Disconnect Behavior
         print("\n[Step 5] Testing Disconnect Behavior (Terminating Backend Server)...")

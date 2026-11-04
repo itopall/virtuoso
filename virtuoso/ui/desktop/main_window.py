@@ -1,10 +1,11 @@
-"""Main window of Virtuoso Desktop (PySide6 M1a Vertical Slice)."""
+"""Main window of Virtuoso Desktop (PySide6 M1b Operations & Visual DAG)."""
 
 import os
 from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QFont, QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -26,12 +27,13 @@ from PySide6.QtWidgets import (
 )
 
 from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
+from .dag_view import DagPanel
 from .dialogs import PublishDialog, ReworkDialog
 from .worker import AsyncWorker
 
 
 class VirtuosoMainWindow(QMainWindow):
-    """Virtuoso Desktop primary window adhering to M1a specifications."""
+    """Virtuoso Desktop primary window adhering to M1a and M1b specifications."""
 
     def __init__(
         self,
@@ -47,10 +49,17 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.projects: List[str] = []
         self.tasks_cache: List[Dict[str, Any]] = []
+        self.dag_data_cache: Dict[str, Any] = {}
         self.selected_project: Optional[str] = None
         self.selected_task_id: Optional[str] = None
         self.current_task_detail: Optional[Dict[str, Any]] = None
+        self.current_task_logs: Optional[Dict[str, Any]] = None
         self.timer = None
+
+        # Concurrency & Race condition / Stale response guards
+        self._fetch_in_progress: bool = False
+        self._refresh_generation: int = 0
+        self._task_request_id: int = 0
 
         self._init_ui()
         if refresh_interval_ms > 0:
@@ -65,9 +74,9 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _init_ui(self) -> None:
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
-        self.setWindowTitle(f"Virtuoso Desktop [M1a] - Daemon: {target_str}")
-        self.resize(1150, 750)
-        self.setMinimumSize(900, 600)
+        self.setWindowTitle(f"Virtuoso Desktop [M1b] - Daemon: {target_str}")
+        self.resize(1200, 780)
+        self.setMinimumSize(950, 650)
 
         central_widget = QWidget(self)
         self.setCentralWidget(central_widget)
@@ -96,11 +105,11 @@ class VirtuosoMainWindow(QMainWindow):
 
         main_layout.addLayout(header_bar)
 
-        # 2. Main Vertical Splitter: Top (3 panels) / Bottom (Logs)
+        # 2. Main Vertical Splitter: Top (3 panels: Tree | DAG | Details) / Bottom (Logs)
         vertical_splitter = QSplitter(Qt.Vertical, self)
         vertical_splitter.setChildrenCollapsible(False)
 
-        # Top Horizontal Splitter (Projects & Tasks Tree | Task Details | Review & Decisions)
+        # Top Horizontal Splitter
         top_splitter = QSplitter(Qt.Horizontal, self)
         top_splitter.setChildrenCollapsible(False)
 
@@ -117,37 +126,58 @@ class VirtuosoMainWindow(QMainWindow):
         left_layout.addWidget(self.tree_widget)
         top_splitter.addWidget(left_widget)
 
-        # --- Center Panel: Task / Plan Details ---
+        # --- Center Panel: Visual DAG (Qt Graphics View M1b) ---
         center_widget = QWidget(self)
         center_layout = QVBoxLayout(center_widget)
         center_layout.setContentsMargins(0, 0, 0, 0)
 
-        detail_group = QGroupBox("GÖREV / PLAN DETAYI", self)
+        self.dag_panel = DagPanel(self)
+        self.dag_panel.task_selected.connect(self._on_dag_node_selected)
+        center_layout.addWidget(self.dag_panel)
+        top_splitter.addWidget(center_widget)
+
+        # --- Right Panel: Task Details & Live Agent Sessions & Decisions ---
+        right_widget = QWidget(self)
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        detail_group = QGroupBox("GÖREV VE CANLI AJAN DETAYI", self)
         self.form_layout = QFormLayout(detail_group)
 
+        self.lbl_session_mode = QLabel("● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)", self)
+        self.lbl_session_mode.setStyleSheet("color: #0d6efd; font-size: 11px; font-weight: bold;")
         self.lbl_task_id = QLabel("-", self)
         self.lbl_project = QLabel("-", self)
         self.lbl_status = QLabel("-", self)
         self.lbl_agent = QLabel("-", self)
         self.lbl_attempt = QLabel("-", self)
+        self.lbl_run_id = QLabel("-", self)
+        self.lbl_timestamps = QLabel("-", self)
         self.lbl_created = QLabel("-", self)
         self.lbl_fingerprint = QLabel("-", self)
         self.lbl_worktree = QLabel("-", self)
+        self.lbl_error = QLabel("-", self)
+        self.lbl_error.setWordWrap(True)
 
+        self.form_layout.addRow("Oturum Modu:", self.lbl_session_mode)
         self.form_layout.addRow("Görev ID:", self.lbl_task_id)
         self.form_layout.addRow("Proje:", self.lbl_project)
         self.form_layout.addRow("Durum:", self.lbl_status)
-        self.form_layout.addRow("Ajan:", self.lbl_agent)
+        self.form_layout.addRow("Canlı Ajan:", self.lbl_agent)
         self.form_layout.addRow("Deneme (Attempt):", self.lbl_attempt)
+        self.form_layout.addRow("Run ID:", self.lbl_run_id)
+        self.form_layout.addRow("Zamanlar:", self.lbl_timestamps)
         self.form_layout.addRow("Tarih:", self.lbl_created)
         self.form_layout.addRow("Parmak İzi:", self.lbl_fingerprint)
-        self.form_layout.addRow("Worktree:", self.lbl_worktree)
+        self.form_layout.addRow("Workspace:", self.lbl_worktree)
+        self.form_layout.addRow("Hata Özeti:", self.lbl_error)
 
-        center_layout.addWidget(detail_group)
+        right_layout.addWidget(detail_group)
 
         # Plan Actions Box
         self.plan_group = QGroupBox("PLAN AKSİYONLARI", self)
         plan_layout = QVBoxLayout(self.plan_group)
+
         self.lbl_plan_info = QLabel("İlişkili plan bulunmuyor.", self)
         plan_layout.addWidget(self.lbl_plan_info)
 
@@ -163,15 +193,9 @@ class VirtuosoMainWindow(QMainWindow):
         plan_btn_layout.addWidget(self.btn_replan)
 
         plan_layout.addLayout(plan_btn_layout)
-        center_layout.addWidget(self.plan_group)
-        center_layout.addStretch()
-        top_splitter.addWidget(center_widget)
+        right_layout.addWidget(self.plan_group)
 
-        # --- Right Panel: Review & Decisions ---
-        right_widget = QWidget(self)
-        right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-
+        # Review & Decisions Box
         review_group = QGroupBox("İNCELEME VE KARAR", self)
         review_layout = QVBoxLayout(review_group)
 
@@ -179,43 +203,41 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_review_status.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px;")
         review_layout.addWidget(self.lbl_review_status)
 
-        review_layout.addSpacing(10)
-
-        self.btn_accept = QPushButton("✓ Görevi Kabul Et (Accept)", self)
-        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #28a745; color: white; font-weight: bold; padding: 6px; }")
+        action_btns_layout = QHBoxLayout()
+        self.btn_accept = QPushButton("✓ Kabul Et", self)
+        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #28a745; color: white; font-weight: bold; padding: 5px; }")
         self.btn_accept.setEnabled(False)
         self.btn_accept.clicked.connect(self._accept_task)
-        review_layout.addWidget(self.btn_accept)
+        action_btns_layout.addWidget(self.btn_accept)
 
-        self.btn_rework = QPushButton("↺ Yeniden Çalışma İste (Rework)", self)
-        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #ffc107; color: black; font-weight: bold; padding: 6px; }")
+        self.btn_rework = QPushButton("↺ Rework", self)
+        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #ffc107; color: black; font-weight: bold; padding: 5px; }")
         self.btn_rework.setEnabled(False)
         self.btn_rework.clicked.connect(self._request_rework)
-        review_layout.addWidget(self.btn_rework)
+        action_btns_layout.addWidget(self.btn_rework)
 
-        self.btn_reject = QPushButton("✕ Görevi Reddet (Reject)", self)
-        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc3545; color: white; padding: 6px; }")
+        self.btn_reject = QPushButton("✕ Reddet", self)
+        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc3545; color: white; padding: 5px; }")
         self.btn_reject.setEnabled(False)
         self.btn_reject.clicked.connect(self._reject_task)
-        review_layout.addWidget(self.btn_reject)
+        action_btns_layout.addWidget(self.btn_reject)
 
-        review_layout.addSpacing(20)
-        review_layout.addWidget(QLabel("<b>Korumalı Yayınlama:</b>", self))
+        review_layout.addLayout(action_btns_layout)
 
         self.btn_publish = QPushButton("🚀 Yayınla... (Publish Modal)", self)
         self.btn_publish.setEnabled(False)
         self.btn_publish.clicked.connect(self._open_publish_dialog)
         review_layout.addWidget(self.btn_publish)
 
-        review_layout.addStretch()
         right_layout.addWidget(review_group)
+        right_layout.addStretch()
         top_splitter.addWidget(right_widget)
 
-        # Set ratio for top panels (35% : 35% : 30%)
-        top_splitter.setSizes([350, 350, 300])
+        # Splitter sizing (Tree 22% : DAG 48% : Detail/Review 30%)
+        top_splitter.setSizes([260, 520, 380])
         vertical_splitter.addWidget(top_splitter)
 
-        # --- Bottom Panel: Logs Viewer ---
+        # --- Bottom Panel: Logs Viewer (M1b Read-Only Terminal-like Log Viewer) ---
         bottom_widget = QWidget(self)
         bottom_layout = QVBoxLayout(bottom_widget)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
@@ -223,24 +245,49 @@ class VirtuosoMainWindow(QMainWindow):
         log_header = QHBoxLayout()
         self.lbl_logs_title = QLabel("<b>GÖREV LOGLARI</b> (Seçili görev yok)", self)
         log_header.addWidget(self.lbl_logs_title)
+
+        log_header.addSpacing(10)
+        log_header.addWidget(QLabel("Akış:", self))
+        self.log_stream_combo = QComboBox(self)
+        self.log_stream_combo.addItems(["Tümü (STDOUT & STDERR)", "Yalnızca STDOUT", "Yalnızca STDERR"])
+        self.log_stream_combo.currentIndexChanged.connect(self._filter_logs)
+        log_header.addWidget(self.log_stream_combo)
+
+        log_header.addSpacing(10)
+        log_header.addWidget(QLabel("Tail:", self))
+        self.log_tail_combo = QComboBox(self)
+        self.log_tail_combo.addItems(["100 satır", "500 satır", "1000 satır", "2000 satır", "5000 satır"])
+        self.log_tail_combo.setCurrentIndex(2)  # default 1000
+        self.log_tail_combo.currentIndexChanged.connect(self._on_tail_changed)
+        log_header.addWidget(self.log_tail_combo)
+
         log_header.addStretch()
 
         self.log_filter_input = QLineEdit(self)
         self.log_filter_input.setPlaceholderText("Loglarda ara...")
-        self.log_filter_input.setMaximumWidth(200)
+        self.log_filter_input.setMaximumWidth(180)
         self.log_filter_input.textChanged.connect(self._filter_logs)
         log_header.addWidget(self.log_filter_input)
+
+        self.auto_scroll_checkbox = QCheckBox("Otomatik Kaydır (Auto-scroll)", self)
+        self.auto_scroll_checkbox.setChecked(True)
+        log_header.addWidget(self.auto_scroll_checkbox)
+
+        self.btn_refresh_logs = QPushButton("Yenile", self)
+        self.btn_refresh_logs.setMaximumHeight(24)
+        self.btn_refresh_logs.clicked.connect(self._refresh_selected_task_logs)
+        log_header.addWidget(self.btn_refresh_logs)
 
         bottom_layout.addLayout(log_header)
 
         self.log_text_edit = QPlainTextEdit(self)
         self.log_text_edit.setReadOnly(True)
         self.log_text_edit.setFont(QFont("Monospace", 9))
-        self.log_text_edit.setPlaceholderText("Seçili görevin logları burada gösterilecektir...")
+        self.log_text_edit.setPlaceholderText("Seçili görevin logları burada gösterilecektir (salt okunur)...")
         bottom_layout.addWidget(self.log_text_edit)
 
         vertical_splitter.addWidget(bottom_widget)
-        vertical_splitter.setSizes([450, 250])
+        vertical_splitter.setSizes([490, 250])
 
         main_layout.addWidget(vertical_splitter)
 
@@ -256,20 +303,48 @@ class VirtuosoMainWindow(QMainWindow):
         self.timer.start()
 
     def _on_timer_tick(self) -> None:
-        # Periodic background poll without blocking UI
+        # Periodic poll with guard against worker pile-up
+        if self._fetch_in_progress:
+            return
         self._async_fetch_data(silent=True)
 
     def refresh_all(self) -> None:
         self.status_bar.showMessage("Veriler güncelleniyor...")
         self._async_fetch_data(silent=False)
 
+    def _get_current_tail_limit(self) -> int:
+        txt = self.log_tail_combo.currentText()
+        try:
+            return int(txt.split()[0])
+        except (ValueError, IndexError):
+            return 1000
+
+    def _on_tail_changed(self) -> None:
+        if self.selected_project and self.selected_task_id:
+            self._refresh_selected_task_logs()
+
+    def _refresh_selected_task_logs(self) -> None:
+        if self.selected_project and self.selected_task_id:
+            self._async_load_task_detail(self.selected_project, self.selected_task_id)
+
     def _async_fetch_data(self, silent: bool = False) -> None:
+        self._refresh_generation += 1
+        gen_id = self._refresh_generation
+        self._fetch_in_progress = True
+
+        selected_proj = self.selected_project
+
         def fetch():
             health = self.client.health()
             projects = self.client.list_projects()
-            selected = self.selected_project
-            tasks = self.client.list_tasks(project=selected)
-            return health, projects, tasks
+            tasks = self.client.list_tasks(project=selected_proj)
+            dag_data = {}
+            if selected_proj:
+                try:
+                    dag_data = self.client.get_project_dag(selected_proj)
+                except Exception:
+                    dag_data = {"nodes": [], "edges": [], "empty": True}
+            return health, projects, tasks, dag_data, gen_id
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(lambda res: self._handle_fetch_success(res, silent))
@@ -277,16 +352,24 @@ class VirtuosoMainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def _handle_fetch_success(self, result: tuple, silent: bool) -> None:
-        health, projects, tasks = result
+        self._fetch_in_progress = False
+        health, projects, tasks = result[0], result[1], result[2]
+        dag_data = result[3] if len(result) > 3 else {}
+        gen_id = result[4] if len(result) > 4 else self._refresh_generation
+
+        # Stale response guard
+        if gen_id != self._refresh_generation:
+            return
+
         self.projects = projects
         self.tasks_cache = tasks
+        self.dag_data_cache = dag_data
 
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"● Connected ({target_str})")
         self.status_indicator.setStyleSheet("font-weight: bold; color: #28a745;")
 
-        # Update project combo without resetting current selection
-        current_idx = self.project_combo.currentIndex()
+        # Update project combo without clobbering selection
         current_data = self.project_combo.currentData()
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
@@ -298,16 +381,39 @@ class VirtuosoMainWindow(QMainWindow):
             self.project_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.project_combo.blockSignals(False)
 
+        # Update DAG view with new graph data
+        if dag_data:
+            self.dag_panel.set_graph_data(dag_data)
+        elif self.selected_project:
+            # Construct fallback graph from tasks_cache
+            nodes = []
+            for t in self.tasks_cache:
+                st = t.get("state", t)
+                if st.get("project") == self.selected_project:
+                    nodes.append({
+                        "node_id": st.get("id"),
+                        "task_id": st.get("id"),
+                        "title": st.get("id"),
+                        "derived_status": st.get("status"),
+                        "agent": st.get("agent") or st.get("requested_agent"),
+                        "attempt": st.get("attempt", 0),
+                    })
+            self.dag_panel.set_graph_data({"nodes": nodes, "edges": []})
+        else:
+            self.dag_panel.set_graph_data({"nodes": [], "edges": []})
+
         self._populate_tree()
 
-        # If a task was selected, re-fetch its detail and logs
+        # Re-fetch selected task if present
         if self.selected_task_id and self.selected_project:
+            self.dag_panel.select_node(self.selected_task_id)
             self._async_load_task_detail(self.selected_project, self.selected_task_id)
 
         if not silent:
             self.status_bar.showMessage(f"Güncellendi: {len(self.projects)} proje, {len(self.tasks_cache)} görev", 3000)
 
     def _handle_fetch_error(self, error_message: str, silent: bool) -> None:
+        self._fetch_in_progress = False
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"○ Disconnected ({target_str})")
         self.status_indicator.setStyleSheet("font-weight: bold; color: #dc3545;")
@@ -378,6 +484,26 @@ class VirtuosoMainWindow(QMainWindow):
             return "[✕]"
         return "[-]"
 
+    def _on_dag_node_selected(self, task_id: str) -> None:
+        """Handle user clicking a node on the visual DAG."""
+        self.selected_task_id = task_id
+
+        # Find matching item in tree and select it
+        for i in range(self.tree_widget.topLevelItemCount()):
+            proj_item = self.tree_widget.topLevelItem(i)
+            for j in range(proj_item.childCount()):
+                child = proj_item.child(j)
+                data = child.data(0, Qt.UserRole)
+                if data and data.get("task_id") == task_id:
+                    self.selected_project = data["project"]
+                    self.tree_widget.blockSignals(True)
+                    self.tree_widget.setCurrentItem(child)
+                    self.tree_widget.blockSignals(False)
+                    break
+
+        if self.selected_project:
+            self._async_load_task_detail(self.selected_project, task_id)
+
     def _on_tree_selection_changed(self) -> None:
         items = self.tree_widget.selectedItems()
         if not items:
@@ -390,13 +516,21 @@ class VirtuosoMainWindow(QMainWindow):
         task_id = data["task_id"]
         self.selected_project = project
         self.selected_task_id = task_id
+
+        # Sync DAG node highlight
+        self.dag_panel.select_node(task_id)
+
         self._async_load_task_detail(project, task_id)
 
     def _async_load_task_detail(self, project: str, task_id: str) -> None:
+        self._task_request_id += 1
+        req_token = self._task_request_id
+        tail_count = self._get_current_tail_limit()
+
         def fetch():
             detail = self.client.get_task(project, task_id)
-            logs = self.client.get_task_logs(project, task_id)
-            return detail, logs
+            logs = self.client.get_task_logs(project, task_id, tail=tail_count)
+            return detail, logs, project, task_id, req_token
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(self._handle_task_detail_loaded)
@@ -404,8 +538,15 @@ class VirtuosoMainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def _handle_task_detail_loaded(self, result: tuple) -> None:
-        detail, logs = result
+        detail, logs = result[0], result[1]
+        req_token = result[4] if len(result) > 4 else self._task_request_id
+
+        # Stale response guard: ignore if a newer task selection occurred
+        if req_token != self._task_request_id:
+            return
+
         self.current_task_detail = detail
+        self.current_task_logs = logs
         state = detail.get("state", detail)
 
         task_id = state.get("id", "-")
@@ -415,20 +556,34 @@ class VirtuosoMainWindow(QMainWindow):
         attempt = state.get("attempt", 0)
         created = state.get("created_at", "-")
         fingerprint = state.get("requirement_resolution_id") or state.get("routing_decision_id") or "MATCH"
-        worktree = state.get("active_run_id") or "-"
+        worktree = (detail.get("workspace") or {}).get("worktree_path") or state.get("active_run_id") or "-"
+        run_id = state.get("active_run_id") or "-"
+
+        # Timestamps and error
+        started = state.get("started_at") or "-"
+        completed = state.get("completed_at") or "-"
+        timestamps_str = f"Başlangıç: {started} | Bitiş: {completed}"
+        error_msg = state.get("last_error_message") or state.get("error") or "-"
 
         self.lbl_task_id.setText(str(task_id))
         self.lbl_project.setText(str(project))
         self.lbl_status.setText(f"<b>{str(status).upper()}</b>")
         self.lbl_agent.setText(str(agent))
         self.lbl_attempt.setText(str(attempt))
+        self.lbl_run_id.setText(str(run_id))
+        self.lbl_timestamps.setText(timestamps_str)
         self.lbl_created.setText(str(created))
         self.lbl_fingerprint.setText(str(fingerprint))
         self.lbl_worktree.setText(str(worktree))
 
+        if error_msg != "-":
+            self.lbl_error.setText(f"<font color='#dc3545'>{error_msg}</font>")
+        else:
+            self.lbl_error.setText("-")
+
         # Update Review & Decisions Buttons
         status_norm = str(status).lower()
-        is_review_pending = "review_pending" in status_norm or status_norm == "review_pending"
+        is_review_pending = "review_pending" in status_norm or status_norm == "succeeded"
 
         self.lbl_review_status.setText(f"Durum: {status_norm.upper()}")
         if is_review_pending:
@@ -457,17 +612,45 @@ class VirtuosoMainWindow(QMainWindow):
         # Update Logs Viewer
         content = logs.get("content", "")
         self.raw_logs_content = content
-        self.lbl_logs_title.setText(f"<b>GÖREV LOGLARI</b> ({task_id} - {logs.get('returned_lines', 0)} satır)")
+        self.lbl_logs_title.setText(f"<b>GÖREV VE AJAN LOGLARI</b> ({task_id} - {logs.get('returned_lines', 0)} satır)")
         self._filter_logs()
 
     def _filter_logs(self) -> None:
         query = self.log_filter_input.text().strip().lower()
-        content = getattr(self, "raw_logs_content", "")
+        stream_filter = self.log_stream_combo.currentIndex() if hasattr(self, "log_stream_combo") else 0
+        logs_data = self.current_task_logs or {}
+        attempts = logs_data.get("attempts", [])
+
+        # If stdout/stderr distinction is available from attempts
+        if attempts and stream_filter in (1, 2):
+            stream_lines = []
+            for att in attempts:
+                att_num = att.get("attempt", 1)
+                agent = att.get("agent", "unknown")
+                if stream_filter == 1:
+                    stdout = att.get("stdout") or ""
+                    if stdout:
+                        stream_lines.append(f"=== [STDOUT] Attempt {att_num} | Agent: {agent} ===")
+                        stream_lines.append(stdout)
+                elif stream_filter == 2:
+                    stderr = att.get("stderr") or ""
+                    if stderr:
+                        stream_lines.append(f"=== [STDERR] Attempt {att_num} | Agent: {agent} ===")
+                        stream_lines.append(stderr)
+            content = "\n".join(stream_lines)
+        else:
+            content = getattr(self, "raw_logs_content", "")
+
         if not query:
             self.log_text_edit.setPlainText(content)
         else:
             lines = [l for l in content.splitlines() if query in l.lower()]
             self.log_text_edit.setPlainText("\n".join(lines))
+
+        # Auto-scroll handling
+        if hasattr(self, "auto_scroll_checkbox") and self.auto_scroll_checkbox.isChecked():
+            sb = self.log_text_edit.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     # --- Actions ---
     def _accept_task(self) -> None:

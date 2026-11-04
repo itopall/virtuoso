@@ -46,6 +46,7 @@ from virtuoso.storage.routing_policy import (
     ProjectRoutingPolicyLoader,
 )
 from virtuoso.storage.publish_store import PublishStore
+from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.task_store import (
     InvalidTaskTransition,
     TaskNotFoundError,
@@ -884,6 +885,136 @@ class CoordinationService:
             )
         return self.plan_service.graph(project_name, goal_id, version_id)
 
+    def get_project_dag(
+        self,
+        project_name: str,
+        *,
+        principal: Optional[Principal] = None,
+        goal_id: Optional[str] = None,
+    ) -> dict:
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.TASK_READ,
+                project_name,
+                resource_type="project_dag",
+                resource_id=project_name,
+            )
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        store = PlanStore(project)
+        goals, issues = store.scan_goals()
+        self.record_storage_issues(issues)
+
+        target_goal_id = goal_id
+        if not target_goal_id and goals:
+            target_goal_id = goals[-1].goal_id
+
+        if target_goal_id:
+            try:
+                graph_data = self.plan_service.graph(project_name, target_goal_id)
+                nodes = list(graph_data.get("nodes", []))
+                edges = list(graph_data.get("edges", []))
+
+                node_ids = {n.get("planned_task_id") or n.get("node_id") for n in nodes if (n.get("planned_task_id") or n.get("node_id"))}
+                missing_nodes = []
+                for edge in edges:
+                    prereq = edge.get("prerequisite") or edge.get("from_node")
+                    dep = edge.get("dependent") or edge.get("to_node")
+                    if prereq and prereq not in node_ids and prereq not in missing_nodes:
+                        missing_nodes.append(prereq)
+                    if dep and dep not in node_ids and dep not in missing_nodes:
+                        missing_nodes.append(dep)
+
+                # Cycle detection using Kahn's algorithm
+                in_degree = {nid: 0 for nid in node_ids}
+                adj = {nid: [] for nid in node_ids}
+                for edge in edges:
+                    prereq = edge.get("prerequisite") or edge.get("from_node")
+                    dep = edge.get("dependent") or edge.get("to_node")
+                    if prereq in adj and dep in in_degree:
+                        adj[prereq].append(dep)
+                        in_degree[dep] += 1
+
+                queue = [nid for nid, deg in in_degree.items() if deg == 0]
+                visited_count = 0
+                while queue:
+                    curr = queue.pop(0)
+                    visited_count += 1
+                    for neighbor in adj.get(curr, []):
+                        in_degree[neighbor] -= 1
+                        if in_degree[neighbor] == 0:
+                            queue.append(neighbor)
+
+                has_cycle = visited_count < len(node_ids)
+                cycle_nodes = [nid for nid, deg in in_degree.items() if deg > 0] if has_cycle else []
+
+                return {
+                    "project": project_name,
+                    "goal_id": target_goal_id,
+                    "nodes": nodes,
+                    "edges": edges,
+                    "epics": graph_data.get("epics", []),
+                    "has_cycle": has_cycle,
+                    "cycle_nodes": cycle_nodes,
+                    "missing_nodes": missing_nodes,
+                    "empty": len(nodes) == 0,
+                }
+            except Exception as e:
+                logging.getLogger("virtuoso.dag").warning("Plan graph failed: %s", e)
+
+        # Fallback to projecting canonical tasks as DAG
+        task_store = TaskStore(project)
+        task_records, task_issues = task_store.scan_tasks()
+        self.record_storage_issues(task_issues)
+
+        nodes = []
+        edges = []
+        node_ids = set()
+
+        for record in task_records:
+            st = record.state
+            status_val = st.status.value if hasattr(st.status, "value") else str(st.status)
+            nid = st.id
+            node_ids.add(nid)
+            nodes.append({
+                "planned_task_id": nid,
+                "node_id": nid,
+                "node_key": nid,
+                "task_id": nid,
+                "linked_task_id": nid,
+                "title": f"Task: {nid}",
+                "description": f"Status: {status_val}",
+                "derived_status": status_val,
+                "status": status_val,
+                "agent": st.agent or st.requested_agent or "-",
+                "attempt": st.attempt,
+                "active_run_id": st.active_run_id,
+                "dependencies": [st.parent_task_id] if st.parent_task_id else [],
+            })
+            if st.parent_task_id:
+                edges.append({
+                    "prerequisite": st.parent_task_id,
+                    "dependent": nid,
+                    "type": "parent",
+                })
+
+        missing_nodes = []
+        for edge in edges:
+            if edge["prerequisite"] not in node_ids and edge["prerequisite"] not in missing_nodes:
+                missing_nodes.append(edge["prerequisite"])
+
+        return {
+            "project": project_name,
+            "goal_id": None,
+            "nodes": nodes,
+            "edges": edges,
+            "epics": [],
+            "has_cycle": False,
+            "cycle_nodes": [],
+            "missing_nodes": missing_nodes,
+            "empty": len(nodes) == 0,
+        }
+
     def create_plan_integration(self, project_name, goal_id, version_id, target_branch=None, *, principal):
         if self.plan_publish_service is None: raise ValueError("Plan publish requires worktree mode")
         return self.plan_publish_service.create_integration(project_name, goal_id, version_id, target_branch, principal=principal)
@@ -1149,6 +1280,23 @@ class CoordinationService:
         redacted = redactor.redact_text(bounded_content, max_chars=1_000_000)
         final_lines = redacted.splitlines()
 
+        redacted_attempts: List[dict] = []
+        if attempts:
+            for item in attempts:
+                redacted_attempts.append({
+                    "attempt": item.get("attempt", 1),
+                    "agent": item.get("agent", "unknown"),
+                    "started_at": item.get("started_at", ""),
+                    "finished_at": item.get("finished_at", ""),
+                    "exit_code": item.get("exit_code"),
+                    "error_type": item.get("error_type"),
+                    "error_message": redactor.redact_text(item.get("error_message") or "", max_chars=1_000_000) if item.get("error_message") else None,
+                    "stdout": redactor.redact_text(item.get("stdout") or "", max_chars=1_000_000),
+                    "stderr": redactor.redact_text(item.get("stderr") or "", max_chars=1_000_000),
+                    "run_id": item.get("run_id") or "",
+                    "workspace": item.get("workspace") or item.get("workspace_path") or "",
+                })
+
         return {
             "task_id": task_id,
             "project": project_name,
@@ -1156,6 +1304,7 @@ class CoordinationService:
             "returned_lines": len(final_lines),
             "attempts_count": len(attempts),
             "content": redacted,
+            "attempts": redacted_attempts,
         }
 
     def get_task_artifacts(

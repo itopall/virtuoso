@@ -151,6 +151,11 @@ class DesktopApiClient:
         """Fetch formatted and redacted logs for a task."""
         return self.request("GET", f"/tasks/{project}/{task_id}/logs", params={"tail": tail})
 
+    def get_project_dag(self, project: str, goal_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch project dependency graph (DAG) from backend."""
+        params = {"goal_id": goal_id} if goal_id else None
+        return self.request("GET", f"/projects/{project}/dag", params=params)
+
     def accept_task(self, project: str, task_id: str) -> Dict[str, Any]:
         """Canonical review action: accept task."""
         return self.request("POST", f"/tasks/{project}/{task_id}/accept", data={})
