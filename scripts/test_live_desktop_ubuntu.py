@@ -613,7 +613,11 @@ def run_verification(
         assert window.btn_reject.isEnabled() is False, "Reject button must be disabled for SUCCEEDED!"
         print("Status Transition (SUCCEEDED Negative Test):   VERIFIED (Accept disabled)")
 
-        # 2. Positive check: Only REVIEW_PENDING enables Accept/Rework/Reject
+        # 2. Positive UI detail dispatch check: Only REVIEW_PENDING enables Accept/Rework/Reject
+        # In Virtuoso core architecture, TaskStatus stores lifecycle states (QUEUED, RUNNING, SUCCEEDED, FAILED),
+        # while review_pending is derived in PlanService and ObservabilityService when reviews are open.
+        # This check verifies the desktop UI handler contract directly (offscreen UI detail dispatch),
+        # distinguishing it from the live backend storage transitions above and below.
         review_mock_detail = {
             "state": {
                 "id": smoke_task_id,
@@ -626,7 +630,7 @@ def run_verification(
         assert window.btn_accept.isEnabled() is True, "Accept button must be enabled for review pending!"
         assert window.btn_rework.isEnabled() is True, "Rework button must be enabled for review pending!"
         assert window.btn_reject.isEnabled() is True, "Reject button must be enabled for review pending!"
-        print("Status Transition (REVIEW_PENDING):            VERIFIED (Accept enabled)")
+        print("UI Detail Dispatch (REVIEW_PENDING UI Check):  VERIFIED (Accept enabled)")
 
         # 3. Transition to terminal failed/closed
         with live_task_store._task_lock(smoke_task_id, "test_complete"):
