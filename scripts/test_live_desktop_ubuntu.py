@@ -12,6 +12,7 @@ Features:
 """
 
 import argparse
+import hashlib
 import os
 import shutil
 import signal
@@ -22,7 +23,31 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest for a file."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def snapshot_directory_hashes(dir_path: Path) -> Dict[str, str]:
+    """Compute relative file path to SHA-256 hash mapping for all files in a directory."""
+    hashes: Dict[str, str] = {}
+    if not dir_path.is_dir():
+        return hashes
+    for file_path in sorted(dir_path.rglob("*")):
+        if file_path.is_file():
+            rel_path = str(file_path.relative_to(dir_path))
+            try:
+                hashes[rel_path] = compute_file_sha256(file_path)
+            except (OSError, FileNotFoundError):
+                continue
+    return hashes
 
 
 def resolve_repo_root(custom_root: Optional[Path] = None) -> Path:
@@ -107,12 +132,8 @@ def wait_for_port_closed(port: int, host: str = "127.0.0.1", timeout: float = 10
     return False
 
 
-def verify_process_owns_port(pid: int, host: str, port: int) -> bool:
-    """Verify that the process with the given PID is actively listening on the target port."""
-    if pid <= 0:
-        return False
-
-    # Check via psutil if available
+def _check_psutil_owns_port(pid: int, port: int) -> Optional[bool]:
+    """Check port ownership via psutil if available. Returns None if check is inconclusive/unavailable."""
     try:
         import psutil
         proc = psutil.Process(pid)
@@ -121,44 +142,67 @@ def verify_process_owns_port(pid: int, host: str, port: int) -> bool:
         for conn in proc.net_connections(kind="inet"):
             if conn.laddr.port == port and conn.status == psutil.CONN_LISTEN:
                 return True
+        return False
     except Exception:
-        pass
+        return None
 
-    # Fallback checking Linux /proc socket inodes
+
+def _check_proc_owns_port(pid: int, port: int) -> Optional[bool]:
+    """Check port ownership via Linux /proc socket inodes. Returns None if check is unavailable."""
     try:
         proc_fd_dir = Path(f"/proc/{pid}/fd")
-        if proc_fd_dir.is_dir():
-            socket_inodes: Set[str] = set()
-            for fd in proc_fd_dir.iterdir():
-                try:
-                    target = os.readlink(fd)
-                    if target.startswith("socket:["):
-                        socket_inodes.add(target[8:-1])
-                except (OSError, FileNotFoundError):
-                    continue
+        if not proc_fd_dir.is_dir():
+            return None
+        socket_inodes: Set[str] = set()
+        for fd in proc_fd_dir.iterdir():
+            try:
+                target = os.readlink(fd)
+                if target.startswith("socket:["):
+                    socket_inodes.add(target[8:-1])
+            except (OSError, FileNotFoundError):
+                continue
 
-            for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
-                tcp_path = Path(tcp_file)
-                if tcp_path.is_file():
-                    with open(tcp_path, "r", encoding="utf-8") as f:
-                        lines = f.readlines()
-                    for line in lines[1:]:
-                        parts = line.strip().split()
-                        if len(parts) >= 10:
-                            local_addr, state, inode = parts[1], parts[3], parts[9]
-                            if state == "0A" and inode in socket_inodes:
-                                addr_port = int(local_addr.split(":")[1], 16)
-                                if addr_port == port:
-                                    return True
+        for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+            tcp_path = Path(tcp_file)
+            if tcp_path.is_file():
+                with open(tcp_path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                for line in lines[1:]:
+                    parts = line.strip().split()
+                    if len(parts) >= 10:
+                        local_addr, state, inode = parts[1], parts[3], parts[9]
+                        if state == "0A" and inode in socket_inodes:
+                            addr_port = int(local_addr.split(":")[1], 16)
+                            if addr_port == port:
+                                return True
+        return False
     except Exception:
-        pass
+        return None
 
-    # Secondary fallback: verify PID is alive
+
+def verify_process_owns_port(pid: int, host: str, port: int) -> bool:
+    """Verify that the process with the given PID is actively listening on the target port."""
+    if pid <= 0:
+        return False
+
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+
+    # 1. Primary check: psutil
+    res_psutil = _check_psutil_owns_port(pid, port)
+    if res_psutil is not None:
+        return res_psutil
+
+    # 2. Fallback check: Linux /proc socket inode inspection
+    res_proc = _check_proc_owns_port(pid, port)
+    if res_proc is not None:
+        return res_proc
+
+    # 3. FAIL CLOSED: Neither psutil nor /proc could confirm socket ownership.
+    # Never assume ownership solely because the PID is alive.
+    return False
 
 
 def determine_port(requested_port: Optional[int] = None, host: str = "127.0.0.1") -> int:
@@ -212,8 +256,7 @@ class SafeSmokeWorkspace:
         if self.seed_projects_root and self.seed_projects_root.is_dir():
             for p in self.seed_projects_root.iterdir():
                 if p.is_dir() and not p.name.startswith("."):
-                    file_count = sum(1 for _ in p.rglob("*") if _.is_file())
-                    self.seed_snapshot[p.name] = file_count
+                    self.seed_snapshot[p.name] = snapshot_directory_hashes(p)
                     if self.isolate:
                         dest = self.projects_root / p.name
                         if not dest.exists():
@@ -222,13 +265,17 @@ class SafeSmokeWorkspace:
         # 2. Safety check: ensure smoke project directory does NOT overwrite pre-existing user data
         smoke_proj_dir = self.projects_root / self.smoke_project_name
         if smoke_proj_dir.exists():
-            if self.isolate:
-                pass  # Fresh temp dir, shouldn't happen
-            else:
-                raise RuntimeError(
-                    f"Refusing to overwrite pre-existing smoke project directory: {smoke_proj_dir}. "
-                    "Existing data preservation policy violated."
-                )
+            raise RuntimeError(
+                f"Refusing to overwrite pre-existing smoke project directory: {smoke_proj_dir}. "
+                "Existing data preservation policy violated."
+            )
+
+        virtuoso_smoke_dir = self.projects_root / ".virtuoso" / "projects" / self.smoke_project_name
+        if virtuoso_smoke_dir.exists():
+            raise RuntimeError(
+                f"Refusing to overwrite pre-existing smoke virtuoso directory: {virtuoso_smoke_dir}. "
+                "Existing data preservation policy violated."
+            )
 
         from virtuoso.storage.project_store import ProjectStore
         from virtuoso.storage.task_store import TaskStore
@@ -269,16 +316,24 @@ class SafeSmokeWorkspace:
         return self.projects_root, self.smoke_project_name
 
     def verify_seed_integrity(self) -> None:
-        """Verify that existing user projects remained 100% unaltered."""
+        """Verify that existing user projects remained 100% unaltered via cryptographic SHA-256 hashes."""
         if not self.seed_projects_root or not self.seed_projects_root.is_dir():
             return
-        for name, orig_count in self.seed_snapshot.items():
+        for name, orig_hashes in self.seed_snapshot.items():
             proj_dir = self.seed_projects_root / name
             assert proj_dir.is_dir(), f"Seed project {name} was unexpectedly deleted!"
-            current_count = sum(1 for _ in proj_dir.rglob("*") if _.is_file())
-            assert current_count == orig_count, (
-                f"Seed project {name} was mutated! Original file count: {orig_count}, current: {current_count}"
-            )
+            current_hashes = snapshot_directory_hashes(proj_dir)
+            if current_hashes != orig_hashes:
+                added = sorted(set(current_hashes.keys()) - set(orig_hashes.keys()))
+                removed = sorted(set(orig_hashes.keys()) - set(current_hashes.keys()))
+                modified = sorted(
+                    k for k in (set(current_hashes.keys()) & set(orig_hashes.keys()))
+                    if current_hashes[k] != orig_hashes[k]
+                )
+                raise AssertionError(
+                    f"Seed project '{name}' content integrity violation! "
+                    f"Added files: {added}, Removed files: {removed}, Modified files: {modified}"
+                )
 
     def cleanup(self) -> None:
         """Safely clean up only the resources created during this run."""

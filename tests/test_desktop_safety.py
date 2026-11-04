@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts.test_live_desktop_ubuntu import (
@@ -95,6 +96,66 @@ class TestDesktopLiveSafety(unittest.TestCase):
         self.assertTrue(secret_file.is_file())
         self.assertEqual(secret_file.read_text(encoding="utf-8"), "Keep this safe")
 
+    def test_isolated_mode_rejects_preexisting_smoke_directory(self):
+        """In isolated mode, verify that SafeSmokeWorkspace rejects pre-existing smoke directory."""
+        workspace = SafeSmokeWorkspace(
+            seed_projects_root=self.user_projects_dir,
+            isolate=True,
+        )
+        # Pre-create the smoke directory in the isolated projects_root prior to setup
+        colliding = workspace.projects_root / workspace.smoke_project_name
+        colliding.mkdir(parents=True, exist_ok=True)
+        (colliding / "dummy.txt").write_text("pre-existing", encoding="utf-8")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            workspace.setup()
+
+        self.assertIn("Refusing to overwrite pre-existing", str(ctx.exception))
+        workspace.cleanup()
+
+    def test_seed_integrity_verifies_sha256_content_hashes_and_detects_tampering(self):
+        """Verify that verify_seed_integrity checks SHA-256 hashes and catches modifications, additions, and deletions."""
+        workspace = SafeSmokeWorkspace(
+            seed_projects_root=self.user_projects_dir,
+            isolate=True,
+        )
+        workspace.setup()
+        # Clean state passes
+        workspace.verify_seed_integrity()
+
+        # 1. Detect content modification
+        context_file = self.valuable_project / "context.md"
+        orig_text = context_file.read_text(encoding="utf-8")
+        context_file.write_text(orig_text + "\n# Tampered content!", encoding="utf-8")
+        with self.assertRaises(AssertionError) as ctx:
+            workspace.verify_seed_integrity()
+        self.assertIn("content integrity violation", str(ctx.exception))
+        self.assertIn("Modified files", str(ctx.exception))
+        # Restore
+        context_file.write_text(orig_text, encoding="utf-8")
+        workspace.verify_seed_integrity()
+
+        # 2. Detect added file
+        added_file = self.valuable_project / "untracked_new_file.txt"
+        added_file.write_text("injected file", encoding="utf-8")
+        with self.assertRaises(AssertionError) as ctx:
+            workspace.verify_seed_integrity()
+        self.assertIn("Added files", str(ctx.exception))
+        added_file.unlink()
+        workspace.verify_seed_integrity()
+
+        # 3. Detect deleted file
+        solution_file = self.valuable_project / "solution.py"
+        orig_solution = solution_file.read_text(encoding="utf-8")
+        solution_file.unlink()
+        with self.assertRaises(AssertionError) as ctx:
+            workspace.verify_seed_integrity()
+        self.assertIn("Removed files", str(ctx.exception))
+        solution_file.write_text(orig_solution, encoding="utf-8")
+        workspace.verify_seed_integrity()
+
+        workspace.cleanup()
+
     def test_port_collision_detection_and_safe_selection(self):
         """Verify that port collisions raise errors on explicit ports and find alternatives for auto."""
         # Bind a socket to hold an active port
@@ -132,6 +193,52 @@ class TestDesktopLiveSafety(unittest.TestCase):
             alien_pid = 999999
             self.assertFalse(verify_process_owns_port(alien_pid, "127.0.0.1", port))
             self.assertFalse(verify_process_owns_port(-1, "127.0.0.1", port))
+        finally:
+            sock.close()
+
+    def test_verify_process_owns_port_rejects_alive_pid_not_owning_port(self):
+        """Verify that verify_process_owns_port returns False for another alive process not owning the port."""
+        # Spawn an alive dummy subprocess that does not listen on any port
+        dummy_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.listen(1)
+
+        try:
+            # dummy_proc is ALIVE, but does not own this port -> MUST return False
+            self.assertFalse(verify_process_owns_port(dummy_proc.pid, "127.0.0.1", port))
+
+            # Also verify asking about an unallocated port for an alive process returns False
+            free_port = find_free_port("127.0.0.1")
+            self.assertFalse(verify_process_owns_port(os.getpid(), "127.0.0.1", free_port))
+        finally:
+            sock.close()
+            dummy_proc.terminate()
+            dummy_proc.wait(timeout=3)
+
+    def test_verify_process_owns_port_fails_closed_when_inspection_inconclusive(self):
+        """Verify that verify_process_owns_port fails closed (False) when psutil and proc checks are unavailable."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.listen(1)
+
+        try:
+            current_pid = os.getpid()
+            # Even though current_pid is alive and owns the socket,
+            # if both psutil and /proc inspection are unavailable (returning None),
+            # verify_process_owns_port MUST fail closed and return False (never os.kill fallback True).
+            with patch("scripts.test_live_desktop_ubuntu._check_psutil_owns_port", return_value=None):
+                with patch("scripts.test_live_desktop_ubuntu._check_proc_owns_port", return_value=None):
+                    self.assertFalse(
+                        verify_process_owns_port(current_pid, "127.0.0.1", port),
+                        "verify_process_owns_port must FAIL CLOSED and return False when inspection is unavailable",
+                    )
         finally:
             sock.close()
 
