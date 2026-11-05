@@ -1,10 +1,13 @@
 # Virtuoso M2 E2E Kapanış: Canonical Review ACCEPT İcra Raporu
 
-**İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)  
-**İlgili PR:** [Virtuoso PR #11](https://github.com/itopall/virtuoso/pull/11)  
-**Tarih:** 2026-11-05  
-**Baseline Commit:** `master` (`1dc76e936afcd445ebe9594c8c5805259953c4ba`)  
-**Proje Adı:** `e2e-desktop-test`
+- **İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)
+- **İlgili PR:** [Virtuoso PR #11](https://github.com/itopall/virtuoso/pull/11)
+- **Tarih:** 2026-11-05
+- **Baseline Commit:** `master` (`1dc76e936afcd445ebe9594c8c5805259953c4ba`)
+- **Proje Adı:** `e2e-desktop-test`
+
+> [!IMPORTANT]
+> **Güncel Nihai Canonical Durum (Aşama 4 / 4):** Bu rapor, `e2e-desktop-test` projesi üzerindeki E2E görevinin (`task_ad83acb453da45b1bd7ebf1b27c2bff9`) **güncel ve nihai canonical inceleme durumunu** temsil eder: `review_88c0728d00eb40f8a2908d62103fc9f3` **ACCEPTED**, `validation_b662a3807a564a3ba95c2ed854b622cb` **PASSED**, snapshot `80bfbe25355f555df6aa1085c4842f06c83e0e3d` **BOUND**, olay `event_6181133aa873450b964a90eb6dd893df` **DELIVERED**. **Publish işlemi henüz çalıştırılmamıştır** (`publishes: []`, `publish_proposal_available: true`).
 
 ---
 
@@ -95,3 +98,16 @@ Gerçek daemon arka plan servisine bağlı Desktop M2 istemcisi üzerinden:
 - **Ekran Görüntüleri:**
   - [PR ve Review Paneli (Kabul Edildi)](screenshots/virtuoso_e2e_pr_review_accepted.png)
   - [Görsel DAG Görünümü](screenshots/virtuoso_e2e_dag_accepted.png)
+
+---
+
+## 6. E2E Kanıt Zinciri ve Kronolojik Aşama Özeti
+
+Önceki tarihsel aşama raporları geçmiş olay kayıtlarını (ilk `validation_ed3ce53fde934ad7871810a598b21544` `error` durumu ve operatör onayı öncesi `pending` hazırlık aşamalarını) olduğu gibi korurken, kronolojik ilerleme ve güncel nihai durum aşağıdaki gibidir:
+
+| Aşama | Rapor Dosyası | Validation Kaydı ve Durumu | Snapshot Commit | Review (`review_88c0728d...`) Durumu | Publish Durumu |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Aşama 1 (Tarihsel)** | [M2_E2E_CONTINUATION_REPORT.md](M2_E2E_CONTINUATION_REPORT.md) | `validation_ed3ce53fde934ad7871810a598b21544` (`error`) | `-` (`None`) | `pending` (`decision: None`) | Çalıştırılmadı |
+| **Aşama 2 (Tarihsel)** | [M2_VALIDATION_AND_OPERATOR_REVIEW_REPORT.md](M2_VALIDATION_AND_OPERATOR_REVIEW_REPORT.md) | `validation_ed3ce53fde934ad7871810a598b21544` (`error` kök neden analizi) | `-` (`None`) | `pending` (ACCEPT 409 ile bloklu) | Çalıştırılmadı |
+| **Aşama 3 (Tarihsel)** | [M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md](M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md) | `validation_b662a3807a564a3ba95c2ed854b622cb` (`passed`, PR #12 sonrası) | `80bfbe25355f555df6aa1085c4842f06c83e0e3d` | `pending` (Karara hazır, `decision: None`) | Çalıştırılmadı |
+| **Aşama 4 (Güncel Nihai)** | **Bu Rapor (`M2_E2E_CANONICAL_ACCEPT_REPORT.md`)** | `validation_b662a3807a564a3ba95c2ed854b622cb` (`passed`) | `80bfbe25355f555df6aa1085c4842f06c83e0e3d` | **`accepted`** (`operator:local`, `event_6181133aa873450b964a90eb6dd893df`) | **Henüz çalıştırılmadı** (`publishes: []`, `publish_proposal_available: true`) |

@@ -1,9 +1,13 @@
 # Virtuoso M2 E2E Kapanış: Canonical Validation ve Operatör Review İnceleme Raporu
 
-**İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)  
-**Tarih:** 2026-11-05  
-**Baseline Commit:** `master` (`4c27db84b0b27c701cf59f993f23ef8787af79a9`)  
-**Proje Adı:** `e2e-desktop-test`
+- **İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)
+- **İlgili PR:** [Virtuoso PR #11](https://github.com/itopall/virtuoso/pull/11)
+- **Tarih:** 2026-11-05
+- **Aşama 2 Baseline Commit:** `master` (`4c27db84b0b27c701cf59f993f23ef8787af79a9` — PR #12 öncesi)
+- **Proje Adı:** `e2e-desktop-test`
+
+> [!NOTE]
+> **Tarihsel Aşama Kaydı (Aşama 2 / 4 — İlk Validation `error` Analizi ve PR #12 Öncesi Blokaj):** Bu rapor, PR #12 (`1dc76e936afcd445ebe9594c8c5805259953c4ba`) birleştirilmeden önce `validation_ed3ce53fde934ad7871810a598b21544` kaydında meydana gelen `status: error` (`[Errno 2] No such file or directory: 'python'`) olayını ve o aşamadaki ACCEPT blokajını geçmiş kanıt olarak korur. Bu engel PR #12 ile çözülmüş, **Aşama 3**'te canonical revalidation (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`) ve snapshot (`80bfbe25355f555df6aa1085c4842f06c83e0e3d`) alınmış ([M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md](M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md)), **Aşama 4**'te ise kullanıcı onayı ile `review_88c0728d00eb40f8a2908d62103fc9f3` için canonical **ACCEPT** kararı icra edilmiştir (güncel nihai durum için bkz. [M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md)).
 
 ---
 
@@ -20,15 +24,15 @@ Issue #10 kapsamında, `e2e-desktop-test` projesinde `claude-code` (attempt 3) t
 
 ---
 
-## 2. Kanıt Kimlikleri ve Bağlamı
+## 2. Kanıt Kimlikleri ve Bağlamı (Aşama 2 Anlık Durumu)
 
-| Bileşen | Kimlik (ID) | Dosya / API Yolu | Durum |
+| Bileşen | Kimlik (ID) | Dosya / API Yolu | Aşama 2 Durumu (PR #12 Öncesi) |
 | :--- | :--- | :--- | :--- |
 | **Task** | `task_ad83acb453da45b1bd7ebf1b27c2bff9` | `projects/.virtuoso/projects/e2e-desktop-test/tasks/.../state.json` | `succeeded` |
 | **Run** | `run_383f4b67545a42a79a0893350dba5474` | `.../runs/run_383f4b67545a42a79a0893350dba5474.json` | `completed` (exit 0) |
 | **Workspace** | `workspace_e146d931978f471f8b7e9169d89cf9a7` | `.../workspaces/workspace_e146d931978f471f8b7e9169d89cf9a7.json` | `completed` (+46, -0) |
-| **Review** | `review_88c0728d00eb40f8a2908d62103fc9f3` | `.../reviews/review_88c0728d00eb40f8a2908d62103fc9f3.json` | `pending` |
-| **Validation** | `validation_ed3ce53fde934ad7871810a598b21544` | `.../validations/validation_ed3ce53fde934ad7871810a598b21544.json` | `error` (0 passed) |
+| **Review** | `review_88c0728d00eb40f8a2908d62103fc9f3` | `.../reviews/review_88c0728d00eb40f8a2908d62103fc9f3.json` | `pending` (Aşama 4'te `accepted` oldu) |
+| **İlk Validation (Tarihsel)** | `validation_ed3ce53fde934ad7871810a598b21544` | `.../validations/validation_ed3ce53fde934ad7871810a598b21544.json` | `error` (0 passed — Aşama 3'te `validation_b662a3807a564a3ba95c2ed854b622cb` ile `passed` oldu) |
 
 ---
 
@@ -134,10 +138,10 @@ flowchart TD
 ```
 
 1. **ACCEPT (`POST /tasks/e2e-desktop-test/task_ad83acb453da45b1bd7ebf1b27c2bff9/accept`):**
-   - `virtuoso/core/models.py:312`: `allows_progression` sadece `PASSED` veya `NOT_REQUIRED` durumunda `True` döner. Mevcut durum `error` olduğu için `allows_progression = False`'tur.
+   - `virtuoso/core/models.py:312`: `allows_progression` sadece `PASSED` veya `NOT_REQUIRED` durumunda `True` döner. Bu aşamadaki ilk doğrulama kaydı (`validation_ed3ce53fde934ad7871810a598b21544`) `error` durumunda olduğu için o anda `allows_progression = False` idi.
    - `virtuoso/core/task_service.py:3621`: `if not validation.allows_progression: raise InvalidReviewTransition("Validation has not passed")`.
    - `virtuoso/core/task_service.py:3629`: `if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit: raise InvalidReviewTransition("Snapshot commit is required before acceptance")`.
-   - **Sonuç:** ACCEPT işlemi sistem tarafından **kesin olarak reddedilir (409 Conflict)**.
+   - **Aşama 2 Sonucu:** PR #12 revalidation ve snapshot öncesinde ACCEPT işlemi sistem tarafından **kesin olarak reddedilmekteydi (409 Conflict)**. *(Not: PR #12 birleştirildikten sonra Aşama 3'te revalidation ve snapshot tamamlanmış, Aşama 4'te ACCEPT başarıyla icra edilmiştir.)*
 2. **REWORK (`POST /tasks/e2e-desktop-test/task_ad83acb453da45b1bd7ebf1b27c2bff9/rework`):**
    - Operatörün yetkisi tamdır (`review.rework`).
    - Desktop UI'da `↺ Rework` butonuna tıklandığında `ReworkDialog` gerekçe ister; gerekçe sağlandığında API çağrısı başarıyla çalıştırılabilir.
@@ -167,9 +171,9 @@ Ayrıca devam testinin tam detaylı orijinal raporu [M2_E2E_CONTINUATION_REPORT.
 
 ---
 
-## 6. Önerilen Çözüm ve Sonraki Adımlar
+## 6. Önerilen Çözüm ve Sonraki Aşamalarda Tamamlanan Adımlar
 
-1. **Validation Şablonu Düzeltmesi (Gelecek PR için):** `config/validation.json` içinde `["python", ...]` yerine platform bağımsız veya dinamik Python yolu (`sys.executable` veya `python3`) kullanılması tavsiye edilir (bkz. `virtuoso/pilot_installation.py:43` `@VIRTUOSO_SERVICE_PYTHON@` deseni).
-2. **Operatör Kararı:** Kullanıcının açık onayına istinaden `review_88c0728d00eb40f8a2908d62103fc9f3` kaydı için:
-   - Ya canonical validation yeniden çalıştırılıp (veya düzeltilip) ACCEPT akışına geçilmeli,
-   - Ya da `rework_requested` verilerek süreç test edilmelidir.
+1. **Validation Şablonu Düzeltmesi (PR #12 ile Tamamlandı):** `config/validation.json` içinde `["python", ...]` yerine `@VIRTUOSO_SERVICE_PYTHON@` taşınabilir Python şablonuna geçilmesi önerilmiş ve PR #12 (`1dc76e936afcd445ebe9594c8c5805259953c4ba`) ile `master` dalına birleştirilmiştir.
+2. **Revalidation, Snapshot ve Operatör Kararı (Aşama 3 ve Aşama 4'te Tamamlandı):**
+   - **Aşama 3 ([M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md](M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md)):** `validation_b662a3807a564a3ba95c2ed854b622cb` ile canonical revalidation `passed` olmuş ve `80bfbe25355f555df6aa1085c4842f06c83e0e3d` snapshot commit'i mühürlenmiştir.
+   - **Aşama 4 ([M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md)):** Kullanıcının açık onayı doğrultusunda `review_88c0728d00eb40f8a2908d62103fc9f3` için canonical **ACCEPT** kararı icra edilmiştir.

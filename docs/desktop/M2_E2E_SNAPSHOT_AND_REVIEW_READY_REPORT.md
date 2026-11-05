@@ -1,10 +1,13 @@
 # Virtuoso M2 E2E Kapanış: Canonical Snapshot ve Operatör Review Hazırlık Raporu
 
-**İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)  
-**İlgili PR:** [Virtuoso PR #11](https://github.com/itopall/virtuoso/pull/11)  
-**Tarih:** 2026-11-05  
-**Baseline Commit:** `master` (`1dc76e936afcd445ebe9594c8c5805259953c4ba` - PR #12 merge sonrası)  
-**Proje Adı:** `e2e-desktop-test`
+- **İlgili Issue:** [Virtuoso Issue #10](https://github.com/itopall/virtuoso/issues/10)
+- **İlgili PR:** [Virtuoso PR #11](https://github.com/itopall/virtuoso/pull/11)
+- **Tarih:** 2026-11-05
+- **Baseline Commit:** `master` (`1dc76e936afcd445ebe9594c8c5805259953c4ba` - PR #12 merge sonrası)
+- **Proje Adı:** `e2e-desktop-test`
+
+> [!NOTE]
+> **Tarihsel Aşama Kaydı (Aşama 3 / 4 — Revalidation, Snapshot ve Karar Hazırlığı):** Bu rapor, PR #12 sonrasında canonical revalidation (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`) ve canonical snapshot (`80bfbe25355f555df6aa1085c4842f06c83e0e3d`) işlemlerinin tamamlandığı, operatör kararı öncesindeki **`pending` (`decision: None`) hazırlık aşamasını** belgeler. Kullanıcının açık onayı sonrasında icra edilen **güncel nihai canonical ACCEPT durumu** (`review_88c0728d00eb40f8a2908d62103fc9f3` `accepted`, `event_6181133aa873450b964a90eb6dd893df` `delivered`, publish henüz çalıştırılmadı) için bkz. [M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md).
 
 ---
 
@@ -19,16 +22,16 @@ Virtuoso Issue #10 ve PR #11'deki ChatGPT yönergeleri doğrultusunda, PR #12 il
 
 ---
 
-## 2. Kanıt Kimlikleri ve İzlenebilirlik Matrisi
+## 2. Kanıt Kimlikleri ve İzlenebilirlik Matrisi (Aşama 3 Anlık Durumu)
 
-| Bileşen | Kimlik (ID) / Hash | Durum | Doğrulama Kanıtı |
+| Bileşen | Kimlik (ID) / Hash | Aşama 3 Durumu | Doğrulama Kanıtı |
 | :--- | :--- | :--- | :--- |
 | **Görev (Task)** | `task_ad83acb453da45b1bd7ebf1b27c2bff9` | `succeeded` | Claude Code (Attempt 3), 4/4 test PASS |
 | **Çalışma Alanı (Workspace)** | `workspace_e146d931978f471f8b7e9169d89cf9a7` | `completed` | Attempt 3 worktree (+46 satır: `math_utils.py`, `test_math_utils.py`) |
 | **Canonical Validation** | `validation_b662a3807a564a3ba95c2ed854b622cb` | `passed` | `1 checks; 1 passed; 0 optional warnings` (`allows_progression: True`) |
 | **Workspace Parmak İzi** | `sha256:96719f016e89c10a809aee2841f39894d058c94fd4d3d71aadbc8f87681b774b` | `verified` | Validation kaydı ve çalışma alanı parmak izi %100 eşleşti |
 | **Snapshot Commit** | `80bfbe25355f555df6aa1085c4842f06c83e0e3d` | `created` | Worktree HEAD commit, workspace ve review ile eşleşti |
-| **İnceleme Kaydı (Review)** | `review_88c0728d00eb40f8a2908d62103fc9f3` | `pending` | `decision: None`, Karar operatör onayında bekliyor |
+| **İnceleme Kaydı (Review)** | `review_88c0728d00eb40f8a2908d62103fc9f3` | `pending` (Aşama 3) | `decision: None`, Aşama 3'te operatör onayında bekliyordu (Aşama 4'te `accepted` oldu) |
 | **Master Baseline** | `1dc76e936afcd445ebe9594c8c5805259953c4ba` | `clean` | PR #12 merge commit |
 
 ---
@@ -106,15 +109,15 @@ snap = service.snapshot_workspace(
 | **Diff Sınırı** | `not bounded_diff.truncated` | 1467 bayt (limit: 524288) | BLOKAJ KALKTI |
 | **Stale Kontrolü** | `current_fp == validation.workspace_fingerprint` | `sha256:96719f...` eşleşiyor | BLOKAJ KALKTI |
 
-### 5.2. İnsan Karar Sınırı
+### 5.2. İnsan Karar Sınırı (Aşama 3 Sonu Durumu)
 
-- **Mevcut İnceleme Durumu:** `ReviewStatus.PENDING`
-- **Mevcut Karar:** `decision = None`
+- **Aşama 3 Sonu İnceleme Durumu:** `ReviewStatus.PENDING` *(Aşama 4'te kullanıcı onayı ile `ReviewStatus.ACCEPTED` olarak güncellenmiştir; bkz. [M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md))*
+- **Aşama 3 Sonu Karar:** `decision = None`
 - **Operatör Karar Yetkileri:**
   - `✓ Kabul Et (ACCEPT)`: Teknik olarak icra edilebilir, onay bekleniyor.
   - `↺ Rework (REWORK)`: Gerekçe girilerek icra edilebilir, onay bekleniyor.
   - `✕ Reddet (REJECT)`: Gerekçe girilerek icra edilebilir, onay bekleniyor.
-- Ajan tarafından **kesinlikle karar verilmemiş, hiçbir düğmeye basılmamıştır**.
+- Bu hazırlık aşamasında ajan tarafından **kesinlikle karar verilmemiş, hiçbir düğmeye basılmamıştır**.
 
 ---
 
@@ -122,18 +125,18 @@ snap = service.snapshot_workspace(
 
 Gerçek daemon arka plan servisi ve DesktopApiClient üzerinden çalışan Desktop M2 istemcisinden alınan güncel kanıt ekran görüntüleri:
 
-1. **PR ve İnceleme Paneli (Snapshot Mühürlü):**  
-   ![PR ve Review Paneli](screenshots/virtuoso_e2e_pr_review_snapshotted.png)  
+1. **PR ve İnceleme Paneli (Snapshot Mühürlü):**
+   ![PR ve Review Paneli](screenshots/virtuoso_e2e_pr_review_snapshotted.png)
    *`review_88c0728d00eb40f8a2908d62103fc9f3` kaydının `80bfbe25355f` snapshot commit'i ve `1 checks; 1 passed; 0 optional warnings` özeti ile ⏳ Beklemede durumu.*
 
-2. **Görsel DAG Görünümü:**  
-   ![DAG Paneli](screenshots/virtuoso_e2e_dag_ready.png)  
+2. **Görsel DAG Görünümü:**
+   ![DAG Paneli](screenshots/virtuoso_e2e_dag_ready.png)
    *Görev SUCCEEDED durumunda, detay paneli ve inceleme butonları hazır.*
 
-3. **Worktree Yönetimi Paneli:**  
-   ![Worktree Paneli](screenshots/virtuoso_e2e_worktree_snapshotted.png)  
+3. **Worktree Yönetimi Paneli:**
+   ![Worktree Paneli](screenshots/virtuoso_e2e_worktree_snapshotted.png)
    *Attempt 3 worktree'si, 2 ürün dosyası (+46 satır) ve mühürlü snapshot.*
 
-4. **Ajan Oturumları Paneli:**  
-   ![Oturumlar Paneli](screenshots/virtuoso_e2e_sessions_snapshotted.png)  
+4. **Ajan Oturumları Paneli:**
+   ![Oturumlar Paneli](screenshots/virtuoso_e2e_sessions_snapshotted.png)
    *Attempt 3 Claude Code başarılı oturumu ve log görünümü.*
