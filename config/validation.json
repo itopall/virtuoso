@@ -5,7 +5,12 @@
       "checks": [
         {
           "name": "python-unittest-discovery",
-          "command": ["python", "-m", "unittest", "discover"],
+          "command": [
+            "@VIRTUOSO_SERVICE_PYTHON@",
+            "-m",
+            "unittest",
+            "discover"
+          ],
           "timeout_seconds": 120,
           "required": true,
           "working_directory": "task_workspace",
