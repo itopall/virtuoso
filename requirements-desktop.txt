@@ -1,3 +1,5 @@
 # Virtuoso Desktop Client Dependencies (Linux / Ubuntu)
-PySide6>=6.5.0
+# Note: PySide6 6.12.0 contains a known Shiboken6 C-API refcount defect on Python < 3.12
+# where void methods decref Py_None, causing fatal none_dealloc crashes.
+PySide6>=6.5.0,<6.12.0
 psutil>=5.9.0

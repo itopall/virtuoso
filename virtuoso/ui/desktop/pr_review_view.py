@@ -19,26 +19,6 @@ from PySide6.QtWidgets import (
 )
 
 
-def ensure_immortal_singletons() -> None:
-    """Safeguard Python singletons (None) against PySide6/Shiboken6 refcount decref bugs.
-
-    In Python < 3.12, PySide6 6.12.0 C++ bindings for methods returning void fail to
-    incref Py_None before returning, causing Python to decref Py_None after statement
-    execution until refcount reaches 0 (causing 'none_dealloc: deallocating None').
-    By artificially boosting refcount by a large number, we emulate Python 3.12 immortal singletons.
-    """
-    if sys.version_info < (3, 12):
-        try:
-            import ctypes
-            if sys.getrefcount(None) < 50_000_000:
-                ctypes.c_long.from_address(id(None)).value += 100_000_000
-        except Exception:
-            pass
-
-
-ensure_immortal_singletons()
-
-
 class _SignalBlocker:
     """Context manager to block signals safely on QObjects during table reconstruction."""
 
@@ -71,7 +51,6 @@ class PRReviewPanel(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        ensure_immortal_singletons()
         self.raw_data: Dict[str, Any] = {}
         self.pull_requests: List[Dict[str, Any]] = []
         self.reviews: List[Dict[str, Any]] = []
