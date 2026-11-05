@@ -1,11 +1,11 @@
 # Virtuoso Master Dalı Gerçek E2E Devam Test Raporu
 
 > [!NOTE]
-> **Tarihsel Aşama Kaydı (Aşama 1 / 4 — Retry ve Attempt 3 Tamamlanması):** Bu rapor, PR #12 taşınabilir Python doğrulama düzeltmesi ve operatör inceleme kararı öncesindeki **ilk E2E devam aşamasını** (Attempt 3 yürütmesi, geçmiş `validation_ed3ce53fde934ad7871810a598b21544` `error` kaydının oluşumu ve `review_88c0728d00eb40f8a2908d62103fc9f3` kaydının ilk `pending` durumu) tarihsel olay olarak belgeler. Sürecin sonraki aşamaları ve **güncel nihai canonical ACCEPT durumu** (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`, snapshot `80bfbe25355f555df6aa1085c4842f06c83e0e3d`, `review_88c0728d00eb40f8a2908d62103fc9f3` `accepted`, publish henüz çalıştırılmadı) için bkz.:
+> **Tarihsel Aşama Kaydı (Aşama 1 / 4 — Retry ve Attempt 3 Tamamlanması):** Bu rapor, PR #12 taşınabilir Python doğrulama düzeltmesi ve operatör inceleme kararı öncesindeki **ilk E2E devam aşamasını** (Attempt 3 yürütmesi, geçmiş `validation_ed3ce53fde934ad7871810a598b21544` `error` kaydının oluşumu ve `review_88c0728d00eb40f8a2908d62103fc9f3` kaydının ilk `pending` durumu) tarihsel olay olarak belgeler. Sürecin sonraki aşamaları ve **güncel nihai canonical ACCEPT + yerel publish durumu** (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`, snapshot `80bfbe25355f555df6aa1085c4842f06c83e0e3d`, `review_88c0728d00eb40f8a2908d62103fc9f3` `accepted`, yerel `e2e-desktop-test` reposunda `publish_0fa0847fcdef42079ccdf522b1e507db` `published` ve merge commit `d7160ad89cffd895535e1d0591ffea4ae37e2229`) için bkz.:
 > 1. **Aşama 1 (Bu Rapor):** Retry & Attempt 3 Tamamlanması (`M2_E2E_CONTINUATION_REPORT.md`)
 > 2. **Aşama 2:** İlk Validation `error` Analizi ([M2_VALIDATION_AND_OPERATOR_REVIEW_REPORT.md](M2_VALIDATION_AND_OPERATOR_REVIEW_REPORT.md))
 > 3. **Aşama 3:** PR #12 Sonrası Revalidation `passed` & Snapshot Hazırlığı ([M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md](M2_E2E_SNAPSHOT_AND_REVIEW_READY_REPORT.md))
-> 4. **Aşama 4 (Güncel Nihai Durum):** Canonical Review ACCEPT İcrası ([M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md))
+> 4. **Aşama 4 (Güncel Nihai Durum):** Canonical Review ACCEPT ve Yerel Publish İcrası ([M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md))
 
 Bu rapor, Virtuoso `master` dalı (o aşamadaki commit `4c27db8`) üzerinde, önceki test görevini ve kayıtlarını koruyarak gerçek CLI ajanları (`claude-code`, `codex`) ve izole Git worktree ortamıyla gerçekleştirilen uçtan uca (E2E) devam testinin Aşama 1 sonuçlarını, kanıtlarını ve ilk insan incelemesi hazırlığını belgeler.
 

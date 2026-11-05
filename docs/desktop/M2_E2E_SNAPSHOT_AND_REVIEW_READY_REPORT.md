@@ -7,7 +7,7 @@
 - **Proje Adı:** `e2e-desktop-test`
 
 > [!NOTE]
-> **Tarihsel Aşama Kaydı (Aşama 3 / 4 — Revalidation, Snapshot ve Karar Hazırlığı):** Bu rapor, PR #12 sonrasında canonical revalidation (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`) ve canonical snapshot (`80bfbe25355f555df6aa1085c4842f06c83e0e3d`) işlemlerinin tamamlandığı, operatör kararı öncesindeki **`pending` (`decision: None`) hazırlık aşamasını** belgeler. Kullanıcının açık onayı sonrasında icra edilen **güncel nihai canonical ACCEPT durumu** (`review_88c0728d00eb40f8a2908d62103fc9f3` `accepted`, `event_6181133aa873450b964a90eb6dd893df` `delivered`, publish henüz çalıştırılmadı) için bkz. [M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md).
+> **Tarihsel Aşama Kaydı (Aşama 3 / 4 — Revalidation, Snapshot ve Karar Hazırlığı):** Bu rapor, PR #12 sonrasında canonical revalidation (`validation_b662a3807a564a3ba95c2ed854b622cb` `passed`) ve canonical snapshot (`80bfbe25355f555df6aa1085c4842f06c83e0e3d`) işlemlerinin tamamlandığı, operatör kararı öncesindeki **`pending` (`decision: None`) hazırlık aşamasını** belgeler. Kullanıcının açık onayları sonrasında icra edilen **güncel nihai canonical ACCEPT ve yerel `e2e-desktop-test` publish durumu** (`review_88c0728d00eb40f8a2908d62103fc9f3` `accepted`, `event_6181133aa873450b964a90eb6dd893df` `delivered`, yerel `e2e-desktop-test` reposunda `publish_0fa0847fcdef42079ccdf522b1e507db` `published` ve merge commit `d7160ad89cffd895535e1d0591ffea4ae37e2229`) için bkz. [M2_E2E_CANONICAL_ACCEPT_REPORT.md](M2_E2E_CANONICAL_ACCEPT_REPORT.md).
 
 ---
 
