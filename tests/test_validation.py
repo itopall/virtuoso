@@ -265,6 +265,52 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(result.allows_progression)
         self.assertEqual(result.checks[0].status, "failed")
 
+    def test_default_repository_validation_config_uses_safe_service_python(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        config_path = repo_root / "config" / "validation.json"
+
+        raw_payload = json.loads(config_path.read_text(encoding="utf-8"))
+        default_profile = raw_payload["profiles"]["default"]
+        discovery_check = next(
+            check for check in default_profile["checks"]
+            if check["name"] == "python-unittest-discovery"
+        )
+        self.assertEqual(
+            discovery_check["command"][0],
+            SERVICE_PYTHON_PLACEHOLDER,
+            "Default validation profile must use portable @VIRTUOSO_SERVICE_PYTHON@ rather than hardcoded 'python'",
+        )
+        self.assertNotIn(
+            "python",
+            [c["command"][0] for c in default_profile["checks"]],
+            "Default validation checks must not invoke bare 'python' executable",
+        )
+
+        profile = ValidationProfile.from_file(config_path)
+        resolved_check = next(
+            c for c in profile.checks if c.name == "python-unittest-discovery"
+        )
+        self.assertEqual(resolved_check.command[0], sys.executable)
+
+        path = self.manager.workspace_path(self.workspace)
+        (path / "test_portable.py").write_text(
+            "import unittest\n\n"
+            "class PortableValidationTests(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        self.workspace = self.manager.complete_workspace(
+            self.project, self.workspace.task_id, self.workspace.workspace_id
+        )
+        result = ValidationPipeline(profile, self.manager).run(
+            self.project, self.workspace
+        )
+        self.assertEqual(result.status, ValidationStatus.PASSED)
+        self.assertTrue(result.allows_progression)
+        self.assertEqual(result.checks[0].status, "passed")
+        self.assertEqual(result.checks[0].exit_code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
