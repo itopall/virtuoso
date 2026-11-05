@@ -76,6 +76,14 @@ class GitAdapter(VCSAdapter):
             return False
         return True
 
+    def ignores_paths(self, paths: Sequence[Path]) -> bool:
+        try:
+            pathspecs = self._pathspecs(paths)
+        except ValueError:
+            return False
+        # Exit 0: at least one path is ignored; 1: none is; other: error.
+        return self._run(["check-ignore", "-q", "--", *pathspecs]).exit_code == 0
+
     def status(self) -> VCSResult:
         result = self._run(["status", "--porcelain"])
         return VCSResult(

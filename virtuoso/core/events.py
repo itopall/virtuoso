@@ -30,9 +30,15 @@ class HandlerResult:
     error: Optional[str] = None
 
 
+HandlerFailureRecorder = Callable[[Event, str, BaseException], None]
+
+
 class EventDispatcher:
-    def __init__(self) -> None:
+    def __init__(self, on_handler_failure: Optional[HandlerFailureRecorder] = None) -> None:
         self._handlers: Dict[str, List[HandlerRegistration]] = {}
+        # Called for every failed handler so the failure survives the process
+        # log; it must never turn a noncritical failure into a critical one.
+        self._on_handler_failure = on_handler_failure
 
     def subscribe(
         self,
@@ -72,6 +78,13 @@ class EventDispatcher:
                 LOGGER.exception(
                     "Event handler %s failed for %s", registration.name, event.name
                 )
+                if self._on_handler_failure is not None:
+                    try:
+                        self._on_handler_failure(event, registration.name, error)
+                    except Exception:
+                        LOGGER.exception(
+                            "Could not record failure of handler %s", registration.name
+                        )
                 results.append(
                     HandlerResult(registration.name, False, error=str(error))
                 )
@@ -95,6 +108,7 @@ TASK_RESUMED = "task.resumed"
 TASK_ORPHANED = "task.orphaned"
 TASK_RECOVERED = "task.recovered"
 HANDOFF_CREATED = "handoff.created"
+EVENT_HANDLER_FAILED = "event.handler_failed"
 VALIDATION_STARTED = "validation.started"
 VALIDATION_PASSED = "validation.passed"
 VALIDATION_FAILED = "validation.failed"

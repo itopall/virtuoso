@@ -224,6 +224,10 @@ class VCSAdapter(ABC):
         """
         return True
 
+    def ignores_paths(self, paths: Sequence[Path]) -> bool:
+        """Whether the VCS ignores any of the paths, so ``commit`` cannot add them."""
+        return False
+
     def create_task_workspace(self, task_id: str, project_path: Path) -> Path:
         """Current safe minimum shares the project; worktrees are a future adapter."""
         return Path(project_path).resolve()

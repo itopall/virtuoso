@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from virtuoso.agents.capabilities import (
     AgentTaskCapability,
@@ -78,6 +78,7 @@ from .events import (
     REVIEW_ROUTING_SELECTED,
     REVIEW_ROUTING_FAILED,
     CLEANUP_PLAN_CREATED,
+    EVENT_HANDLER_FAILED,
     HANDOFF_CREATED,
     PROJECT_CREATED,
     TASK_COMPLETED,
@@ -494,6 +495,8 @@ class CoordinationService:
         self.script_registry.discover()
         self.script_runner = ScriptRunner()
         self.vcs = vcs
+        self._snapshot_ignored: Dict[Path, bool] = {}
+        self._snapshot_ignored_warned = False
         self.max_upload_bytes = max_upload_bytes
         self.lock_timeout_seconds = lock_timeout_seconds
         self.stale_lock_seconds = stale_lock_seconds
@@ -4493,18 +4496,65 @@ class CoordinationService:
             "capability": capability.value,
         }
 
+    def _coordination_snapshot_ignored(self, state_dir: Path) -> bool:
+        """Whether the VCS ignores the state directory; cached, warned once."""
+        key = Path(state_dir).resolve()
+        if key not in self._snapshot_ignored:
+            self._snapshot_ignored[key] = bool(self.vcs.ignores_paths((key,)))
+        ignored = self._snapshot_ignored[key]
+        if ignored and not self._snapshot_ignored_warned:
+            self._snapshot_ignored_warned = True
+            LOGGER.warning(
+                "Coordination snapshots disabled: %s is ignored by the Git repository at %s, "
+                "so its state could never be committed. Keep projects_root outside the "
+                "Virtuoso repository (see ANALYSIS.md N-5).",
+                key,
+                getattr(self.vcs, "repository_root", "?"),
+            )
+        return ignored
+
+    def check_coordination_snapshots(self) -> None:
+        """Startup check: warn once when coordination state cannot be snapshotted."""
+        state_root = Path(self.projects_root) / ".virtuoso" / "projects"
+        if self.vcs is not None and self.vcs.contains_paths((state_root,)):
+            self._coordination_snapshot_ignored(state_root)
+
     def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
-        dispatcher = EventDispatcher()
-        AuditLogger(project.log_path, project.project_name).subscribe(
-            dispatcher, ALL_EVENTS
-        )
+        audit = AuditLogger(project.log_path, project.project_name)
+
+        def record_handler_failure(event: Event, handler: str, error: BaseException) -> None:
+            # The audit handler itself failing is already tracked by the outbox.
+            if handler == "audit-jsonl" or event.name == EVENT_HANDLER_FAILED:
+                return
+            audit(
+                Event(
+                    EVENT_HANDLER_FAILED,
+                    _utc_now(),
+                    project.project_name,
+                    task_id=event.task_id,
+                    agent=event.agent,
+                    payload={
+                        "handler": handler,
+                        "failed_event": event.name,
+                        "failed_event_id": event.event_id,
+                        "error": str(error)[:1000],
+                    },
+                )
+            )
+
+        dispatcher = EventDispatcher(on_handler_failure=record_handler_failure)
+        audit.subscribe(dispatcher, ALL_EVENTS)
         self.script_registry.subscribe_all(
             dispatcher,
             self.script_runner,
             project_path=project.project_path,
             repository_path=self.repository_root,
         )
-        if self.vcs is not None and self.vcs.contains_paths((project.state_dir,)):
+        if (
+            self.vcs is not None
+            and self.vcs.contains_paths((project.state_dir,))
+            and not self._coordination_snapshot_ignored(project.state_dir)
+        ):
             def snapshot(event: Event):
                 result = self.vcs.commit(
                     f"ai({event.agent}): {event.task_id} coordination snapshot",

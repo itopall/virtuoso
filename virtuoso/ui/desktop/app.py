@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from .api_client import DesktopApiClient
 from .main_window import VirtuosoMainWindow
+from .pr_review_view import ensure_immortal_singletons
 
 
 def create_argument_parser() -> argparse.ArgumentParser:
@@ -41,6 +42,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(args: Optional[list] = None) -> int:
+    ensure_immortal_singletons()
     parser = create_argument_parser()
     options = parser.parse_args(args)
 
