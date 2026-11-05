@@ -457,6 +457,116 @@ class TestDesktopPRReviewPanel(unittest.TestCase):
 
         self.assertEqual(selected_tasks, ["task_1"])
 
+    def test_repeated_refresh_lifecycle_and_refcount_stability(self):
+        panel = PRReviewPanel()
+        data = dict(self.sample_pr_data)
+
+        # Verify that repeated refreshes do not crash or deallocate None
+        for i in range(120):
+            panel.set_pr_data(data)
+            panel.pr_table.selectRow(0)
+            panel.review_table.selectRow(0)
+            panel.clear_task_filter()
+            panel.filter_by_task("task_1")
+
+        self.assertEqual(panel.pr_table.rowCount(), 1)
+        self.assertEqual(panel.review_table.rowCount(), 1)
+        self.assertTrue(panel.btn_jump_to_task.isEnabled())
+
+    def test_empty_records_and_transitions(self):
+        panel = PRReviewPanel()
+        # Start populated
+        panel.set_pr_data(self.sample_pr_data)
+        panel.pr_table.selectRow(0)
+        panel.review_table.selectRow(0)
+        self.assertTrue(panel.btn_jump_to_task.isEnabled())
+
+        # Transition to completely empty
+        empty_data = {"pull_requests": [], "reviews": [], "provider_status": {"available": True}}
+        panel.set_pr_data(empty_data)
+        self.assertEqual(panel.pr_table.rowCount(), 0)
+        self.assertEqual(panel.review_table.rowCount(), 0)
+        self.assertFalse(panel.btn_jump_to_task.isEnabled())
+        self.assertEqual(panel.lbl_pr_details.text(), "Detay için bir PR seçin.")
+        self.assertEqual(panel.review_reason_box.toPlainText(), "")
+
+        # Transition to None / empty dict
+        panel.set_pr_data({})
+        self.assertEqual(panel.pr_table.rowCount(), 0)
+        self.assertEqual(panel.review_table.rowCount(), 0)
+        self.assertFalse(panel.btn_jump_to_task.isEnabled())
+
+        # Transition back to populated
+        panel.set_pr_data(self.sample_pr_data)
+        self.assertEqual(panel.pr_table.rowCount(), 1)
+        self.assertEqual(panel.review_table.rowCount(), 1)
+
+    def test_selection_change_and_preservation_across_refresh(self):
+        panel = PRReviewPanel()
+        multi_pr_data = {
+            "pull_requests": [
+                {"pr_record_id": "pr_1", "remote_pr_number": 101, "title": "PR 101", "task_id": "t1"},
+                {"pr_record_id": "pr_2", "remote_pr_number": 102, "title": "PR 102", "task_id": "t2"},
+            ],
+            "reviews": [
+                {"review_id": "rev_1", "task_id": "t1", "decision": "accepted", "reason": "OK 1"},
+                {"review_id": "rev_2", "task_id": "t2", "decision": "rework", "reason": "Fix 2"},
+            ],
+            "provider_status": {"available": True, "message": "OK"},
+        }
+        panel.set_pr_data(multi_pr_data)
+
+        # Select second row
+        panel.pr_table.selectRow(1)
+        panel.review_table.selectRow(1)
+        self.assertIn("PR: #102", panel.lbl_pr_details.text())
+        self.assertIn("Fix 2", panel.review_reason_box.toPlainText())
+
+        # Refresh with an extra item added to the front
+        updated_data = {
+            "pull_requests": [
+                {"pr_record_id": "pr_0", "remote_pr_number": 100, "title": "PR 100", "task_id": "t0"},
+                {"pr_record_id": "pr_1", "remote_pr_number": 101, "title": "PR 101", "task_id": "t1"},
+                {"pr_record_id": "pr_2", "remote_pr_number": 102, "title": "PR 102", "task_id": "t2"},
+            ],
+            "reviews": [
+                {"review_id": "rev_0", "task_id": "t0", "decision": "pending", "reason": "Wait 0"},
+                {"review_id": "rev_1", "task_id": "t1", "decision": "accepted", "reason": "OK 1"},
+                {"review_id": "rev_2", "task_id": "t2", "decision": "rework", "reason": "Fix 2"},
+            ],
+            "provider_status": {"available": True, "message": "OK"},
+        }
+        panel.set_pr_data(updated_data)
+
+        # Selected items must be preserved (now at index 2)
+        selected_pr_rows = panel.pr_table.selectionModel().selectedRows()
+        self.assertEqual(len(selected_pr_rows), 1)
+        self.assertEqual(selected_pr_rows[0].row(), 2)
+        self.assertIn("PR: #102", panel.lbl_pr_details.text())
+
+        selected_rev_rows = panel.review_table.selectionModel().selectedRows()
+        self.assertEqual(len(selected_rev_rows), 1)
+        self.assertEqual(selected_rev_rows[0].row(), 2)
+        self.assertIn("Fix 2", panel.review_reason_box.toPlainText())
+
+    def test_connection_loss_and_recovery_preserves_state(self):
+        panel = PRReviewPanel()
+        panel.set_pr_data(self.sample_pr_data)
+        panel.pr_table.selectRow(0)
+
+        # Connection drops
+        panel.set_connection_status(False, message="Sunucuya erişilemiyor")
+        self.assertIn("Sunucuya erişilemiyor", panel.provider_banner.text())
+        # Tables and selection still preserved
+        self.assertEqual(panel.pr_table.rowCount(), 1)
+        self.assertIn("PR: #42", panel.lbl_pr_details.text())
+
+        # Connection restored
+        panel.set_connection_status(True)
+        panel.set_pr_data(self.sample_pr_data)
+        self.assertEqual(panel.pr_table.rowCount(), 1)
+        self.assertIn("PR: #42", panel.lbl_pr_details.text())
+
 
 class TestDesktopMainWindowM2Integration(unittest.TestCase):
     @classmethod

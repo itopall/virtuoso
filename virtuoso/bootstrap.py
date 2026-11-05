@@ -86,7 +86,7 @@ def create_service(
         if settings.retention_config is not None
         else preserve_all_retention_policy()
     )
-    return CoordinationService(
+    service = CoordinationService(
         repository_root=settings.repository_root,
         projects_root=settings.projects_root,
         # Use the exact registry instance that passed the immutable release
@@ -164,6 +164,8 @@ def create_service(
         ),
         system_config_summary=settings.sanitized_summary(),
     )
+    service.check_coordination_snapshots()
+    return service
 
 
 def create_supervisor(
