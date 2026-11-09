@@ -186,6 +186,33 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertEqual(result.error_type, "supervisor_shutdown")
         self.assertEqual(result.exit_code, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file descriptors")
+    def test_child_does_not_inherit_open_parent_stdin(self):
+        # Reproduces the M3 pilot hang: `codex exec` reads stdin to EOF when it
+        # is not a TTY. With the parent's stdin an open pipe that never reaches
+        # EOF, an inheriting child would block until the timeout.
+        read_fd, write_fd = os.pipe()
+        saved_stdin = os.dup(0)
+        try:
+            os.dup2(read_fd, 0)
+            result = ProcessRunner().run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; print(len(sys.stdin.buffer.read()))",
+                ],
+                actor="stdin-isolation",
+                timeout_seconds=10,
+            )
+        finally:
+            os.dup2(saved_stdin, 0)
+            for fd in (saved_stdin, read_fd, write_fd):
+                os.close(fd)
+
+        self.assertTrue(result.success, result.stderr)
+        self.assertIsNone(result.error_type)
+        self.assertEqual(result.stdout.strip(), "0")
+
 
 if __name__ == "__main__":
     unittest.main()
