@@ -14,6 +14,12 @@ from .environment import AgentEnvironmentError
 
 
 class CodexAdapter(BaseAgentAdapter):
+    # Exact ChatGPT-plan wording; a bare "usage limit" would also match task
+    # prompts, which codex echoes to stderr.
+    quota_error_markers = (
+        *BaseAgentAdapter.quota_error_markers,
+        "you've hit your usage limit",
+    )
     bounded_workspace_write_supported = True
     workspace_access_contract = "codex:sandbox+approval-never"
     boxed_network_access_contract = "codex:boxed+workspace-write-net"
