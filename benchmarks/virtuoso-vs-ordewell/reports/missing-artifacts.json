@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "loss_event": "host_reboot_tmpfiles_cleanup",
+  "tmpfiles_rule": "/usr/lib/tmpfiles.d/tmp.conf: D /tmp 1777 root root -",
+  "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214",
+  "reconstructed_from_scratch": false,
+  "missing_artifacts": [
+    {
+      "category": "starter",
+      "name": "stock-reserve-service",
+      "last_known_path": "/tmp/benchmark/starter/stock-reserve-service",
+      "reported_commit_sha": "6f41fcf1ca361886b0e91cec10cf1884fb823306",
+      "reported_tree_sha": "a8035c126b381b84bfd3bbda852272751d1ce86d",
+      "status": "MISSING"
+    },
+    {
+      "category": "prompt",
+      "name": "task1_domain_concurrency_prompt",
+      "last_known_path": "/tmp/benchmark",
+      "reported_sha256": "5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f",
+      "status": "MISSING"
+    },
+    {
+      "category": "candidate_snapshot",
+      "name": "virtuoso_task1_snapshot",
+      "last_known_path": "/tmp/benchmark/virtuoso-canonical-real",
+      "reported_commit_sha": "c89e22261dae4117a1e7cc9dc9b002101033af33",
+      "status": "MISSING"
+    },
+    {
+      "category": "candidate_snapshot",
+      "name": "ordewell_task1_output",
+      "last_known_path": "/tmp/benchmark/ordewell-canonical-real",
+      "reported_commit_sha": "bad828b1936ed3567dfa466fecef0a654637d2a2",
+      "status": "MISSING"
+    },
+    {
+      "category": "tests",
+      "name": "task1_independent_quality_suite_21",
+      "last_known_path": "/tmp/analysis_task1",
+      "expected_count": 21,
+      "status": "MISSING"
+    },
+    {
+      "category": "tests",
+      "name": "external_http_verifier_25",
+      "last_known_path": "/tmp/benchmark-verifier",
+      "expected_count": 25,
+      "status": "MISSING"
+    },
+    {
+      "category": "drivers",
+      "name": "virtuoso_driver.py",
+      "last_known_path": "/tmp/benchmark/drivers/virtuoso_driver.py",
+      "status": "MISSING"
+    },
+    {
+      "category": "drivers",
+      "name": "ordewell_prep.sh",
+      "last_known_path": "/tmp/benchmark/drivers/ordewell_prep.sh",
+      "status": "MISSING"
+    },
+    {
+      "category": "drivers",
+      "name": "bwrap_wrapper.sh",
+      "last_known_path": "/tmp/benchmark/drivers/bwrap_wrapper.sh",
+      "status": "MISSING"
+    },
+    {
+      "category": "drivers",
+      "name": "allowlist_proxy.py",
+      "last_known_path": "/tmp/benchmark-env/proxy/allowlist_proxy.py",
+      "status": "MISSING"
+    },
+    {
+      "category": "drivers",
+      "name": "preflight_security_check.py",
+      "last_known_path": "/tmp/benchmark/preflight_security_check.py",
+      "status": "MISSING"
+    },
+    {
+      "category": "toolchain",
+      "name": "isolated_git_2_43_5_and_ordewell_cli_0_13_1",
+      "last_known_path": "/tmp/benchmark-env",
+      "status": "MISSING"
+    },
+    {
+      "category": "results",
+      "name": "ordewell_canonical_task1_report_and_metrics_jsonl",
+      "last_known_path": "/tmp/benchmark/ordewell_canonical_task1_report.json",
+      "status": "MISSING"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "status": "MISSING",
+  "artifact_group": "starter",
+  "historical_repository": {
+    "name": "stock-reserve-service",
+    "commit_sha_reported": "6f41fcf1ca361886b0e91cec10cf1884fb823306",
+    "tree_sha_reported": "a8035c126b381b84bfd3bbda852272751d1ce86d",
+    "last_known_ephemeral_paths": [
+      "/tmp/benchmark/starter/stock-reserve-service",
+      "/tmp/benchmark/virtuoso-run",
+      "/tmp/benchmark/ordewell-run"
+    ],
+    "reported_public_tests": "2 tests in tests/test_starter.py (reported 2/2 OK in #6766901748)"
+  },
+  "recovered_files": [],
+  "reconstructed": false,
+  "reason": "The original starter Git repository resided exclusively under /tmp/benchmark/ and was deleted on host reboot by systemd-tmpfiles. No placeholder starter source files were fabricated here to preserve provenance honesty.",
+  "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
+}

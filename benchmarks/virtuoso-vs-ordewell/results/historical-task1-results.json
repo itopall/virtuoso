@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "virtuoso-vs-ordewell-stock-reserve-2026-11-10",
+  "overall_evidence_status": "REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS",
+  "reproducible": false,
+  "canonical_comparison": {
+    "task": "domain_concurrency",
+    "comparison_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6771925551",
+    "comparison_timestamp_utc": "2026-11-10T15:47:33Z",
+    "loss_blocked_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214",
+    "loss_blocked_timestamp_utc": "2026-11-11T09:36:24Z",
+    "historical_starter_ref": {
+      "commit_sha": "6f41fcf1ca361886b0e91cec10cf1884fb823306",
+      "tree_sha": "a8035c126b381b84bfd3bbda852272751d1ce86d",
+      "availability": "MISSING"
+    },
+    "historical_prompt_ref": {
+      "sha256": "5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f",
+      "availability": "MISSING"
+    },
+    "candidates": [
+      {
+        "system": "virtuoso",
+        "evidence_status": "REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS",
+        "report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6770800081",
+        "reported_at_utc": "2026-11-10T15:03:15Z",
+        "reported_verdict": "CANONICAL_REAL_CODEX_TASK1_PASS",
+        "task_id_reported": "task_plan_57f7d3f2cd87dba883199fcb",
+        "snapshot_sha_reported": "c89e22261dae4117a1e7cc9dc9b002101033af33",
+        "snapshot_availability": "MISSING",
+        "wall_clock_seconds_reported": 91.18,
+        "agent_seconds_reported": 88.40,
+        "validation_seconds_reported": 0.72,
+        "local_tests_reported": {
+          "passed": 9,
+          "total": 9
+        },
+        "cross_test_ordewell_suite_reported": {
+          "passed": 10,
+          "total": 10
+        },
+        "independent_quality_suite_reported": {
+          "passed": 21,
+          "total": 21,
+          "suite_availability": "MISSING"
+        },
+        "review_status_reported": "PENDING"
+      },
+      {
+        "system": "ordewell",
+        "evidence_status": "REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS",
+        "report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6771647981",
+        "reported_at_utc": "2026-11-10T15:36:21Z",
+        "reported_verdict": "CANONICAL_REAL_CODEX_TASK1_PASS",
+        "task_id_reported": "task_plan_1e852ee760a8",
+        "snapshot_sha_reported": "bad828b1936ed3567dfa466fecef0a654637d2a2",
+        "snapshot_availability": "MISSING",
+        "wall_clock_seconds_reported": 95.71,
+        "agent_seconds_reported": 94.93,
+        "local_tests_reported": {
+          "passed": 10,
+          "total": 10
+        },
+        "cross_test_virtuoso_suite_reported": {
+          "passed": 9,
+          "total": 9
+        },
+        "independent_quality_suite_reported": {
+          "passed": 18,
+          "total": 21,
+          "failed_category": "Negative stock & input validation (3 failures reported)",
+          "suite_availability": "MISSING"
+        },
+        "token_usage_reported": {
+          "input": 24459,
+          "output": 73,
+          "cached_input": 24192,
+          "context": 24532
+        }
+      }
+    ]
+  },
+  "excluded_non_canonical_runs": [
+    {
+      "run_label": "run-task1-20261110-131039",
+      "verdict": "NOT_CANONICAL",
+      "evidence_status": "REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS",
+      "report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6768294072",
+      "technical_audit_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6768578329",
+      "reason": "Direct codex exec outside canonical Virtuoso/Ordewell orchestration; excluded from canonical comparison."
+    }
+  ],
+  "missing_raw_result_files": [
+    "/tmp/benchmark/ordewell_canonical_task1_report.json",
+    "/tmp/benchmark/metrics/benchmark_metrics.jsonl"
+  ]
+}

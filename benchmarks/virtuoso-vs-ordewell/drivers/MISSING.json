@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "status": "MISSING",
+  "artifact_group": "drivers",
+  "recovered_files": [],
+  "reconstructed": false,
+  "missing_items": [
+    {
+      "name": "virtuoso_driver.py",
+      "last_known_ephemeral_path": "/tmp/benchmark/drivers/virtuoso_driver.py",
+      "reported_role": "Canonical Python API benchmark driver for PlanService, TaskSupervisor, CoordinationService, ValidationPipeline, snapshot_workspace, and ReviewStore",
+      "status": "MISSING"
+    },
+    {
+      "name": "ordewell_prep.sh",
+      "last_known_ephemeral_path": "/tmp/benchmark/drivers/ordewell_prep.sh",
+      "reported_role": "Ordewell v0.13.1 benchmark preparation and sandbox invocation script",
+      "status": "MISSING"
+    },
+    {
+      "name": "bwrap_wrapper.sh",
+      "last_known_ephemeral_path": "/tmp/benchmark/drivers/bwrap_wrapper.sh",
+      "reported_role": "Fail-closed Bubblewrap (--unshare-net, --unshare-pid, --unshare-ipc) sandbox wrapper",
+      "status": "MISSING"
+    },
+    {
+      "name": "allowlist_proxy.py",
+      "last_known_ephemeral_path": "/tmp/benchmark-env/proxy/allowlist_proxy.py",
+      "reported_role": "User-space AF_UNIX CONNECT allowlist proxy for model API endpoints",
+      "status": "MISSING"
+    },
+    {
+      "name": "preflight_security_check.py",
+      "last_known_ephemeral_path": "/tmp/benchmark/preflight_security_check.py",
+      "reported_role": "Negative security tests for filesystem and network isolation",
+      "status": "MISSING"
+    },
+    {
+      "name": "metrics/collector.py",
+      "last_known_ephemeral_path": "/tmp/benchmark/metrics/collector.py",
+      "reported_role": "Append-only JSONL benchmark metrics collector",
+      "status": "MISSING"
+    }
+  ],
+  "reason": "All benchmark drivers and sandbox/proxy scripts were created under /tmp and lost on host reboot. No synthetic replacements were created to avoid presenting reconstructed scripts as original execution evidence.",
+  "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
+}

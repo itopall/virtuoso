@@ -1,0 +1,32 @@
+# Benchmark runtime state, secrets, auth tokens, and ephemeral outputs
+.env
+.env.*
+!.env.example
+*.auth.json
+*auth*.json
+codex-auth.json
+codex_isolated_auth.json
+
+# Daemon databases, sockets, PIDs, and raw logs
+*.db
+*.sqlite
+*.sqlite3
+*.sock
+*.pid
+*.log
+raw-logs/
+session-logs/
+proxy-logs/
+
+# Ephemeral run directories and agent worktrees
+runs/
+worktrees/
+tmp/
+.virtuoso/
+.ordewell/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
