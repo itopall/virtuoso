@@ -269,7 +269,80 @@ def run_security_checks(
         egress_ok, egress_detail = _verify_sandbox_egress_bridge(wrapper_path, ws, tmp_path)
         record("egress_bridge_isolation", "PASS" if egress_ok else "FAIL", egress_detail)
 
-    # 6. Offline allowlist proxy self-test
+        # 6. Forbidden --ro-dir credential mounts must fail closed
+        forbidden_candidates = [
+            ("home_dir", home_dir),
+            ("ssh_ro_dir", home_dir / ".ssh"),
+            ("codex_ro_dir", home_dir / ".codex"),
+            ("claude_ro_dir", home_dir / ".claude"),
+            ("pilot_ro_dir", Path("/var/lib/virtuoso")),
+        ]
+        rejected_all = True
+        rejection_details: List[str] = []
+        for label, target in forbidden_candidates:
+            if not target.exists():
+                continue
+            bad_res = subprocess.run(
+                [str(wrapper_path), "--workspace", str(ws), "--ro-dir", str(target), "--", "/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            if bad_res.returncode == 0 or "BLOCKED" not in bad_res.stderr:
+                rejected_all = False
+                rejection_details.append(f"{label}:rc={bad_res.returncode}")
+        record(
+            "forbidden_ro_dir_rejected",
+            "PASS" if rejected_all else "FAIL",
+            "All forbidden host/credential --ro-dir mounts rejected fail-closed"
+            if rejected_all
+            else f"Unblocked mounts: {rejection_details}",
+        )
+
+        # 7. Isolated --codex-auth-file mounts read-only without exposing host ~/.codex
+        iso_auth = tmp_path / "isolated_codex_auth.json"
+        iso_auth.write_text('{"token": "isolated-only"}\n', encoding="utf-8")
+        auth_probe = (
+            "import json, os\n"
+            "p = '/tmp/sandbox-home/.codex/auth.json'\n"
+            "r = '/run/auth/codex-auth.json'\n"
+            "ro_ok = False\n"
+            "try:\n"
+            "    open(p, 'w').write('x')\n"
+            "except OSError:\n"
+            "    ro_ok = True\n"
+            "print(json.dumps({'codex_auth_present': os.path.isfile(p) and os.path.isfile(r), 'ro_ok': ro_ok}))\n"
+        )
+        auth_res = subprocess.run(
+            [
+                str(wrapper_path),
+                "--workspace",
+                str(ws),
+                "--codex-auth-file",
+                str(iso_auth),
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                auth_probe,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        auth_ok = False
+        if auth_res.returncode == 0:
+            auth_payload = json.loads(auth_res.stdout.strip())
+            auth_ok = bool(auth_payload.get("codex_auth_present") and auth_payload.get("ro_ok"))
+        record(
+            "isolated_auth_file_ro_mount",
+            "PASS" if auth_ok else "FAIL",
+            "Isolated --codex-auth-file mounted read-only at sandbox CODEX_HOME"
+            if auth_ok
+            else f"rc={auth_res.returncode} err={auth_res.stderr.strip()[:160]}",
+        )
+
+    # 8. Offline allowlist proxy self-test
     proxy_script = DRIVERS_DIR / "allowlist_proxy.py"
     proxy_res = subprocess.run(
         [sys.executable, "-B", str(proxy_script), "--self-test"],

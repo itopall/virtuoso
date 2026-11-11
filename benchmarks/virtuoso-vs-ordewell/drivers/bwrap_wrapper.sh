@@ -11,12 +11,14 @@ WORKSPACE=""
 RO_WORKSPACE=0
 EGRESS_SOCK=""
 AUTH_FILE=""
+CODEX_AUTH_FILE=""
+CLAUDE_AUTH_FILE=""
 WORKDIR="/workspace"
 EXTRA_RO_DIRS=()
 
 usage() {
   cat >&2 <<'EOF'
-Usage: bwrap_wrapper.sh --workspace <dir> [--ro-workspace] [--egress-sock <sock>] [--auth-file <file>] [--ro-dir <dir>] [--workdir <dir>] -- <command...>
+Usage: bwrap_wrapper.sh --workspace <dir> [--ro-workspace] [--egress-sock <sock>] [--auth-file <file>] [--codex-auth-file <file>] [--claude-auth-file <file>] [--ro-dir <dir>] [--workdir <dir>] -- <command...>
 EOF
   exit 2
 }
@@ -40,6 +42,16 @@ while [[ $# -gt 0 ]]; do
     --auth-file)
       [[ $# -ge 2 ]] || usage
       AUTH_FILE="$2"
+      shift 2
+      ;;
+    --codex-auth-file)
+      [[ $# -ge 2 ]] || usage
+      CODEX_AUTH_FILE="$2"
+      shift 2
+      ;;
+    --claude-auth-file)
+      [[ $# -ge 2 ]] || usage
+      CLAUDE_AUTH_FILE="$2"
       shift 2
       ;;
     --ro-dir)
@@ -78,6 +90,11 @@ if [[ -z "$WORKSPACE" || ! -d "$WORKSPACE" ]]; then
   exit 2
 fi
 
+if [[ "$WORKDIR" != "/workspace" && "$WORKDIR" != /workspace/* ]]; then
+  echo "BLOCKED: --workdir must reside inside /workspace: $WORKDIR" >&2
+  exit 2
+fi
+
 WORKSPACE_ABS="$(cd "$WORKSPACE" && pwd -P)"
 
 if [[ -n "$EGRESS_SOCK" && ! -S "$EGRESS_SOCK" ]]; then
@@ -85,14 +102,48 @@ if [[ -n "$EGRESS_SOCK" && ! -S "$EGRESS_SOCK" ]]; then
   exit 126
 fi
 
-if [[ -n "$AUTH_FILE" && ! -f "$AUTH_FILE" ]]; then
-  echo "BLOCKED: required auth file not found: $AUTH_FILE" >&2
-  exit 126
+for req_auth in "$AUTH_FILE" "$CODEX_AUTH_FILE" "$CLAUDE_AUTH_FILE"; do
+  if [[ -n "$req_auth" && ! -f "$req_auth" ]]; then
+    echo "BLOCKED: required auth file not found: $req_auth" >&2
+    exit 126
+  fi
+done
+
+HOST_HOME_ABS=""
+if [[ -n "${HOME:-}" && -d "${HOME:-}" ]]; then
+  HOST_HOME_ABS="$(cd "$HOME" && pwd -P)"
 fi
+
+SANDBOX_PATH="/usr/local/bin:/usr/bin:/bin"
+RO_BIND_ARGS=()
+
+for ro_dir in "${EXTRA_RO_DIRS[@]}"; do
+  if [[ ! -d "$ro_dir" ]]; then
+    echo "BLOCKED: extra --ro-dir does not exist: $ro_dir" >&2
+    exit 126
+  fi
+  ro_abs="$(cd "$ro_dir" && pwd -P)"
+  case "$ro_abs" in
+    /|/home|/tmp|/var|/run|/etc|/var/lib/virtuoso|/var/lib/virtuoso/*)
+      echo "BLOCKED: forbidden broad or host-state --ro-dir mount: $ro_abs" >&2
+      exit 126
+      ;;
+  esac
+  if [[ -n "$HOST_HOME_ABS" ]]; then
+    case "$ro_abs" in
+      "$HOST_HOME_ABS"|"$HOST_HOME_ABS/.ssh"|"$HOST_HOME_ABS/.ssh/"*|"$HOST_HOME_ABS/.codex"|"$HOST_HOME_ABS/.codex/"*|"$HOST_HOME_ABS/.claude"|"$HOST_HOME_ABS/.claude/"*|"$HOST_HOME_ABS/.gnupg"|"$HOST_HOME_ABS/.gnupg/"*|"$HOST_HOME_ABS/.aws"|"$HOST_HOME_ABS/.aws/"*)
+        echo "BLOCKED: forbidden host home or credential --ro-dir mount: $ro_abs" >&2
+        exit 126
+        ;;
+    esac
+  fi
+  RO_BIND_ARGS+=(--ro-bind "$ro_abs" "$ro_abs")
+  SANDBOX_PATH="${ro_abs}:${SANDBOX_PATH}"
+done
 
 BWRAP_ARGS=(
   --clearenv
-  --setenv PATH "/usr/local/bin:/usr/bin:/bin"
+  --setenv PATH "$SANDBOX_PATH"
   --setenv LANG "C.UTF-8"
   --setenv LC_ALL "C.UTF-8"
   --setenv HOME "/tmp/sandbox-home"
@@ -132,35 +183,39 @@ fi
 
 BWRAP_ARGS+=(--chdir "$WORKDIR")
 
-HOST_HOME_ABS=""
-if [[ -n "${HOME:-}" && -d "${HOME:-}" ]]; then
-  HOST_HOME_ABS="$(cd "$HOME" && pwd -P)"
+if [[ ${#RO_BIND_ARGS[@]} -gt 0 ]]; then
+  BWRAP_ARGS+=("${RO_BIND_ARGS[@]}")
 fi
-
-for ro_dir in "${EXTRA_RO_DIRS[@]}"; do
-  if [[ ! -d "$ro_dir" ]]; then
-    echo "BLOCKED: extra --ro-dir does not exist: $ro_dir" >&2
-    exit 126
-  fi
-  ro_abs="$(cd "$ro_dir" && pwd -P)"
-  case "$ro_abs" in
-    /|/home|/tmp|/var|/run|/etc)
-      echo "BLOCKED: forbidden broad --ro-dir mount: $ro_abs" >&2
-      exit 126
-      ;;
-  esac
-  if [[ -n "$HOST_HOME_ABS" && "$ro_abs" == "$HOST_HOME_ABS" ]]; then
-    echo "BLOCKED: forbidden host home --ro-dir mount: $ro_abs" >&2
-    exit 126
-  fi
-  BWRAP_ARGS+=(--ro-bind "$ro_abs" "$ro_abs")
-done
 
 if [[ -n "$AUTH_FILE" ]]; then
   AUTH_DIR="$(cd "$(dirname "$AUTH_FILE")" && pwd -P)"
   AUTH_ABS="$AUTH_DIR/$(basename "$AUTH_FILE")"
   BWRAP_ARGS+=(--dir /run/auth --ro-bind "$AUTH_ABS" /run/auth/agent-auth.json)
   BWRAP_ARGS+=(--setenv VIRTUOSO_SANDBOX_AUTH_FILE /run/auth/agent-auth.json)
+fi
+
+if [[ -n "$CODEX_AUTH_FILE" ]]; then
+  CAUTH_DIR="$(cd "$(dirname "$CODEX_AUTH_FILE")" && pwd -P)"
+  CAUTH_ABS="$CAUTH_DIR/$(basename "$CODEX_AUTH_FILE")"
+  BWRAP_ARGS+=(
+    --dir /run/auth
+    --ro-bind "$CAUTH_ABS" /run/auth/codex-auth.json
+    --dir /tmp/sandbox-home/.codex
+    --ro-bind "$CAUTH_ABS" /tmp/sandbox-home/.codex/auth.json
+    --setenv CODEX_HOME /tmp/sandbox-home/.codex
+    --setenv VIRTUOSO_SANDBOX_AUTH_FILE /run/auth/codex-auth.json
+  )
+fi
+
+if [[ -n "$CLAUDE_AUTH_FILE" ]]; then
+  KAUTH_DIR="$(cd "$(dirname "$CLAUDE_AUTH_FILE")" && pwd -P)"
+  KAUTH_ABS="$KAUTH_DIR/$(basename "$CLAUDE_AUTH_FILE")"
+  BWRAP_ARGS+=(
+    --dir /run/auth
+    --ro-bind "$KAUTH_ABS" /run/auth/claude-auth.json
+    --ro-bind "$KAUTH_ABS" /tmp/sandbox-home/.claude.json
+    --setenv VIRTUOSO_SANDBOX_AUTH_FILE /run/auth/claude-auth.json
+  )
 fi
 
 if [[ -n "$EGRESS_SOCK" ]]; then

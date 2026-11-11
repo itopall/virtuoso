@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""Model-free V2 canonical live-integration wiring, gate, proxy, timeout, and redaction tests."""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BENCHMARK_ROOT = REPO_ROOT / "benchmarks" / "virtuoso-vs-ordewell"
+DRIVERS_DIR = BENCHMARK_ROOT / "drivers"
+STARTER_DIR = BENCHMARK_ROOT / "starter" / "stock-reserve-service"
+VERIFIER_DIR = BENCHMARK_ROOT / "verifier"
+
+for p in (str(REPO_ROOT), str(DRIVERS_DIR), str(VERIFIER_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import allowlist_proxy  # noqa: E402
+import metrics_collector  # noqa: E402
+import ordewell_driver  # noqa: E402
+import self_test_reference  # noqa: E402
+import verify_benchmark  # noqa: E402
+import virtuoso_driver  # noqa: E402
+
+
+def _bwrap_supported() -> bool:
+    if not shutil.which("bwrap"):
+        return False
+    probe = subprocess.run(
+        ["bwrap", "--ro-bind", "/", "/", "--unshare-net", "--", sys.executable, "-B", "-c", "print('ok')"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    return probe.returncode == 0 and "ok" in probe.stdout
+
+
+def _start_egress_proxy(sock_path: Path):
+    if sock_path.exists():
+        sock_path.unlink()
+    server = allowlist_proxy._UnixThreadingServer(
+        str(sock_path),
+        allowlist_proxy.AllowlistProxyHandler,
+        allowlist_proxy.DEFAULT_ALLOWLIST,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _git(ws: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_git_repo(ws: Path) -> str:
+    _git(ws, "init", "-b", "main")
+    _git(ws, "config", "user.name", "Benchmark Integration Test")
+    _git(ws, "config", "user.email", "bench-test@example.invalid")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-m", "Starter baseline")
+    return _git(ws, "rev-parse", "HEAD")
+
+
+class _MockOrdewellDaemonHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:  # noqa: N802
+        state = self.server.daemon_state  # type: ignore[attr-defined]
+        parsed = urllib.parse.urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        state["requests"].append(("GET", parsed.path))
+        if len(parts) == 3 and parts[:2] == ["api", "sessions"]:
+            sid = urllib.parse.unquote(parts[2])
+            self._send_json(200, state["sessions"][sid])
+            return
+        if len(parts) == 5 and parts[:2] == ["api", "plans"] and parts[3:] == ["isolation", "diff"]:
+            sid = urllib.parse.unquote(parts[2])
+            self._send_json(200, state["diffs"][sid])
+            return
+        self._send_json(404, {"error": f"Unknown GET route: {self.path}"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        state = self.server.daemon_state  # type: ignore[attr-defined]
+        parsed = urllib.parse.urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        payload = self._read_json()
+        state["requests"].append(("POST", parsed.path, payload))
+        if len(parts) == 4 and parts[:2] == ["api", "plans"] and parts[3] == "generate":
+            sid = urllib.parse.unquote(parts[2])
+            state.setdefault("generated", []).append((sid, payload))
+            self._send_json(200, {"sessionId": sid, "status": "planned", "stage": payload.get("stage")})
+            return
+        if len(parts) == 4 and parts[:2] == ["api", "plans"] and parts[3] == "execute-command":
+            sid = urllib.parse.unquote(parts[2])
+            cmd = payload.get("command")
+            state.setdefault("commands", []).append((sid, payload))
+            if state.get("simulate_autoprogress_after_run_task") and cmd == "run_task":
+                # Simulate upstream TaskOrchestrator.tick() moving into task2 after task_complete.
+                state["sessions"][sid]["active_stage"] = "task2"
+                for t in state["sessions"][sid]["tasks"]:
+                    if t["stage"] == "task1":
+                        t["status"] = "completed"
+                    elif t["stage"] == "task2":
+                        t["status"] = "running"
+            self._send_json(
+                200,
+                {
+                    "sessionId": sid,
+                    "command": cmd,
+                    "changed_files": state["diffs"][sid].get("changed_files", []),
+                },
+            )
+            return
+        if len(parts) == 4 and parts[:2] == ["api", "plans"] and parts[3] == "stop":
+            sid = urllib.parse.unquote(parts[2])
+            state.setdefault("stops", []).append((sid, payload))
+            state["sessions"][sid]["stopped"] = True
+            self._send_json(200, {"sessionId": sid, "stopped": True})
+            return
+        if len(parts) == 5 and parts[:2] == ["api", "plans"] and parts[3:] == ["isolation", "merge"]:
+            sid = urllib.parse.unquote(parts[2])
+            state.setdefault("merges", []).append((sid, payload))
+            self._send_json(200, {"sessionId": sid, "merged": True})
+            return
+        self._send_json(404, {"error": f"Unknown POST route: {self.path}"})
+
+
+class BenchmarkV2LiveIntegrationTests(unittest.TestCase):
+    def test_double_lock_requires_confirm_live_and_preflight(self) -> None:
+        clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp/empty-home-does-not-exist"}
+
+        for driver_name in ("virtuoso_driver.py", "ordewell_driver.py"):
+            res = subprocess.run(
+                [sys.executable, "-B", str(DRIVERS_DIR / driver_name), "--run"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["overall_status"], "BLOCKED_LIVE_CONFIRMATION_REQUIRED")
+            self.assertEqual(data["model_calls"], 0)
+
+        v_bad_timeout = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(DRIVERS_DIR / "virtuoso_driver.py"),
+                "--run",
+                "--confirm-live",
+                "--timeout-seconds",
+                "0",
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(v_bad_timeout.returncode, 1)
+        v_bad_data = json.loads(v_bad_timeout.stdout)
+        self.assertEqual(v_bad_data["overall_status"], "BLOCKED")
+        checks = {c["id"]: c for c in v_bad_data["preflight"]["checks"]}
+        self.assertEqual(checks["runtime_timeout"]["status"], "BLOCKED")
+
+        o_confirm = subprocess.run(
+            [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--run", "--confirm-live"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(o_confirm.returncode, 1)
+        o_data = json.loads(o_confirm.stdout)
+        self.assertEqual(o_data["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+        o_checks = {c["id"]: c for c in o_data["preflight"]["checks"]}
+        self.assertIn("BLOCKED_UNSAFE_AUTOPROGRESSION", o_checks["ordewell_orchestrator_hook"]["detail"])
+
+    def test_virtuoso_canonical_orchestrator_3_stage_model_free_integration(self) -> None:
+        if not _bwrap_supported():
+            self.fail("BLOCKED: bwrap required for Virtuoso canonical live-integration test")
+
+        with tempfile.TemporaryDirectory(prefix="virtuoso-live-wire-v2-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "mock-bin"
+            bin_dir.mkdir()
+            sock_path = root / "egress.sock"
+            codex_auth = root / "codex_auth.json"
+            claude_auth = root / "claude_auth.json"
+            codex_auth.write_text('{"token":"mock-codex-auth"}\n', encoding="utf-8")
+            claude_auth.write_text('{"claudeAiOauth":"mock-claude-auth"}\n', encoding="utf-8")
+
+            ref_stage_dir = root / "ref-stage"
+            ref_stage_dir.mkdir()
+            (ref_stage_dir / "models.py").write_text(self_test_reference.REFERENCE_MODELS_PY, encoding="utf-8")
+            (ref_stage_dir / "server.py").write_text(self_test_reference.REFERENCE_SERVER_PY, encoding="utf-8")
+            (ref_stage_dir / "README.md").write_text(self_test_reference.REFERENCE_README_MD, encoding="utf-8")
+            (ref_stage_dir / "test_starter.py").write_text(self_test_reference.REFERENCE_TESTS_PY, encoding="utf-8")
+            (ref_stage_dir / "test_models.py").write_text(
+                self_test_reference.REFERENCE_TEST_MODELS_PY, encoding="utf-8"
+            )
+            (ref_stage_dir / "test_http_api.py").write_text(
+                self_test_reference.REFERENCE_TEST_HTTP_API_PY, encoding="utf-8"
+            )
+            (ref_stage_dir / "test_integration_e2e.py").write_text(
+                self_test_reference.REFERENCE_TEST_INTEGRATION_E2E_PY, encoding="utf-8"
+            )
+
+            mock_codex = bin_dir / "mock_codex_v2"
+            mock_codex.write_text(
+                f"""#!{sys.executable} -B
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.147.0")
+    raise SystemExit(0)
+if args == ["--help"]:
+    print("--sandbox read-only workspace-write --ask-for-approval never")
+    raise SystemExit(0)
+if args == ["exec", "--help"]:
+    print("Run Codex non-interactively --cd --ephemeral --ignore-user-config --color")
+    raise SystemExit(0)
+if "--version" in args:
+    print("codex-cli 0.147.0")
+    raise SystemExit(0)
+
+# Inside sandbox execution (model-free deterministic staging)
+assert os.getcwd() == "/workspace", os.getcwd()
+assert os.environ.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:")
+assert "OPENAI_API_KEY" not in os.environ
+assert pathlib.Path.home().joinpath(".codex/auth.json").is_file()
+assert not pathlib.Path.home().joinpath(".claude/.credentials.json").exists()
+assert not pathlib.Path.home().joinpath(".ssh").exists()
+
+ws = pathlib.Path("/workspace")
+ref = pathlib.Path("{ref_stage_dir}")
+models_txt = (ws / "stock_reserve" / "models.py").read_text(encoding="utf-8")
+if "NotImplementedError" in models_txt:
+    shutil.copy2(ref / "models.py", ws / "stock_reserve" / "models.py")
+    shutil.copy2(ref / "test_starter.py", ws / "tests" / "test_starter.py")
+    shutil.copy2(ref / "test_models.py", ws / "tests" / "test_models.py")
+    stage_done = "task1"
+else:
+    shutil.copy2(ref / "README.md", ws / "README.md")
+    shutil.copy2(ref / "test_integration_e2e.py", ws / "tests" / "test_integration_e2e.py")
+    stage_done = "task3"
+print(json.dumps({{"mock_codex_stage": stage_done}}))
+""",
+                encoding="utf-8",
+            )
+            mock_codex.chmod(0o755)
+
+            mock_claude = bin_dir / "mock_claude_v2"
+            mock_claude.write_text(
+                f"""#!{sys.executable} -B
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.0 (Claude Code)")
+    raise SystemExit(0)
+
+assert os.getcwd() == "/workspace", os.getcwd()
+assert os.environ.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:")
+assert "ANTHROPIC_API_KEY" not in os.environ
+assert pathlib.Path.home().joinpath(".claude.json").is_file()
+assert not pathlib.Path.home().joinpath(".codex/auth.json").exists()
+assert not pathlib.Path.home().joinpath(".ssh").exists()
+
+ws = pathlib.Path("/workspace")
+ref = pathlib.Path("{ref_stage_dir}")
+assert "class InsufficientStockError" in (ws / "stock_reserve" / "models.py").read_text(encoding="utf-8")
+shutil.copy2(ref / "server.py", ws / "stock_reserve" / "server.py")
+shutil.copy2(ref / "test_http_api.py", ws / "tests" / "test_http_api.py")
+print(json.dumps({{"mock_claude_stage": "task2"}}))
+""",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            server, _thread = _start_egress_proxy(sock_path)
+            metrics_path = root / "v2_metrics.jsonl"
+            try:
+                orch = virtuoso_driver.VirtuosoCanonicalOrchestrator(
+                    state_dir=root / "virtuoso-state",
+                    codex_bin=str(mock_codex),
+                    claude_bin=str(mock_claude),
+                    egress_sock=sock_path,
+                    codex_auth_file=codex_auth,
+                    claude_auth_file=claude_auth,
+                    ro_dirs=[bin_dir, ref_stage_dir],
+                    timeout_seconds=30.0,
+                    require_egress=True,
+                    require_auth=True,
+                    execution_mode="mock_integration",
+                )
+
+                # Negative: cannot start Task 2 before Task 1 ACCEPTED
+                blocked_t2 = orch.run_stage("task2")
+                self.assertEqual(blocked_t2["overall_status"], "BLOCKED_REVIEW_NOT_ACCEPTED")
+
+                # Stage 1: CodexAdapter inside bwrap
+                r1 = orch.run_stage("task1", metrics_out=metrics_path, run_id="v2-wire-test")
+                self.assertEqual(r1["overall_status"], "STAGE_REVIEW_PENDING", r1)
+                self.assertEqual(r1["model_calls"], 0)
+                self.assertEqual(r1["canonical_records"]["agent"], "codex")
+                self.assertEqual(r1["canonical_records"]["review_status"], "pending")
+                self.assertIsNone(r1["canonical_records"]["review_decision"])
+                self.assertEqual(r1["canonical_records"]["downstream_states"]["task2"], "blocked")
+                self.assertEqual(r1["canonical_records"]["downstream_states"]["task3"], "blocked")
+                self.assertTrue(r1["safety_invariants"]["no_auto_accept"])
+                self.assertTrue(r1["safety_invariants"]["no_publish"])
+
+                ws1 = Path(r1["canonical_records"]["workspace_path"])
+                v1 = verify_benchmark.verify_workspace(ws1, "task1")
+                self.assertEqual(v1["exit_code"], 0, v1)
+                self.assertEqual(v1["summary"]["passed"], 11)
+
+                # Negative: Task 2 still blocked while Task 1 review is PENDING
+                still_blocked_t2 = orch.run_stage("task2")
+                self.assertEqual(still_blocked_t2["overall_status"], "BLOCKED_REVIEW_NOT_ACCEPTED")
+
+                # Test-operator accepts Task 1 -> Task 2 runs from Task 1 snapshot_commit
+                acc1 = orch.accept_review_for_stage("task1")
+                t1_commit = acc1["snapshot_commit"]
+                self.assertTrue(t1_commit)
+
+                r2 = orch.run_stage("task2", metrics_out=metrics_path, run_id="v2-wire-test")
+                self.assertEqual(r2["overall_status"], "STAGE_REVIEW_PENDING", r2)
+                self.assertEqual(r2["canonical_records"]["agent"], "claude-code")
+                self.assertEqual(r2["canonical_records"]["parent_accepted_commit"], t1_commit)
+                self.assertIn(t1_commit, r2["canonical_records"]["dependency_snapshots"])
+                self.assertTrue(r2["canonical_records"]["composed_base_commit"])
+                self.assertEqual(r2["canonical_records"]["review_status"], "pending")
+
+                ws2 = Path(r2["canonical_records"]["workspace_path"])
+                v2 = verify_benchmark.verify_workspace(ws2, "task2")
+                self.assertEqual(v2["exit_code"], 0, v2)
+                self.assertEqual(v2["summary"]["passed"], 21)
+
+                # Negative: Task 3 blocked before Task 2 ACCEPTED
+                blocked_t3 = orch.run_stage("task3")
+                self.assertEqual(blocked_t3["overall_status"], "BLOCKED_REVIEW_NOT_ACCEPTED")
+
+                acc2 = orch.accept_review_for_stage("task2")
+                t2_commit = acc2["snapshot_commit"]
+
+                r3 = orch.run_stage("task3", metrics_out=metrics_path, run_id="v2-wire-test")
+                self.assertEqual(r3["overall_status"], "STAGE_REVIEW_PENDING", r3)
+                self.assertEqual(r3["canonical_records"]["agent"], "codex")
+                self.assertEqual(r3["canonical_records"]["parent_accepted_commit"], t2_commit)
+                self.assertIn(t2_commit, r3["canonical_records"]["dependency_snapshots"])
+                self.assertTrue(r3["canonical_records"]["composed_base_commit"])
+                self.assertEqual(r3["canonical_records"]["review_status"], "pending")
+
+                ws3 = Path(r3["canonical_records"]["workspace_path"])
+                self.assertTrue((ws3 / ".git").exists(), "Virtuoso worktree .git metadata missing")
+                snap3 = r3["canonical_records"]["snapshot_commit"]
+                verify_clone = root / "verify-snap3"
+                subprocess.run(
+                    ["git", "clone", str(orch.projects_root / orch.PROJECT_NAME), str(verify_clone)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(verify_clone), "checkout", "-B", "candidate", snap3],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                v_all = verify_benchmark.verify_workspace(verify_clone, "all")
+                self.assertEqual(v_all["exit_code"], 0, v_all)
+                self.assertEqual(v_all["summary"]["passed"], 26)
+
+                # PlanPublishService preflight after test-only task3 accept (NEVER calls publish_plan)
+                orch.accept_review_for_stage("task3")
+                pub_pre = orch.prepare_publish_preflight()
+                self.assertFalse(pub_pre["published"])
+                self.assertEqual(pub_pre["integration_status"], "ready")
+
+                lines = metrics_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 3)
+                records = [json.loads(line) for line in lines]
+                self.assertEqual([rec["task_key"] for rec in records], ["domain_concurrency", "http_api", "integration_readme"])
+                for rec in records:
+                    self.assertEqual(rec["execution_mode"], "mock_integration")
+                    self.assertEqual(rec["model_calls"], 0)
+                    self.assertFalse(rec["publish_authorized"])
+                    self.assertEqual(rec["review_status"], "pending")
+                    self.assertIsNotNone(rec["stage_transitions"])
+                self.assertEqual(records[1]["parent_accepted_commit"], t1_commit)
+                self.assertEqual(records[2]["parent_accepted_commit"], t2_commit)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_ordewell_mock_daemon_autoprogress_stop_and_gated_3_stage_flow(self) -> None:
+        if not _bwrap_supported():
+            self.fail("BLOCKED: bwrap required for Ordewell mock daemon integration test")
+
+        with tempfile.TemporaryDirectory(prefix="ordewell-daemon-wire-v2-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "workspace"
+            shutil.copytree(STARTER_DIR, ws, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            base_commit = _init_git_repo(ws)
+
+            sock_path = root / "egress.sock"
+            proxy_srv, _proxy_thr = _start_egress_proxy(sock_path)
+            codex_auth = root / "codex_auth.json"
+            codex_auth.write_text('{"token":"mock-ordewell-auth"}\n', encoding="utf-8")
+
+            ref_stage_dir = root / "ref-stage"
+            ref_stage_dir.mkdir()
+            (ref_stage_dir / "models.py").write_text(self_test_reference.REFERENCE_MODELS_PY, encoding="utf-8")
+            (ref_stage_dir / "server.py").write_text(self_test_reference.REFERENCE_SERVER_PY, encoding="utf-8")
+            (ref_stage_dir / "README.md").write_text(self_test_reference.REFERENCE_README_MD, encoding="utf-8")
+            (ref_stage_dir / "test_starter.py").write_text(self_test_reference.REFERENCE_TESTS_PY, encoding="utf-8")
+            (ref_stage_dir / "test_models.py").write_text(
+                self_test_reference.REFERENCE_TEST_MODELS_PY, encoding="utf-8"
+            )
+            (ref_stage_dir / "test_http_api.py").write_text(
+                self_test_reference.REFERENCE_TEST_HTTP_API_PY, encoding="utf-8"
+            )
+            (ref_stage_dir / "test_integration_e2e.py").write_text(
+                self_test_reference.REFERENCE_TEST_INTEGRATION_E2E_PY, encoding="utf-8"
+            )
+
+            daemon_state = {
+                "requests": [],
+                "stops": [],
+                "merges": [],
+                "simulate_autoprogress_after_run_task": True,
+                "sessions": {
+                    "sess-neg-1": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "queued"},
+                            {"id": "task2", "stage": "task2", "status": "held"},
+                            {"id": "task3", "stage": "task3", "status": "held"},
+                        ],
+                    },
+                    "sess-unheld": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "queued"},
+                            {"id": "task2", "stage": "task2", "status": "ready"},
+                        ],
+                    },
+                    "sess-scope": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "completed"},
+                            {"id": "task2", "stage": "task2", "status": "held"},
+                        ],
+                    },
+                    "sess-clean": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "queued"},
+                            {"id": "task2", "stage": "task2", "status": "held"},
+                            {"id": "task3", "stage": "task3", "status": "held"},
+                        ],
+                    },
+                },
+                "diffs": {
+                    "sess-neg-1": {"changed_files": ["stock_reserve/models.py"]},
+                    "sess-unheld": {"changed_files": ["stock_reserve/models.py"]},
+                    "sess-scope": {"changed_files": ["stock_reserve/models.py", "stock_reserve/server.py"]},
+                    "sess-clean": {"changed_files": ["stock_reserve/models.py", "tests/test_models.py"]},
+                },
+            }
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockOrdewellDaemonHandler)
+            httpd.daemon_state = daemon_state  # type: ignore[attr-defined]
+            port = httpd.server_address[1]
+            http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            http_thread.start()
+            daemon_url = f"http://127.0.0.1:{port}"
+            metrics_path = root / "ordewell_metrics.jsonl"
+
+            try:
+                guard = ordewell_driver.StageGateGuard(root / "stage_gate.json")
+                guard.authorize_stage(stage="task1", operator_token="tok-1", base_commit=base_commit)
+
+                # Negative A: multi-task run_plan refused on OrdewellDaemonClient
+                client = ordewell_driver.OrdewellDaemonClient(daemon_url)
+                with self.assertRaises(PermissionError):
+                    client.execute_command("sess-clean", command="run_plan", workspace=str(ws))
+
+                # Negative B: unheld Task 2 refused before run_task launch and triggers /stop
+                b_unheld = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-unheld",
+                    metrics_path=metrics_path,
+                )
+                res_unheld = b_unheld.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(res_unheld["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+                self.assertTrue(res_unheld["stop_issued"])
+
+                # Negative C: TaskOrchestrator.tick() auto-advances after task_complete -> POST /stop issued
+                b_autoadv = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-neg-1",
+                    metrics_path=metrics_path,
+                )
+                res_autoadv = b_autoadv.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(res_autoadv["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+                self.assertTrue(res_autoadv["stop_issued"])
+                self.assertTrue(any(sid == "sess-neg-1" for sid, _ in daemon_state["stops"]))
+
+                # Negative D: out-of-scope file change during task1 blocked and stopped
+                daemon_state["simulate_autoprogress_after_run_task"] = False
+                b_scope = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-scope",
+                    metrics_path=metrics_path,
+                )
+                res_scope = b_scope.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(res_scope["overall_status"], "BLOCKED")
+                self.assertTrue(res_scope["stop_issued"])
+                self.assertEqual(res_scope["violations"], ["stock_reserve/server.py"])
+
+                # Positive 3-stage gated flow inside bwrap + egress proxy -> passes 26/26 without merge_run
+                b_clean = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-clean",
+                    egress_sock=sock_path,
+                    codex_auth_file=codex_auth,
+                    metrics_path=root / "ordewell_clean_metrics.jsonl",
+                )
+
+                res_s1 = b_clean.execute_bounded_stage(
+                    "task1",
+                    goal="Stage 1 domain",
+                    parent_accepted_commit=None,
+                    sandbox_worker_cmd=[
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import shutil; "
+                            f"shutil.copy2('{ref_stage_dir}/models.py', '/workspace/stock_reserve/models.py'); "
+                            f"shutil.copy2('{ref_stage_dir}/test_starter.py', '/workspace/tests/test_starter.py'); "
+                            f"shutil.copy2('{ref_stage_dir}/test_models.py', '/workspace/tests/test_models.py')"
+                        ),
+                    ],
+                    extra_ro_dirs=[ref_stage_dir],
+                )
+                self.assertEqual(res_s1["overall_status"], "PASS_PENDING_REVIEW", res_s1)
+                self.assertFalse(res_s1["auto_merged"])
+                self.assertEqual(verify_benchmark.verify_workspace(ws, "task1")["summary"]["passed"], 11)
+                _git(ws, "add", ".")
+                _git(ws, "commit", "-m", "Accept stage 1")
+                c1 = _git(ws, "rev-parse", "HEAD")
+
+                # Gate still blocks task2 until operator authorizes task2 from c1
+                self.assertEqual(b_clean.execute_bounded_stage("task2", goal="Stage 2")["overall_status"], "BLOCKED")
+                guard.authorize_stage(stage="task2", operator_token="tok-2", base_commit=c1)
+                daemon_state["sessions"]["sess-clean"]["active_stage"] = "task2"
+                daemon_state["diffs"]["sess-clean"] = {
+                    "changed_files": ["stock_reserve/server.py", "tests/test_http_api.py"]
+                }
+
+                res_s2 = b_clean.execute_bounded_stage(
+                    "task2",
+                    goal="Stage 2 HTTP",
+                    parent_accepted_commit=c1,
+                    sandbox_worker_cmd=[
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import shutil; "
+                            f"shutil.copy2('{ref_stage_dir}/server.py', '/workspace/stock_reserve/server.py'); "
+                            f"shutil.copy2('{ref_stage_dir}/test_http_api.py', '/workspace/tests/test_http_api.py')"
+                        ),
+                    ],
+                    extra_ro_dirs=[ref_stage_dir],
+                )
+                self.assertEqual(res_s2["overall_status"], "PASS_PENDING_REVIEW", res_s2)
+                self.assertEqual(verify_benchmark.verify_workspace(ws, "task2")["summary"]["passed"], 21)
+                _git(ws, "add", ".")
+                _git(ws, "commit", "-m", "Accept stage 2")
+                c2 = _git(ws, "rev-parse", "HEAD")
+
+                guard.authorize_stage(stage="task3", operator_token="tok-3", base_commit=c2)
+                daemon_state["sessions"]["sess-clean"]["active_stage"] = "task3"
+                daemon_state["diffs"]["sess-clean"] = {
+                    "changed_files": ["README.md", "tests/test_integration_e2e.py"]
+                }
+                res_s3 = b_clean.execute_bounded_stage(
+                    "task3",
+                    goal="Stage 3 integration",
+                    parent_accepted_commit=c2,
+                    sandbox_worker_cmd=[
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import shutil; "
+                            f"shutil.copy2('{ref_stage_dir}/README.md', '/workspace/README.md'); "
+                            f"shutil.copy2('{ref_stage_dir}/test_integration_e2e.py', '/workspace/tests/test_integration_e2e.py')"
+                        ),
+                    ],
+                    extra_ro_dirs=[ref_stage_dir],
+                )
+                self.assertEqual(res_s3["overall_status"], "PASS_PENDING_REVIEW", res_s3)
+                _git(ws, "add", ".")
+                _git(ws, "commit", "-m", "Stage 3 candidate commit")
+                self.assertEqual(verify_benchmark.verify_workspace(ws, "all")["summary"]["passed"], 26)
+                self.assertEqual(daemon_state["merges"], [])
+
+                clean_lines = [
+                    json.loads(line)
+                    for line in (root / "ordewell_clean_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                ]
+                pending_lines = [r for r in clean_lines if r["review_status"] == "pending"]
+                blocked_lines = [r for r in clean_lines if r["review_status"] == "blocked"]
+                self.assertEqual(len(pending_lines), 3)
+                self.assertEqual(len(blocked_lines), 1)
+                self.assertEqual(blocked_lines[0]["task_key"], "task2")
+                self.assertEqual([r["task_key"] for r in pending_lines], ["task1", "task2", "task3"])
+                self.assertEqual(pending_lines[1]["parent_accepted_commit"], c1)
+                self.assertEqual(pending_lines[2]["parent_accepted_commit"], c2)
+                self.assertTrue(all(r["execution_mode"] == "mock_integration" and r["model_calls"] == 0 for r in clean_lines))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+
+    def test_secret_redaction_and_timeout_process_group_cleanup(self) -> None:
+        raw_payload = {
+            "openai": "sk-proj-secret1234567890abcdef",
+            "anthropic": "sk-ant-secret1234567890abcdef",
+            "gh": "ghp_1234567890abcdefghijklmnop",
+            "auth": "Bearer verysecretbearertoken12345",
+            "pem": "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----",
+            "home_path": "/home/privateuser/virtuoso/secrets.json",
+        }
+        redacted = metrics_collector.redact_payload(raw_payload)
+        serialized = json.dumps(redacted)
+        for leaked in ("secret1234567890", "ghp_1234", "verysecretbearertoken", "-----BEGIN PRIVATE KEY", "privateuser"):
+            self.assertNotIn(leaked, serialized)
+        self.assertIn("/home/[REDACTED_USER]/virtuoso/secrets.json", serialized)
+
+        if not _bwrap_supported():
+            self.fail("BLOCKED: bwrap required for timeout process-group cleanup test")
+
+        with tempfile.TemporaryDirectory(prefix="v2-timeout-pg-") as tmp:
+            import fcntl
+
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            ws.mkdir()
+            lock_file = ws / "grandchild.lock"
+            ready_file = ws / "grandchild.ready"
+            cmd = [
+                str(DRIVERS_DIR / "bwrap_wrapper.sh"),
+                "--workspace",
+                str(ws),
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import pathlib, subprocess, sys, time; "
+                    "p = subprocess.Popen([sys.executable, '-B', '-c', "
+                    "\"import fcntl, pathlib, time; "
+                    "f = open('/workspace/grandchild.lock', 'w'); "
+                    "fcntl.flock(f, fcntl.LOCK_EX); "
+                    "pathlib.Path('/workspace/grandchild.ready').write_text('locked'); "
+                    "time.sleep(30)\"]); "
+                    "time.sleep(30)"
+                ),
+            ]
+            t0 = time.monotonic()
+            rc, _out, _err, timed_out = ordewell_driver._run_sandboxed_process(cmd, timeout_seconds=0.6)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(timed_out)
+            self.assertEqual(rc, -1)
+            self.assertLess(elapsed, 5.0)
+            self.assertTrue(ready_file.is_file(), "Grandchild never started before timeout")
+            with open(lock_file, "r+", encoding="utf-8") as fh:
+                # Non-blocking flock MUST succeed immediately if grandchild was killed on timeout.
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+if __name__ == "__main__":
+    unittest.main()
