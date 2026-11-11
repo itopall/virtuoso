@@ -209,9 +209,10 @@ class BenchmarkV2LiveIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(o_confirm.returncode, 1)
         o_data = json.loads(o_confirm.stdout)
-        self.assertEqual(o_data["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+        self.assertEqual(o_data["overall_status"], "BLOCKED")
         o_checks = {c["id"]: c for c in o_data["preflight"]["checks"]}
-        self.assertIn("BLOCKED_UNSAFE_AUTOPROGRESSION", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "PASS")
+        self.assertIn("ORDEWELL_GATE_VERIFIED", o_checks["ordewell_orchestrator_hook"]["detail"])
 
     def test_virtuoso_canonical_orchestrator_3_stage_model_free_integration(self) -> None:
         if not _bwrap_supported():

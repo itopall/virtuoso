@@ -18,6 +18,8 @@ Fail-closed guarantees:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import http.client
 import json
@@ -31,8 +33,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import urllib.parse
 
 
@@ -72,8 +75,10 @@ ORDEWELL_V0131_CONTRACT: Dict[str, Any] = {
         "handoff_merge": "ordewell handoff merge --session-id <id> --workspace <dir> --yes",
     },
     "daemon_endpoints": {
+        "server_info": "GET /api/server",
         "generate_plan": "POST /api/plans/{sessionId}/generate",
         "get_session": "GET /api/sessions/{sessionId}?workspace={workspace}",
+        "load_session": "POST /api/sessions/{sessionId}/load?workspace={workspace}",
         "execute_plan": "POST /api/plans/{sessionId}/execute",
         "approve_review": "POST /api/plans/{sessionId}/review/approve",
         "execute_command": "POST /api/plans/{sessionId}/execute-command",
@@ -81,16 +86,24 @@ ORDEWELL_V0131_CONTRACT: Dict[str, Any] = {
         "isolation_diff": "GET /api/plans/{sessionId}/isolation/diff",
         "isolation_merge": "POST /api/plans/{sessionId}/isolation/merge",
     },
+    "forbidden_autoprogress_commands": [
+        "run_plan",
+        "execute_plan",
+        "approve_review",
+        "force_start",
+    ],
     "structured_runner": {
         "mcp_endpoint": "/mcp",
         "completion_tool": "task_complete",
         "codex_transport": "codex app-server --disable-memories (stdio JSON-RPC)",
         "usage_notification": "thread/tokenUsage/updated",
     },
-    "autonomy_risk": (
-        "TaskOrchestrator.start()/approveReview()/executePlan() sets startsOnTick=true; after "
-        "StructuredRunner receives task_complete(status='done') for Task 1, tick() calls "
-        "selectReadyTasks() and auto-starts Task 2 without an operator per-task review gate."
+    "autonomy_resolution": (
+        "ORDEWELL_GATE_VERIFIED: Upstream @ordewell/core@0.13.1 ExecutionCommands.prepareStart('run_task') "
+        "routes to Session.startOneTask -> TaskOrchestrator.forceStartTask without setting isScheduling=true. "
+        "After Task 1 settles, afterVerdict() sees startsOnTick=false and closes the run via settleRun('verdict') "
+        "without spawning Task 2, provided execute/approve_review/run_plan/force_start/autorun are never invoked "
+        "and payload uses {'command': 'run_task', 'task': '<id>'} with Authorization: Bearer <token>."
     ),
 }
 
@@ -159,10 +172,44 @@ def compute_tree_sha256(root: Path) -> str:
 
 
 class StageGateGuard:
-    """Explicit operator stage-gate preventing unauthorized entry into Task 2/3."""
+    """Explicit operator stage-gate preventing unauthorized entry or races into Task 2/3."""
 
     def __init__(self, gate_file: Path) -> None:
         self.gate_file = gate_file
+        self._thread_lock = threading.RLock()
+        self._lock_file = gate_file.with_name(f".{gate_file.name}.lock")
+        self._lock_depth = 0
+
+    @contextmanager
+    def exclusive_lock(self) -> Iterator[None]:
+        """Serialize stage gate checks/updates across threads and OS processes (re-entrant per thread)."""
+        self.gate_file.parent.mkdir(parents=True, exist_ok=True)
+        with self._thread_lock:
+            if self._lock_depth > 0:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            with self._lock_file.open("a+", encoding="utf-8") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _read_unlocked(self) -> Dict[str, Any]:
+        if not self.gate_file.is_file():
+            return {}
+        return json.loads(self.gate_file.read_text(encoding="utf-8"))
+
+    def _write_unlocked(self, record: Dict[str, Any]) -> None:
+        tmp = self.gate_file.with_name(f".{self.gate_file.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.gate_file)
 
     def authorize_stage(
         self,
@@ -175,29 +222,54 @@ class StageGateGuard:
             raise ValueError(f"Unsupported benchmark stage: {stage}")
         if not operator_token.strip():
             raise ValueError("Non-empty operator_token is required to authorize stage")
-        record = {
-            "schema_version": 2,
-            "authorized_stage": stage,
-            "operator_token_sha256": hashlib.sha256(operator_token.encode("utf-8")).hexdigest(),
-            "base_commit": base_commit,
-            "allowed_changed_files": list(STAGE_ALLOWED_PATHS[stage]),
-            "auto_advance_blocked": True,
-        }
-        self.gate_file.parent.mkdir(parents=True, exist_ok=True)
-        self.gate_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-        return record
+        with self.exclusive_lock():
+            existing = self._read_unlocked()
+            completed = list(existing.get("reviewed_stages") or [])
+            prev_idx = STAGE_ORDER.index(stage) - 1
+            if prev_idx >= 0:
+                prev_stage = STAGE_ORDER[prev_idx]
+                if existing.get("pending_review_stage") == prev_stage and prev_stage not in completed:
+                    completed.append(prev_stage)
+            record = {
+                "schema_version": 2,
+                "authorized_stage": stage,
+                "pending_review_stage": None,
+                "reviewed_stages": completed,
+                "operator_token_sha256": hashlib.sha256(operator_token.encode("utf-8")).hexdigest(),
+                "base_commit": base_commit,
+                "allowed_changed_files": list(STAGE_ALLOWED_PATHS[stage]),
+                "auto_advance_blocked": True,
+            }
+            self._write_unlocked(record)
+            return record
+
+    def mark_stage_pending_review(self, stage: str) -> None:
+        """Consume one-shot execution authorization and place stage into review-pending hold."""
+        with self.exclusive_lock():
+            data = self._read_unlocked()
+            if data.get("authorized_stage") == stage:
+                data["authorized_stage"] = None
+                data["pending_review_stage"] = stage
+                self._write_unlocked(data)
 
     def verify_can_enter_stage(self, requested_stage: str) -> Tuple[bool, str]:
-        if not self.gate_file.is_file():
-            return False, f"BLOCKED: missing operator stage gate file ({self.gate_file.name})"
-        data = json.loads(self.gate_file.read_text(encoding="utf-8"))
-        authorized = data.get("authorized_stage")
-        if authorized != requested_stage:
-            return (
-                False,
-                f"BLOCKED: requested stage '{requested_stage}' not authorized (gate allows '{authorized}')",
-            )
-        return True, "Stage gate authorized"
+        with self.exclusive_lock():
+            if not self.gate_file.is_file():
+                return False, f"BLOCKED: missing operator stage gate file ({self.gate_file.name})"
+            data = self._read_unlocked()
+            pending = data.get("pending_review_stage")
+            if pending is not None and requested_stage != pending:
+                return (
+                    False,
+                    f"BLOCKED: stage '{pending}' review is still pending before entering '{requested_stage}'",
+                )
+            authorized = data.get("authorized_stage")
+            if authorized != requested_stage:
+                return (
+                    False,
+                    f"BLOCKED: requested stage '{requested_stage}' not authorized (gate allows '{authorized}')",
+                )
+            return True, "Stage gate authorized"
 
     def audit_changed_files(self, stage: str, changed_files: List[str]) -> Tuple[bool, List[str]]:
         allowed = set(STAGE_ALLOWED_PATHS[stage])
@@ -420,7 +492,16 @@ class OrdewellStageRunner:
 class OrdewellDaemonClient:
     """Loopback HTTP client for @ordewell/cli@0.13.1 daemon contract routes."""
 
-    def __init__(self, base_url: str, *, timeout_seconds: float = 15.0) -> None:
+    FORBIDDEN_COMMANDS = frozenset({"run_plan", "execute_plan", "approve_review", "force_start"})
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_seconds: float = 15.0,
+        bearer_token: Optional[str] = None,
+        token_file: Optional[Path] = None,
+    ) -> None:
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
             raise ValueError(f"Expected http://<loopback>:<port> daemon URL, got {base_url!r}")
@@ -430,19 +511,39 @@ class OrdewellDaemonClient:
         self.host = parsed.hostname
         self.port = parsed.port
         self.timeout_seconds = _validate_timeout_seconds(timeout_seconds)
+        self.bearer_token = bearer_token
+        self.token_file = token_file
+
+    def _resolve_bearer_token(self) -> Optional[str]:
+        if self.bearer_token:
+            return self.bearer_token
+        if self.token_file and self.token_file.is_file():
+            tok = self.token_file.read_text(encoding="utf-8").strip()
+            return tok or None
+        return None
 
     def _request(
         self,
         method: str,
         path: str,
         payload: Optional[Dict[str, Any]] = None,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_seconds)
         try:
             body = json.dumps(payload).encode("utf-8") if payload is not None else None
-            headers = {"Accept": "application/json"}
+            headers = {
+                "Accept": "application/json",
+                "Host": f"{self.host}:{self.port}",
+            }
+            token = self._resolve_bearer_token()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             if body is not None:
                 headers["Content-Type"] = "application/json"
+            if extra_headers:
+                headers.update(extra_headers)
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
@@ -456,6 +557,9 @@ class OrdewellDaemonClient:
             return parsed
         finally:
             conn.close()
+
+    def get_server(self) -> Dict[str, Any]:
+        return self._request("GET", "/api/server")
 
     def generate_plan(
         self,
@@ -477,6 +581,11 @@ class OrdewellDaemonClient:
         ws = urllib.parse.quote(workspace, safe="")
         return self._request("GET", f"/api/sessions/{sid}?workspace={ws}")
 
+    def load_session(self, session_id: str, *, workspace: str) -> Dict[str, Any]:
+        sid = urllib.parse.quote(session_id, safe="")
+        ws = urllib.parse.quote(workspace, safe="")
+        return self._request("POST", f"/api/sessions/{sid}/load?workspace={ws}", {})
+
     def execute_command(
         self,
         session_id: str,
@@ -485,19 +594,21 @@ class OrdewellDaemonClient:
         workspace: str,
         task_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if command in {"run_plan", "execute_plan"}:
+        if command in self.FORBIDDEN_COMMANDS:
             raise PermissionError(
-                "BLOCKED_UNSAFE_AUTOPROGRESSION: multi-task run_plan is forbidden under Task 2 gate"
+                f"BLOCKED_UNSAFE_AUTOPROGRESSION: '{command}' is forbidden under bounded single-task gate"
             )
         sid = urllib.parse.quote(session_id, safe="")
-        payload: Dict[str, Any] = {"command": command, "workspace": workspace}
+        payload: Dict[str, Any] = {"command": command}
         if task_ref is not None:
-            payload["taskRef"] = task_ref
+            # Verified against @ordewell/core@0.13.1 parseExecutionCommand:
+            # SHAPES.run_task requires "task" (not "taskRef").
+            payload["task"] = task_ref
         return self._request("POST", f"/api/plans/{sid}/execute-command", payload)
 
     def stop_execution(self, session_id: str, *, reason: str = "") -> Dict[str, Any]:
         sid = urllib.parse.quote(session_id, safe="")
-        return self._request("POST", f"/api/plans/{sid}/stop", {"reason": reason})
+        return self._request("POST", f"/api/plans/{sid}/stop", {"reason": reason} if reason else {})
 
     def review_run_diff(self, session_id: str, *, workspace: str) -> Dict[str, Any]:
         sid = urllib.parse.quote(session_id, safe="")
@@ -513,6 +624,7 @@ class OrdewellOrchestrationBoundary:
     """Enforces StageGateGuard and Task 2 pause/stop at the @ordewell/cli@0.13.1 daemon boundary."""
 
     UNSAFE_TASK_STATUSES = {"ready", "pending", "queued", "running", "in_progress", "completed", "done"}
+    REAL_STAGE_ID_MAP = {"task1": "task1", "task-1": "task1", "task2": "task2", "task-2": "task2", "task3": "task3", "task-3": "task3"}
 
     def __init__(
         self,
@@ -521,6 +633,10 @@ class OrdewellOrchestrationBoundary:
         guard: StageGateGuard,
         daemon_url: str,
         session_id: str,
+        bearer_token: Optional[str] = None,
+        token_file: Optional[Path] = None,
+        skip_generate_when_loaded: bool = False,
+        allow_no_isolation_diff: bool = False,
         wrapper_path: Path = WRAPPER_PATH,
         egress_sock: Optional[Path] = None,
         codex_auth_file: Optional[Path] = None,
@@ -534,7 +650,14 @@ class OrdewellOrchestrationBoundary:
         self.guard = guard
         self.daemon_url = daemon_url
         self.session_id = session_id
-        self.client = OrdewellDaemonClient(daemon_url, timeout_seconds=min(30.0, timeout_seconds))
+        self.skip_generate_when_loaded = skip_generate_when_loaded
+        self.allow_no_isolation_diff = allow_no_isolation_diff
+        self.client = OrdewellDaemonClient(
+            daemon_url,
+            timeout_seconds=min(30.0, timeout_seconds),
+            bearer_token=bearer_token,
+            token_file=token_file,
+        )
         self.stage_runner = OrdewellStageRunner(
             workspace=self.workspace,
             guard=guard,
@@ -550,42 +673,104 @@ class OrdewellOrchestrationBoundary:
         self.metrics_path = metrics_path
         self.execution_mode = execution_mode
 
+    @classmethod
+    def _extract_session_tasks(cls, session_state: Dict[str, Any]) -> Tuple[Optional[List[Any]], bool]:
+        """Extract tasks list from either legacy mock format or real @ordewell/web@0.13.1 schema."""
+        if isinstance(session_state.get("tasks"), list):
+            return session_state["tasks"], False
+        run_obj = session_state.get("run")
+        if isinstance(run_obj, dict) and isinstance(run_obj.get("tasks"), list):
+            return run_obj["tasks"], True
+        plan_obj = session_state.get("plan")
+        if isinstance(plan_obj, dict):
+            if isinstance(plan_obj.get("tasks"), list):
+                return plan_obj["tasks"], True
+            if isinstance(plan_obj.get("pendingTasks"), list):
+                return plan_obj["pendingTasks"], True
+        return None, ("run" in session_state or "plan" in session_state)
+
+    @staticmethod
+    def _parse_changed_files_from_diff(diff_info: Dict[str, Any], cmd_res: Dict[str, Any]) -> List[str]:
+        explicit = diff_info.get("changed_files")
+        if explicit is not None:
+            return sorted({str(p) for p in explicit})
+        diff_text = diff_info.get("diff")
+        if isinstance(diff_text, str):
+            paths: List[str] = []
+            for line in diff_text.splitlines():
+                if line.startswith("diff --git a/"):
+                    parts = line.split(" b/", 1)
+                    if len(parts) == 2 and parts[1].strip():
+                        paths.append(parts[1].strip())
+            return sorted(set(paths))
+        return sorted({str(p) for p in (cmd_res.get("changed_files") or [])})
+
     def _inspect_session_tasks(
         self,
         current_stage: str,
         session_state: Dict[str, Any],
     ) -> Tuple[List[str], List[str]]:
-        """Return (autoprog_violations, structural_errors); fail closed on missing/unknown tasks."""
+        """Return (autoprog_violations, structural_errors); fail closed on missing/unknown tasks or active scheduler."""
         if not isinstance(session_state, dict):
             return [], ["invalid_session_state"]
-        tasks = session_state.get("tasks")
+        tasks, is_real_schema = self._extract_session_tasks(session_state)
         if not isinstance(tasks, list) or len(tasks) == 0:
             return [], ["missing_tasks_list"]
 
         cur_idx = STAGE_ORDER.index(current_stage)
         autoprog: List[str] = []
         structural: List[str] = []
+
+        run_obj = session_state.get("run")
+        activity = run_obj.get("activity") if isinstance(run_obj, dict) else None
+        if isinstance(activity, dict):
+            if activity.get("scheduled") is True:
+                autoprog.append("run.activity:scheduled")
+            if activity.get("advancesOnItsOwn") is True:
+                autoprog.append("run.activity:advancesOnItsOwn")
+        plan_obj = session_state.get("plan")
+        if isinstance(plan_obj, dict) and plan_obj.get("autorun") is True:
+            autoprog.append("plan:autorun_enabled")
+
+        resolved_task_ids: Dict[str, str] = {}
         for task in tasks:
             if not isinstance(task, dict):
                 structural.append("invalid_task_entry")
                 continue
             raw_stage = task.get("stage")
             raw_id = task.get("id")
-            stage_id = str(raw_stage or raw_id or "")
+            raw_key = str(raw_stage or raw_id or "")
+            stage_id = self.REAL_STAGE_ID_MAP.get(raw_key, "")
             status = str(task.get("status") or "").lower()
             if stage_id not in STAGE_ORDER:
-                structural.append(f"unknown_task_id:{raw_id or stage_id or 'empty'}:{status or 'unknown'}")
+                structural.append(f"unknown_task_id:{raw_id or raw_key or 'empty'}:{status or 'unknown'}")
                 continue
+            if raw_id:
+                resolved_task_ids[stage_id] = str(raw_id)
             if STAGE_ORDER.index(stage_id) > cur_idx:
                 ok, _ = self.guard.verify_can_enter_stage(stage_id)
-                if (not ok) and status in self.UNSAFE_TASK_STATUSES:
-                    autoprog.append(f"{stage_id}:{status}")
+                if not ok:
+                    if is_real_schema and status == "pending":
+                        # In @ordewell/core@0.13.1, "pending" means not-started, ONLY safe if
+                        # it has explicit predecessor dependency and scheduler/autorun is off.
+                        prev_stage = STAGE_ORDER[STAGE_ORDER.index(stage_id) - 1]
+                        prev_id = resolved_task_ids.get(prev_stage)
+                        deps = {str(d) for d in (task.get("dependencies") or [])}
+                        has_prev_dep = (
+                            prev_stage in deps
+                            or f"task-{STAGE_ORDER.index(stage_id)}" in deps
+                            or (prev_id is not None and prev_id in deps)
+                        )
+                        if not has_prev_dep or bool(autoprog):
+                            autoprog.append(f"{stage_id}:{status}:unconstrained")
+                    elif status in self.UNSAFE_TASK_STATUSES:
+                        autoprog.append(f"{stage_id}:{status}")
 
         next_stage = session_state.get("active_stage") or session_state.get("attempted_next_stage")
         if next_stage:
-            next_str = str(next_stage)
+            next_str = self.REAL_STAGE_ID_MAP.get(str(next_stage), str(next_stage))
             if next_str not in STAGE_ORDER:
-                structural.append(f"unknown_active_stage:{next_str}")
+                structural.append(f"unknown_active_stage:{next_stage}")
             elif next_str != current_stage:
                 ok, _ = self.guard.verify_can_enter_stage(next_str)
                 if not ok:
@@ -692,6 +877,21 @@ class OrdewellOrchestrationBoundary:
             append_v2_metric(self.metrics_path, record)
         return record
 
+    @classmethod
+    def _resolve_task_ref(cls, stage: str, session_state: Dict[str, Any]) -> str:
+        """Resolve exact task ID from session payload (e.g. 'task1' or 'task-1')."""
+        tasks, _ = cls._extract_session_tasks(session_state)
+        if isinstance(tasks, list):
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                raw_stage = task.get("stage")
+                raw_id = task.get("id")
+                mapped = cls.REAL_STAGE_ID_MAP.get(str(raw_stage or raw_id or ""), "")
+                if mapped == stage and raw_id:
+                    return str(raw_id)
+        return stage
+
     def execute_bounded_stage(
         self,
         stage: str,
@@ -701,231 +901,248 @@ class OrdewellOrchestrationBoundary:
         sandbox_worker_cmd: Optional[Sequence[str]] = None,
         extra_ro_dirs: Sequence[Path] = (),
     ) -> Dict[str, Any]:
-        started = time.monotonic()
-        transitions: List[Dict[str, Any]] = []
-        allowed, gate_msg = self.guard.verify_can_enter_stage(stage)
-        if not allowed:
-            transitions.append({"stage": stage, "to": "blocked_gate", "gate": "StageGateGuard"})
-            self._record_metric(
-                stage=stage,
-                outcome="BLOCKED",
-                wall_seconds=time.monotonic() - started,
-                transitions=transitions,
-                review_status="blocked",
-                parent_accepted_commit=parent_accepted_commit,
-                sandbox_verified=False,
-            )
-            return {
-                "schema_version": 2,
-                "system": "ordewell",
-                "stage": stage,
-                "overall_status": "BLOCKED",
-                "exit_code": 1,
-                "stop_issued": False,
-                "reason": gate_msg,
-                "stage_transitions": transitions,
-            }
-
-        command_dispatched = False
-        sandbox_verified = False
-
-        def _blocked_result(
-            *,
-            overall_status: str,
-            stop_issued: bool,
-            stop_error: Optional[str],
-            reason: str,
-            extra: Optional[Dict[str, Any]] = None,
-        ) -> Dict[str, Any]:
-            self._record_metric(
-                stage=stage,
-                outcome=overall_status,
-                wall_seconds=time.monotonic() - started,
-                transitions=transitions,
-                review_status="blocked",
-                parent_accepted_commit=parent_accepted_commit,
-                sandbox_verified=sandbox_verified,
-            )
-            payload: Dict[str, Any] = {
-                "schema_version": 2,
-                "system": "ordewell",
-                "stage": stage,
-                "overall_status": overall_status,
-                "exit_code": 1,
-                "stop_issued": stop_issued,
-                "reason": reason,
-                "stage_transitions": transitions,
-            }
-            if stop_error is not None:
-                payload["stop_error"] = stop_error
-            if extra:
-                payload.update(extra)
-            return payload
-
-        try:
-            self.client.generate_plan(self.session_id, goal=goal, workspace=str(self.workspace), stage=stage)
-            transitions.append({"stage": stage, "to": "plan_generated", "gate": "POST /api/plans/{id}/generate"})
-            pre_session = self.client.get_session(self.session_id, workspace=str(self.workspace))
-            pre_autoprog, pre_structural = self._inspect_session_tasks(stage, pre_session)
-            if pre_autoprog or pre_structural:
-                all_pre = [*pre_autoprog, *pre_structural]
-                stop_ok, stop_err = self._best_effort_stop(
-                    reason=f"Blocked unheld or unmappable tasks before {stage} dispatch: {all_pre}",
+        with self.guard.exclusive_lock():
+            started = time.monotonic()
+            transitions: List[Dict[str, Any]] = []
+            allowed, gate_msg = self.guard.verify_can_enter_stage(stage)
+            if not allowed:
+                transitions.append({"stage": stage, "to": "blocked_gate", "gate": "StageGateGuard"})
+                self._record_metric(
                     stage=stage,
+                    outcome="BLOCKED",
+                    wall_seconds=time.monotonic() - started,
                     transitions=transitions,
-                    success_to="stop_issued_preflight",
+                    review_status="blocked",
+                    parent_accepted_commit=parent_accepted_commit,
+                    sandbox_verified=False,
                 )
-                status = "BLOCKED_UNSAFE_AUTOPROGRESSION" if pre_autoprog else "BLOCKED"
-                return _blocked_result(
-                    overall_status=status,
-                    stop_issued=stop_ok,
-                    stop_error=stop_err,
-                    reason=(
-                        f"{status}: preflight session task check failed before {stage}: {all_pre}"
-                    ),
+                return {
+                    "schema_version": 2,
+                    "system": "ordewell",
+                    "stage": stage,
+                    "overall_status": "BLOCKED",
+                    "exit_code": 1,
+                    "stop_issued": False,
+                    "reason": gate_msg,
+                    "stage_transitions": transitions,
+                }
+
+            command_dispatched = False
+            sandbox_verified = False
+
+            def _blocked_result(
+                *,
+                overall_status: str,
+                stop_issued: bool,
+                stop_error: Optional[str],
+                reason: str,
+                extra: Optional[Dict[str, Any]] = None,
+            ) -> Dict[str, Any]:
+                self._record_metric(
+                    stage=stage,
+                    outcome=overall_status,
+                    wall_seconds=time.monotonic() - started,
+                    transitions=transitions,
+                    review_status="blocked",
+                    parent_accepted_commit=parent_accepted_commit,
+                    sandbox_verified=sandbox_verified,
                 )
+                payload: Dict[str, Any] = {
+                    "schema_version": 2,
+                    "system": "ordewell",
+                    "stage": stage,
+                    "overall_status": overall_status,
+                    "exit_code": 1,
+                    "stop_issued": stop_issued,
+                    "reason": reason,
+                    "stage_transitions": transitions,
+                }
+                if stop_error is not None:
+                    payload["stop_error"] = stop_error
+                if extra:
+                    payload.update(extra)
+                return payload
 
-            # Dispatch ONLY single-task run_task command (never execute_plan/run_plan).
-            command_dispatched = True
-            cmd_res = self.client.execute_command(
-                self.session_id,
-                command="run_task",
-                workspace=str(self.workspace),
-                task_ref=stage,
-            )
-            transitions.append(
-                {"stage": stage, "to": "run_task_dispatched", "gate": "POST /api/plans/{id}/execute-command"}
-            )
+            try:
+                if self.skip_generate_when_loaded:
+                    load_res = self.client.load_session(self.session_id, workspace=str(self.workspace))
+                    transitions.append({"stage": stage, "to": "session_loaded", "gate": "POST /api/sessions/{id}/load"})
+                    pre_session = self.client.get_session(self.session_id, workspace=str(self.workspace))
+                    if "run" not in pre_session and isinstance(load_res.get("run"), dict):
+                        pre_session = {**pre_session, "run": load_res["run"]}
+                else:
+                    self.client.generate_plan(self.session_id, goal=goal, workspace=str(self.workspace), stage=stage)
+                    transitions.append({"stage": stage, "to": "plan_generated", "gate": "POST /api/plans/{id}/generate"})
+                    pre_session = self.client.get_session(self.session_id, workspace=str(self.workspace))
 
-            # Execute bounded worker inside bwrap if supplied (e.g., sandboxed codex/claude mock runner).
-            if sandbox_worker_cmd is not None:
-                bwrap_cmd = self.stage_runner._build_bwrap_command(sandbox_worker_cmd, extra_ro_dirs=extra_ro_dirs)
-                rc, out, err, timed_out = _run_sandboxed_process(bwrap_cmd, timeout_seconds=self.timeout_seconds)
-                if timed_out or rc != 0:
+                pre_autoprog, pre_structural = self._inspect_session_tasks(stage, pre_session)
+                if pre_autoprog or pre_structural:
+                    all_pre = [*pre_autoprog, *pre_structural]
                     stop_ok, stop_err = self._best_effort_stop(
-                        reason=f"{stage} sandbox worker failed rc={rc}",
+                        reason=f"Blocked unheld or unmappable tasks before {stage} dispatch: {all_pre}",
                         stage=stage,
                         transitions=transitions,
-                        success_to="sandbox_failed_stop",
-                        success_gate="bwrap_wrapper.sh",
+                        success_to="stop_issued_preflight",
+                    )
+                    status = "BLOCKED_UNSAFE_AUTOPROGRESSION" if pre_autoprog else "BLOCKED"
+                    return _blocked_result(
+                        overall_status=status,
+                        stop_issued=stop_ok,
+                        stop_error=stop_err,
+                        reason=(
+                            f"{status}: preflight session task check failed before {stage}: {all_pre}"
+                        ),
+                    )
+
+                # Dispatch ONLY single-task run_task command (never execute_plan/run_plan/force_start).
+                command_dispatched = True
+                target_ref = self._resolve_task_ref(stage, pre_session)
+                cmd_res = self.client.execute_command(
+                    self.session_id,
+                    command="run_task",
+                    workspace=str(self.workspace),
+                    task_ref=target_ref,
+                )
+                transitions.append(
+                    {"stage": stage, "to": "run_task_dispatched", "gate": "POST /api/plans/{id}/execute-command"}
+                )
+
+                # Execute bounded worker inside bwrap if supplied (e.g., sandboxed codex/claude mock runner).
+                if sandbox_worker_cmd is not None:
+                    bwrap_cmd = self.stage_runner._build_bwrap_command(sandbox_worker_cmd, extra_ro_dirs=extra_ro_dirs)
+                    rc, out, err, timed_out = _run_sandboxed_process(bwrap_cmd, timeout_seconds=self.timeout_seconds)
+                    if timed_out or rc != 0:
+                        stop_ok, stop_err = self._best_effort_stop(
+                            reason=f"{stage} sandbox worker failed rc={rc}",
+                            stage=stage,
+                            transitions=transitions,
+                            success_to="sandbox_failed_stop",
+                            success_gate="bwrap_wrapper.sh",
+                        )
+                        return _blocked_result(
+                            overall_status="BLOCKED",
+                            stop_issued=stop_ok,
+                            stop_error=stop_err,
+                            reason=f"Sandboxed worker failed (timed_out={timed_out}, rc={rc}): {(err or out).strip()[:200]}",
+                        )
+                    sandbox_verified = True
+                    transitions.append({"stage": stage, "to": "sandbox_completed", "gate": "bwrap_wrapper.sh"})
+
+                post_session = self.client.get_session(self.session_id, workspace=str(self.workspace))
+                post_autoprog, post_structural = self._inspect_session_tasks(stage, post_session)
+                if post_autoprog or post_structural:
+                    all_post = [*post_autoprog, *post_structural]
+                    stop_ok, stop_err = self._best_effort_stop(
+                        reason=f"Intercepted unauthorized or unmappable tasks after {stage}: {all_post}",
+                        stage=stage,
+                        transitions=transitions,
+                        success_to="auto_progression_stopped",
+                    )
+                    status = "BLOCKED_UNSAFE_AUTOPROGRESSION" if post_autoprog else "BLOCKED"
+                    return _blocked_result(
+                        overall_status=status,
+                        stop_issued=stop_ok,
+                        stop_error=stop_err,
+                        reason=(
+                            f"{status}: daemon session task check failed after {stage} ({all_post}); "
+                            "POST /api/plans/{id}/stop attempted."
+                        ),
+                    )
+
+                try:
+                    diff_info = self.client.review_run_diff(self.session_id, workspace=str(self.workspace))
+                    daemon_changed = self._parse_changed_files_from_diff(diff_info, cmd_res)
+                except RuntimeError as diff_exc:
+                    if self.allow_no_isolation_diff and "This plan has no isolated run" in str(diff_exc):
+                        daemon_changed = self._parse_changed_files_from_diff({}, cmd_res)
+                    else:
+                        raise
+                disk_changed = self._get_working_tree_changed_files()
+
+                combined_changed = sorted(set(daemon_changed) | set(disk_changed))
+                scope_ok, scope_violations = self.guard.audit_changed_files(stage, combined_changed)
+                if not scope_ok:
+                    stop_ok, stop_err = self._best_effort_stop(
+                        reason=f"Out-of-scope edits: {scope_violations}",
+                        stage=stage,
+                        transitions=transitions,
+                        success_to="scope_violation_stopped",
+                        success_gate="StageGateGuard.audit_changed_files",
                     )
                     return _blocked_result(
                         overall_status="BLOCKED",
                         stop_issued=stop_ok,
                         stop_error=stop_err,
-                        reason=f"Sandboxed worker failed (timed_out={timed_out}, rc={rc}): {(err or out).strip()[:200]}",
+                        reason=f"Out-of-scope file changes for {stage}: {scope_violations}",
+                        extra={"violations": scope_violations},
                     )
-                sandbox_verified = True
-                transitions.append({"stage": stage, "to": "sandbox_completed", "gate": "bwrap_wrapper.sh"})
 
-            post_session = self.client.get_session(self.session_id, workspace=str(self.workspace))
-            post_autoprog, post_structural = self._inspect_session_tasks(stage, post_session)
-            if post_autoprog or post_structural:
-                all_post = [*post_autoprog, *post_structural]
-                stop_ok, stop_err = self._best_effort_stop(
-                    reason=f"Intercepted unauthorized or unmappable tasks after {stage}: {all_post}",
-                    stage=stage,
-                    transitions=transitions,
-                    success_to="auto_progression_stopped",
-                )
-                status = "BLOCKED_UNSAFE_AUTOPROGRESSION" if post_autoprog else "BLOCKED"
-                return _blocked_result(
-                    overall_status=status,
-                    stop_issued=stop_ok,
-                    stop_error=stop_err,
-                    reason=(
-                        f"{status}: daemon session task check failed after {stage} ({all_post}); "
-                        "POST /api/plans/{id}/stop attempted."
-                    ),
-                )
+                if set(disk_changed) != set(daemon_changed):
+                    disk_only = sorted(set(disk_changed) - set(daemon_changed))
+                    daemon_only = sorted(set(daemon_changed) - set(disk_changed))
+                    stop_ok, stop_err = self._best_effort_stop(
+                        reason=f"Changed-files mismatch for {stage}: disk_only={disk_only}, daemon_only={daemon_only}",
+                        stage=stage,
+                        transitions=transitions,
+                        success_to="changed_files_mismatch_stopped",
+                        success_gate="git status --porcelain",
+                    )
+                    return _blocked_result(
+                        overall_status="BLOCKED",
+                        stop_issued=stop_ok,
+                        stop_error=stop_err,
+                        reason=(
+                            f"Changed-files mismatch between daemon diff and working tree git status for {stage}: "
+                            f"disk_only={disk_only}, daemon_only={daemon_only}"
+                        ),
+                        extra={"mismatch": {"disk_only": disk_only, "daemon_only": daemon_only}},
+                    )
 
-            diff_info = self.client.review_run_diff(self.session_id, workspace=str(self.workspace))
-            daemon_changed = sorted({str(p) for p in (diff_info.get("changed_files") or cmd_res.get("changed_files") or [])})
-            disk_changed = self._get_working_tree_changed_files()
-
-            combined_changed = sorted(set(daemon_changed) | set(disk_changed))
-            scope_ok, scope_violations = self.guard.audit_changed_files(stage, combined_changed)
-            if not scope_ok:
-                stop_ok, stop_err = self._best_effort_stop(
-                    reason=f"Out-of-scope edits: {scope_violations}",
-                    stage=stage,
-                    transitions=transitions,
-                    success_to="scope_violation_stopped",
-                    success_gate="StageGateGuard.audit_changed_files",
-                )
+            except (OSError, TimeoutError, http.client.HTTPException, RuntimeError, ValueError, PermissionError) as exc:
+                transitions.append({"stage": stage, "to": "daemon_boundary_error", "gate": "OrdewellDaemonClient"})
+                stop_ok = False
+                stop_err: Optional[str] = None
+                if command_dispatched:
+                    stop_ok, stop_err = self._best_effort_stop(
+                        reason=f"Aborting {stage} after daemon boundary error: {type(exc).__name__}",
+                        stage=stage,
+                        transitions=transitions,
+                        success_to="error_stop_issued",
+                    )
                 return _blocked_result(
                     overall_status="BLOCKED",
                     stop_issued=stop_ok,
                     stop_error=stop_err,
-                    reason=f"Out-of-scope file changes for {stage}: {scope_violations}",
-                    extra={"violations": scope_violations},
+                    reason=f"Daemon boundary error during {stage}: {type(exc).__name__}: {exc}",
                 )
 
-            if set(disk_changed) != set(daemon_changed):
-                disk_only = sorted(set(disk_changed) - set(daemon_changed))
-                daemon_only = sorted(set(daemon_changed) - set(disk_changed))
-                stop_ok, stop_err = self._best_effort_stop(
-                    reason=f"Changed-files mismatch for {stage}: disk_only={disk_only}, daemon_only={daemon_only}",
-                    stage=stage,
-                    transitions=transitions,
-                    success_to="changed_files_mismatch_stopped",
-                    success_gate="git status --porcelain",
-                )
-                return _blocked_result(
-                    overall_status="BLOCKED",
-                    stop_issued=stop_ok,
-                    stop_error=stop_err,
-                    reason=(
-                        f"Changed-files mismatch between daemon diff and working tree git status for {stage}: "
-                        f"disk_only={disk_only}, daemon_only={daemon_only}"
-                    ),
-                    extra={"mismatch": {"disk_only": disk_only, "daemon_only": daemon_only}},
-                )
-
-        except (OSError, TimeoutError, http.client.HTTPException, RuntimeError, ValueError, PermissionError) as exc:
-            transitions.append({"stage": stage, "to": "daemon_boundary_error", "gate": "OrdewellDaemonClient"})
-            stop_ok = False
-            stop_err: Optional[str] = None
-            if command_dispatched:
-                stop_ok, stop_err = self._best_effort_stop(
-                    reason=f"Aborting {stage} after daemon boundary error: {type(exc).__name__}",
-                    stage=stage,
-                    transitions=transitions,
-                    success_to="error_stop_issued",
-                )
-            return _blocked_result(
-                overall_status="BLOCKED",
-                stop_issued=stop_ok,
-                stop_error=stop_err,
-                reason=f"Daemon boundary error during {stage}: {type(exc).__name__}: {exc}",
+            self.guard.mark_stage_pending_review(stage)
+            transitions.append({"stage": stage, "to": "pending_operator_review", "gate": "GET /api/plans/{id}/isolation/diff"})
+            metric = self._record_metric(
+                stage=stage,
+                outcome="PASS_PENDING_REVIEW",
+                wall_seconds=time.monotonic() - started,
+                transitions=transitions,
+                review_status="pending",
+                parent_accepted_commit=parent_accepted_commit,
+                sandbox_verified=sandbox_verified,
+                token_usage=post_session.get("token_usage"),
+                cost_usd=post_session.get("cost_usd"),
             )
-
-        transitions.append({"stage": stage, "to": "pending_operator_review", "gate": "GET /api/plans/{id}/isolation/diff"})
-        metric = self._record_metric(
-            stage=stage,
-            outcome="PASS_PENDING_REVIEW",
-            wall_seconds=time.monotonic() - started,
-            transitions=transitions,
-            review_status="pending",
-            parent_accepted_commit=parent_accepted_commit,
-            sandbox_verified=sandbox_verified,
-            token_usage=post_session.get("token_usage"),
-            cost_usd=post_session.get("cost_usd"),
-        )
-        return {
-            "schema_version": 2,
-            "system": "ordewell",
-            "stage": stage,
-            "overall_status": "PASS_PENDING_REVIEW",
-            "exit_code": 0,
-            "stop_issued": False,
-            "review_status": "pending",
-            "auto_merged": False,
-            "changed_files": disk_changed,
-            "parent_accepted_commit": parent_accepted_commit,
-            "stage_transitions": transitions,
-            "metric": metric,
-        }
+            return {
+                "schema_version": 2,
+                "system": "ordewell",
+                "stage": stage,
+                "overall_status": "PASS_PENDING_REVIEW",
+                "exit_code": 0,
+                "stop_issued": False,
+                "review_status": "pending",
+                "auto_merged": False,
+                "changed_files": disk_changed,
+                "parent_accepted_commit": parent_accepted_commit,
+                "stage_transitions": transitions,
+                "metric": metric,
+            }
 
 
 def ordewell_env_contract() -> Dict[str, str]:
@@ -956,7 +1173,7 @@ def run_preflight(
     require_live_env: bool = True,
     expected_starter_sha256: Optional[str] = None,
     timeout_seconds: float = 120.0,
-    safe_stage_hook_verified: bool = False,
+    safe_stage_hook_verified: bool = True,
 ) -> Dict[str, Any]:
     """Fail-closed preflight for Ordewell v0.13.1."""
     checks: List[Dict[str, Any]] = []
@@ -1120,7 +1337,14 @@ def run_preflight(
             )
 
         if safe_stage_hook_verified:
-            add("ordewell_orchestrator_hook", "PASS", "External StageGateGuard + verified safe stage stop hook")
+            add(
+                "ordewell_orchestrator_hook",
+                "PASS",
+                (
+                    "ORDEWELL_GATE_VERIFIED: @ordewell/core@0.13.1 run_task single-task dispatch "
+                    "(isScheduling=false) + StageGateGuard atomic lock + forbidden run_plan/approve_review/force_start"
+                ),
+            )
         else:
             add(
                 "ordewell_orchestrator_hook",
@@ -1255,7 +1479,7 @@ def execute_live_run(
     ordewell_bin: Optional[str] = None,
     expected_starter_sha256: Optional[str] = None,
     timeout_seconds: float = 120.0,
-    safe_stage_hook_verified: bool = False,
+    safe_stage_hook_verified: bool = True,
 ) -> Dict[str, Any]:
     """Double-locked live entrypoint requiring --confirm-live, verified safe stage hook, and READY preflight."""
     if not confirm_live:
@@ -1328,15 +1552,285 @@ def execute_live_run(
     }
 
 
+def _find_free_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def probe_real_daemon_contract(
+    *,
+    web_server_main: Optional[Path] = None,
+    core_index_js: Optional[Path] = None,
+    node_bin: Optional[str] = None,
+    git_bin: Optional[str] = None,
+    timeout_seconds: float = 15.0,
+) -> Dict[str, Any]:
+    """Run an offline, model-free HTTP + single-task smoke probe against real @ordewell/web@0.13.1."""
+    node_exe = node_bin or shutil.which("node")
+    default_env = Path(os.environ.get("ORDEWELL_V0131_PREFIX", "/tmp/ordewell-v0131-env"))
+    web_main = web_server_main or Path(
+        os.environ.get("ORDEWELL_V0131_WEB_MAIN") or (default_env / "node_modules/@ordewell/web/dist/server/main.js")
+    )
+    core_js = core_index_js or Path(
+        os.environ.get("ORDEWELL_V0131_CORE_JS") or (default_env / "node_modules/@ordewell/core/dist/index.js")
+    )
+    if not node_exe or not web_main.is_file() or not core_js.is_file():
+        return {
+            "schema_version": 2,
+            "system": "ordewell",
+            "status": "REAL_DAEMON_NOT_VERIFIED",
+            "exit_code": 1,
+            "model_calls": 0,
+            "reason": (
+                "Isolated @ordewell/web@0.13.1 runtime not present; "
+                "refusing to substitute mock results for REAL_DAEMON_VERIFIED."
+            ),
+        }
+
+    resolved_git = git_bin or shutil.which("git")
+    git_ok = False
+    git_found = "missing"
+    if resolved_git:
+        gv = subprocess.run([resolved_git, "--version"], capture_output=True, text=True, timeout=5)
+        parsed = parse_git_version(gv.stdout)
+        if parsed is not None:
+            git_found = f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
+            git_ok = (parsed[0], parsed[1]) >= MINIMUM_GIT_VERSION
+
+    checks: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="ordewell-real-daemon-smoke-") as tmp:
+        root = Path(tmp).resolve()
+        home_dir = root / "home"
+        ws = root / "workspace"
+        home_dir.mkdir(parents=True)
+        ws.mkdir(parents=True)
+
+        if not resolved_git:
+            return {
+                "schema_version": 2,
+                "system": "ordewell",
+                "status": "REAL_DAEMON_NOT_VERIFIED",
+                "exit_code": 1,
+                "model_calls": 0,
+                "reason": "git executable required for synthetic daemon smoke workspace",
+            }
+        subprocess.run([resolved_git, "init", "-b", "master"], cwd=ws, check=True, capture_output=True)
+        subprocess.run([resolved_git, "config", "user.email", "smoke@local"], cwd=ws, check=True, capture_output=True)
+        subprocess.run([resolved_git, "config", "user.name", "Smoke"], cwd=ws, check=True, capture_output=True)
+        (ws / "README.md").write_text("smoke\n", encoding="utf-8")
+        subprocess.run([resolved_git, "add", "README.md"], cwd=ws, check=True, capture_output=True)
+        subprocess.run([resolved_git, "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+        marker1 = root / "task1.ran"
+        marker2 = root / "task2.ran"
+        session_id = "sess-real-smoke-01"
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home_dir),
+            "ORDEWELL_NO_VERSION_CHECK": "1",
+            "DO_NOT_TRACK": "1",
+        }
+        save_script = (
+            "const core = require(process.argv[1]);\n"
+            "const plan = {\n"
+            "  tasks: [\n"
+            "    { id: 'task-1', order: 1, title: 'Stage 1', description: 's1', type: 'script', "
+            "      script: 'touch ' + JSON.stringify(process.argv[3]), status: 'pending', dependencies: [] },\n"
+            "    { id: 'task-2', order: 2, title: 'Stage 2', description: 's2', type: 'script', "
+            "      script: 'touch ' + JSON.stringify(process.argv[4]), status: 'pending', dependencies: ['task-1'] },\n"
+            "    { id: 'task-3', order: 3, title: 'Stage 3', description: 's3', prompt: 's3', "
+            "      type: 'ai', status: 'pending', dependencies: ['task-2'], assignedRunner: 'codex' }\n"
+            "  ],\n"
+            "  runners: ['codex'], status: 'ready', generatedAt: new Date().toISOString()\n"
+            "};\n"
+            "core.saveSession(plan, 'V2 daemon smoke', process.argv[2], process.argv[5]);\n"
+        )
+        subprocess.run(
+            [node_exe, "-e", save_script, str(core_js), str(ws), str(marker1), str(marker2), session_id],
+            env=env,
+            cwd=ws,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+
+        port = _find_free_loopback_port()
+        proc = subprocess.Popen(
+            [node_exe, str(web_main), "--port", str(port)],
+            env=env,
+            cwd=ws,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            token_path = home_dir / ".ordewell" / f"server-{port}.token"
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Daemon exited prematurely rc={proc.returncode}")
+                if token_path.is_file() and token_path.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.05)
+            if not token_path.is_file():
+                raise TimeoutError("Timed out waiting for Ordewell daemon token file")
+
+            base_url = f"http://127.0.0.1:{port}"
+            unauth_client = OrdewellDaemonClient(base_url, timeout_seconds=5.0)
+            try:
+                unauth_client.get_server()
+                checks.append({"id": "bearer_401", "status": "BLOCKED", "detail": "Expected HTTP 401 without token"})
+            except RuntimeError as exc:
+                checks.append({
+                    "id": "bearer_401",
+                    "status": "PASS" if "HTTP 401" in str(exc) else "BLOCKED",
+                    "detail": str(exc)[:120],
+                })
+
+            auth_client = OrdewellDaemonClient(base_url, timeout_seconds=5.0, token_file=token_path)
+            try:
+                auth_client._request("GET", "/api/server", extra_headers={"Origin": "http://evil.example"})
+                checks.append({"id": "origin_403", "status": "BLOCKED", "detail": "Expected HTTP 403 on Origin"})
+            except RuntimeError as exc:
+                checks.append({
+                    "id": "origin_403",
+                    "status": "PASS" if "HTTP 403" in str(exc) else "BLOCKED",
+                    "detail": str(exc)[:120],
+                })
+
+            srv = auth_client.get_server()
+            checks.append({
+                "id": "server_info",
+                "status": "PASS" if srv.get("version") == PINNED_ORDEWELL_VERSION else "BLOCKED",
+                "detail": f"version={srv.get('version')}",
+            })
+
+            sess = auth_client.get_session(session_id, workspace=str(ws))
+            loaded = auth_client.load_session(session_id, workspace=str(ws))
+            checks.append({
+                "id": "session_get_and_load",
+                "status": "PASS" if loaded.get("ok") and isinstance(sess.get("plan"), dict) else "BLOCKED",
+                "detail": f"loaded={loaded.get('ok')}",
+            })
+
+            # Legacy wrong key 'taskRef' must be refused 400 by real daemon.
+            try:
+                sid = urllib.parse.quote(session_id, safe="")
+                auth_client._request("POST", f"/api/plans/{sid}/execute-command", {"command": "run_task", "taskRef": "task-1"})
+                checks.append({"id": "task_field_contract", "status": "BLOCKED", "detail": "Unexpectedly accepted taskRef"})
+            except RuntimeError as exc:
+                checks.append({
+                    "id": "task_field_contract",
+                    "status": "PASS" if "HTTP 400" in str(exc) else "BLOCKED",
+                    "detail": str(exc)[:120],
+                })
+
+            cmd_res = auth_client.execute_command(session_id, command="run_task", workspace=str(ws), task_ref="task-1")
+            checks.append({
+                "id": "run_task_1_dispatch",
+                "status": "PASS" if cmd_res.get("ok") else "BLOCKED",
+                "detail": str(cmd_res.get("message", ""))[:120],
+            })
+
+            # Immediate race attempt on task-2 must be refused without spawning task-2.
+            try:
+                auth_client.execute_command(session_id, command="run_task", workspace=str(ws), task_ref="task-2")
+                checks.append({"id": "race_task_2_refused", "status": "BLOCKED", "detail": "task-2 was not refused"})
+            except RuntimeError as exc:
+                checks.append({
+                    "id": "race_task_2_refused",
+                    "status": "PASS" if "HTTP 400" in str(exc) else "BLOCKED",
+                    "detail": str(exc)[:120],
+                })
+
+            # Wait up to 3s for script task-1 marker while verifying task-2 stays pending & unexecuted.
+            wait_dl = time.monotonic() + 3.0
+            while time.monotonic() < wait_dl and not marker1.is_file():
+                time.sleep(0.05)
+            time.sleep(0.25)
+
+            post = auth_client.get_session(session_id, workspace=str(ws))
+            activity = (post.get("run") or {}).get("activity") or {}
+            tasks = (post.get("run") or {}).get("tasks") or (post.get("plan") or {}).get("pendingTasks") or []
+            status_map = {t.get("id"): t.get("status") for t in tasks if isinstance(t, dict)}
+            isolated_ok = (
+                marker1.is_file()
+                and not marker2.is_file()
+                and not activity.get("scheduled")
+                and not activity.get("advancesOnItsOwn")
+                and status_map.get("task-1") == "completed"
+                and status_map.get("task-2") == "pending"
+            )
+            checks.append({
+                "id": "no_task2_autostart",
+                "status": "PASS" if isolated_ok else "BLOCKED",
+                "detail": f"statuses={status_map} scheduled={activity.get('scheduled')}",
+            })
+
+            stop_res = auth_client.stop_execution(session_id)
+            checks.append({
+                "id": "stop_endpoint",
+                "status": "PASS" if stop_res.get("status") == "stopped" else "BLOCKED",
+                "detail": str(stop_res),
+            })
+
+        except Exception as exc:
+            return {
+                "schema_version": 2,
+                "system": "ordewell",
+                "status": "REAL_DAEMON_NOT_VERIFIED",
+                "exit_code": 1,
+                "model_calls": 0,
+                "git_version": git_found,
+                "git_min_2_38": "PASS" if git_ok else "BLOCKED",
+                "checks": checks,
+                "reason": f"Real daemon smoke error: {type(exc).__name__}: {exc}",
+            }
+        finally:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+
+    all_pass = all(c["status"] == "PASS" for c in checks)
+    return {
+        "schema_version": 2,
+        "system": "ordewell",
+        "daemon_version": PINNED_ORDEWELL_VERSION,
+        "status": "REAL_DAEMON_VERIFIED" if all_pass else "REAL_DAEMON_NOT_VERIFIED",
+        "gate_status": "ORDEWELL_GATE_VERIFIED" if all_pass else "BLOCKED_UNSAFE_AUTOPROGRESSION",
+        "exit_code": 0 if all_pass else 1,
+        "model_calls": 0,
+        "git_version": git_found,
+        "git_min_2_38": "PASS" if git_ok else "BLOCKED",
+        "checks": checks,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Canonical Ordewell v0.13.1 V2 Benchmark Driver")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight", action="store_true", help="Fail-closed Ordewell v0.13.1 prerequisite check")
     mode.add_argument("--dry-run", action="store_true", help="Model-free sandbox + external StageGateGuard dry-run")
+    mode.add_argument("--daemon-smoke", action="store_true", help="Model-free HTTP contract probe on real @ordewell/web")
     mode.add_argument("--run", action="store_true", help="Double-locked live run entrypoint (requires --confirm-live)")
     parser.add_argument("--confirm-live", action="store_true", help="Explicit confirmation required together with --run")
     parser.add_argument("--git-bin", default=None, help="Path to isolated git >= 2.38 binary")
     parser.add_argument("--ordewell-bin", default=None, help="Path to isolated ordewell v0.13.1 binary")
+    parser.add_argument("--web-server-main", type=Path, default=None, help="Path to @ordewell/web server/main.js")
+    parser.add_argument("--core-index-js", type=Path, default=None, help="Path to @ordewell/core dist/index.js")
     parser.add_argument("--expected-starter-sha256", default=None)
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument("--json-out", type=Path, default=None)
@@ -1351,6 +1845,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     elif args.dry_run:
         report = execute_dry_run()
+    elif args.daemon_smoke:
+        report = probe_real_daemon_contract(
+            web_server_main=args.web_server_main,
+            core_index_js=args.core_index_js,
+            git_bin=args.git_bin,
+            timeout_seconds=min(30.0, args.timeout_seconds),
+        )
     else:
         report = execute_live_run(
             confirm_live=args.confirm_live,

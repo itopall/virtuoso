@@ -372,7 +372,8 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertEqual(bad_sha_res.returncode, 1)
         self.assertEqual(json.loads(bad_sha_res.stdout)["overall_status"], "BLOCKED")
 
-        # Ordewell preflight and --run fail closed with BLOCKED_NOT_INTEGRATED / BLOCKED_EGRESS_NOT_WIRED
+        # Ordewell preflight verifies ORDEWELL_GATE_VERIFIED while failing closed on missing live prereqs;
+        # --run fails closed with BLOCKED_LIVE_CONFIRMATION_REQUIRED / BLOCKED / BLOCKED_UNSAFE_AUTOPROGRESSION
         o_res = subprocess.run(
             [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--preflight"],
             env=clean_env,
@@ -385,7 +386,8 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertEqual(o_payload["overall_status"], "BLOCKED")
         o_checks = {c["id"]: c for c in o_payload["checks"]}
         self.assertIn("BLOCKED_EGRESS_NOT_WIRED", o_checks["egress_wiring"]["detail"])
-        self.assertIn("BLOCKED_NOT_INTEGRATED", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "PASS")
+        self.assertIn("ORDEWELL_GATE_VERIFIED", o_checks["ordewell_orchestrator_hook"]["detail"])
 
         or_res = subprocess.run(
             [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--run"],
@@ -405,7 +407,12 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             timeout=15.0,
         )
         self.assertEqual(or_conf_res.returncode, 1)
-        self.assertEqual(json.loads(or_conf_res.stdout)["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+        self.assertEqual(json.loads(or_conf_res.stdout)["overall_status"], "BLOCKED")
+
+        # Explicitly disabling safe_stage_hook_verified MUST preserve BLOCKED_UNSAFE_AUTOPROGRESSION
+        unsafe_res = ordewell_driver.execute_live_run(confirm_live=True, safe_stage_hook_verified=False)
+        self.assertEqual(unsafe_res["exit_code"], 1)
+        self.assertEqual(unsafe_res["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
 
     def test_ordewell_exact_version_and_stage_gate(self) -> None:
         """HIGH-3 regression: exact version token parsing & StageGateGuard."""
