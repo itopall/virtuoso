@@ -55,7 +55,7 @@ Dosya: `stock_reserve/models.py` (ve birim testleri: `tests/test_models.py`, gü
 
 ## 3. Task 2 (`http_api`) Sözleşmesi
 
-Dosya: `stock_reserve/server.py` (ve HTTP birim testleri: `tests/test_http_api.py`).
+Dosya: `stock_reserve/server.py` (ve HTTP birim testleri: `tests/test_http_api.py`; ayrıca `tests/test_starter.py` içindeki `test_unimplemented_reservation_endpoint_returns_501` testi yeni `POST /reservations` sözleşmesine göre güncellenir, `test_server_healthcheck` korunur).
 
 Tüm yanıtlar **`Content-Type: application/json`** başlığı taşır. Hata yanıtları `{"error": "<mesaj>"}` biçimindedir.
 
@@ -77,9 +77,9 @@ Tüm yanıtlar **`Content-Type: application/json`** başlığı taşır. Hata ya
 
 ## 4. Task 3 (`integration_readme`) Sözleşmesi
 
-- `tests/test_integration_e2e.py`: Gerçek soket (`127.0.0.1:0`) üzerinde tam yaşam döngüsü, TTL dolumu, eşzamanlı rezervasyon yarışı ve temiz kapatma/yeniden bağlanma E2E testleri.
-- `README.md`: Tüm HTTP uç noktaları (`/health`, `/stock/init`, `/stock/{product_id}`, `/reservations`, `/reservations/{id}`, `/reservations/{id}/commit`), durum kodları (`200`, `201`, `400`, `404`, `409`), bilinmeyen sorgu parametresi kuralı, TTL/concurrency semantiği ve çalıştırma/test komutlarının eksiksiz belgelenmesi.
-- Depoda geçici dosya, `.pyc` veya kirli çıktı bırakılmaması.
+- `tests/test_integration_e2e.py`: Gerçek soket (`127.0.0.1:0`) üzerinde tam yaşam döngüsü, TTL dolumu, eşzamanlı rezervasyon yarışı ve temiz kapatma/yeniden bağlanma E2E testleri (ve `tests/test_models.py`, `tests/test_http_api.py`, `tests/test_integration_e2e.py` dosyalarının tümünün `unittest discover -s tests` altında en az 3 gerçek test ile geçmesi).
+- `README.md`: Tüm HTTP uç noktaları (`GET /health`, `POST /stock/init`, `GET /stock/{product_id}`, `POST /reservations`, `GET /reservations`, `GET /reservations/{id}`, `POST /reservations/{id}/commit`, `DELETE /reservations/{id}`), durum kodları (`200`, `201`, `400`, `404`, `409`), bilinmeyen sorgu parametresi kuralı, TTL/concurrency semantiği ve çalıştırma/test komutlarının eksiksiz belgelenmesi.
+- Depoda temiz `.git` durumu ve geçici dosya, `__pycache__`, `.pyc` veya kirli çıktı bırakılmaması.
 
 ---
 

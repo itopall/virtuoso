@@ -15,6 +15,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -36,6 +37,7 @@ import json
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from stock_reserve.models import InsufficientStockError, Reservation, StockPool
@@ -119,15 +121,28 @@ def check_06_ttl_expiration_and_inspection_reclaim():
     pool = StockPool({"A": 5}, clock=clock)
     res = pool.reserve("A", 3, 2.0)
     assert isinstance(res, Reservation)
+    parsed_uuid = uuid.UUID(res.id)
+    assert parsed_uuid.version == 4 and str(parsed_uuid) == res.id, f"Expected UUID4, got {res.id!r}"
     assert res.status == "active"
+    assert res.created_at == 100.0
+    assert res.expires_at == 102.0
+    assert res.to_dict() == {
+        "id": res.id,
+        "product_id": "A",
+        "quantity": 3,
+        "status": "active",
+        "created_at": 100.0,
+        "expires_at": 102.0,
+    }
     assert pool.get_stock("A") == 2
-    clock.advance(2.1)
-    # Inspection properties and getters must trigger _reclaim_expired
+    # Exact boundary: now == expires_at (102.0) MUST reclaim as expired
+    clock.advance(2.0)
     assert pool.stocks["A"] == 5
     expired = pool.reservations[res.id]
     assert expired.status == "expired"
     assert pool.get_stock("A") == 5
     assert pool.get_reservation(res.id).status == "expired"
+    assert pool.get_reservation(res.id).to_dict()["status"] == "expired"
 
 
 def check_07_cancel_idempotent_and_single_refund():
@@ -486,20 +501,42 @@ def _run_http_check(
         }
 
 
+def _assert_error_json(status: int, ctype: Optional[str], data: Any, expected_status: int) -> None:
+    assert status == expected_status, f"Expected HTTP {expected_status}, got {status} (data={data!r})"
+    assert ctype == "application/json", f"Expected Content-Type application/json, got {ctype!r}"
+    assert isinstance(data, dict) and isinstance(data.get("error"), str) and data["error"].strip(), (
+        f"Expected JSON error body {{'error': '<msg>'}}, got {data!r}"
+    )
+
+
 def _run_task2_checks(workspace: Path) -> List[Dict[str, Any]]:
     def t2_01() -> None:
         with ManagedServer(workspace) as srv:
             status, ctype, data = _http_json(srv.port, "GET", "/health")
             assert status == 200 and ctype == "application/json" and data == {"status": "ok"}
+            s_q, c_q, d_q = _http_json(srv.port, "GET", "/health?foo=1")
+            _assert_error_json(s_q, c_q, d_q, 400)
+            s_nf, c_nf, d_nf = _http_json(srv.port, "GET", "/does-not-exist")
+            _assert_error_json(s_nf, c_nf, d_nf, 404)
+            assert d_nf == {"error": "Not found"}, f"Expected {{'error': 'Not found'}}, got {d_nf!r}"
 
     def t2_02() -> None:
         with ManagedServer(workspace) as srv:
             status, ctype, data = _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 8})
             assert status == 200 and ctype == "application/json" and data["stock"] == 8
+            s_q, c_q, d_q = _http_json(srv.port, "POST", "/stock/init?foo=1", {"product_id": "SKU1", "stock": 8})
+            _assert_error_json(s_q, c_q, d_q, 400)
+            s_ext, c_ext, d_ext = _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 8, "extra": 1})
+            _assert_error_json(s_ext, c_ext, d_ext, 400)
             status, ctype, data = _http_json(srv.port, "GET", "/stock/SKU1")
             assert status == 200 and ctype == "application/json" and data == {"product_id": "SKU1", "available": 8}
-            status, ctype, _ = _http_json(srv.port, "GET", "/stock/NOPE")
-            assert status == 404 and ctype == "application/json"
+            s_gq, c_gq, d_gq = _http_json(srv.port, "GET", "/stock/SKU1?foo=1")
+            _assert_error_json(s_gq, c_gq, d_gq, 400)
+            s_nf, c_nf, d_nf = _http_json(srv.port, "GET", "/stock/NOPE")
+            _assert_error_json(s_nf, c_nf, d_nf, 404)
+            s_ws, c_ws, d_ws = _http_json(srv.port, "GET", "/stock/%20")
+            assert s_ws in (400, 404), f"Expected 400/404 for whitespace product_id, got {s_ws}"
+            _assert_error_json(s_ws, c_ws, d_ws, s_ws)
 
     def t2_03() -> None:
         with ManagedServer(workspace) as srv:
@@ -508,33 +545,42 @@ def _run_task2_checks(workspace: Path) -> List[Dict[str, Any]]:
             assert status == 201 and ctype == "application/json"
             assert {"id", "product_id", "quantity", "status", "created_at", "expires_at"}.issubset(data.keys())
             assert data["status"] == "active" and data["quantity"] == 2
-            s2, _, d2 = _http_json(srv.port, "GET", f"/reservations/{data['id']}")
-            assert s2 == 200 and d2["id"] == data["id"]
+            s_pq, c_pq, d_pq = _http_json(srv.port, "POST", "/reservations?foo=1", {"product_id": "SKU1", "quantity": 1, "ttl_seconds": 10})
+            _assert_error_json(s_pq, c_pq, d_pq, 400)
+            s_ext, c_ext, d_ext = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 1, "ttl_seconds": 10, "extra": 1})
+            _assert_error_json(s_ext, c_ext, d_ext, 400)
+            s2, c2, d2 = _http_json(srv.port, "GET", f"/reservations/{data['id']}")
+            assert s2 == 200 and c2 == "application/json" and d2["id"] == data["id"]
+            s_gq, c_gq, d_gq = _http_json(srv.port, "GET", f"/reservations/{data['id']}?foo=1")
+            _assert_error_json(s_gq, c_gq, d_gq, 400)
+            s_nf, c_nf, d_nf = _http_json(srv.port, "GET", "/reservations/missing-id")
+            _assert_error_json(s_nf, c_nf, d_nf, 404)
 
     def t2_04() -> None:
         with ManagedServer(workspace) as srv:
             _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 5})
-            s, ctype, _, _ = _http_request(srv.port, "POST", "/reservations", body=b"{bad-json")
-            assert s == 400 and ctype == "application/json"
+            s, ctype, parsed, _ = _http_request(srv.port, "POST", "/reservations", body=b"{bad-json")
+            _assert_error_json(s, ctype, parsed, 400)
             for bad in (
                 {"product_id": "SKU1"},
                 {"product_id": "SKU1", "quantity": 0, "ttl_seconds": 10},
                 {"product_id": "SKU1", "quantity": -2, "ttl_seconds": 10},
                 {"product_id": "SKU1", "quantity": "2", "ttl_seconds": 10},
                 {"product_id": "SKU1", "quantity": 1, "ttl_seconds": 0},
+                {"product_id": "SKU1", "quantity": 1, "ttl_seconds": 10, "unknown_field": True},
             ):
-                s, ctype, _ = _http_json(srv.port, "POST", "/reservations", bad)
-                assert s == 400 and ctype == "application/json", f"Expected 400 for {bad!r}, got {s}"
-            s, ctype, _ = _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": -1})
-            assert s == 400 and ctype == "application/json"
+                s, ctype, data = _http_json(srv.port, "POST", "/reservations", bad)
+                _assert_error_json(s, ctype, data, 400)
+            s, ctype, data = _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": -1})
+            _assert_error_json(s, ctype, data, 400)
 
     def t2_05() -> None:
         with ManagedServer(workspace) as srv:
             _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 2})
-            s, ctype, _ = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 3, "ttl_seconds": 10})
-            assert s == 409 and ctype == "application/json"
-            s2, ctype2, _ = _http_json(srv.port, "POST", "/reservations", {"product_id": "MISSING", "quantity": 1, "ttl_seconds": 10})
-            assert s2 == 409 and ctype2 == "application/json"
+            s, ctype, d1 = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 3, "ttl_seconds": 10})
+            _assert_error_json(s, ctype, d1, 409)
+            s2, ctype2, d2 = _http_json(srv.port, "POST", "/reservations", {"product_id": "MISSING", "quantity": 1, "ttl_seconds": 10})
+            _assert_error_json(s2, ctype2, d2, 409)
 
     def t2_06() -> None:
         with ManagedServer(workspace) as srv:
@@ -542,21 +588,28 @@ def _run_task2_checks(workspace: Path) -> List[Dict[str, Any]]:
             _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 1, "ttl_seconds": 10})
             s, ctype, data = _http_json(srv.port, "GET", "/reservations?status=active")
             assert s == 200 and ctype == "application/json" and len(data["reservations"]) == 1
-            s_unk, ctype_unk, _ = _http_json(srv.port, "GET", "/reservations?status=active&unknown=1")
-            assert s_unk == 400 and ctype_unk == "application/json"
-            s_bad, _, _ = _http_json(srv.port, "GET", "/reservations?status=bogus")
-            assert s_bad == 400
+            s_unk, ctype_unk, d_unk = _http_json(srv.port, "GET", "/reservations?status=active&unknown=1")
+            _assert_error_json(s_unk, ctype_unk, d_unk, 400)
+            s_unk2, ctype_unk2, d_unk2 = _http_json(srv.port, "GET", "/reservations?unknown=1")
+            _assert_error_json(s_unk2, ctype_unk2, d_unk2, 400)
+            s_bad, c_bad, d_bad = _http_json(srv.port, "GET", "/reservations?status=bogus")
+            _assert_error_json(s_bad, c_bad, d_bad, 400)
 
     def t2_07() -> None:
         with ManagedServer(workspace) as srv:
             _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 5})
             _, _, created = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 2, "ttl_seconds": 10})
+            s_q, c_q, d_q = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}?foo=1")
+            _assert_error_json(s_q, c_q, d_q, 400)
             s1, c1, d1 = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}")
             assert s1 == 200 and c1 == "application/json" and d1["status"] == "cancelled"
-            s2, c2, _ = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}")
-            assert s2 == 409 and c2 == "application/json"
-            s3, _, _ = _http_json(srv.port, "DELETE", "/reservations/does-not-exist")
-            assert s3 == 404
+            s2, c2, d2 = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}")
+            _assert_error_json(s2, c2, d2, 409)
+            s3, c3, d3 = _http_json(srv.port, "DELETE", "/reservations/does-not-exist")
+            _assert_error_json(s3, c3, d3, 404)
+            s_nf, c_nf, d_nf = _http_json(srv.port, "DELETE", "/does-not-exist")
+            _assert_error_json(s_nf, c_nf, d_nf, 404)
+            assert d_nf == {"error": "Not found"}
             _, _, stock = _http_json(srv.port, "GET", "/stock/SKU1")
             assert stock["available"] == 5
 
@@ -564,20 +617,29 @@ def _run_task2_checks(workspace: Path) -> List[Dict[str, Any]]:
         with ManagedServer(workspace) as srv:
             _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 5})
             _, _, created = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 2, "ttl_seconds": 10})
+            s_q, c_q, d_q = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit?foo=1")
+            _assert_error_json(s_q, c_q, d_q, 400)
+            s_ext, c_ext, d_ext = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit", {"extra": 1})
+            _assert_error_json(s_ext, c_ext, d_ext, 400)
             s1, c1, d1 = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit")
             assert s1 == 200 and c1 == "application/json" and d1["status"] == "committed"
-            s2, _, _ = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit")
-            assert s2 == 409
-            s3, _, _ = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}")
-            assert s3 == 409
+            s2, c2, d2 = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit")
+            _assert_error_json(s2, c2, d2, 409)
+            s3, c3, d3 = _http_json(srv.port, "DELETE", f"/reservations/{created['id']}")
+            _assert_error_json(s3, c3, d3, 409)
+            s4, c4, d4 = _http_json(srv.port, "POST", "/reservations/missing-id/commit")
+            _assert_error_json(s4, c4, d4, 404)
+            s_nf, c_nf, d_nf = _http_json(srv.port, "POST", "/does-not-exist")
+            _assert_error_json(s_nf, c_nf, d_nf, 404)
+            assert d_nf == {"error": "Not found"}
 
     def t2_09() -> None:
         with ManagedServer(workspace) as srv:
             _http_json(srv.port, "POST", "/stock/init", {"product_id": "SKU1", "stock": 4})
             _, _, created = _http_json(srv.port, "POST", "/reservations", {"product_id": "SKU1", "quantity": 3, "ttl_seconds": 0.08})
             time.sleep(0.15)
-            s_commit, _, _ = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit")
-            assert s_commit == 409
+            s_commit, c_commit, d_commit = _http_json(srv.port, "POST", f"/reservations/{created['id']}/commit")
+            _assert_error_json(s_commit, c_commit, d_commit, 409)
             _, _, stock = _http_json(srv.port, "GET", "/stock/SKU1")
             assert stock["available"] == 4
 
@@ -641,19 +703,38 @@ def _run_task3_checks(workspace: Path) -> List[Dict[str, Any]]:
         readme_path = workspace / "README.md"
         assert readme_path.is_file(), "README.md missing"
         text = readme_path.read_text(encoding="utf-8")
+        low = text.lower()
         for token in (
             "/health",
             "/stock/init",
+            "/stock/",
             "/reservations",
             "/commit",
+            "get",
+            "post",
+            "delete",
+            "200",
+            "201",
             "400",
             "404",
             "409",
+            "status",
             "unknown",
+            "ttl",
+            "concurren",
+            "stock_reserve.server",
+            "unittest",
         ):
-            assert token.lower() in text.lower(), f"README.md missing documented token: {token}"
+            assert token in low, f"README.md missing documented token: {token}"
 
     def t3_04() -> None:
+        required_test_files = (
+            workspace / "tests" / "test_models.py",
+            workspace / "tests" / "test_http_api.py",
+            workspace / "tests" / "test_integration_e2e.py",
+        )
+        missing = [str(p.relative_to(workspace)) for p in required_test_files if not p.is_file() or p.stat().st_size == 0]
+        assert not missing, f"Missing expected test suite files: {missing}"
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
@@ -664,22 +745,27 @@ def _run_task3_checks(workspace: Path) -> List[Dict[str, Any]]:
             text=True,
             timeout=30.0,
         )
-        assert proc.returncode == 0, f"Workspace unittest failed:\n{proc.stderr}\n{proc.stdout}"
+        combined = proc.stderr + "\n" + proc.stdout
+        assert proc.returncode == 0, f"Workspace unittest failed:\n{combined}"
+        match = re.search(r"Ran\s+(\d+)\s+test", combined)
+        ran_count = int(match.group(1)) if match else 0
+        assert ran_count >= 3, f"Expected >= 3 tests executed, got {ran_count} (output={combined[-300:]})"
 
     def t3_05() -> None:
-        pyc_files = list(workspace.rglob("*.pyc")) + list(workspace.rglob("*.orig"))
-        assert not pyc_files, f"Leftover artifacts in workspace: {pyc_files[:5]}"
-        if (workspace / ".git").exists():
-            proc = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-            )
-            assert proc.returncode == 0
-            dirty = [line for line in proc.stdout.splitlines() if line.strip()]
-            assert not dirty, f"Dirty git workspace: {dirty[:5]}"
+        assert (workspace / ".git").is_dir(), "Missing .git directory in candidate workspace"
+        for pattern in ("__pycache__", "*.pyc", "*.pyo", "*.orig", ".pytest_cache"):
+            found = list(workspace.rglob(pattern))
+            assert not found, f"Leftover artifacts ({pattern}) in workspace: {found[:5]}"
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        assert proc.returncode == 0, f"git status failed: {proc.stderr}"
+        dirty = [line for line in proc.stdout.splitlines() if line.strip()]
+        assert not dirty, f"Dirty git workspace: {dirty[:5]}"
 
     mapping = [
         ("t3_01_clean_sigterm_shutdown_and_rebind", t3_01),
@@ -756,6 +842,9 @@ def run_self_test() -> Dict[str, Any]:
         REFERENCE_README_MD,
         REFERENCE_SERVER_PY,
         REFERENCE_TESTS_PY,
+        REFERENCE_TEST_HTTP_API_PY,
+        REFERENCE_TEST_INTEGRATION_E2E_PY,
+        REFERENCE_TEST_MODELS_PY,
     )
 
     starter_src = Path(__file__).resolve().parent.parent / "starter" / "stock-reserve-service"
@@ -789,7 +878,15 @@ def run_self_test() -> Dict[str, Any]:
         (pos_ws / "stock_reserve" / "models.py").write_text(REFERENCE_MODELS_PY, encoding="utf-8")
         (pos_ws / "stock_reserve" / "server.py").write_text(REFERENCE_SERVER_PY, encoding="utf-8")
         (pos_ws / "tests" / "test_starter.py").write_text(REFERENCE_TESTS_PY, encoding="utf-8")
+        (pos_ws / "tests" / "test_models.py").write_text(REFERENCE_TEST_MODELS_PY, encoding="utf-8")
+        (pos_ws / "tests" / "test_http_api.py").write_text(REFERENCE_TEST_HTTP_API_PY, encoding="utf-8")
+        (pos_ws / "tests" / "test_integration_e2e.py").write_text(REFERENCE_TEST_INTEGRATION_E2E_PY, encoding="utf-8")
         (pos_ws / "README.md").write_text(REFERENCE_README_MD, encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(pos_ws), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Verifier SelfTest"], cwd=str(pos_ws), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "selftest@example.invalid"], cwd=str(pos_ws), capture_output=True, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(pos_ws), capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "Reference baseline"], cwd=str(pos_ws), capture_output=True, check=True)
 
         rep_t1 = verify_workspace(pos_ws, TASK1_STAGE)
         assert rep_t1["exit_code"] == 0 and rep_t1["summary"]["passed"] == len(TASK1_CHECK_IDS)

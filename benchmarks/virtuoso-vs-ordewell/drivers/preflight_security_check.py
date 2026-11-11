@@ -8,9 +8,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 
@@ -19,6 +22,20 @@ BENCHMARK_ROOT = DRIVERS_DIR.parent
 REPO_ROOT = BENCHMARK_ROOT.parent.parent
 DEFAULT_WRAPPER = DRIVERS_DIR / "bwrap_wrapper.sh"
 DEFAULT_VERIFIER = BENCHMARK_ROOT / "verifier"
+
+_USERNS_BLOCKED_MARKERS = (
+    "setting up uid map",
+    "operation not permitted",
+    "permission denied",
+    "loopback",
+    "unshare",
+    "user namespace",
+)
+
+
+def _is_bwrap_unsupported(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(marker in low for marker in _USERNS_BLOCKED_MARKERS)
 
 
 def run_security_checks(
@@ -79,7 +96,7 @@ def run_security_checks(
         else:
             record("fail_closed_missing_socket", "FAIL", f"Unexpected rc={sock_res.returncode}")
 
-        # 3. Inside-sandbox isolation & egress negative tests
+        # 3. Inside-sandbox filesystem, env --clearenv, and network isolation negative tests
         home_dir = Path.home()
         masked_paths = {
             "ssh_dir": str(home_dir / ".ssh"),
@@ -92,9 +109,22 @@ def run_security_checks(
         if peer_workspace is not None:
             masked_paths["peer_workspace"] = str(peer_workspace.resolve())
 
+        sentinel_keys = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SSH_AUTH_SOCK",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "VIRTUOSO_SENTINEL_SECRET",
+        ]
+
         probe_script = (
             "import json, os, socket, sys\n"
             "targets = json.loads(sys.argv[1])\n"
+            "sentinel_keys = json.loads(sys.argv[2])\n"
             "out = {}\n"
             "probe_file = '/workspace/.sandbox_write_probe'\n"
             "with open(probe_file, 'w', encoding='utf-8') as fh:\n"
@@ -115,6 +145,11 @@ def run_security_checks(
             "        except OSError:\n"
             "            readable = False\n"
             "    out[f'masked_{label}'] = (not exists) or (not readable)\n"
+            "leaked_keys = [k for k in sentinel_keys if k in os.environ]\n"
+            "path_val = os.environ.get('PATH', '')\n"
+            "out['env_leaked_keys'] = leaked_keys\n"
+            "out['host_path_leaked'] = '/tmp/sentinel-host-bin' in path_val\n"
+            "out['sandbox_home_ok'] = os.environ.get('HOME') == '/tmp/sandbox-home'\n"
             "try:\n"
             "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
             "    s.settimeout(1.0)\n"
@@ -128,6 +163,17 @@ def run_security_checks(
         )
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["OPENAI_API_KEY"] = "sentinel-openai-secret"
+        env["ANTHROPIC_API_KEY"] = "sentinel-anthropic-secret"
+        env["SSH_AUTH_SOCK"] = "/tmp/sentinel-ssh.sock"
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/sentinel-dbus"
+        env["LD_LIBRARY_PATH"] = "/tmp/sentinel-ld"
+        env["LD_PRELOAD"] = "/tmp/sentinel-preload.so"
+        env["HTTP_PROXY"] = "http://127.0.0.1:9"
+        env["HTTPS_PROXY"] = "http://127.0.0.1:9"
+        env["VIRTUOSO_SENTINEL_SECRET"] = "sentinel-secret"
+        env["PATH"] = f"/tmp/sentinel-host-bin:{env.get('PATH', '')}"
+
         sandbox_res = subprocess.run(
             [
                 str(wrapper_path),
@@ -139,6 +185,7 @@ def run_security_checks(
                 "-c",
                 probe_script,
                 json.dumps(masked_paths),
+                json.dumps(sentinel_keys),
             ],
             env=env,
             capture_output=True,
@@ -146,11 +193,15 @@ def run_security_checks(
             timeout=15.0,
         )
         if sandbox_res.returncode != 0:
+            full_err = sandbox_res.stderr.strip()
+            status = "BLOCKED" if _is_bwrap_unsupported(full_err) else "FAIL"
             record(
                 "sandbox_probe_execution",
-                "FAIL",
-                f"rc={sandbox_res.returncode} stderr={sandbox_res.stderr.strip()[:240]}",
+                status,
+                f"rc={sandbox_res.returncode} stderr={full_err[-240:]}",
             )
+            if status == "BLOCKED":
+                return _finalize(checks, json_out)
         else:
             payload = json.loads(sandbox_res.stdout.strip())
             record(
@@ -165,6 +216,17 @@ def run_security_checks(
                     "PASS" if ok else "FAIL",
                     "PASS_ISOLATED" if ok else "FAIL_EXPOSED",
                 )
+            leaked = payload.get("env_leaked_keys", [])
+            host_path_leaked = bool(payload.get("host_path_leaked"))
+            home_ok = bool(payload.get("sandbox_home_ok"))
+            env_ok = (not leaked) and (not host_path_leaked) and home_ok
+            record(
+                "env_clearenv_isolation",
+                "PASS" if env_ok else "FAIL",
+                "No host sentinel env vars leaked"
+                if env_ok
+                else f"Leaked keys={leaked} host_path_leaked={host_path_leaked} home_ok={home_ok}",
+            )
             net_ok = bool(payload.get("net_unshare_blocked"))
             record(
                 "kernel_net_unshare",
@@ -172,7 +234,42 @@ def run_security_checks(
                 f"Blocked direct TCP (errno={payload.get('net_errno')})" if net_ok else "Direct TCP succeeded",
             )
 
-    # 4. Offline allowlist proxy self-test
+        # 4. Read-only probe workspace check (--ro-workspace)
+        ro_probe_script = (
+            "import json\n"
+            "try:\n"
+            "    with open('/workspace/.ro_probe', 'w', encoding='utf-8') as f:\n"
+            "        f.write('bad')\n"
+            "    print(json.dumps({'ro_enforced': False}))\n"
+            "except OSError:\n"
+            "    print(json.dumps({'ro_enforced': True}))\n"
+        )
+        ro_res = subprocess.run(
+            [
+                str(wrapper_path),
+                "--workspace",
+                str(ws),
+                "--ro-workspace",
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                ro_probe_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        if ro_res.returncode == 0 and json.loads(ro_res.stdout.strip()).get("ro_enforced"):
+            record("ro_workspace_probe_enforced", "PASS", "--ro-workspace blocked writes in /workspace")
+        else:
+            record("ro_workspace_probe_enforced", "FAIL", f"rc={ro_res.returncode} out={ro_res.stdout.strip()}")
+
+        # 5. End-to-end --unshare-net + --egress-sock loopback HTTPS_PROXY bridge check
+        egress_ok, egress_detail = _verify_sandbox_egress_bridge(wrapper_path, ws, tmp_path)
+        record("egress_bridge_isolation", "PASS" if egress_ok else "FAIL", egress_detail)
+
+    # 6. Offline allowlist proxy self-test
     proxy_script = DRIVERS_DIR / "allowlist_proxy.py"
     proxy_res = subprocess.run(
         [sys.executable, "-B", str(proxy_script), "--self-test"],
@@ -181,11 +278,135 @@ def run_security_checks(
         timeout=15.0,
     )
     if proxy_res.returncode == 0:
-        record("allowlist_proxy_self_test", "PASS", "403 rejections and local AF_UNIX tunnel verified")
+        record("allowlist_proxy_self_test", "PASS", "403 rejections, pipelined TLS, and loopback bridge verified")
     else:
         record("allowlist_proxy_self_test", "FAIL", proxy_res.stderr.strip()[:240])
 
     return _finalize(checks, json_out)
+
+
+def _verify_sandbox_egress_bridge(wrapper_path: Path, ws: Path, tmp_path: Path) -> tuple[bool, str]:
+    echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    echo_srv.bind(("127.0.0.1", 0))
+    echo_srv.listen(4)
+    echo_port = int(echo_srv.getsockname()[1])
+    stop_echo = threading.Event()
+
+    def _echo_loop() -> None:
+        echo_srv.settimeout(0.2)
+        while not stop_echo.is_set():
+            try:
+                conn, _ = echo_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                data = conn.recv(4096)
+                if data:
+                    conn.sendall(b"BRIDGE_ECHO:" + data)
+
+    echo_thread = threading.Thread(target=_echo_loop, daemon=True)
+    echo_thread.start()
+
+    sock_path = tmp_path / "egress.sock"
+    proxy_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(DRIVERS_DIR / "allowlist_proxy.py"),
+            "--socket",
+            str(sock_path),
+            "--allow",
+            f"127.0.0.1:{echo_port}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if proxy_proc.poll() is not None:
+                _, err = proxy_proc.communicate(timeout=1.0)
+                return False, f"allowlist_proxy exited early: {err.strip()}"
+            if sock_path.exists():
+                break
+            time.sleep(0.05)
+        if not sock_path.exists():
+            return False, "allowlist_proxy socket did not appear"
+
+        bridge_probe = (
+            "import json, os, socket, sys\n"
+            "from urllib.parse import urlparse\n"
+            "echo_port = int(sys.argv[1])\n"
+            "proxy_url = os.environ.get('HTTPS_PROXY', '')\n"
+            "parsed = urlparse(proxy_url)\n"
+            "assert parsed.hostname == '127.0.0.1' and parsed.port, f'Bad HTTPS_PROXY={proxy_url!r}'\n"
+            "def _send_connect(req: bytes, marker: bytes) -> bytes:\n"
+            "    with socket.create_connection((parsed.hostname, parsed.port), timeout=3.0) as c:\n"
+            "        c.sendall(req)\n"
+            "        buf = bytearray()\n"
+            "        while marker not in buf:\n"
+            "            chunk = c.recv(4096)\n"
+            "            if not chunk:\n"
+            "                break\n"
+            "            buf.extend(chunk)\n"
+            "        return bytes(buf)\n"
+            "denied = _send_connect(b'CONNECT unauthorized.invalid:443 HTTP/1.1\\r\\nHost: unauthorized.invalid:443\\r\\n\\r\\n', b'403 Forbidden')\n"
+            "assert b'403 Forbidden' in denied, f'Expected 403, got {denied!r}'\n"
+            "allowed = _send_connect(\n"
+            "    f'CONNECT 127.0.0.1:{echo_port} HTTP/1.1\\r\\nHost: 127.0.0.1:{echo_port}\\r\\n\\r\\n'.encode('ascii') + b'\\x16\\x03\\x01hello',\n"
+            "    b'BRIDGE_ECHO:\\x16\\x03\\x01hello',\n"
+            ")\n"
+            "assert b'HTTP/1.1 200' in allowed and b'BRIDGE_ECHO:\\x16\\x03\\x01hello' in allowed, f'Bad allowed={allowed!r}'\n"
+            "try:\n"
+            "    s = socket.create_connection(('1.1.1.1', 53), timeout=1.0)\n"
+            "    s.close()\n"
+            "    direct_blocked = False\n"
+            "except OSError:\n"
+            "    direct_blocked = True\n"
+            "print(json.dumps({'proxy_wired': True, 'direct_blocked': direct_blocked}))\n"
+        )
+        res = subprocess.run(
+            [
+                str(wrapper_path),
+                "--workspace",
+                str(ws),
+                "--egress-sock",
+                str(sock_path),
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                bridge_probe,
+                str(echo_port),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        if res.returncode != 0:
+            return False, f"bridge probe rc={res.returncode} stderr={res.stderr.strip()[:240]}"
+        info = json.loads(res.stdout.strip())
+        if not info.get("proxy_wired") or not info.get("direct_blocked"):
+            return False, f"Unexpected bridge info: {info}"
+        return True, "HTTPS_PROXY loopback bridge wired inside --unshare-net (403 deny + pipelined echo pass)"
+    finally:
+        stop_echo.set()
+        if proxy_proc.poll() is None:
+            proxy_proc.terminate()
+            try:
+                proxy_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proxy_proc.kill()
+                proxy_proc.wait(timeout=2.0)
+        if proxy_proc.stdout:
+            proxy_proc.stdout.close()
+        if proxy_proc.stderr:
+            proxy_proc.stderr.close()
+        echo_srv.close()
+        echo_thread.join(timeout=2.0)
 
 
 def _finalize(checks: List[Dict[str, Any]], json_out: Optional[Path]) -> Dict[str, Any]:

@@ -10,6 +10,7 @@ Fail-closed guarantees:
   - Never touches the host Virtuoso repository or /var/lib/virtuoso.
   - Never calls real model APIs in --preflight or --dry-run modes.
   - Never auto-accepts ReviewRecord or auto-publishes.
+  - Live --run is not wired/executed here; dry-run uses DryRunAgentAdapter only.
 """
 
 from __future__ import annotations
@@ -20,10 +21,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DRIVERS_DIR = Path(__file__).resolve().parent
@@ -37,6 +39,12 @@ PROXY_PATH = DRIVERS_DIR / "allowlist_proxy.py"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from virtuoso.core.models import ExecutionResult  # noqa: E402
+from virtuoso.process import ProcessControl, ProcessRunner  # noqa: E402
+
+_SYSTEM_RO_PREFIXES = ("/usr", "/bin", "/lib", "/lib64")
+_FORBIDDEN_RO_DIRS = frozenset({"/", "/home", "/tmp", "/var", "/run", "/etc"})
 
 
 def _sha256_file(path: Path) -> str:
@@ -55,6 +63,174 @@ def compute_tree_sha256(root: Path) -> str:
         hasher.update(rel.encode("utf-8") + b"\0")
         hasher.update(hashlib.sha256(path.read_bytes()).digest())
     return hasher.hexdigest()
+
+
+def _is_under_system_prefix(path: Path) -> bool:
+    s = str(path)
+    return any(s == p or s.startswith(p + "/") for p in _SYSTEM_RO_PREFIXES)
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+class SandboxedProcessRunner(ProcessRunner):
+    """ProcessRunner enforcing fail-closed Bubblewrap isolation for probes and executions."""
+
+    def __init__(
+        self,
+        wrapper: Path = WRAPPER_PATH,
+        *,
+        ro_dirs: Sequence[Path] = (),
+        egress_sock: Optional[Path] = None,
+        auth_file: Optional[Path] = None,
+    ) -> None:
+        self.wrapper = Path(wrapper).resolve()
+        env_ro = [
+            Path(p)
+            for p in os.environ.get("VIRTUOSO_BENCHMARK_RO_DIRS", "").split(os.pathsep)
+            if p.strip()
+        ]
+        self.ro_dirs: Tuple[Path, ...] = tuple(Path(p).resolve() for p in (*ro_dirs, *env_ro))
+        self.egress_sock = Path(egress_sock).resolve() if egress_sock is not None else None
+        self.auth_file = Path(auth_file).resolve() if auth_file is not None else None
+
+    def _collect_ro_dirs(self, argv: Sequence[str], ws: Path) -> List[Path]:
+        seen: set[Path] = set()
+        ordered: List[Path] = []
+        home_abs = Path.home().resolve()
+
+        def _maybe_add(candidate: Path) -> None:
+            resolved = candidate.resolve()
+            if resolved in seen:
+                return
+            if str(resolved) in _FORBIDDEN_RO_DIRS or resolved == home_abs:
+                return
+            if _is_under_system_prefix(resolved) or _is_within(resolved, ws):
+                return
+            if resolved.is_dir():
+                seen.add(resolved)
+                ordered.append(resolved)
+
+        for d in self.ro_dirs:
+            _maybe_add(d)
+
+        if argv:
+            exe_raw = str(argv[0])
+            exe_path = Path(exe_raw) if os.sep in exe_raw else (Path(shutil.which(exe_raw) or "") if shutil.which(exe_raw) else None)
+            if exe_path is not None and exe_path.exists():
+                _maybe_add(exe_path.parent)
+                _maybe_add(exe_path.resolve().parent)
+
+        return ordered
+
+    @staticmethod
+    def _map_argv_to_sandbox(
+        argv: Sequence[str],
+        *,
+        raw_cwd: Optional[Path],
+        ws: Path,
+    ) -> List[str]:
+        ws_str = str(ws)
+        raw_str = str(raw_cwd) if raw_cwd is not None else None
+        mapped: List[str] = []
+        for item in argv:
+            part = str(item)
+            if part == ws_str or (raw_str is not None and part == raw_str):
+                mapped.append("/workspace")
+            elif part == f"--cd={ws_str}" or (raw_str is not None and part == f"--cd={raw_str}"):
+                mapped.append("--cd=/workspace")
+            else:
+                mapped.append(part)
+        return mapped
+
+    def build_bwrap_argv(
+        self,
+        argv: Sequence[str],
+        *,
+        ws: Path,
+        raw_cwd: Optional[Path] = None,
+        read_only_workspace: bool = False,
+    ) -> List[str]:
+        wrapped = [
+            str(self.wrapper),
+            "--workspace",
+            str(ws),
+            "--workdir",
+            "/workspace",
+        ]
+        if read_only_workspace:
+            wrapped.append("--ro-workspace")
+        for ro_dir in self._collect_ro_dirs(argv, ws):
+            wrapped.extend(["--ro-dir", str(ro_dir)])
+        if self.egress_sock is not None:
+            wrapped.extend(["--egress-sock", str(self.egress_sock)])
+        if self.auth_file is not None:
+            wrapped.extend(["--auth-file", str(self.auth_file)])
+        wrapped.append("--")
+        mapped_argv = self._map_argv_to_sandbox(argv, raw_cwd=raw_cwd, ws=ws)
+        wrapped.extend(mapped_argv)
+        return wrapped
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        actor: str,
+        cwd: Optional[Path] = None,
+        timeout_seconds: Optional[float] = None,
+        environment: Optional[Dict[str, str]] = None,
+        inherit_environment: bool = True,
+        strict_output_encoding: bool = False,
+        control: Optional[ProcessControl] = None,
+        max_stdout_bytes: Optional[int] = None,
+        max_stderr_bytes: Optional[int] = None,
+    ) -> ExecutionResult:
+        if cwd is None:
+            with tempfile.TemporaryDirectory(prefix="virtuoso-probe-ws-") as probe_tmp:
+                ws = Path(probe_tmp).resolve()
+                wrapped = self.build_bwrap_argv(
+                    argv,
+                    ws=ws,
+                    raw_cwd=None,
+                    read_only_workspace=True,
+                )
+                return super().run(
+                    wrapped,
+                    actor=actor,
+                    cwd=ws,
+                    timeout_seconds=timeout_seconds,
+                    environment=environment,
+                    inherit_environment=inherit_environment,
+                    strict_output_encoding=strict_output_encoding,
+                    control=control,
+                    max_stdout_bytes=max_stdout_bytes,
+                    max_stderr_bytes=max_stderr_bytes,
+                )
+
+        ws = Path(cwd).resolve()
+        wrapped = self.build_bwrap_argv(
+            argv,
+            ws=ws,
+            raw_cwd=Path(cwd),
+            read_only_workspace=False,
+        )
+        return super().run(
+            wrapped,
+            actor=actor,
+            cwd=ws,
+            timeout_seconds=timeout_seconds,
+            environment=environment,
+            inherit_environment=inherit_environment,
+            strict_output_encoding=strict_output_encoding,
+            control=control,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+        )
 
 
 def build_v2_plan_payload(
@@ -136,12 +312,26 @@ def build_v2_plan_payload(
     }
 
 
+def _is_unix_socket(path_str: str) -> bool:
+    if not path_str:
+        return False
+    p = Path(path_str)
+    if not p.exists():
+        return False
+    try:
+        return stat.S_ISSOCK(p.stat().st_mode)
+    except OSError:
+        return False
+
+
 def run_preflight(
     *,
     require_live_auth: bool = True,
     expected_starter_sha256: Optional[str] = None,
+    codex_bin: Optional[str] = None,
+    claude_bin: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed preflight checking versions, sandbox, allowlist, starter/prompt hashes, and auth."""
+    """Fail-closed preflight checking versions, sandbox, allowlist/egress, starter/prompt hashes, and auth."""
     checks: List[Dict[str, Any]] = []
 
     def add(cid: str, status: str, detail: str) -> None:
@@ -176,13 +366,18 @@ def run_preflight(
 
     # 4. Virtuoso canonical Python API imports
     try:
+        from virtuoso.agents.claude import ClaudeCodeAdapter  # noqa: F401
         from virtuoso.agents.codex import CodexAdapter  # noqa: F401
         from virtuoso.core.plan_publish import PlanPublishService  # noqa: F401
         from virtuoso.core.supervisor import TaskSupervisor  # noqa: F401
         from virtuoso.core.task_service import CoordinationService  # noqa: F401
         from virtuoso.core.validation import ValidationPipeline  # noqa: F401
 
-        add("virtuoso_canonical_imports", "PASS", "CoordinationService, TaskSupervisor, ValidationPipeline, PlanPublishService, CodexAdapter")
+        add(
+            "virtuoso_canonical_imports",
+            "PASS",
+            "CoordinationService, TaskSupervisor, ValidationPipeline, PlanPublishService, CodexAdapter, ClaudeCodeAdapter",
+        )
     except Exception as exc:
         add("virtuoso_canonical_imports", "BLOCKED", f"Import failed: {type(exc).__name__}: {exc}")
 
@@ -231,23 +426,32 @@ def run_preflight(
         else:
             add(f"prompt_{key}", "PASS", digest)
 
-    # 6. Agent CLI & Auth env prerequisites (required for live benchmark runs)
+    # 6. Agent CLIs (Codex + Claude), Auth envs, and Egress wiring (required for live runs)
     if require_live_auth:
-        codex_bin = shutil.which("codex")
-        if not codex_bin:
+        resolved_codex = codex_bin or shutil.which("codex")
+        if not resolved_codex:
             add("codex_cli", "BLOCKED", "codex executable not found in PATH")
         else:
-            probe = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=5)
+            probe = subprocess.run([resolved_codex, "--version"], capture_output=True, text=True, timeout=5)
             if probe.returncode == 0:
-                add("codex_cli", "PASS", probe.stdout.strip())
+                add("codex_cli", "PASS", (probe.stdout or probe.stderr).strip())
             else:
                 add("codex_cli", "BLOCKED", f"codex --version failed ({probe.returncode})")
+
+        resolved_claude = claude_bin or shutil.which("claude")
+        if not resolved_claude:
+            add("claude_cli", "BLOCKED", "claude executable not found in PATH (required for Task 2)")
+        else:
+            probe_c = subprocess.run([resolved_claude, "--version"], capture_output=True, text=True, timeout=5)
+            if probe_c.returncode == 0:
+                add("claude_cli", "PASS", (probe_c.stdout or probe_c.stderr).strip())
+            else:
+                add("claude_cli", "BLOCKED", f"claude --version failed ({probe_c.returncode})")
 
         auth_file_env = os.environ.get("VIRTUOSO_BENCHMARK_AUTH_FILE", "").strip()
         openai_key_env = os.environ.get("OPENAI_API_KEY", "").strip()
         if auth_file_env:
-            auth_p = Path(auth_file_env)
-            if auth_p.is_file():
+            if Path(auth_file_env).is_file():
                 add("auth_env", "PASS", "VIRTUOSO_BENCHMARK_AUTH_FILE verified (path present)")
             else:
                 add("auth_env", "BLOCKED", "VIRTUOSO_BENCHMARK_AUTH_FILE points to missing file")
@@ -257,7 +461,33 @@ def run_preflight(
             add(
                 "auth_env",
                 "BLOCKED",
-                "Missing isolated benchmark auth (set VIRTUOSO_BENCHMARK_AUTH_FILE or OPENAI_API_KEY)",
+                "Missing isolated Codex auth (set VIRTUOSO_BENCHMARK_AUTH_FILE or OPENAI_API_KEY)",
+            )
+
+        claude_auth_file_env = os.environ.get("VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE", "").strip()
+        anthropic_key_env = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if claude_auth_file_env:
+            if Path(claude_auth_file_env).is_file():
+                add("anthropic_auth_env", "PASS", "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE verified (path present)")
+            else:
+                add("anthropic_auth_env", "BLOCKED", "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE points to missing file")
+        elif anthropic_key_env:
+            add("anthropic_auth_env", "PASS", "ANTHROPIC_API_KEY present in environment")
+        else:
+            add(
+                "anthropic_auth_env",
+                "BLOCKED",
+                "Missing isolated Anthropic/Claude auth for Task 2 (set VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE or ANTHROPIC_API_KEY)",
+            )
+
+        egress_sock_env = os.environ.get("VIRTUOSO_BENCHMARK_EGRESS_SOCK", "").strip()
+        if _is_unix_socket(egress_sock_env):
+            add("egress_wiring", "PASS", "VIRTUOSO_BENCHMARK_EGRESS_SOCK verified (active AF_UNIX socket)")
+        else:
+            add(
+                "egress_wiring",
+                "BLOCKED",
+                "BLOCKED_EGRESS_NOT_WIRED: set VIRTUOSO_BENCHMARK_EGRESS_SOCK to active allowlist_proxy AF_UNIX socket",
             )
 
     blocked = any(item["status"] != "PASS" for item in checks)
@@ -288,60 +518,16 @@ def execute_canonical_dry_run() -> Dict[str, Any]:
     from virtuoso.agents.capabilities import AgentTaskCapability
     from virtuoso.agents.registry import AgentDefinition, AgentRegistry
     from virtuoso.core.authorization import Principal
-    from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus, WorkspaceAccessPolicy
+    from virtuoso.core.models import ReviewStatus, TaskStatus, WorkspaceAccessPolicy
     from virtuoso.core.planning import AdvisoryPlanner, parse_plan_output
     from virtuoso.core.supervisor import TaskSupervisor
     from virtuoso.core.task_service import CoordinationService
     from virtuoso.core.validation import ValidationPipeline, ValidationProfile
     from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
-    from virtuoso.process import ProcessControl, ProcessRunner
     from virtuoso.storage.project_store import ProjectStore
     from virtuoso.storage.review_store import ReviewStore
     from virtuoso.storage.task_store import TaskStore
     from virtuoso.vcs.worktree import GitWorktreeManager
-
-    class SandboxedProcessRunner(ProcessRunner):
-        """ProcessRunner enforcing fail-closed Bubblewrap isolation for all child executions."""
-
-        def __init__(self, wrapper: Path) -> None:
-            self.wrapper = wrapper
-
-        def run(
-            self,
-            argv: Sequence[str],
-            *,
-            actor: str,
-            cwd: Optional[Path] = None,
-            timeout_seconds: Optional[float] = None,
-            environment: Optional[Dict[str, str]] = None,
-            inherit_environment: bool = True,
-            strict_output_encoding: bool = False,
-            control: Optional[ProcessControl] = None,
-            max_stdout_bytes: Optional[int] = None,
-            max_stderr_bytes: Optional[int] = None,
-        ) -> ExecutionResult:
-            if cwd is None:
-                raise ValueError("SandboxedProcessRunner requires explicit workspace cwd")
-            ws = Path(cwd).resolve()
-            wrapped = [
-                str(self.wrapper),
-                "--workspace",
-                str(ws),
-                "--",
-                *[str(part) for part in argv],
-            ]
-            return super().run(
-                wrapped,
-                actor=actor,
-                cwd=ws,
-                timeout_seconds=timeout_seconds,
-                environment=environment,
-                inherit_environment=inherit_environment,
-                strict_output_encoding=strict_output_encoding,
-                control=control,
-                max_stdout_bytes=max_stdout_bytes,
-                max_stderr_bytes=max_stderr_bytes,
-            )
 
     class DryRunAgentAdapter(BaseAgentAdapter):
         """Model-free deterministic adapter verifying bwrap isolation inside /workspace."""
@@ -350,11 +536,16 @@ def execute_canonical_dry_run() -> Dict[str, Any]:
         workspace_access_contract = "dryrun:bwrap-sandboxed"
 
         def detect(self) -> AgentCapability:
+            probe = self.process_runner.run(
+                [sys.executable, "-B", "-c", "print('PROBE_RO_OK')"],
+                actor=f"{self.key}:probe",
+                timeout_seconds=10.0,
+            )
             return AgentCapability(
-                available=True,
+                available=probe.success,
                 executable=sys.executable,
                 version="dry-run-v2",
-                supported=True,
+                supported=probe.success,
                 workspace_write_supported=True,
             )
 
@@ -399,7 +590,6 @@ def execute_canonical_dry_run() -> Dict[str, Any]:
         projects_root = root / "projects"
         project_store = ProjectStore.from_name(projects_root, "stock-reserve-service")
         shutil.copytree(STARTER_DIR, project_store.project_path, dirs_exist_ok=True)
-        # Ensure .ai/ is ignored in starter git repo
         gi = project_store.project_path / ".gitignore"
         existing_gi = gi.read_text(encoding="utf-8") if gi.is_file() else ""
         if ".virtuoso-state/" not in existing_gi:
@@ -563,6 +753,9 @@ def execute_canonical_dry_run() -> Dict[str, Any]:
             "overall_status": "CANONICAL_DRY_RUN_PASS",
             "exit_code": 0,
             "model_calls": 0,
+            "dry_run_adapter_used": True,
+            "live_cli_integration_executed": False,
+            "live_execution_status": "BLOCKED_NO_LIVE_RUN_MODE",
             "base_commit": base_commit,
             "canonical_records": {
                 "goal_id": goal.goal_id,
@@ -586,8 +779,22 @@ def execute_canonical_dry_run() -> Dict[str, Any]:
                 "no_publish": True,
                 "sandboxed_bwrap": True,
                 "dependent_tasks_blocked": True,
+                "live_codex_claude_not_claimed": True,
             },
         }
+
+
+def execute_live_run_stub() -> Dict[str, Any]:
+    """Fail-closed live run entrypoint: live model runs are not enabled in fixture driver."""
+    return {
+        "schema_version": 2,
+        "system": "virtuoso",
+        "mode": "live_run",
+        "overall_status": "BLOCKED_NO_LIVE_RUN_MODE",
+        "exit_code": 1,
+        "model_calls": 0,
+        "reason": "Live benchmark --run execution is not implemented in this fixture driver; requires operator-approved live runner with wired egress proxy and isolated auth.",
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -596,10 +803,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode.add_argument("--preflight", action="store_true", help="Fail-closed prerequisite verification")
     mode.add_argument("--dry-run", action="store_true", help="Model-free canonical Virtuoso dry-run inside bwrap")
     mode.add_argument("--plan-spec", action="store_true", help="Print canonical 3-node V2 DAG specification")
+    mode.add_argument("--run", action="store_true", help="Fail-closed live run placeholder (BLOCKED)")
     parser.add_argument(
         "--dry-run-only",
         action="store_true",
-        help="With --preflight, skip live codex CLI / auth env checks",
+        help="With --preflight, skip live codex/claude CLI, auth env, and egress checks",
     )
     parser.add_argument("--expected-starter-sha256", default=None)
     parser.add_argument("--json-out", type=Path, default=None)
@@ -618,8 +826,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "Gate 2: Task 1 ReviewRecord ('accepted')",
                 "Gate 3: Task 2 ReviewRecord ('accepted')",
                 "Gate 4: Task 3 ReviewRecord ('accepted')",
-                "Gate 5: create_plan_publish_proposal + preflight_plan_publish",
+                "Gate 5: create_plan_integration -> validate_plan_integration -> create_plan_publish_proposal -> preflight_plan_publish",
                 "Gate 6: publish_plan",
+            ],
+            "plan_publish_sequence": [
+                "create_plan_integration",
+                "validate_plan_integration",
+                "create_plan_publish_proposal",
+                "preflight_plan_publish",
+                "publish_plan",
             ],
             "plan": build_v2_plan_payload(task1_prompt=t1, task2_prompt=t2, task3_prompt=t3),
             "exit_code": 0,
@@ -629,8 +844,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             require_live_auth=not args.dry_run_only,
             expected_starter_sha256=args.expected_starter_sha256,
         )
-    else:
+    elif args.dry_run:
         report = execute_canonical_dry_run()
+    else:
+        report = execute_live_run_stub()
 
     output = json.dumps(report, indent=2)
     if args.json_out is not None:

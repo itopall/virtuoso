@@ -4,7 +4,7 @@ Implement **only** Task 2 (`http_api`) on top of the accepted Task 1 `stock_rese
 
 ## Scope & Strict Boundaries
 - Implement the REST HTTP API in `stock_reserve/server.py` using standard-library `http.server.ThreadingHTTPServer` backed by `StockPool`.
-- Add HTTP API unit tests in `tests/test_http_api.py`.
+- Add HTTP API unit tests in `tests/test_http_api.py`, and update `tests/test_starter.py` (update or replace `test_unimplemented_reservation_endpoint_returns_501` so it matches the implemented `POST /reservations` contract instead of expecting `501`, while preserving `test_server_healthcheck`).
 - **Do NOT** modify the Task 1 domain semantics unless fixing an uncovered edge case without breaking Task 1 contracts.
 - **Do NOT** write Task 3 full integration tests (`tests/test_integration_e2e.py`) or rewrite `README.md` documentation yet.
 

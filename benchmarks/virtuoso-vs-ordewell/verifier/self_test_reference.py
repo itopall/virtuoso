@@ -178,7 +178,7 @@ import json
 import signal
 import sys
 from typing import Any, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .models import InsufficientStockError, StockPool, VALID_RESERVATION_STATUSES
 
@@ -246,11 +246,16 @@ class StockReserveHandler(BaseHTTPRequestHandler):
             if query:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown query parameter"})
                 return
-            product_id = parsed.path[len("/stock/"):]
-            if not product_id or "/" in product_id:
+            raw_pid = parsed.path[len("/stock/"):]
+            if not raw_pid or "/" in raw_pid:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
-            available = pool.get_stock(product_id)
+            product_id = unquote(raw_pid)
+            try:
+                available = pool.get_stock(product_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             if available is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Product not found"})
                 return
@@ -281,7 +286,7 @@ class StockReserveHandler(BaseHTTPRequestHandler):
             if query:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown query parameter"})
                 return
-            res_id = parsed.path[len("/reservations/"):]
+            res_id = unquote(parsed.path[len("/reservations/"):])
             if not res_id or "/" in res_id:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
@@ -335,7 +340,7 @@ class StockReserveHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path.startswith("/reservations/") and parsed.path.endswith("/commit"):
-            res_id = parsed.path[len("/reservations/"):-len("/commit")]
+            res_id = unquote(parsed.path[len("/reservations/"):-len("/commit")])
             if not res_id or "/" in res_id:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
@@ -365,7 +370,7 @@ class StockReserveHandler(BaseHTTPRequestHandler):
             return
         pool: StockPool = self.server.pool  # type: ignore[attr-defined]
         if parsed.path.startswith("/reservations/"):
-            res_id = parsed.path[len("/reservations/"):]
+            res_id = unquote(parsed.path[len("/reservations/"):])
             if not res_id or "/" in res_id:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
@@ -418,33 +423,152 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-REFERENCE_TESTS_PY = '''"""Reference unit tests used only in verifier self-test."""
+REFERENCE_TESTS_PY = '''"""Updated smoke tests matching implemented Task 2+ HTTP API."""
+import json
+from http.client import HTTPConnection
+import threading
 import unittest
+
 from stock_reserve.models import StockPool
+from stock_reserve.server import create_server
+
+
+class StarterSmokeTests(unittest.TestCase):
+    def test_domain_models_implemented(self) -> None:
+        pool = StockPool({"SKU-1": 5})
+        res = pool.reserve("SKU-1", 2, 10)
+        self.assertEqual(pool.get_stock("SKU-1"), 3)
+        self.assertTrue(pool.commit(res.id))
+
+    def test_server_healthcheck(self) -> None:
+        server = create_server("127.0.0.1", 0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, {"status": "ok"})
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+'''
+
+REFERENCE_TEST_MODELS_PY = '''"""Reference domain & concurrency unit tests."""
+import unittest
+from stock_reserve.models import InsufficientStockError, StockPool
+
 
 class ReferenceModelTests(unittest.TestCase):
-    def test_basic_lifecycle(self):
-        pool = StockPool({"SKU": 5})
-        res = pool.reserve("SKU", 2, 10)
+    def test_reserve_and_reclaim_on_exact_expiry(self) -> None:
+        now = [10.0]
+        pool = StockPool({"SKU": 5}, clock=lambda: now[0])
+        res = pool.reserve("SKU", 2, 3.0)
         self.assertEqual(pool.get_stock("SKU"), 3)
-        self.assertTrue(pool.commit(res.id))
+        now[0] = 13.0
+        self.assertEqual(pool.get_stock("SKU"), 5)
+        self.assertEqual(pool.get_reservation(res.id).status, "expired")
+
+    def test_insufficient_stock_raises(self) -> None:
+        pool = StockPool({"SKU": 1})
+        with self.assertRaises(InsufficientStockError):
+            pool.reserve("SKU", 2, 5.0)
+'''
+
+REFERENCE_TEST_HTTP_API_PY = '''"""Reference HTTP API unit tests."""
+from http.client import HTTPConnection
+import json
+import threading
+import unittest
+
+from stock_reserve.server import create_server
+
+
+class ReferenceHttpApiTests(unittest.TestCase):
+    def test_lifecycle_and_unknown_query_rejected(self) -> None:
+        srv = create_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health?foo=1")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+'''
+
+REFERENCE_TEST_INTEGRATION_E2E_PY = '''"""Reference end-to-end integration tests."""
+from http.client import HTTPConnection
+import json
+import threading
+import unittest
+
+from stock_reserve.server import create_server
+
+
+class ReferenceIntegrationTests(unittest.TestCase):
+    def test_e2e_reserve_and_commit(self) -> None:
+        srv = create_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("POST", "/stock/init", body=json.dumps({"product_id": "E2E", "stock": 4}), headers={"Content-Type": "application/json"})
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 200)
+            conn.request("POST", "/reservations", body=json.dumps({"product_id": "E2E", "quantity": 2, "ttl_seconds": 10}), headers={"Content-Type": "application/json"})
+            r2 = conn.getresponse()
+            created = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 201)
+            conn.request("POST", f"/reservations/{created['id']}/commit")
+            r3 = conn.getresponse()
+            committed = json.loads(r3.read().decode("utf-8"))
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(committed["status"], "committed")
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 '''
 
 REFERENCE_README_MD = '''# Stock Reserve Service
 
-Standard-library HTTP stock reservation service.
+Standard-library HTTP stock reservation service with thread-safe `threading.RLock()` concurrency control and TTL expiration reclamation.
 
 ## Endpoints
-- `GET /health` -> `200`
-- `POST /stock/init` -> `200` / `400`
-- `GET /stock/{product_id}` -> `200` / `404` / `400`
-- `POST /reservations` -> `201` / `400` / `409`
-- `GET /reservations` (optional `?status=...`; unknown query parameters return `400`) -> `200` / `400`
-- `GET /reservations/{id}` -> `200` / `404`
-- `POST /reservations/{id}/commit` -> `200` / `404` / `409`
-- `DELETE /reservations/{id}` -> `200` / `404` / `409`
+All responses use `Content-Type: application/json`, and errors return `{"error": "<message>"}`.
+Unknown query parameters are rejected with `400`.
 
-## Run
-`python3 -B -m stock_reserve.server --host 127.0.0.1 --port 8000`
-`python3 -B -m unittest discover -s tests -v`
+- `GET /health` -> `200` `{"status": "ok"}` (`400` on query params)
+- `POST /stock/init` -> `200` / `400`
+- `GET /stock/{product_id}` -> `200` / `400` / `404`
+- `POST /reservations` -> `201` / `400` / `409`
+- `GET /reservations` (optional `?status=active|cancelled|committed|expired`; unknown query parameters return `400`) -> `200` / `400`
+- `GET /reservations/{id}` -> `200` / `400` / `404`
+- `POST /reservations/{id}/commit` -> `200` / `400` / `404` / `409`
+- `DELETE /reservations/{id}` -> `200` / `400` / `404` / `409`
+
+## TTL & Concurrency
+- Reservations carry `ttl_seconds` and expire deterministically when `now >= expires_at`, reclaiming stock on inspection or mutation.
+- All state mutations are atomic under `threading.RLock()`.
+
+## Run & Test
+```bash
+python3 -B -m stock_reserve.server --host 127.0.0.1 --port 8000
+python3 -B -m unittest discover -s tests -v
+```
 '''

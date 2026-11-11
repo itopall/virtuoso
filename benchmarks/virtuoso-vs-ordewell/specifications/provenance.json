@@ -19,14 +19,14 @@
   "v2_reconstructed_prompts": {
     "status": "RECONSTRUCTED_V2",
     "specification_ref": "specifications/v2-benchmark-spec.md",
-    "specification_sha256": "9287409cb6f57ef0fb35f8a46df56a1af18a70d5889878bbb151715a3ad7a2da",
+    "specification_sha256": "efebfd899178bb96e62082b750d8aee5a22d24a65141ea430aa1e96e9120c034",
     "task1_domain_concurrency": {
       "path": "specifications/prompts/task1-domain-concurrency.md",
       "sha256": "90f1aa1c4dda9c7bd6c8ec5f07e78dc0e7fee5a7ea514d0a7eda6f8376f95367"
     },
     "task2_http_api": {
       "path": "specifications/prompts/task2-http-api.md",
-      "sha256": "7bbf8ae5e0e2ceff4e4fbf40d42a79d0bfd9f805fe4947d9abfc3040d88cabe9"
+      "sha256": "d01ff10daba534abd54a3cfb4883a9d7fa98376d96a9f6ad33d33bce7104aefd"
     },
     "task3_integration_readme": {
       "path": "specifications/prompts/task3-integration-readme.md",

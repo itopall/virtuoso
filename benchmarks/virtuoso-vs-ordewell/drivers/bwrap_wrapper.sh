@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # Fail-closed Bubblewrap (bwrap) sandbox wrapper for V2 benchmark candidates.
-# Masks /home, /tmp, /var, and /run so host SSH/auth files, Virtuoso core repo,
-# pilot stores, peer candidate workspaces, and external verifier suites are invisible.
+# Masks /home, /tmp, /var, and /run; clears all host environment variables via
+# --clearenv and sets only a strict minimal allowlist.
 # Never falls back to unsandboxed execution.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 WORKSPACE=""
+RO_WORKSPACE=0
 EGRESS_SOCK=""
 AUTH_FILE=""
 WORKDIR="/workspace"
@@ -14,7 +16,7 @@ EXTRA_RO_DIRS=()
 
 usage() {
   cat >&2 <<'EOF'
-Usage: bwrap_wrapper.sh --workspace <dir> [--egress-sock <sock>] [--auth-file <file>] [--ro-dir <dir>] -- <command...>
+Usage: bwrap_wrapper.sh --workspace <dir> [--ro-workspace] [--egress-sock <sock>] [--auth-file <file>] [--ro-dir <dir>] [--workdir <dir>] -- <command...>
 EOF
   exit 2
 }
@@ -25,6 +27,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || usage
       WORKSPACE="$2"
       shift 2
+      ;;
+    --ro-workspace)
+      RO_WORKSPACE=1
+      shift
       ;;
     --egress-sock)
       [[ $# -ge 2 ]] || usage
@@ -75,7 +81,7 @@ fi
 WORKSPACE_ABS="$(cd "$WORKSPACE" && pwd -P)"
 
 if [[ -n "$EGRESS_SOCK" && ! -S "$EGRESS_SOCK" ]]; then
-  echo "BLOCKED: required egress AF_UNIX socket not found: $EGRESS_SOCK" >&2
+  echo "BLOCKED_EGRESS_NOT_WIRED: required egress AF_UNIX socket not found: $EGRESS_SOCK" >&2
   exit 126
 fi
 
@@ -85,6 +91,13 @@ if [[ -n "$AUTH_FILE" && ! -f "$AUTH_FILE" ]]; then
 fi
 
 BWRAP_ARGS=(
+  --clearenv
+  --setenv PATH "/usr/local/bin:/usr/bin:/bin"
+  --setenv LANG "C.UTF-8"
+  --setenv LC_ALL "C.UTF-8"
+  --setenv HOME "/tmp/sandbox-home"
+  --setenv TMPDIR "/tmp"
+  --setenv PYTHONDONTWRITEBYTECODE "1"
   --unshare-net
   --unshare-pid
   --unshare-ipc
@@ -104,16 +117,25 @@ BWRAP_ARGS=(
   --ro-bind-try /etc/group /etc/group
   --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf
   --tmpfs /tmp
+  --dir /tmp/sandbox-home
   --tmpfs /home
   --tmpfs /var
   --tmpfs /run
   --dir /workspace
-  --bind "$WORKSPACE_ABS" /workspace
-  --chdir "$WORKDIR"
-  --setenv HOME /tmp/sandbox-home
-  --setenv TMPDIR /tmp
-  --setenv PYTHONDONTWRITEBYTECODE 1
 )
+
+if [[ "$RO_WORKSPACE" -eq 1 ]]; then
+  BWRAP_ARGS+=(--ro-bind "$WORKSPACE_ABS" /workspace)
+else
+  BWRAP_ARGS+=(--bind "$WORKSPACE_ABS" /workspace)
+fi
+
+BWRAP_ARGS+=(--chdir "$WORKDIR")
+
+HOST_HOME_ABS=""
+if [[ -n "${HOME:-}" && -d "${HOME:-}" ]]; then
+  HOST_HOME_ABS="$(cd "$HOME" && pwd -P)"
+fi
 
 for ro_dir in "${EXTRA_RO_DIRS[@]}"; do
   if [[ ! -d "$ro_dir" ]]; then
@@ -121,21 +143,39 @@ for ro_dir in "${EXTRA_RO_DIRS[@]}"; do
     exit 126
   fi
   ro_abs="$(cd "$ro_dir" && pwd -P)"
+  case "$ro_abs" in
+    /|/home|/tmp|/var|/run|/etc)
+      echo "BLOCKED: forbidden broad --ro-dir mount: $ro_abs" >&2
+      exit 126
+      ;;
+  esac
+  if [[ -n "$HOST_HOME_ABS" && "$ro_abs" == "$HOST_HOME_ABS" ]]; then
+    echo "BLOCKED: forbidden host home --ro-dir mount: $ro_abs" >&2
+    exit 126
+  fi
   BWRAP_ARGS+=(--ro-bind "$ro_abs" "$ro_abs")
 done
-
-if [[ -n "$EGRESS_SOCK" ]]; then
-  EGRESS_DIR="$(cd "$(dirname "$EGRESS_SOCK")" && pwd -P)"
-  EGRESS_ABS="$EGRESS_DIR/$(basename "$EGRESS_SOCK")"
-  BWRAP_ARGS+=(--bind "$EGRESS_ABS" /run/egress.sock)
-  BWRAP_ARGS+=(--setenv VIRTUOSO_EGRESS_SOCK /run/egress.sock)
-fi
 
 if [[ -n "$AUTH_FILE" ]]; then
   AUTH_DIR="$(cd "$(dirname "$AUTH_FILE")" && pwd -P)"
   AUTH_ABS="$AUTH_DIR/$(basename "$AUTH_FILE")"
   BWRAP_ARGS+=(--dir /run/auth --ro-bind "$AUTH_ABS" /run/auth/agent-auth.json)
   BWRAP_ARGS+=(--setenv VIRTUOSO_SANDBOX_AUTH_FILE /run/auth/agent-auth.json)
+fi
+
+if [[ -n "$EGRESS_SOCK" ]]; then
+  BRIDGE_SCRIPT="$SCRIPT_DIR/allowlist_proxy.py"
+  BRIDGE_PYTHON="$(command -v python3 || true)"
+  if [[ ! -f "$BRIDGE_SCRIPT" || -z "$BRIDGE_PYTHON" ]]; then
+    echo "BLOCKED_EGRESS_NOT_WIRED: allowlist_proxy.py or python3 unavailable for egress bridge" >&2
+    exit 126
+  fi
+  EGRESS_DIR="$(cd "$(dirname "$EGRESS_SOCK")" && pwd -P)"
+  EGRESS_ABS="$EGRESS_DIR/$(basename "$EGRESS_SOCK")"
+  BWRAP_ARGS+=(--bind "$EGRESS_ABS" /run/egress.sock)
+  BWRAP_ARGS+=(--ro-bind "$BRIDGE_SCRIPT" /run/egress_bridge.py)
+  BWRAP_ARGS+=(--setenv VIRTUOSO_EGRESS_SOCK /run/egress.sock)
+  exec bwrap "${BWRAP_ARGS[@]}" -- "$BRIDGE_PYTHON" -B /run/egress_bridge.py --bridge-unix /run/egress.sock -- "$@"
 fi
 
 exec bwrap "${BWRAP_ARGS[@]}" -- "$@"

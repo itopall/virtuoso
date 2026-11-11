@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.10
         uses: actions/setup-python@v5
@@ -51,18 +53,35 @@ jobs:
         working-directory: benchmarks/virtuoso-vs-ordewell/starter/stock-reserve-service
         run: python3 -B -m unittest discover -s tests -v
 
+      - name: Run allowlist proxy and bwrap security preflight checks
+        run: |
+          mkdir -p ci-reports
+          python3 -B benchmarks/virtuoso-vs-ordewell/drivers/allowlist_proxy.py --self-test > ci-reports/proxy-selftest.json
+          python3 -B benchmarks/virtuoso-vs-ordewell/drivers/preflight_security_check.py --json-out ci-reports/security-preflight.json
+
       - name: Run independent verifier self-test (negative + positive control)
         run: |
           mkdir -p ci-reports
           python3 -B benchmarks/virtuoso-vs-ordewell/verifier/verify_benchmark.py --self-test --json-out ci-reports/verifier-selftest.json
 
-      - name: Verify git diff whitespace cleanliness
-        run: git diff --check
+      - name: Verify PR diff whitespace cleanliness
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1...HEAD
+          else
+            git diff --check
+          fi
 
       - name: Upload sanitized CI verifier self-test report (bounded 14-day retention)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-v2-fixture-reports
-          path: ci-reports/verifier-selftest.json
+          path: |
+            ci-reports/verifier-selftest.json
+            ci-reports/security-preflight.json
+            ci-reports/proxy-selftest.json
           retention-days: 14
