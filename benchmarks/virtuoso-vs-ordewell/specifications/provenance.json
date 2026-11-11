@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "specification_status": "PARTIAL_RECOVERED_FROM_ISSUE_13",
+  "verbatim_task_prompts": {
+    "task1_domain_concurrency": {
+      "status": "MISSING",
+      "reported_sha256": "5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f",
+      "note": "Exact prompt bytes were stored in ephemeral /tmp workspace and lost on reboot. Summary requirements are documented in benchmark-spec.md from Issue #13."
+    },
+    "task2_http_api": {
+      "status": "NOT_FROZEN_OR_EXECUTED",
+      "reported_sha256": null
+    },
+    "task3_integration_readme": {
+      "status": "NOT_FROZEN_OR_EXECUTED",
+      "reported_sha256": null
+    }
+  },
+  "sources": [
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766085793",
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766440533",
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766901748",
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6767692689",
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6767920337"
+  ]
+}

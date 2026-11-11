@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "status": "MISSING",
+  "artifact_group": "tests",
+  "recovered_files": [],
+  "reconstructed": false,
+  "missing_suites": [
+    {
+      "name": "Task 1 Independent Quality Comparison Suite",
+      "expected_test_count": 21,
+      "sha256": null,
+      "last_known_ephemeral_path": "/tmp/analysis_task1",
+      "status": "MISSING",
+      "reported_results_summary": "Reported 21/21 PASS (Virtuoso) vs 18/21 PASS (Ordewell, 3 negative-stock failures) in Issue #13 #6771925551; now REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS.",
+      "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
+    },
+    {
+      "name": "External HTTP Black-Box Verifier Suite",
+      "expected_test_count": 25,
+      "sha256": null,
+      "last_known_ephemeral_path": "/tmp/benchmark-verifier",
+      "reported_files": [
+        "verify_suite.py",
+        "test_01_model_concurrency.py",
+        "test_02_http_api_boundary.py",
+        "test_03_system_integrity.py"
+      ],
+      "status": "MISSING",
+      "applicability_note": "24 HTTP tests were NOT_APPLICABLE to Task 1 (domain-only); Task 2/3 were never executed.",
+      "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
+    }
+  ],
+  "reason": "Neither the 21 independent Task 1 quality tests nor the 25 external HTTP verifier tests survived /tmp cleanup on reboot. Per operator instruction #6792589407, missing tests were NOT rewritten or presented as originals.",
+  "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
+}
