@@ -44,21 +44,32 @@ REQUIRED_V2_METRIC_KEYS = frozenset(
         "schema_version",
         "benchmark_version",
         "timestamp_utc",
+        "run_id",
         "system",
         "canonical",
         "execution_mode",
         "model_calls",
-        "run_id",
+        "stage",
         "task_key",
-        "starter_sha256",
+        "starter_tree_sha256",
         "prompt_sha256",
+        "agent_cli",
+        "agent_cli_version",
+        "model",
         "wall_clock_seconds",
         "agent_active_seconds",
+        "token_usage",
+        "cost_usd",
         "human_decisions_count",
         "retries_count",
+        "stage_transitions",
+        "review_status",
+        "parent_accepted_commit",
+        "snapshot_commit",
+        "verifier_report_summary",
+        "evidence_status",
         "sandbox_verified",
         "publish_authorized",
-        "verifier_summary",
     }
 )
 
@@ -69,7 +80,6 @@ def build_v2_metric_record(
     canonical: bool,
     run_id: str,
     task_key: str,
-    starter_sha256: str,
     prompt_sha256: str,
     wall_clock_seconds: float,
     agent_active_seconds: float,
@@ -77,7 +87,16 @@ def build_v2_metric_record(
     retries_count: int,
     sandbox_verified: bool,
     publish_authorized: bool,
-    verifier_summary: Dict[str, Any],
+    stage: Optional[str] = None,
+    starter_tree_sha256: Optional[str] = None,
+    starter_sha256: Optional[str] = None,
+    verifier_report_summary: Optional[Dict[str, Any]] = None,
+    verifier_summary: Optional[Dict[str, Any]] = None,
+    agent_cli: Optional[str] = None,
+    agent_cli_version: Optional[str] = None,
+    model: Optional[str] = None,
+    snapshot_commit: Optional[str] = None,
+    evidence_status: str = "MOCK_NO_LIVE_MODEL_CALLS",
     execution_mode: str = "dry_run",
     model_calls: int = 0,
     token_usage: Optional[Dict[str, Any]] = None,
@@ -87,19 +106,31 @@ def build_v2_metric_record(
     parent_accepted_commit: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build a sanitized V2 metric record separating mock/dry_run from live execution."""
+    """Build a sanitized V2 metric record aligned with v2-results-schema.json required_run_fields."""
+    resolved_starter = starter_tree_sha256 if starter_tree_sha256 is not None else starter_sha256
+    if resolved_starter is None:
+        raise ValueError("Either starter_tree_sha256 or starter_sha256 is required")
+    resolved_verifier = verifier_report_summary if verifier_report_summary is not None else verifier_summary
+    if resolved_verifier is None:
+        raise ValueError("Either verifier_report_summary or verifier_summary is required")
+    resolved_stage = stage or task_key
+
     record: Dict[str, Any] = {
         "schema_version": 2,
         "benchmark_version": "v2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
         "system": system,
         "canonical": canonical,
         "execution_mode": execution_mode,
         "model_calls": int(model_calls),
-        "run_id": run_id,
+        "stage": resolved_stage,
         "task_key": task_key,
-        "starter_sha256": starter_sha256,
+        "starter_tree_sha256": resolved_starter,
         "prompt_sha256": prompt_sha256,
+        "agent_cli": agent_cli,
+        "agent_cli_version": agent_cli_version,
+        "model": model,
         "wall_clock_seconds": round(float(wall_clock_seconds), 4),
         "agent_active_seconds": round(float(agent_active_seconds), 4),
         "token_usage": token_usage,
@@ -109,9 +140,11 @@ def build_v2_metric_record(
         "stage_transitions": list(stage_transitions or []),
         "review_status": review_status,
         "parent_accepted_commit": parent_accepted_commit,
+        "snapshot_commit": snapshot_commit,
+        "verifier_report_summary": resolved_verifier,
+        "evidence_status": evidence_status,
         "sandbox_verified": bool(sandbox_verified),
         "publish_authorized": bool(publish_authorized),
-        "verifier_summary": verifier_summary,
     }
     if extra:
         record["extra"] = extra

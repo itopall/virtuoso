@@ -31,6 +31,7 @@ for p in (str(REPO_ROOT), str(DRIVERS_DIR), str(VERIFIER_DIR)):
 import allowlist_proxy  # noqa: E402
 import metrics_collector  # noqa: E402
 import ordewell_driver  # noqa: E402
+import preflight_security_check  # noqa: E402
 import self_test_reference  # noqa: E402
 import verify_benchmark  # noqa: E402
 import virtuoso_driver  # noqa: E402
@@ -502,7 +503,13 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                     "sess-neg-1": {"changed_files": ["stock_reserve/models.py"]},
                     "sess-unheld": {"changed_files": ["stock_reserve/models.py"]},
                     "sess-scope": {"changed_files": ["stock_reserve/models.py", "stock_reserve/server.py"]},
-                    "sess-clean": {"changed_files": ["stock_reserve/models.py", "tests/test_models.py"]},
+                    "sess-clean": {
+                        "changed_files": [
+                            "stock_reserve/models.py",
+                            "tests/test_models.py",
+                            "tests/test_starter.py",
+                        ]
+                    },
                 },
             }
 
@@ -666,6 +673,8 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual([r["task_key"] for r in pending_lines], ["task1", "task2", "task3"])
                 self.assertEqual(pending_lines[1]["parent_accepted_commit"], c1)
                 self.assertEqual(pending_lines[2]["parent_accepted_commit"], c2)
+                self.assertTrue(all(r["sandbox_verified"] is True for r in pending_lines))
+                self.assertFalse(blocked_lines[0]["sandbox_verified"])
                 self.assertTrue(all(r["execution_mode"] == "mock_integration" and r["model_calls"] == 0 for r in clean_lines))
             finally:
                 httpd.shutdown()
@@ -699,10 +708,14 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
             ws.mkdir()
             lock_file = ws / "grandchild.lock"
             ready_file = ws / "grandchild.ready"
+            runtime_ro_args = preflight_security_check.build_ro_dir_args(
+                preflight_security_check.collect_runtime_ro_dirs([sys.executable], ws)
+            )
             cmd = [
                 str(DRIVERS_DIR / "bwrap_wrapper.sh"),
                 "--workspace",
                 str(ws),
+                *runtime_ro_args,
                 "--",
                 sys.executable,
                 "-B",
@@ -729,6 +742,394 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 # Non-blocking flock MUST succeed immediately if grandchild was killed on timeout.
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def test_ordewell_boundary_negative_errors_and_crosschecks(self) -> None:
+        """MEDIUM-1 regression: connection refused, 5xx, timeout, missing tasks, unknown ID, diff mismatch, stop failure."""
+        with tempfile.TemporaryDirectory(prefix="ordewell-neg-errors-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            shutil.copytree(STARTER_DIR, ws, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            base_commit = _init_git_repo(ws)
+
+            guard = ordewell_driver.StageGateGuard(root / "gate.json")
+            guard.authorize_stage(stage="task1", operator_token="tok-neg", base_commit=base_commit)
+            metrics_path = root / "neg_metrics.jsonl"
+
+            # 1. Connection refused -> structured BLOCKED (never unhandled ConnectionRefusedError)
+            probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe_sock.bind(("127.0.0.1", 0))
+            closed_port = probe_sock.getsockname()[1]
+            probe_sock.close()
+
+            b_refused = ordewell_driver.OrdewellOrchestrationBoundary(
+                workspace=ws,
+                guard=guard,
+                daemon_url=f"http://127.0.0.1:{closed_port}",
+                session_id="sess-refused",
+                metrics_path=metrics_path,
+            )
+            r_refused = b_refused.execute_bounded_stage("task1", goal="Stage 1")
+            self.assertEqual(r_refused["overall_status"], "BLOCKED")
+            self.assertEqual(r_refused["exit_code"], 1)
+            self.assertFalse(r_refused["stop_issued"])
+
+            # Mock daemon with configurable fault injection
+            fault_state = {
+                "mode": "ok",
+                "requests": [],
+                "stops": [],
+                "sessions": {
+                    "sess-missing-tasks": {"active_stage": "task1"},
+                    "sess-empty-tasks": {"active_stage": "task1", "tasks": []},
+                    "sess-unknown-id": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task_plan_9f8e7d6c5b4a", "status": "queued"},
+                            {"id": "uuid-2222-3333", "status": "running"},
+                        ],
+                    },
+                    "sess-ok": {
+                        "active_stage": "task1",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "queued"},
+                            {"id": "task2", "stage": "task2", "status": "held"},
+                        ],
+                    },
+                    "sess-autoprog": {
+                        "active_stage": "task2",
+                        "tasks": [
+                            {"id": "task1", "stage": "task1", "status": "completed"},
+                            {"id": "task2", "stage": "task2", "status": "running"},
+                        ],
+                    },
+                },
+                "diffs": {
+                    "sess-ok": {"changed_files": ["stock_reserve/models.py"]},
+                },
+            }
+
+            class _FaultyDaemonHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+                def _send_json(self, status: int, payload: dict) -> None:
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def _read_json(self) -> dict:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    return json.loads(raw.decode("utf-8"))
+
+                def do_GET(self) -> None:  # noqa: N802
+                    parsed = urllib.parse.urlparse(self.path)
+                    parts = parsed.path.strip("/").split("/")
+                    fault_state["requests"].append(("GET", parsed.path))
+                    if len(parts) == 3 and parts[:2] == ["api", "sessions"]:
+                        sid = urllib.parse.unquote(parts[2])
+                        if fault_state["mode"] == "timeout_post_dispatch" and any(
+                            r[0] == "POST" and r[1].endswith("/execute-command") for r in fault_state["requests"]
+                        ):
+                            time.sleep(0.5)
+                        self._send_json(200, fault_state["sessions"][sid])
+                        return
+                    if len(parts) == 5 and parts[:2] == ["api", "plans"] and parts[3:] == ["isolation", "diff"]:
+                        sid = urllib.parse.unquote(parts[2])
+                        if fault_state["mode"] == "500_on_diff":
+                            self._send_json(500, {"error": "internal diff failure"})
+                            return
+                        self._send_json(200, fault_state["diffs"][sid])
+                        return
+                    self._send_json(404, {"error": "unknown"})
+
+                def do_POST(self) -> None:  # noqa: N802
+                    parsed = urllib.parse.urlparse(self.path)
+                    parts = parsed.path.strip("/").split("/")
+                    payload = self._read_json()
+                    fault_state["requests"].append(("POST", parsed.path))
+                    sid = urllib.parse.unquote(parts[2])
+                    if parts[3] == "generate":
+                        if fault_state["mode"] == "500_on_generate":
+                            self._send_json(503, {"error": "daemon unavailable"})
+                            return
+                        self._send_json(200, {"sessionId": sid, "status": "planned"})
+                        return
+                    if parts[3] == "execute-command":
+                        self._send_json(200, {"sessionId": sid, "command": payload.get("command")})
+                        return
+                    if parts[3] == "stop":
+                        fault_state["stops"].append(sid)
+                        if fault_state["mode"] == "stop_500":
+                            self._send_json(500, {"error": "stop failed"})
+                            return
+                        self._send_json(200, {"sessionId": sid, "stopped": True})
+                        return
+                    self._send_json(404, {"error": "unknown"})
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FaultyDaemonHandler)
+            daemon_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thr.start()
+
+            try:
+                # 2a. 5xx on generate_plan -> structured BLOCKED without unhandled exception
+                fault_state["mode"] = "500_on_generate"
+                b_gen500 = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws, guard=guard, daemon_url=daemon_url, session_id="sess-ok", metrics_path=metrics_path
+                )
+                r_gen500 = b_gen500.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_gen500["overall_status"], "BLOCKED")
+                self.assertEqual(r_gen500["exit_code"], 1)
+                self.assertFalse(r_gen500["stop_issued"])
+
+                # 2b. 5xx on review_run_diff AFTER execute_command -> best-effort stop_execution + BLOCKED
+                fault_state["mode"] = "500_on_diff"
+                fault_state["stops"].clear()
+                b_diff500 = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws, guard=guard, daemon_url=daemon_url, session_id="sess-ok", metrics_path=metrics_path
+                )
+                r_diff500 = b_diff500.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_diff500["overall_status"], "BLOCKED")
+                self.assertEqual(r_diff500["exit_code"], 1)
+                self.assertTrue(r_diff500["stop_issued"])
+                self.assertIn("sess-ok", fault_state["stops"])
+
+                # 3. Timeout after execute_command -> best-effort stop_execution + BLOCKED
+                fault_state["mode"] = "timeout_post_dispatch"
+                fault_state["requests"].clear()
+                fault_state["stops"].clear()
+                b_timeout = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-ok",
+                    timeout_seconds=0.15,
+                    metrics_path=metrics_path,
+                )
+                r_timeout = b_timeout.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_timeout["overall_status"], "BLOCKED")
+                self.assertEqual(r_timeout["exit_code"], 1)
+                self.assertTrue(r_timeout["stop_issued"])
+                self.assertIn("sess-ok", fault_state["stops"])
+
+                # 4. Missing or empty tasks list -> fail-closed BLOCKED + stop
+                fault_state["mode"] = "ok"
+                for sid in ("sess-missing-tasks", "sess-empty-tasks"):
+                    fault_state["stops"].clear()
+                    b_miss = ordewell_driver.OrdewellOrchestrationBoundary(
+                        workspace=ws, guard=guard, daemon_url=daemon_url, session_id=sid, metrics_path=metrics_path
+                    )
+                    r_miss = b_miss.execute_bounded_stage("task1", goal="Stage 1")
+                    self.assertEqual(r_miss["overall_status"], "BLOCKED")
+                    self.assertEqual(r_miss["exit_code"], 1)
+                    self.assertTrue(r_miss["stop_issued"])
+                    self.assertIn("missing_tasks_list", r_miss["reason"])
+
+                # 5. Unknown UUID/hash task IDs without 'stage' -> fail-closed BLOCKED + stop
+                fault_state["stops"].clear()
+                b_unk = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-unknown-id",
+                    metrics_path=metrics_path,
+                )
+                r_unk = b_unk.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_unk["overall_status"], "BLOCKED")
+                self.assertEqual(r_unk["exit_code"], 1)
+                self.assertTrue(r_unk["stop_issued"])
+                self.assertIn("unknown_task_id", r_unk["reason"])
+
+                # 6a. Changed-files mismatch: disk modified models.py + test_models.py, daemon reported only models.py
+                (ws / "stock_reserve" / "models.py").write_text("# modified models\n", encoding="utf-8")
+                (ws / "tests" / "test_models.py").write_text("# new test\n", encoding="utf-8")
+                fault_state["stops"].clear()
+                b_mismatch = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws, guard=guard, daemon_url=daemon_url, session_id="sess-ok", metrics_path=metrics_path
+                )
+                r_mismatch = b_mismatch.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_mismatch["overall_status"], "BLOCKED")
+                self.assertEqual(r_mismatch["exit_code"], 1)
+                self.assertTrue(r_mismatch["stop_issued"])
+                self.assertEqual(r_mismatch["mismatch"]["disk_only"], ["tests/test_models.py"])
+
+                # 6b. Disk out-of-scope edit hidden by daemon diff -> caught by real git status cross-check
+                (ws / "tests" / "test_models.py").unlink()
+                (ws / "stock_reserve" / "server.py").write_text("# out of scope edit\n", encoding="utf-8")
+                r_hidden_scope = b_mismatch.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_hidden_scope["overall_status"], "BLOCKED")
+                self.assertEqual(r_hidden_scope["exit_code"], 1)
+                self.assertTrue(r_hidden_scope["stop_issued"])
+                self.assertEqual(r_hidden_scope["violations"], ["stock_reserve/server.py"])
+
+                # 7. stop_execution failure (HTTP 500 on /stop) -> structured non-zero error with stop_issued=False & stop_error
+                fault_state["mode"] = "stop_500"
+                b_stop_fail = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-autoprog",
+                    metrics_path=metrics_path,
+                )
+                r_stop_fail = b_stop_fail.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_stop_fail["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+                self.assertEqual(r_stop_fail["exit_code"], 1)
+                self.assertFalse(r_stop_fail["stop_issued"])
+                self.assertIn("stop_error", r_stop_fail)
+
+                # Confirm error-path metrics were written with sandbox_verified=False and full schema fields
+                schema = json.loads(
+                    (BENCHMARK_ROOT / "results" / "v2-results-schema.json").read_text(encoding="utf-8")
+                )
+                req_fields = set(schema["required_run_fields"])
+                records = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines()]
+                self.assertGreaterEqual(len(records), 7)
+                for rec in records:
+                    self.assertTrue(req_fields.issubset(rec.keys()), f"Missing schema fields: {req_fields - rec.keys()}")
+                    self.assertFalse(rec["sandbox_verified"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_sandbox_runtime_mounts_workdir_auth_and_metric_schema_alignment(self) -> None:
+        """HIGH-1/MEDIUM-2/LOW-1 regressions: non-/usr Python/shebang prefix, dot-dot/symlink rejection, auth preflight alignment, schema."""
+        if not _bwrap_supported():
+            self.fail("BLOCKED: bwrap required for sandbox runtime & traversal regression tests")
+
+        with tempfile.TemporaryDirectory(prefix="v2-sandbox-reg-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            ws.mkdir()
+
+            # 1. Non-/usr Python runtime prefix (simulates /opt/hostedtoolcache or venv/pyenv/conda layout) + shebang script
+            fake_prefix = root / "opt-python-prefix"
+            (fake_prefix / "bin").mkdir(parents=True)
+            (fake_prefix / "lib" / "python3.10").mkdir(parents=True)
+            (fake_prefix / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            fake_py = fake_prefix / "bin" / "python3"
+            fake_py.symlink_to(Path(sys.executable).resolve())
+
+            script_dir = root / "cli-bin"
+            script_dir.mkdir()
+            shebang_cli = script_dir / "custom_tool"
+            shebang_cli.write_text(
+                f"#!{fake_py} -B\nimport os, sys\nprint('PREFIX_SHEBANG_OK:' + sys.executable)\n",
+                encoding="utf-8",
+            )
+            shebang_cli.chmod(0o755)
+
+            ro_dirs = preflight_security_check.collect_runtime_ro_dirs([str(shebang_cli)], ws)
+            self.assertIn(fake_prefix, ro_dirs)
+            self.assertIn(script_dir, ro_dirs)
+
+            runner = virtuoso_driver.SandboxedProcessRunner(DRIVERS_DIR / "bwrap_wrapper.sh")
+            res = runner.run([str(shebang_cli)], actor="codex", cwd=ws, timeout_seconds=10.0)
+            self.assertTrue(res.success, res.stderr + res.stdout)
+            self.assertIn("PREFIX_SHEBANG_OK:", res.stdout)
+            self.assertTrue(runner.last_exec_sandbox_verified)
+
+            # 2. --workdir dot-dot traversal and workspace symlink escape rejected fail-closed
+            bad_wd = subprocess.run(
+                [str(DRIVERS_DIR / "bwrap_wrapper.sh"), "--workspace", str(ws), "--workdir", "/workspace/../tmp", "--", "/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertNotEqual(bad_wd.returncode, 0)
+            self.assertIn("BLOCKED", bad_wd.stderr)
+
+            (ws / "link_out").symlink_to("/tmp")
+            bad_wd_link = subprocess.run(
+                [str(DRIVERS_DIR / "bwrap_wrapper.sh"), "--workspace", str(ws), "--workdir", "/workspace/link_out", "--", "/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertNotEqual(bad_wd_link.returncode, 0)
+            self.assertIn("BLOCKED", bad_wd_link.stderr)
+            (ws / "link_out").unlink()
+
+            # 3. Forbidden --ro-dir mounts (/, /opt, $HOME, symlink to $HOME) fail closed
+            home_sym = root / "sym_home"
+            home_sym.symlink_to(Path.home())
+            for bad_ro in ("/", "/opt", str(Path.home()), str(home_sym)):
+                ro_res = subprocess.run(
+                    [str(DRIVERS_DIR / "bwrap_wrapper.sh"), "--workspace", str(ws), "--ro-dir", bad_ro, "--", "/bin/true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertNotEqual(ro_res.returncode, 0, f"Expected BLOCKED for --ro-dir {bad_ro}")
+                self.assertIn("BLOCKED", ro_res.stderr)
+
+            # 4. Symlink auth file and auth file inside workspace rejected fail-closed
+            real_auth = root / "iso_auth.json"
+            real_auth.write_text('{"token":"iso"}\n', encoding="utf-8")
+            sym_auth = root / "sym_auth.json"
+            sym_auth.symlink_to(real_auth)
+            ws_auth = ws / "ws_auth.json"
+            ws_auth.write_text('{"token":"bad"}\n', encoding="utf-8")
+
+            for auth_flag in ("--auth-file", "--codex-auth-file", "--claude-auth-file"):
+                for bad_auth in (sym_auth, ws_auth):
+                    ares = subprocess.run(
+                        [
+                            str(DRIVERS_DIR / "bwrap_wrapper.sh"),
+                            "--workspace",
+                            str(ws),
+                            auth_flag,
+                            str(bad_auth),
+                            "--",
+                            "/bin/true",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                    )
+                    self.assertNotEqual(ares.returncode, 0)
+                    self.assertIn("BLOCKED", ares.stderr)
+
+            # 5. run_preflight MUST NOT report READY with only OPENAI_API_KEY / ANTHROPIC_API_KEY
+            old_env = dict(os.environ)
+            try:
+                for k in (
+                    "VIRTUOSO_BENCHMARK_AUTH_FILE",
+                    "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE",
+                    "ORDEWELL_BENCHMARK_AUTH_FILE",
+                    "ORDEWELL_BENCHMARK_CLAUDE_AUTH_FILE",
+                ):
+                    os.environ.pop(k, None)
+                os.environ["OPENAI_API_KEY"] = "sk-test-env-only-should-block-1234567890"
+                os.environ["ANTHROPIC_API_KEY"] = "sk-ant-env-only-should-block-1234567890"
+
+                v_pre = virtuoso_driver.run_preflight(require_live_auth=True)
+                v_checks = {c["id"]: c for c in v_pre["checks"]}
+                self.assertEqual(v_pre["overall_status"], "BLOCKED")
+                self.assertEqual(v_checks["auth_env"]["status"], "BLOCKED")
+                self.assertEqual(v_checks["anthropic_auth_env"]["status"], "BLOCKED")
+
+                o_pre = ordewell_driver.run_preflight(require_live_env=True)
+                o_checks = {c["id"]: c for c in o_pre["checks"]}
+                self.assertEqual(o_pre["overall_status"], "BLOCKED")
+                self.assertEqual(o_checks["auth_env"]["status"], "BLOCKED")
+                self.assertEqual(o_checks["claude_auth_env"]["status"], "BLOCKED")
+
+                # Symlink auth file in VIRTUOSO_BENCHMARK_AUTH_FILE also blocked
+                os.environ["VIRTUOSO_BENCHMARK_AUTH_FILE"] = str(sym_auth)
+                os.environ["VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE"] = str(sym_auth)
+                v_sym = virtuoso_driver.run_preflight(require_live_auth=True)
+                v_sym_checks = {c["id"]: c for c in v_sym["checks"]}
+                self.assertEqual(v_sym_checks["auth_env"]["status"], "BLOCKED")
+                self.assertEqual(v_sym_checks["anthropic_auth_env"]["status"], "BLOCKED")
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
 
 
 if __name__ == "__main__":

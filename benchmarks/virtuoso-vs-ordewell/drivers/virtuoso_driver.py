@@ -46,11 +46,9 @@ if str(DRIVERS_DIR) not in sys.path:
     sys.path.insert(0, str(DRIVERS_DIR))
 
 from metrics_collector import append_v2_metric, build_v2_metric_record, redact_payload  # noqa: E402
+from preflight_security_check import collect_runtime_ro_dirs, validate_isolated_auth_file  # noqa: E402
 from virtuoso.core.models import ExecutionResult  # noqa: E402
 from virtuoso.process import ProcessControl, ProcessRunner  # noqa: E402
-
-_SYSTEM_RO_PREFIXES = ("/usr", "/bin", "/lib", "/lib64")
-_FORBIDDEN_RO_DIRS = frozenset({"/", "/home", "/tmp", "/var", "/run", "/etc"})
 
 
 def _sha256_file(path: Path) -> str:
@@ -69,19 +67,6 @@ def compute_tree_sha256(root: Path) -> str:
         hasher.update(rel.encode("utf-8") + b"\0")
         hasher.update(hashlib.sha256(path.read_bytes()).digest())
     return hasher.hexdigest()
-
-
-def _is_under_system_prefix(path: Path) -> bool:
-    s = str(path)
-    return any(s == p or s.startswith(p + "/") for p in _SYSTEM_RO_PREFIXES)
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 class SandboxedProcessRunner(ProcessRunner):
@@ -112,39 +97,17 @@ class SandboxedProcessRunner(ProcessRunner):
         self.claude_auth_file = Path(claude_auth_file).resolve() if claude_auth_file is not None else None
         self.require_egress_on_exec = require_egress_on_exec
         self.require_auth_on_exec = require_auth_on_exec
+        self.last_exec_sandbox_verified: bool = False
+        self.sandbox_exec_count: int = 0
 
     def _collect_ro_dirs(self, argv: Sequence[str], ws: Path) -> List[Path]:
-        seen: set[Path] = set()
-        ordered: List[Path] = []
-        home_abs = Path.home().resolve()
-
-        def _maybe_add(candidate: Path) -> None:
-            resolved = candidate.resolve()
-            if resolved in seen:
-                return
-            if str(resolved) in _FORBIDDEN_RO_DIRS or resolved == home_abs:
-                return
-            if _is_under_system_prefix(resolved) or _is_within(resolved, ws):
-                return
-            if resolved.is_dir():
-                seen.add(resolved)
-                ordered.append(resolved)
-
-        for d in self.ro_dirs:
-            _maybe_add(d)
-
-        if argv:
-            exe_raw = str(argv[0])
-            exe_path = Path(exe_raw) if os.sep in exe_raw else (Path(shutil.which(exe_raw) or "") if shutil.which(exe_raw) else None)
-            if exe_path is not None and exe_path.exists():
-                _maybe_add(exe_path.parent)
-                _maybe_add(exe_path.resolve().parent)
-            node_bin = shutil.which("node")
-            if node_bin:
-                _maybe_add(Path(node_bin).parent)
-                _maybe_add(Path(node_bin).resolve().parent)
-
-        return ordered
+        return collect_runtime_ro_dirs(
+            argv,
+            ws,
+            extra_ro_dirs=self.ro_dirs,
+            include_node=True,
+            include_sys_executable=True,
+        )
 
     @staticmethod
     def _map_argv_to_sandbox(
@@ -262,14 +225,24 @@ class SandboxedProcessRunner(ProcessRunner):
                 error_type="egress_not_wired",
             )
         auth_flags = self._auth_flag_for_actor(actor)
-        if self.require_auth_on_exec and (not auth_flags or not Path(auth_flags[1]).is_file()):
-            return ExecutionResult(
-                success=False,
-                agent=actor,
-                exit_code=1,
-                stderr=f"BLOCKED_AUTH_MISSING: isolated auth file required for {actor}",
-                error_type="auth_missing",
-            )
+        if self.require_auth_on_exec:
+            if not auth_flags:
+                return ExecutionResult(
+                    success=False,
+                    agent=actor,
+                    exit_code=1,
+                    stderr=f"BLOCKED_AUTH_MISSING: isolated auth file required for {actor}",
+                    error_type="auth_missing",
+                )
+            auth_ok, _, auth_msg = validate_isolated_auth_file(auth_flags[1], workspace=Path(cwd))
+            if not auth_ok:
+                return ExecutionResult(
+                    success=False,
+                    agent=actor,
+                    exit_code=1,
+                    stderr=auth_msg,
+                    error_type="auth_invalid",
+                )
 
         ws = Path(cwd).resolve()
         wrapped = self.build_bwrap_argv(
@@ -280,7 +253,8 @@ class SandboxedProcessRunner(ProcessRunner):
             actor=actor,
             include_egress_and_auth=True,
         )
-        return super().run(
+        self.last_exec_sandbox_verified = False
+        res = super().run(
             wrapped,
             actor=actor,
             cwd=ws,
@@ -292,6 +266,15 @@ class SandboxedProcessRunner(ProcessRunner):
             max_stdout_bytes=max_stdout_bytes,
             max_stderr_bytes=max_stderr_bytes,
         )
+        stderr_clean = (res.stderr or "").lstrip()
+        if (
+            self.wrapper.is_file()
+            and res.exit_code != 126
+            and not stderr_clean.startswith(("bwrap:", "BLOCKED"))
+        ):
+            self.last_exec_sandbox_verified = True
+            self.sandbox_exec_count += 1
+        return res
 
 
 def build_v2_plan_payload(
@@ -518,33 +501,43 @@ def run_preflight(
         auth_file_env = os.environ.get("VIRTUOSO_BENCHMARK_AUTH_FILE", "").strip()
         openai_key_env = os.environ.get("OPENAI_API_KEY", "").strip()
         if auth_file_env:
-            if Path(auth_file_env).is_file():
-                add("auth_env", "PASS", "VIRTUOSO_BENCHMARK_AUTH_FILE verified (path present)")
+            auth_ok, _, auth_msg = validate_isolated_auth_file(auth_file_env)
+            if auth_ok:
+                add("auth_env", "PASS", "VIRTUOSO_BENCHMARK_AUTH_FILE verified (canonical isolated path)")
             else:
-                add("auth_env", "BLOCKED", "VIRTUOSO_BENCHMARK_AUTH_FILE points to missing file")
+                add("auth_env", "BLOCKED", f"VIRTUOSO_BENCHMARK_AUTH_FILE invalid: {auth_msg}")
         elif openai_key_env:
-            add("auth_env", "PASS", "OPENAI_API_KEY present in environment")
+            add(
+                "auth_env",
+                "BLOCKED",
+                "OPENAI_API_KEY alone is insufficient under bwrap --clearenv; set VIRTUOSO_BENCHMARK_AUTH_FILE",
+            )
         else:
             add(
                 "auth_env",
                 "BLOCKED",
-                "Missing isolated Codex auth (set VIRTUOSO_BENCHMARK_AUTH_FILE or OPENAI_API_KEY)",
+                "Missing isolated Codex auth (set VIRTUOSO_BENCHMARK_AUTH_FILE)",
             )
 
         claude_auth_file_env = os.environ.get("VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE", "").strip()
         anthropic_key_env = os.environ.get("ANTHROPIC_API_KEY", "").strip()
         if claude_auth_file_env:
-            if Path(claude_auth_file_env).is_file():
-                add("anthropic_auth_env", "PASS", "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE verified (path present)")
+            c_ok, _, c_msg = validate_isolated_auth_file(claude_auth_file_env)
+            if c_ok:
+                add("anthropic_auth_env", "PASS", "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE verified (canonical isolated path)")
             else:
-                add("anthropic_auth_env", "BLOCKED", "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE points to missing file")
+                add("anthropic_auth_env", "BLOCKED", f"VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE invalid: {c_msg}")
         elif anthropic_key_env:
-            add("anthropic_auth_env", "PASS", "ANTHROPIC_API_KEY present in environment")
+            add(
+                "anthropic_auth_env",
+                "BLOCKED",
+                "ANTHROPIC_API_KEY alone is insufficient under bwrap --clearenv; set VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE",
+            )
         else:
             add(
                 "anthropic_auth_env",
                 "BLOCKED",
-                "Missing isolated Anthropic/Claude auth for Task 2 (set VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE or ANTHROPIC_API_KEY)",
+                "Missing isolated Anthropic/Claude auth for Task 2 (set VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE)",
             )
 
         egress_sock_env = os.environ.get("VIRTUOSO_BENCHMARK_EGRESS_SOCK", "").strip()
@@ -1139,12 +1132,67 @@ class VirtuosoCanonicalOrchestrator:
         task_store = TaskStore(project_store)
         target_node = STAGE_TO_NODE[stage]
         target_task_id = meta["node_tasks"][target_node]
+        prompt_sha = _sha256_file(PROMPTS_DIR / STAGE_PROMPTS[stage])
+        effective_run_id = run_id or f"virtuoso-{self.execution_mode}-{stage}"
+        expected_agent = "claude-code" if stage == "task2" else "codex"
+        parent_accepted_commit: Optional[str] = None
+
+        def _emit_metric(
+            *,
+            outcome: str,
+            wall_seconds: float = 0.0,
+            agent_seconds: float = 0.0,
+            retries_count: int = 0,
+            transitions: Optional[List[Dict[str, Any]]] = None,
+            review_status: Optional[str] = None,
+            sandbox_verified: bool = False,
+            snapshot_commit: Optional[str] = None,
+            token_usage: Optional[Dict[str, Any]] = None,
+            agent_cli: Optional[str] = None,
+            agent_cli_version: Optional[str] = None,
+        ) -> None:
+            if metrics_out is None:
+                return
+            rec = build_v2_metric_record(
+                system="virtuoso",
+                canonical=True,
+                execution_mode=self.execution_mode,
+                model_calls=1 if self.execution_mode == "live" and outcome != "BLOCKED_REVIEW_NOT_ACCEPTED" and outcome != "BLOCKED_TASK_NOT_READY" else 0,
+                run_id=effective_run_id,
+                stage=stage,
+                task_key=target_node,
+                starter_tree_sha256=meta["starter_sha256"],
+                prompt_sha256=prompt_sha,
+                agent_cli=agent_cli or expected_agent,
+                agent_cli_version=agent_cli_version,
+                model=None,
+                wall_clock_seconds=wall_seconds,
+                agent_active_seconds=agent_seconds,
+                token_usage=token_usage,
+                cost_usd=None,
+                human_decisions_count=0,
+                retries_count=retries_count,
+                stage_transitions=transitions or [],
+                review_status=review_status,
+                parent_accepted_commit=parent_accepted_commit,
+                snapshot_commit=snapshot_commit,
+                verifier_report_summary={"status": outcome},
+                evidence_status=outcome if self.execution_mode == "live" else f"MOCK_{outcome}",
+                sandbox_verified=sandbox_verified,
+                publish_authorized=False,
+            )
+            append_v2_metric(metrics_out, rec)
 
         # Enforce canonical review acceptance prerequisite fail-closed before touching supervisor.
-        parent_accepted_commit: Optional[str] = None
         for prereq in STAGE_PREREQUISITES[stage]:
             rev = self._stage_review(meta, prereq)
             if rev is None or rev.status != ReviewStatus.ACCEPTED or not rev.snapshot_commit:
+                _emit_metric(
+                    outcome="BLOCKED_REVIEW_NOT_ACCEPTED",
+                    transitions=[{"to": "blocked_review_not_accepted", "gate": f"STAGE_PREREQUISITES[{stage}]"}],
+                    review_status="blocked",
+                    sandbox_verified=False,
+                )
                 return {
                     "schema_version": 2,
                     "system": "virtuoso",
@@ -1161,6 +1209,12 @@ class VirtuosoCanonicalOrchestrator:
         self.service.reconcile_plans()
         pre_state = task_store.get_task(target_task_id).state
         if pre_state.status != TaskStatus.QUEUED or pre_state.dependency_state != "ready":
+            _emit_metric(
+                outcome="BLOCKED_TASK_NOT_READY",
+                transitions=[{"to": "blocked_task_not_ready", "gate": "reconcile_plans"}],
+                review_status="blocked",
+                sandbox_verified=False,
+            )
             return {
                 "schema_version": 2,
                 "system": "virtuoso",
@@ -1175,10 +1229,21 @@ class VirtuosoCanonicalOrchestrator:
         t0 = time.monotonic()
         executed_count = self.supervisor.run_once()
         wall_seconds = time.monotonic() - t0
+        sandbox_verified = bool(self.agent_runner.last_exec_sandbox_verified)
 
         post_record = task_store.get_task(target_task_id)
         post_state = post_record.state
         if executed_count != 1 or post_state.status != TaskStatus.SUCCEEDED:
+            _emit_metric(
+                outcome="FAIL",
+                wall_seconds=wall_seconds,
+                agent_seconds=wall_seconds,
+                retries_count=max(0, post_state.attempt - 1),
+                transitions=[{"from": pre_state.status.value, "to": post_state.status.value, "gate": "supervisor.run_once"}],
+                review_status="failed",
+                sandbox_verified=sandbox_verified,
+                agent_cli=post_state.selected_agent or expected_agent,
+            )
             return {
                 "schema_version": 2,
                 "system": "virtuoso",
@@ -1198,6 +1263,17 @@ class VirtuosoCanonicalOrchestrator:
         snap = self.service.snapshot_workspace(self.PROJECT_NAME, workspace.workspace_id, principal=operator)
         reviews, review_issues = ReviewStore(project_store).scan(target_task_id)
         if review_issues or not reviews:
+            _emit_metric(
+                outcome="FAIL",
+                wall_seconds=wall_seconds,
+                agent_seconds=wall_seconds,
+                retries_count=max(0, post_state.attempt - 1),
+                transitions=[{"from": pre_state.status.value, "to": "missing_review", "gate": "snapshot_workspace"}],
+                review_status="failed",
+                sandbox_verified=sandbox_verified,
+                snapshot_commit=snap.commit,
+                agent_cli=post_state.selected_agent or expected_agent,
+            )
             return {
                 "schema_version": 2,
                 "system": "virtuoso",
@@ -1209,6 +1285,17 @@ class VirtuosoCanonicalOrchestrator:
             }
         review = max(reviews, key=lambda r: r.created_at)
         if review.status != ReviewStatus.PENDING or review.decision is not None:
+            _emit_metric(
+                outcome="FAIL",
+                wall_seconds=wall_seconds,
+                agent_seconds=wall_seconds,
+                retries_count=max(0, post_state.attempt - 1),
+                transitions=[{"from": pre_state.status.value, "to": review.status.value, "gate": "snapshot_workspace"}],
+                review_status=review.status.value,
+                sandbox_verified=sandbox_verified,
+                snapshot_commit=snap.commit,
+                agent_cli=post_state.selected_agent or expected_agent,
+            )
             return {
                 "schema_version": 2,
                 "system": "virtuoso",
@@ -1236,38 +1323,24 @@ class VirtuosoCanonicalOrchestrator:
             if s != stage and s not in STAGE_PREREQUISITES[stage]
         }
 
-        prompt_sha = _sha256_file(PROMPTS_DIR / STAGE_PROMPTS[stage])
         model_calls = 1 if self.execution_mode == "live" else 0
-        effective_run_id = run_id or f"virtuoso-{self.execution_mode}-{stage}"
         transitions = [
             {"from": pre_state.status.value, "to": "succeeded", "gate": "supervisor.run_once"},
             {"from": "succeeded", "to": review.status.value, "gate": "snapshot_workspace"},
         ]
 
-        if metrics_out is not None:
-            rec = build_v2_metric_record(
-                system="virtuoso",
-                canonical=True,
-                execution_mode=self.execution_mode,
-                model_calls=model_calls,
-                run_id=effective_run_id,
-                task_key=target_node,
-                starter_sha256=meta["starter_sha256"],
-                prompt_sha256=prompt_sha,
-                wall_clock_seconds=wall_seconds,
-                agent_active_seconds=agent_seconds,
-                token_usage=token_usage,
-                cost_usd=None,
-                human_decisions_count=0,
-                retries_count=max(0, post_state.attempt - 1),
-                stage_transitions=transitions,
-                review_status=review.status.value,
-                parent_accepted_commit=parent_accepted_commit,
-                sandbox_verified=True,
-                publish_authorized=False,
-                verifier_summary={"status": "not_run_inside_driver"},
-            )
-            append_v2_metric(metrics_out, rec)
+        _emit_metric(
+            outcome="not_run_inside_driver",
+            wall_seconds=wall_seconds,
+            agent_seconds=agent_seconds,
+            retries_count=max(0, post_state.attempt - 1),
+            transitions=transitions,
+            review_status=review.status.value,
+            sandbox_verified=sandbox_verified,
+            snapshot_commit=snap.commit,
+            token_usage=token_usage,
+            agent_cli=post_state.selected_agent or expected_agent,
+        )
 
         return {
             "schema_version": 2,
@@ -1306,7 +1379,7 @@ class VirtuosoCanonicalOrchestrator:
             "safety_invariants": {
                 "no_auto_accept": review.decision is None,
                 "no_publish": True,
-                "sandboxed_bwrap": True,
+                "sandboxed_bwrap": sandbox_verified,
                 "live_execution": self.execution_mode == "live",
             },
         }
@@ -1420,7 +1493,9 @@ def execute_live_run(
 
     codex_auth_raw = os.environ.get("VIRTUOSO_BENCHMARK_AUTH_FILE", "").strip()
     claude_auth_raw = os.environ.get("VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE", "").strip()
-    if not codex_auth_raw or not claude_auth_raw:
+    c_ok, codex_auth_path, c_msg = validate_isolated_auth_file(codex_auth_raw)
+    k_ok, claude_auth_path, k_msg = validate_isolated_auth_file(claude_auth_raw)
+    if not c_ok or not k_ok or codex_auth_path is None or claude_auth_path is None:
         return {
             "schema_version": 2,
             "system": "virtuoso",
@@ -1429,8 +1504,8 @@ def execute_live_run(
             "exit_code": 1,
             "model_calls": 0,
             "reason": (
-                "Inside bwrap --clearenv, isolated auth files (VIRTUOSO_BENCHMARK_AUTH_FILE and "
-                "VIRTUOSO_BENCHMARK_CLAUDE_AUTH_FILE) are required instead of host env keys."
+                "Inside bwrap --clearenv, valid non-symlink isolated auth files outside host credentials are required: "
+                f"codex=({c_msg}), claude=({k_msg})"
             ),
         }
 
@@ -1444,8 +1519,8 @@ def execute_live_run(
             codex_bin=resolved_codex,
             claude_bin=resolved_claude,
             egress_sock=egress_sock,
-            codex_auth_file=Path(codex_auth_raw),
-            claude_auth_file=Path(claude_auth_raw),
+            codex_auth_file=codex_auth_path,
+            claude_auth_file=claude_auth_path,
             timeout_seconds=timeout_seconds,
             require_egress=True,
             require_auth=True,

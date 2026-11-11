@@ -460,6 +460,10 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             parsed = json.loads(out.read_text(encoding="utf-8").strip())
             self.assertEqual(parsed["schema_version"], 2)
             self.assertEqual(parsed["benchmark_version"], "v2")
+            schema = json.loads((BENCHMARK_ROOT / "results" / "v2-results-schema.json").read_text(encoding="utf-8"))
+            required_fields = set(schema["required_run_fields"])
+            self.assertTrue(required_fields.issubset(parsed.keys()))
+            self.assertTrue(required_fields.issubset(metrics_collector.REQUIRED_V2_METRIC_KEYS))
 
     def test_bwrap_unsupported_fails_closed_not_silent_skip(self) -> None:
         """MEDIUM-6 regression: unsupported/broken bwrap MUST return BLOCKED exit 1."""
@@ -524,6 +528,8 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertIn("env_clearenv_isolation", sec_ids)
         self.assertIn("ro_workspace_probe_enforced", sec_ids)
         self.assertIn("egress_bridge_isolation", sec_ids)
+        self.assertIn("workdir_traversal_rejected", sec_ids)
+        self.assertIn("symlink_escape_rejected", sec_ids)
 
         # 2. bwrap_wrapper rejects forbidden broad --ro-dir mounts
         with tempfile.TemporaryDirectory(prefix="bwrap-ro-guard-") as tmp:

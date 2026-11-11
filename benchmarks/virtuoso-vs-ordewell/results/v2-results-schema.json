@@ -27,5 +27,13 @@
     "snapshot_commit",
     "verifier_report_summary",
     "evidence_status"
+  ],
+  "jsonl_event_additional_fields": [
+    "schema_version",
+    "benchmark_version",
+    "timestamp_utc",
+    "task_key",
+    "sandbox_verified",
+    "publish_authorized"
   ]
 }
