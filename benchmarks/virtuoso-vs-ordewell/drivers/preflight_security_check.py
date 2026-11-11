@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DRIVERS_DIR = Path(__file__).resolve().parent
@@ -22,6 +23,220 @@ BENCHMARK_ROOT = DRIVERS_DIR.parent
 REPO_ROOT = BENCHMARK_ROOT.parent.parent
 DEFAULT_WRAPPER = DRIVERS_DIR / "bwrap_wrapper.sh"
 DEFAULT_VERIFIER = BENCHMARK_ROOT / "verifier"
+
+_SYSTEM_RO_PREFIXES = ("/usr", "/bin", "/lib", "/lib64")
+_FORBIDDEN_RO_EXACT = frozenset(
+    {"/", "/home", "/tmp", "/var", "/run", "/etc", "/opt", "/root", "/boot", "/dev", "/proc", "/sys", "/mnt", "/media"}
+)
+_FORBIDDEN_HOME_DOTDIRS = (".ssh", ".codex", ".claude", ".gnupg", ".aws", ".kube", ".docker")
+_FORBIDDEN_HOME_DOTFILES = (".claude.json", ".netrc", ".npmrc")
+
+
+def _is_under_prefix(path: Path, prefix: str) -> bool:
+    s = str(path)
+    return s == prefix or s.startswith(prefix + "/")
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def is_forbidden_ro_dir(
+    resolved: Path,
+    ws_resolved: Optional[Path] = None,
+    home_abs: Optional[Path] = None,
+) -> bool:
+    """Return True if resolved directory must never be mounted via --ro-dir."""
+    s = str(resolved)
+    if s in _FORBIDDEN_RO_EXACT:
+        return True
+    if any(_is_under_prefix(resolved, p) for p in ("/etc", "/root", "/boot", "/dev", "/proc", "/sys", "/var/lib/virtuoso")):
+        return True
+    if ws_resolved is not None and (resolved == ws_resolved or _is_within(ws_resolved, resolved)):
+        return True
+    home = home_abs or Path.home().resolve()
+    if resolved == home:
+        return True
+    for dot in _FORBIDDEN_HOME_DOTDIRS:
+        if _is_within(resolved, home / dot):
+            return True
+    return False
+
+
+def validate_isolated_auth_file(
+    raw_path: str | Path,
+    *,
+    workspace: Optional[Path] = None,
+) -> Tuple[bool, Optional[Path], str]:
+    """Verify isolated auth file exists, is not a symlink, and resides outside host credentials/system paths."""
+    raw_str = str(raw_path).strip()
+    if not raw_str:
+        return False, None, "Empty isolated auth file path"
+    candidate = Path(raw_str)
+    if candidate.is_symlink():
+        return False, None, f"BLOCKED: isolated auth file must not be a symlink: {raw_str}"
+    if not candidate.exists():
+        return False, None, f"Isolated auth file not found: {raw_str}"
+    resolved = candidate.resolve()
+    if not resolved.is_file():
+        return False, None, f"Isolated auth file is not a regular file: {resolved}"
+
+    if workspace is not None and _is_within(resolved, workspace.resolve()):
+        return False, None, f"BLOCKED: isolated auth file must not reside inside workspace: {resolved}"
+
+    for sys_prefix in ("/etc", "/var/lib/virtuoso", "/root", "/proc", "/sys", "/dev", "/usr", "/bin", "/lib", "/lib64"):
+        if _is_under_prefix(resolved, sys_prefix):
+            return False, None, f"BLOCKED: isolated auth file in forbidden system path: {resolved}"
+
+    home = Path.home().resolve()
+    for dot in _FORBIDDEN_HOME_DOTDIRS:
+        if _is_within(resolved, home / dot):
+            return False, None, f"BLOCKED: isolated auth file must reside outside host {dot}: {resolved}"
+    for dotfile in _FORBIDDEN_HOME_DOTFILES:
+        if resolved == (home / dotfile):
+            return False, None, f"BLOCKED: isolated auth file must not be host {dotfile}: {resolved}"
+
+    return True, resolved, "Isolated auth file verified"
+
+
+def _looks_like_runtime_prefix(prefix: Path) -> bool:
+    """True when prefix is a narrow Python/Node/venv/pyenv/conda runtime root."""
+    if (prefix / "pyvenv.cfg").is_file() or (prefix / "conda-meta").is_dir():
+        return True
+    lib_dir = prefix / "lib"
+    if lib_dir.is_dir():
+        if (lib_dir / "node_modules").is_dir() or (prefix / "include" / "node").is_dir():
+            return True
+        try:
+            for entry in lib_dir.iterdir():
+                if entry.name.startswith(("python", "libpython", "libnode")):
+                    return True
+        except OSError:
+            return False
+    return False
+
+
+def _parse_shebang_interpreters(exe_path: Path) -> List[Path]:
+    """Extract interpreter path(s) from a script shebang if present."""
+    if not exe_path.is_file():
+        return []
+    try:
+        with exe_path.open("rb") as fh:
+            head = fh.read(256)
+    except OSError:
+        return []
+    if not head.startswith(b"#!"):
+        return []
+    first_line = head.splitlines()[0][2:].decode("utf-8", errors="ignore").strip()
+    if not first_line:
+        return []
+    try:
+        tokens = shlex.split(first_line)
+    except ValueError:
+        tokens = first_line.split()
+    if not tokens:
+        return []
+    interp = Path(tokens[0])
+    out: List[Path] = [interp]
+    if interp.name == "env":
+        for tok in tokens[1:]:
+            if tok.startswith("-"):
+                continue
+            found = shutil.which(tok)
+            if found:
+                out.append(Path(found))
+            if tok.startswith("python"):
+                out.append(Path(sys.executable))
+            break
+    return out
+
+
+def collect_runtime_ro_dirs(
+    argv: Sequence[str],
+    ws: Path,
+    *,
+    extra_ro_dirs: Sequence[Path] = (),
+    include_node: bool = False,
+    include_sys_executable: bool = True,
+) -> List[Path]:
+    """Collect narrow, safe non-/usr runtime directories (venv/pyenv/conda/hostedtoolcache/Node/shebang)."""
+    ws_resolved = Path(ws).resolve()
+    home_abs = Path.home().resolve()
+    seen: set[Path] = set()
+    ordered: List[Path] = []
+
+    def _maybe_add(candidate: Path) -> None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved in seen or not resolved.is_dir():
+            return
+        if any(_is_under_prefix(resolved, p) for p in _SYSTEM_RO_PREFIXES):
+            return
+        if _is_within(resolved, ws_resolved):
+            return
+        if is_forbidden_ro_dir(resolved, ws_resolved=ws_resolved, home_abs=home_abs):
+            return
+        seen.add(resolved)
+        ordered.append(resolved)
+
+    def _add_exe_and_runtime(exe_candidate: Path, *, inspect_shebang: bool = False) -> None:
+        variants: List[Path] = [exe_candidate]
+        try:
+            resolved_exe = exe_candidate.resolve()
+            if resolved_exe != exe_candidate:
+                variants.append(resolved_exe)
+        except OSError:
+            resolved_exe = exe_candidate
+
+        for variant in variants:
+            parent = variant.parent
+            if not parent.is_dir():
+                continue
+            if parent.name == "bin" and _looks_like_runtime_prefix(parent.parent):
+                _maybe_add(parent.parent)
+            else:
+                _maybe_add(parent)
+
+        if inspect_shebang:
+            for interp in _parse_shebang_interpreters(resolved_exe):
+                _add_exe_and_runtime(interp, inspect_shebang=False)
+
+    for d in extra_ro_dirs:
+        _maybe_add(Path(d))
+
+    if argv:
+        exe_raw = str(argv[0])
+        exe_path: Optional[Path]
+        if os.sep in exe_raw:
+            exe_path = Path(exe_raw)
+        else:
+            located = shutil.which(exe_raw)
+            exe_path = Path(located) if located else None
+        if exe_path is not None and (exe_path.exists() or exe_path.is_symlink()):
+            _add_exe_and_runtime(exe_path, inspect_shebang=True)
+
+    if include_sys_executable and sys.executable:
+        _add_exe_and_runtime(Path(sys.executable), inspect_shebang=False)
+
+    if include_node:
+        node_bin = shutil.which("node")
+        if node_bin:
+            _add_exe_and_runtime(Path(node_bin), inspect_shebang=False)
+
+    return ordered
+
+
+def build_ro_dir_args(ro_dirs: Sequence[Path]) -> List[str]:
+    args: List[str] = []
+    for d in ro_dirs:
+        args.extend(["--ro-dir", str(d)])
+    return args
 
 _USERNS_BLOCKED_MARKERS = (
     "setting up uid map",
@@ -174,11 +389,14 @@ def run_security_checks(
         env["VIRTUOSO_SENTINEL_SECRET"] = "sentinel-secret"
         env["PATH"] = f"/tmp/sentinel-host-bin:{env.get('PATH', '')}"
 
+        runtime_ro_args = build_ro_dir_args(collect_runtime_ro_dirs([sys.executable], ws))
+
         sandbox_res = subprocess.run(
             [
                 str(wrapper_path),
                 "--workspace",
                 str(ws),
+                *runtime_ro_args,
                 "--",
                 sys.executable,
                 "-B",
@@ -250,6 +468,7 @@ def run_security_checks(
                 "--workspace",
                 str(ws),
                 "--ro-workspace",
+                *runtime_ro_args,
                 "--",
                 sys.executable,
                 "-B",
@@ -269,7 +488,142 @@ def run_security_checks(
         egress_ok, egress_detail = _verify_sandbox_egress_bridge(wrapper_path, ws, tmp_path)
         record("egress_bridge_isolation", "PASS" if egress_ok else "FAIL", egress_detail)
 
-    # 6. Offline allowlist proxy self-test
+        # 6. Forbidden --ro-dir credential mounts must fail closed
+        forbidden_candidates = [
+            ("home_dir", home_dir),
+            ("ssh_ro_dir", home_dir / ".ssh"),
+            ("codex_ro_dir", home_dir / ".codex"),
+            ("claude_ro_dir", home_dir / ".claude"),
+            ("pilot_ro_dir", Path("/var/lib/virtuoso")),
+        ]
+        rejected_all = True
+        rejection_details: List[str] = []
+        for label, target in forbidden_candidates:
+            if not target.exists():
+                continue
+            bad_res = subprocess.run(
+                [str(wrapper_path), "--workspace", str(ws), "--ro-dir", str(target), "--", "/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            if bad_res.returncode == 0 or "BLOCKED" not in bad_res.stderr:
+                rejected_all = False
+                rejection_details.append(f"{label}:rc={bad_res.returncode}")
+        record(
+            "forbidden_ro_dir_rejected",
+            "PASS" if rejected_all else "FAIL",
+            "All forbidden host/credential --ro-dir mounts rejected fail-closed"
+            if rejected_all
+            else f"Unblocked mounts: {rejection_details}",
+        )
+
+        # 7. Isolated --codex-auth-file mounts read-only without exposing host ~/.codex
+        iso_auth = tmp_path / "isolated_codex_auth.json"
+        iso_auth.write_text('{"token": "isolated-only"}\n', encoding="utf-8")
+        auth_probe = (
+            "import json, os\n"
+            "p = '/tmp/sandbox-home/.codex/auth.json'\n"
+            "r = '/run/auth/codex-auth.json'\n"
+            "ro_ok = False\n"
+            "try:\n"
+            "    open(p, 'w').write('x')\n"
+            "except OSError:\n"
+            "    ro_ok = True\n"
+            "print(json.dumps({'codex_auth_present': os.path.isfile(p) and os.path.isfile(r), 'ro_ok': ro_ok}))\n"
+        )
+        auth_res = subprocess.run(
+            [
+                str(wrapper_path),
+                "--workspace",
+                str(ws),
+                "--codex-auth-file",
+                str(iso_auth),
+                *runtime_ro_args,
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                auth_probe,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        auth_ok = False
+        if auth_res.returncode == 0:
+            auth_payload = json.loads(auth_res.stdout.strip())
+            auth_ok = bool(auth_payload.get("codex_auth_present") and auth_payload.get("ro_ok"))
+        record(
+            "isolated_auth_file_ro_mount",
+            "PASS" if auth_ok else "FAIL",
+            "Isolated --codex-auth-file mounted read-only at sandbox CODEX_HOME"
+            if auth_ok
+            else f"rc={auth_res.returncode} err={auth_res.stderr.strip()[:160]}",
+        )
+
+        # 7b. --workdir dot-dot traversal and workspace symlink escape must fail closed
+        trav_res = subprocess.run(
+            [str(wrapper_path), "--workspace", str(ws), "--workdir", "/workspace/../tmp", "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        ws_escape_link = ws / "escape_link"
+        ws_escape_link.symlink_to("/tmp")
+        ws_escape_res = subprocess.run(
+            [str(wrapper_path), "--workspace", str(ws), "--workdir", "/workspace/escape_link", "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        ws_escape_link.unlink()
+        workdir_ok = (
+            trav_res.returncode != 0
+            and "BLOCKED" in trav_res.stderr
+            and ws_escape_res.returncode != 0
+            and "BLOCKED" in ws_escape_res.stderr
+        )
+        record(
+            "workdir_traversal_rejected",
+            "PASS" if workdir_ok else "FAIL",
+            "Rejected --workdir '..' traversal and symlink escape"
+            if workdir_ok
+            else f"trav_rc={trav_res.returncode} escape_rc={ws_escape_res.returncode}",
+        )
+
+        # 7c. Symlink --ro-dir and symlink --codex-auth-file escapes must fail closed
+        ro_symlink = tmp_path / "sym_ro_home"
+        ro_symlink.symlink_to(home_dir)
+        sym_ro_res = subprocess.run(
+            [str(wrapper_path), "--workspace", str(ws), "--ro-dir", str(ro_symlink), "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        auth_symlink = tmp_path / "sym_auth.json"
+        auth_symlink.symlink_to(iso_auth)
+        sym_auth_res = subprocess.run(
+            [str(wrapper_path), "--workspace", str(ws), "--codex-auth-file", str(auth_symlink), "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        sym_ok = (
+            sym_ro_res.returncode != 0
+            and "BLOCKED" in sym_ro_res.stderr
+            and sym_auth_res.returncode != 0
+            and "BLOCKED" in sym_auth_res.stderr
+        )
+        record(
+            "symlink_escape_rejected",
+            "PASS" if sym_ok else "FAIL",
+            "Rejected symlinked --ro-dir and --codex-auth-file escapes"
+            if sym_ok
+            else f"sym_ro_rc={sym_ro_res.returncode} sym_auth_rc={sym_auth_res.returncode}",
+        )
+
+    # 8. Offline allowlist proxy self-test
     proxy_script = DRIVERS_DIR / "allowlist_proxy.py"
     proxy_res = subprocess.run(
         [sys.executable, "-B", str(proxy_script), "--self-test"],
@@ -368,6 +722,7 @@ def _verify_sandbox_egress_bridge(wrapper_path: Path, ws: Path, tmp_path: Path) 
             "    direct_blocked = True\n"
             "print(json.dumps({'proxy_wired': True, 'direct_blocked': direct_blocked}))\n"
         )
+        runtime_ro_args = build_ro_dir_args(collect_runtime_ro_dirs([sys.executable], ws))
         res = subprocess.run(
             [
                 str(wrapper_path),
@@ -375,6 +730,7 @@ def _verify_sandbox_egress_bridge(wrapper_path: Path, ws: Path, tmp_path: Path) 
                 str(ws),
                 "--egress-sock",
                 str(sock_path),
+                *runtime_ro_args,
                 "--",
                 sys.executable,
                 "-B",

@@ -332,7 +332,7 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             ],
         )
 
-        # Virtuoso --run fails closed (no live model runner)
+        # Virtuoso --run fails closed without --confirm-live and blocks live execution when preflight is not READY
         vr_res = subprocess.run(
             [sys.executable, "-B", str(DRIVERS_DIR / "virtuoso_driver.py"), "--run"],
             env=clean_env,
@@ -341,7 +341,17 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             timeout=15.0,
         )
         self.assertEqual(vr_res.returncode, 1)
-        self.assertEqual(json.loads(vr_res.stdout)["overall_status"], "BLOCKED_NO_LIVE_RUN_MODE")
+        self.assertEqual(json.loads(vr_res.stdout)["overall_status"], "BLOCKED_LIVE_CONFIRMATION_REQUIRED")
+
+        vr_conf_res = subprocess.run(
+            [sys.executable, "-B", str(DRIVERS_DIR / "virtuoso_driver.py"), "--run", "--confirm-live"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(vr_conf_res.returncode, 1)
+        self.assertEqual(json.loads(vr_conf_res.stdout)["overall_status"], "BLOCKED")
 
         # Tampered starter SHA256 must fail closed even in --dry-run-only preflight
         bad_sha_res = subprocess.run(
@@ -385,7 +395,17 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             timeout=15.0,
         )
         self.assertEqual(or_res.returncode, 1)
-        self.assertEqual(json.loads(or_res.stdout)["overall_status"], "BLOCKED_NOT_INTEGRATED")
+        self.assertEqual(json.loads(or_res.stdout)["overall_status"], "BLOCKED_LIVE_CONFIRMATION_REQUIRED")
+
+        or_conf_res = subprocess.run(
+            [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--run", "--confirm-live"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(or_conf_res.returncode, 1)
+        self.assertEqual(json.loads(or_conf_res.stdout)["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
 
     def test_ordewell_exact_version_and_stage_gate(self) -> None:
         """HIGH-3 regression: exact version token parsing & StageGateGuard."""
@@ -440,6 +460,10 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             parsed = json.loads(out.read_text(encoding="utf-8").strip())
             self.assertEqual(parsed["schema_version"], 2)
             self.assertEqual(parsed["benchmark_version"], "v2")
+            schema = json.loads((BENCHMARK_ROOT / "results" / "v2-results-schema.json").read_text(encoding="utf-8"))
+            required_fields = set(schema["required_run_fields"])
+            self.assertTrue(required_fields.issubset(parsed.keys()))
+            self.assertTrue(required_fields.issubset(metrics_collector.REQUIRED_V2_METRIC_KEYS))
 
     def test_bwrap_unsupported_fails_closed_not_silent_skip(self) -> None:
         """MEDIUM-6 regression: unsupported/broken bwrap MUST return BLOCKED exit 1."""
@@ -504,6 +528,8 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertIn("env_clearenv_isolation", sec_ids)
         self.assertIn("ro_workspace_probe_enforced", sec_ids)
         self.assertIn("egress_bridge_isolation", sec_ids)
+        self.assertIn("workdir_traversal_rejected", sec_ids)
+        self.assertIn("symlink_escape_rejected", sec_ids)
 
         # 2. bwrap_wrapper rejects forbidden broad --ro-dir mounts
         with tempfile.TemporaryDirectory(prefix="bwrap-ro-guard-") as tmp:
@@ -531,7 +557,7 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertEqual(v_data["model_calls"], 0)
         self.assertTrue(v_data["dry_run_adapter_used"])
         self.assertFalse(v_data["live_cli_integration_executed"])
-        self.assertEqual(v_data["live_execution_status"], "BLOCKED_NO_LIVE_RUN_MODE")
+        self.assertEqual(v_data["live_execution_status"], "BLOCKED_LIVE_CONFIRMATION_REQUIRED")
         self.assertEqual(v_data["canonical_records"]["review_status"], "pending")
         self.assertIsNone(v_data["canonical_records"]["review_decision"])
 
