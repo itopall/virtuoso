@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "benchmark_id": "virtuoso-vs-ordewell-stock-reserve-v2",
+  "provenance_rule": "V2 results are strictly isolated from V1 historical records (historical-task1-results.json). No V2 model/agent runs have been executed.",
+  "executed_runs": [],
+  "required_run_fields": [
+    "run_id",
+    "system",
+    "canonical",
+    "stage",
+    "starter_tree_sha256",
+    "prompt_sha256",
+    "agent_cli",
+    "agent_cli_version",
+    "model",
+    "wall_clock_seconds",
+    "agent_active_seconds",
+    "human_decisions_count",
+    "retries_count",
+    "snapshot_commit",
+    "verifier_report_summary",
+    "evidence_status"
+  ]
+}
