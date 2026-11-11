@@ -1,0 +1,87 @@
+name: Benchmark Fixtures & Verifier Checks
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/virtuoso-vs-ordewell/**'
+      - 'tests/test_benchmark_*.py'
+      - 'tests/test_readiness_benchmark.py'
+      - '.github/workflows/benchmark-fixtures.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'benchmarks/virtuoso-vs-ordewell/**'
+      - 'tests/test_benchmark_*.py'
+      - 'tests/test_readiness_benchmark.py'
+      - '.github/workflows/benchmark-fixtures.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark-fixtures:
+    name: V2 Fixtures, Manifest, Verifier & Preflight (No Model Calls)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install bubblewrap for sandbox negative-control checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
+      - name: Run Python syntax AST check (without writing __pycache__)
+        run: |
+          python3 -B -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for root in ('benchmarks/virtuoso-vs-ordewell', 'tests') for p in pathlib.Path(root).rglob('*.py')]"
+
+      - name: Run benchmark manifest and V2 reproducibility tests
+        run: |
+          python3 -B -m unittest discover -s tests -p "test_benchmark_*.py" -v
+          python3 -B -m unittest discover -s tests -p "test_readiness_benchmark.py" -v
+
+      - name: Run starter smoke tests
+        working-directory: benchmarks/virtuoso-vs-ordewell/starter/stock-reserve-service
+        run: python3 -B -m unittest discover -s tests -v
+
+      - name: Run allowlist proxy and bwrap security preflight checks
+        run: |
+          mkdir -p ci-reports
+          python3 -B benchmarks/virtuoso-vs-ordewell/drivers/allowlist_proxy.py --self-test > ci-reports/proxy-selftest.json
+          python3 -B benchmarks/virtuoso-vs-ordewell/drivers/preflight_security_check.py --json-out ci-reports/security-preflight.json
+
+      - name: Run independent verifier self-test (negative + positive control)
+        run: |
+          mkdir -p ci-reports
+          python3 -B benchmarks/virtuoso-vs-ordewell/verifier/verify_benchmark.py --self-test --json-out ci-reports/verifier-selftest.json
+
+      - name: Verify PR diff whitespace cleanliness
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1...HEAD
+          else
+            git diff --check
+          fi
+
+      - name: Upload sanitized CI verifier self-test report (bounded 14-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-v2-fixture-reports
+          path: |
+            ci-reports/verifier-selftest.json
+            ci-reports/security-preflight.json
+            ci-reports/proxy-selftest.json
+          retention-days: 14

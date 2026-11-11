@@ -3,7 +3,9 @@
   "loss_event": "host_reboot_tmpfiles_cleanup",
   "tmpfiles_rule": "/usr/lib/tmpfiles.d/tmp.conf: D /tmp 1777 root root -",
   "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214",
-  "reconstructed_from_scratch": false,
+  "v1_original_artifacts_recovered": false,
+  "v2_reconstruction_status": "RECONSTRUCTED_V2",
+  "v2_note": "V1 artifacts below remain permanently MISSING. Separate V2 reproducible fixtures, verifier (NEW_INDEPENDENT_TESTS), and canonical drivers have been added without claiming V1 recovery.",
   "missing_artifacts": [
     {
       "category": "starter",

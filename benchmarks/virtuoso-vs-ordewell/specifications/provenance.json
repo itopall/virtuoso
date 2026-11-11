@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "specification_status": "PARTIAL_RECOVERED_FROM_ISSUE_13",
+  "specification_status": "V1_PARTIAL_RECOVERED_FROM_ISSUE_13_AND_V2_RECONSTRUCTED",
   "verbatim_task_prompts": {
     "task1_domain_concurrency": {
       "status": "MISSING",
       "reported_sha256": "5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f",
-      "note": "Exact prompt bytes were stored in ephemeral /tmp workspace and lost on reboot. Summary requirements are documented in benchmark-spec.md from Issue #13."
+      "note": "V1 exact prompt bytes were stored in ephemeral /tmp workspace and lost on reboot. Summary requirements are documented in benchmark-spec.md from Issue #13."
     },
     "task2_http_api": {
       "status": "NOT_FROZEN_OR_EXECUTED",
@@ -16,11 +16,29 @@
       "reported_sha256": null
     }
   },
+  "v2_reconstructed_prompts": {
+    "status": "RECONSTRUCTED_V2",
+    "specification_ref": "specifications/v2-benchmark-spec.md",
+    "specification_sha256": "efebfd899178bb96e62082b750d8aee5a22d24a65141ea430aa1e96e9120c034",
+    "task1_domain_concurrency": {
+      "path": "specifications/prompts/task1-domain-concurrency.md",
+      "sha256": "90f1aa1c4dda9c7bd6c8ec5f07e78dc0e7fee5a7ea514d0a7eda6f8376f95367"
+    },
+    "task2_http_api": {
+      "path": "specifications/prompts/task2-http-api.md",
+      "sha256": "d01ff10daba534abd54a3cfb4883a9d7fa98376d96a9f6ad33d33bce7104aefd"
+    },
+    "task3_integration_readme": {
+      "path": "specifications/prompts/task3-integration-readme.md",
+      "sha256": "05d3e2b5c81729b6bce6f38ac07a9a0f78b315c974a2d575e034223aaaf51f95"
+    }
+  },
   "sources": [
     "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766085793",
     "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766440533",
     "https://github.com/itopall/virtuoso/issues/13#issuecomment-6766901748",
     "https://github.com/itopall/virtuoso/issues/13#issuecomment-6767692689",
-    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6767920337"
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6767920337",
+    "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792783056"
   ]
 }

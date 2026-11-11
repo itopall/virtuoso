@@ -1,0 +1,9 @@
+[project]
+name = "stock-reserve-service"
+version = "0.2.0"
+description = "Neutral V2 benchmark starter for Virtuoso vs Ordewell stock reservation service"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.unittest]
+start_directory = "tests"

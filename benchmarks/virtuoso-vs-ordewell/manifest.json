@@ -6,7 +6,8 @@
   "tracking_issue": "https://github.com/itopall/virtuoso/issues/13",
   "durable_source_of_truth": "github",
   "reproducible": false,
-  "reproducibility_reason": "All benchmark source artifacts (/tmp/benchmark, /tmp/benchmark-env, /tmp/benchmark-verifier, /tmp/analysis_task1) were stored under /tmp and purged on host reboot by systemd-tmpfiles (/usr/lib/tmpfiles.d/tmp.conf: D /tmp 1777 root root -). Original starter repository, verbatim Task 1 prompt, driver scripts, candidate snapshots, independent tests, and raw logs are MISSING and have not been reconstructed.",
+  "reproducibility_reason": "V1 benchmark source artifacts (/tmp/benchmark, /tmp/benchmark-env, /tmp/benchmark-verifier, /tmp/analysis_task1) were stored under /tmp and purged on host reboot by systemd-tmpfiles (/usr/lib/tmpfiles.d/tmp.conf: D /tmp 1777 root root -). Original V1 starter repository, verbatim Task 1 prompt, driver scripts, candidate snapshots, independent tests, and raw logs remain MISSING and unrecoverable. For reproducible V2 fixtures, see v2_benchmark (RECONSTRUCTED_V2 / NEW_INDEPENDENT_TESTS).",
+  "v2_reproducible": true,
   "task": {
     "id": "task1-domain-concurrency",
     "name": "domain_concurrency",
@@ -32,7 +33,7 @@
     "tree_sha_reported": "a8035c126b381b84bfd3bbda852272751d1ce86d",
     "availability": "MISSING",
     "manifest_ref": "starter/MISSING.json",
-    "provenance_note": "Historical commit/tree identifiers cited in Issue #13 (#6766901748, #6770800081, #6771647981); original repository bytes are no longer on disk."
+    "provenance_note": "Historical V1 commit/tree identifiers cited in Issue #13 (#6766901748, #6770800081, #6771647981); original repository bytes are no longer on disk. V2 neutral starter is tracked separately under v2_benchmark.starter."
   },
   "toolchain_reported": {
     "agent_cli": "codex-cli",
@@ -52,7 +53,7 @@
   },
   "test_suites": {
     "independent_quality_suite_task1": {
-      "name": "Task 1 Independent Quality Comparison Matrix",
+      "name": "Task 1 Independent Quality Comparison Matrix (V1 Lost)",
       "expected_test_count": 21,
       "sha256": null,
       "availability": "MISSING",
@@ -61,7 +62,7 @@
       "loss_report_url": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214"
     },
     "http_blackbox_verifier_suite": {
-      "name": "External HTTP Black-Box Acceptance Suite",
+      "name": "External HTTP Black-Box Acceptance Suite (V1 Lost)",
       "expected_test_count": 25,
       "sha256": null,
       "availability": "MISSING",
@@ -105,7 +106,7 @@
       "measurement_provenance": {
         "source": "Reported in Issue #13 (#6770800081, #6771925551) prior to /tmp loss; single-run measurement, not re-verifiable",
         "wall_clock_seconds_reported": 91.18,
-        "agent_seconds_reported": 88.40,
+        "agent_seconds_reported": 88.4,
         "validation_seconds_reported": 0.72,
         "local_tests_reported": "9/9 PASS",
         "independent_tests_reported": "21/21 PASS",
@@ -165,15 +166,15 @@
     }
   ],
   "missing_artifacts": [
-    "starter/stock-reserve-service (historical commit 6f41fcf1ca361886b0e91cec10cf1884fb823306, tree a8035c126b381b84bfd3bbda852272751d1ce86d)",
-    "task1 verbatim prompt file (historical sha256 5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f)",
-    "drivers/virtuoso_driver.py, drivers/ordewell_prep.sh, drivers/bwrap_wrapper.sh",
-    "allowlist_proxy.py and preflight_security_check.py",
-    "21 independent Task 1 quality tests (/tmp/analysis_task1)",
-    "25 external HTTP black-box verifier tests (/tmp/benchmark-verifier)",
-    "Virtuoso canonical Task 1 snapshot commit c89e22261dae4117a1e7cc9dc9b002101033af33 and isolated store state",
-    "Ordewell canonical Task 1 output commit bad828b1936ed3567dfa466fecef0a654637d2a2 and ordewell_canonical_task1_report.json",
-    "metrics/benchmark_metrics.jsonl and isolated toolchain (/tmp/benchmark-env)"
+    "starter/stock-reserve-service V1 original (historical commit 6f41fcf1ca361886b0e91cec10cf1884fb823306, tree a8035c126b381b84bfd3bbda852272751d1ce86d)",
+    "task1 verbatim V1 prompt file (historical sha256 5bf7628232597435eaafef814167435bbc344bf05b1532ba9633b508526db77f)",
+    "V1 drivers/virtuoso_driver.py, drivers/ordewell_prep.sh, drivers/bwrap_wrapper.sh",
+    "V1 allowlist_proxy.py and preflight_security_check.py",
+    "V1 21 independent Task 1 quality tests (/tmp/analysis_task1)",
+    "V1 25 external HTTP black-box verifier tests (/tmp/benchmark-verifier)",
+    "Virtuoso canonical V1 Task 1 snapshot commit c89e22261dae4117a1e7cc9dc9b002101033af33 and isolated store state",
+    "Ordewell canonical V1 Task 1 output commit bad828b1936ed3567dfa466fecef0a654637d2a2 and ordewell_canonical_task1_report.json",
+    "V1 metrics/benchmark_metrics.jsonl and isolated toolchain (/tmp/benchmark-env)"
   ],
   "evidence_references": {
     "virtuoso_task1_report": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6770800081",
@@ -181,6 +182,101 @@
     "task1_quality_comparison": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6771925551",
     "tmp_loss_blocked_report": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792360214",
     "github_persistence_decision": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792551915",
-    "pr_preparation_approval": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792589407"
+    "pr_preparation_approval": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792589407",
+    "v2_reconstruction_approval": "https://github.com/itopall/virtuoso/issues/13#issuecomment-6792783056"
+  },
+  "v2_benchmark": {
+    "benchmark_id": "virtuoso-vs-ordewell-stock-reserve-v2",
+    "reconstruction_status": "RECONSTRUCTED_V2",
+    "equivalent_to_v1_artifacts": false,
+    "specification": {
+      "path": "specifications/v2-benchmark-spec.md",
+      "sha256": "efebfd899178bb96e62082b750d8aee5a22d24a65141ea430aa1e96e9120c034"
+    },
+    "starter": {
+      "path": "starter/stock-reserve-service",
+      "status": "RECONSTRUCTED_V2",
+      "tree_sha256": "90eb2513ba336fe0e90f48c12af0ec15479dbed2c6bb558be6743cba297d2d9a",
+      "contains_solution": false,
+      "python_requires": ">=3.10"
+    },
+    "prompts": {
+      "task1": {
+        "name": "domain_concurrency",
+        "path": "specifications/prompts/task1-domain-concurrency.md",
+        "sha256": "90f1aa1c4dda9c7bd6c8ec5f07e78dc0e7fee5a7ea514d0a7eda6f8376f95367",
+        "status": "RECONSTRUCTED_V2"
+      },
+      "task2": {
+        "name": "http_api",
+        "path": "specifications/prompts/task2-http-api.md",
+        "sha256": "d01ff10daba534abd54a3cfb4883a9d7fa98376d96a9f6ad33d33bce7104aefd",
+        "status": "RECONSTRUCTED_V2"
+      },
+      "task3": {
+        "name": "integration_readme",
+        "path": "specifications/prompts/task3-integration-readme.md",
+        "sha256": "05d3e2b5c81729b6bce6f38ac07a9a0f78b315c974a2d575e034223aaaf51f95",
+        "status": "RECONSTRUCTED_V2"
+      }
+    },
+    "verifier": {
+      "status": "NEW_INDEPENDENT_TESTS",
+      "entrypoint": "verifier/verify_benchmark.py",
+      "sha256": "716eee233987105a02ab0169d16e98ced023a62e5ed551e87f27a02cfef22edd",
+      "self_test_reference_path": "verifier/self_test_reference.py",
+      "self_test_reference_sha256": "2a78121a9b28830ced8cc36d89d9fdb69056d889c554e3bfc448c1381e60eff0",
+      "check_counts": {
+        "task1": 11,
+        "task2": 10,
+        "task3": 5,
+        "total": 26
+      }
+    },
+    "drivers": {
+      "status": "RECONSTRUCTED_V2",
+      "files": {
+        "virtuoso_driver.py": {
+          "path": "drivers/virtuoso_driver.py",
+          "sha256": "845c6fcef08bcc0f3d94f0f4898fe443aa4a0af562a0edbe3146455eb391accf"
+        },
+        "ordewell_driver.py": {
+          "path": "drivers/ordewell_driver.py",
+          "sha256": "dc4bc9e52aad45bd704de180d8558b4930050974939883631ef634c30b3d0190"
+        },
+        "bwrap_wrapper.sh": {
+          "path": "drivers/bwrap_wrapper.sh",
+          "sha256": "07febbab35c8f4202f5f52b6f6081fd27ab7096c7685e2bde076080e8142442b"
+        },
+        "allowlist_proxy.py": {
+          "path": "drivers/allowlist_proxy.py",
+          "sha256": "492785fd80f6d8ccb7a461b4286fc8802e4bab5bab9d075ff2404ca0f6d3ccf7"
+        },
+        "preflight_security_check.py": {
+          "path": "drivers/preflight_security_check.py",
+          "sha256": "b1ba25b7786acf2728bb2e9c91b72a9d895680030b97baf4f2603a60a5c1f534"
+        },
+        "metrics_collector.py": {
+          "path": "drivers/metrics_collector.py",
+          "sha256": "038426cbe61f4a00718df73b5dc99f814d8dc12b45b03d033a6f4fe46229996c"
+        }
+      }
+    },
+    "results": {
+      "schema_ref": "results/v2-results-schema.json",
+      "executed_runs": []
+    },
+    "retention_policy": {
+      "git_tracked": [
+        "specifications",
+        "starter",
+        "verifier",
+        "drivers",
+        "manifest.json",
+        "sanitized_small_json_summaries"
+      ],
+      "github_actions_artifacts": "Ephemeral only (explicit retention-days <= 90)",
+      "github_releases": "Persistent storage for sanitized large run archives; secrets, auth files, private paths, daemon DBs, and raw agent logs strictly excluded."
+    }
   }
 }

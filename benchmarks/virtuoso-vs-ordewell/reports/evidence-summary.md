@@ -40,3 +40,10 @@
 4. 21 bağımsız Task 1 kalite testi (ve Ordewell'in başarısız olduğu bildirilen 3 negatif stok testinin gerçek stack trace çıktıları).
 5. 25 harici HTTP black-box kabul testi.
 6. `virtuoso_driver.py`, `ordewell_prep.sh`, `bwrap_wrapper.sh`, `allowlist_proxy.py`, `preflight_security_check.py`, `benchmark_metrics.jsonl` ve `ordewell_canonical_task1_report.json`.
+
+---
+
+## 4. V2 Yeniden İnşa Notu (`RECONSTRUCTED_V2` / `NEW_INDEPENDENT_TESTS`)
+
+- Kaybolan V1 dosyaları yukarıdaki `MISSING` statüsünü kalıcı olarak korur ve kurtarılmış sayılmaz.
+- Ayrı bir **V2 Benchmark Paketi** (`manifest.json` → `v2_benchmark`) olarak nötr `starter/stock-reserve-service/`, dondurulmuş Task 1/2/3 prompt'ları (`specifications/prompts/`), `verifier/verify_benchmark.py` (`NEW_INDEPENDENT_TESTS`) ve fail-closed kanonik sürücüler (`drivers/`) oluşturulmuştur; V2 üzerinde henüz gerçek model koşusu yapılmamıştır.
