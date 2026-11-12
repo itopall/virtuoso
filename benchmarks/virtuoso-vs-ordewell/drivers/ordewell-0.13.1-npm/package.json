@@ -1,0 +1,11 @@
+{
+  "name": "virtuoso-benchmark-ordewell-pin",
+  "version": "0.13.1",
+  "private": true,
+  "description": "Lockfile-pinned @ordewell 0.13.1 for the model-free real-daemon benchmark tests. Install with: npm ci --ignore-scripts",
+  "dependencies": {
+    "@ordewell/cli": "0.13.1",
+    "@ordewell/core": "0.13.1",
+    "@ordewell/web": "0.13.1"
+  }
+}

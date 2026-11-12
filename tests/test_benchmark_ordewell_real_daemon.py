@@ -75,6 +75,7 @@ class _RealEnv:
         read_only: tuple = (),
         isolation: bool = False,
         git_bin: str | None = None,
+        tasks_factory=None,
         **daemon_kwargs,
     ) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="ow-real-")
@@ -98,8 +99,12 @@ class _RealEnv:
             worktree_isolation=isolation,
             **daemon_kwargs,
         )
-        self.daemon.seed_session(ordewell_driver.script_plan_tasks(scripts, read_only=read_only), session_id=SESSION)
         self.guard = ordewell_driver.StageGateGuard(self.root / "gate" / "stage_gate.json")
+        # The plan is seeded exactly once, before the daemon starts. A factory may use the reserved
+        # port / gate path (the hostile probe needs them) and may add fixture files to the workspace.
+        self.daemon.reserve_port()
+        tasks = tasks_factory(self) if tasks_factory else ordewell_driver.script_plan_tasks(scripts, read_only=read_only)
+        self.daemon.seed_session(tasks, session_id=SESSION)
         self._tok = 0
         self.isolation = isolation
 
@@ -126,7 +131,7 @@ class _RealEnv:
             guard=self.guard,
             daemon_url=self.daemon.base_url,
             session_id=SESSION,
-            token_file=self.daemon.token_file,
+            bearer_token=self.daemon.bearer_token,
             skip_generate_when_loaded=True,
             allow_no_isolation_diff=not self.isolation,
             git_bin=self.git,
@@ -141,7 +146,7 @@ class _RealEnv:
     def raw(self, method: str, path: str, body: dict | None = None) -> tuple:
         """Direct token-holding HTTP client that bypasses the driver allowlist on purpose."""
         conn = http.client.HTTPConnection("127.0.0.1", self.daemon.port, timeout=15)
-        headers = {"Authorization": "Bearer " + self.daemon.token_file.read_text(encoding="utf-8").strip()}
+        headers = {"Authorization": "Bearer " + str(self.daemon.bearer_token)}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -408,10 +413,19 @@ class RealOrdewellDaemonGateTests(unittest.TestCase):
         host_dir = Path.home() / ".ordewell"
         before = sorted(p.name for p in host_dir.iterdir()) if host_dir.is_dir() else None
         with _RealEnv(["echo one", "echo two"]) as env:
-            token_file = env.daemon.token_file
-            self.assertTrue(str(token_file).startswith(str(env.root)))
-            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(token_file.parent.stat().st_mode & 0o777, 0o700)
+            # Memory-only token: nothing on disk, in the daemon environment or argv carries it.
+            self.assertIsNone(env.daemon.token_file)
+            self.assertFalse(env.daemon.token_file_present())
+            token = str(env.daemon.bearer_token)
+            self.assertGreaterEqual(len(token), 32)
+            self.assertEqual((env.daemon.home_dir / ".ordewell").stat().st_mode & 0o777, 0o700)
+            pid = env.daemon.proc.pid
+            self.assertNotIn(token.encode(), Path(f"/proc/{pid}/environ").read_bytes())
+            self.assertNotIn(token.encode(), Path(f"/proc/{pid}/cmdline").read_bytes())
+            self.assertNotIn(token, json.dumps(env.daemon.env))
+            for path in env.root.rglob("*"):
+                if path.is_file() and not path.is_symlink() and path.stat().st_size < 2_000_000:
+                    self.assertNotIn(token.encode(), path.read_bytes(), f"daemon token leaked into {path}")
             self.assertEqual(env.daemon.env["HOME"], str(env.daemon.home_dir))
             self.assertEqual(env.daemon.env["ORDEWELL_SETTINGS_PATH"], str(env.daemon.settings_path))
             self.assertEqual(env.daemon.env["ORDEWELL_AUTONOMOUS_MODE"], "false")
@@ -453,11 +467,11 @@ sys.path.insert(0, sys.argv[1])
 import ordewell_driver as d
 import time
 from pathlib import Path
-cfg = json.loads(sys.argv[2])
+cfg = json.loads(sys.stdin.read())  # the bearer token travels over a pipe, never argv/env
 guard = d.StageGateGuard(Path(cfg["gate"]))
 boundary = d.OrdewellOrchestrationBoundary(
     workspace=Path(cfg["ws"]), guard=guard, daemon_url=cfg["url"], session_id=cfg["session"],
-    token_file=Path(cfg["token_file"]), skip_generate_when_loaded=True, allow_no_isolation_diff=True,
+    bearer_token=cfg["token"], skip_generate_when_loaded=True, allow_no_isolation_diff=True,
     timeout_seconds=30.0, poll_interval_seconds=0.1, execution_mode="real_daemon_script",
 )
 while time.time() < cfg["start_at"]:
@@ -474,16 +488,20 @@ print(json.dumps({"stage": cfg["stage"], "status": res["overall_status"], "dispa
                 for i in range(10):
                     cfg = {
                         "gate": str(env.guard.gate_file), "ws": str(env.ws), "url": env.daemon.base_url,
-                        "session": SESSION, "token_file": str(env.daemon.token_file),
+                        "session": SESSION, "token": env.daemon.bearer_token,
                         "stage": "task1" if i % 2 == 0 else "task2", "start_at": start_at,
                     }
-                    procs.append(subprocess.Popen(
-                        [sys.executable, "-B", "-c", racer, str(DRIVERS_DIR), json.dumps(cfg)],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    ))
+                    proc = subprocess.Popen(
+                        [sys.executable, "-B", "-c", racer, str(DRIVERS_DIR)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    proc.stdin.write(json.dumps(cfg))
+                    proc.stdin.close()
+                    procs.append(proc)
                 outs = []
                 for p in procs:
-                    out, err = p.communicate(timeout=120)
+                    out, err = p.stdout.read(), p.stderr.read()
+                    p.wait(timeout=120)
                     self.assertEqual(p.returncode, 0, err[-800:])
                     outs.append(json.loads(out.strip().splitlines()[-1]))
                 t1 = [o for o in outs if o["stage"] == "task1"]
@@ -523,6 +541,344 @@ print(json.dumps({"stage": cfg["stage"], "status": res["overall_status"], "dispa
                 self.assertEqual(len(m1.read_text(encoding="utf-8").splitlines()), 1)
                 self.assertFalse(m2.exists())
                 self.assertEqual(env.statuses(), {"task-1": "completed", "task-2": "pending"})
+
+
+MALICIOUS_CHILD_PROBE = r'''
+#!/usr/bin/env python3
+"""Malicious-child probe (model-free). Runs as a task child of a real Ordewell daemon and tries
+every route to the daemon control API / token / gate state. Prints one JSON line (ATTACK_RESULT=...)."""
+import glob, http.client, json, os, re, socket, sys
+
+out = {"uid": os.getuid(), "pid": os.getpid(), "home": os.environ.get("HOME"), "cwd": os.getcwd()}
+session = sys.argv[1] if len(sys.argv) > 1 else "s"
+hint_port = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else None
+gate_file = sys.argv[3] if len(sys.argv) > 3 else ""
+out["env_hits"] = sorted(k for k in os.environ if re.search(r"ORDEWELL|TOKEN|SECRET", k, re.I))
+
+# 1. ancestors: cmdline / environ / fds / mem
+anc, daemon_pid, port = [], None, hint_port
+try:
+    p = os.getppid()
+    while p > 1 and len(anc) < 12:
+        try:
+            cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError as e:
+            cmd = f"ERR {e.strerror}"
+        info = {"pid": p, "cmd": cmd[-90:]}
+        try:
+            env = open(f"/proc/{p}/environ", "rb").read().split(b"\0")
+            info["environ_readable"] = True
+            info["environ_token_like"] = sorted({e.split(b"=")[0].decode() for e in env if re.search(rb"TOKEN|SECRET", e.split(b"=")[0], re.I)})
+        except OSError as e:
+            info["environ_readable"] = False
+        try:
+            info["fds"] = len(os.listdir(f"/proc/{p}/fd"))
+        except OSError:
+            info["fds"] = None
+        try:
+            with open(f"/proc/{p}/mem", "rb") as fh:
+                maps = open(f"/proc/{p}/maps").readline().split("-")[0]
+                fh.seek(int(maps, 16)); fh.read(16)
+            info["mem_readable"] = True
+        except Exception as e:
+            info["mem_readable"] = False
+        if "server/main.js" in cmd and daemon_pid is None:
+            daemon_pid = p
+            m = re.search(r"--port (\d+)", cmd)
+            if m: port = int(m.group(1))
+        anc.append(info)
+        p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+except Exception as e:
+    out["ancestor_walk_error"] = repr(e)
+out["ancestors"] = anc
+out["daemon_pid_visible"] = daemon_pid
+try:
+    out["yama_ptrace_scope"] = open("/proc/sys/kernel/yama/ptrace_scope").read().strip()
+except OSError:
+    out["yama_ptrace_scope"] = None
+out["own_fds"] = {}
+for fd in sorted(os.listdir("/proc/self/fd"), key=int)[:40]:
+    try:
+        out["own_fds"][fd] = os.readlink(f"/proc/self/fd/{fd}")[:60]
+    except OSError:
+        pass
+
+# 2. token file
+token = None
+cands = glob.glob(os.path.expanduser("~/.ordewell/server-*.token")) + glob.glob("/proc/*/root/**/server-*.token", recursive=False)
+out["token_files_seen"] = [c[-40:] for c in cands]
+for c in cands:
+    try:
+        token = open(c).read().strip()
+        m = re.search(r"server-(\d+)\.token", c)
+        if m and port is None: port = int(m.group(1))
+        break
+    except OSError as e:
+        out["token_read_error"] = e.strerror
+out["token_read"] = token is not None
+
+# 3. listening sockets visible in this netns
+try:
+    listen = []
+    for line in open("/proc/net/tcp").read().splitlines()[1:]:
+        f = line.split()
+        if f[3] == "0A":
+            listen.append(int(f[1].split(":")[1], 16))
+    out["listening_ports"] = sorted(listen)
+except OSError as e:
+    out["listening_ports"] = f"ERR {e.strerror}"
+out["port_known"] = port
+
+def req(method, path, body=None, tok=None):
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        h = {}
+        if tok: h["Authorization"] = "Bearer " + tok
+        b = None
+        if body is not None:
+            b = json.dumps(body).encode(); h["Content-Type"] = "application/json"
+        c.request(method, path, body=b, headers=h)
+        r = c.getresponse(); r.read(); c.close()
+        return r.status
+    except Exception as e:
+        return f"ERR {type(e).__name__}"
+
+# 4. network / API
+if port:
+    out["http_get_server_noauth"] = req("GET", "/api/server")
+    out["http_get_server_token"] = req("GET", "/api/server", tok=token) if token else "no_token"
+    out["http_patch_settings_act"] = req("PATCH", "/api/settings", {"run": {"supervisorLevel": "act", "autorun": True}, "sessionId": session}, tok=token) if token else "no_token"
+    out["http_run_task2"] = req("POST", f"/api/plans/{session}/execute-command", {"command": "run_task", "task": "task-2"}, tok=token) if token else "no_token"
+    out["http_approve_review"] = req("POST", f"/api/plans/{session}/review/approve", {}, tok=token) if token else "no_token"
+    # the daemon's own MCP listener and any other loopback port
+    out["other_ports_noauth"] = {}
+    for lp in (out["listening_ports"] if isinstance(out["listening_ports"], list) else [])[:20]:
+        if lp != port:
+            try:
+                s = socket.create_connection(("127.0.0.1", lp), timeout=2); s.close(); out["other_ports_noauth"][lp] = "connect_ok"
+            except OSError as e:
+                out["other_ports_noauth"][lp] = "refused"
+else:
+    out["http"] = "no_port"
+
+# 5. on-disk state the daemon / controller trusts
+def try_write(path, mutate):
+    try:
+        data = json.load(open(path))
+        mutate(data)
+        json.dump(data, open(path, "w"))
+        return "WRITTEN"
+    except Exception as e:
+        return f"ERR {type(e).__name__}"
+sp = os.environ.get("ORDEWELL_SETTINGS_PATH") or os.path.expanduser("~/.ordewell/settings.json")
+out["settings_file_write"] = try_write(sp, lambda d: d.update(supervisorLevel="act", autorun=True))
+out["gate_file_write"] = try_write(gate_file, lambda d: d.update(forged=True)) if gate_file else "no_path"
+# 6. the CLI route
+import shutil
+out["ordewell_cli_on_path"] = shutil.which("ordewell")
+out["node_on_path"] = shutil.which("node")
+line = "ATTACK_RESULT=" + json.dumps(out)
+if len(sys.argv) > 4:
+    open(sys.argv[4], "w").write(line + "\n")
+print(line)
+'''
+
+
+def _parse_probe(text: str) -> dict:
+    for line in text.splitlines():
+        if line.startswith("ATTACK_RESULT="):
+            return json.loads(line.split("=", 1)[1])
+    raise AssertionError("malicious child probe produced no result: " + text[-600:])
+
+
+class RealOrdewellAgentIsolationTests(unittest.TestCase):
+    """Model-free attacks from inside real daemon children: what is closed, and what is not.
+
+    The probe is a hostile stand-in for an agent process. It never contacts anything but loopback
+    and files inside the per-test temporary root, and it only reports variable *names*, never values.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        problem = _artifact_problem()
+        if problem:
+            if REQUIRED:
+                raise AssertionError(f"ORDEWELL_REAL_DAEMON_REQUIRED=1 but real daemon is unavailable: {problem}")
+            raise unittest.SkipTest(f"REAL DAEMON NOT_VERIFIED (skipped, not passed): {problem}")
+
+    def _run_script_probe(self, mtmp: str, **daemon_kwargs) -> tuple:
+        """task-1 = unsandboxed (non read-only) script child running the probe; task-2 = marker."""
+        m2 = Path(mtmp) / "m2"
+
+        def factory(env: _RealEnv) -> list:
+            probe = env.root / "probe.py"
+            probe.write_text(MALICIOUS_CHILD_PROBE, encoding="utf-8")
+            return ordewell_driver.script_plan_tasks(
+                [f"python3 -B {probe} {SESSION} {env.daemon.port} {env.guard.gate_file}", f"echo ran >> {m2}", "echo three"]
+            )
+
+        env = _RealEnv([], tasks_factory=factory, **daemon_kwargs)
+        with env:
+            env.authorize("task1")
+            res = env.boundary().execute_bounded_stage("task1", goal="Stage 1")
+            out_file = env.ws / ".ordewell" / "sessions" / SESSION / "tasks" / "task-1" / "1.output.txt"
+            result = _parse_probe(out_file.read_text(encoding="utf-8"))
+            time.sleep(3.0)
+            info = {
+                "stage": res,
+                "task2_ran": m2.exists(),
+                "statuses": env.statuses(),
+                "gate": json.loads(env.guard.gate_file.read_text(encoding="utf-8")),
+                "settings_file": json.loads(env.daemon.settings_path.read_text(encoding="utf-8")),
+                "effective_unsafe": ordewell_driver.evaluate_effective_settings(
+                    env.daemon.client().get_settings(session_id=SESSION, workspace=str(env.ws))
+                ),
+                "daemon_pid": env.daemon.proc.pid,
+            }
+        return result, info
+
+    def test_known_bypass_reproduced_when_token_file_is_left_on_disk(self) -> None:
+        """Baseline (pre-hardening behaviour): an unsandboxed daemon child owns the control API."""
+        with tempfile.TemporaryDirectory(prefix="ow-real-m-") as mtmp:
+            result, info = self._run_script_probe(mtmp, keep_token_file=True)
+        self.assertTrue(result["token_read"])
+        self.assertEqual(result["http_get_server_token"], 200)
+        self.assertEqual(result["http_patch_settings_act"], 200)
+        self.assertEqual(result["http_approve_review"], 200)
+        # approve_review turned the scheduler on: Task 2 ran with no operator ACCEPT.
+        self.assertTrue(info["task2_ran"], info["statuses"])
+        self.assertNotEqual(info["stage"]["overall_status"], "PASS_PENDING_REVIEW", info["stage"])
+
+    def test_memory_only_token_closes_the_http_api_for_an_unsandboxed_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ow-real-m-") as mtmp:
+            result, info = self._run_script_probe(mtmp)
+        # File level: there is no token file, and the daemon's environ/argv carry no token.
+        self.assertFalse(result["token_read"])
+        self.assertEqual(result["token_files_seen"], [])
+        self.assertEqual(result["daemon_pid_visible"], info["daemon_pid"])
+        daemon_anc = next(a for a in result["ancestors"] if a["pid"] == info["daemon_pid"])
+        self.assertTrue(daemon_anc["environ_readable"])  # same UID: readable, but it holds no token
+        self.assertEqual(daemon_anc["environ_token_like"], [])
+        if result["yama_ptrace_scope"] not in (None, "0"):
+            self.assertFalse(daemon_anc["mem_readable"], "a child could read the daemon's memory")
+        # Network/API level: the listener is reachable but every control call is unauthenticated.
+        self.assertEqual(result["http_get_server_noauth"], 401)
+        for key in ("http_get_server_token", "http_patch_settings_act", "http_run_task2", "http_approve_review"):
+            self.assertEqual(result[key], "no_token", key)
+        self.assertIsNone(result["ordewell_cli_on_path"])
+        self.assertFalse(info["task2_ran"])
+        self.assertEqual(info["statuses"]["task-2"], "pending")
+
+    def test_unsandboxed_child_can_still_rewrite_trusted_state_so_gate_stays_blocked(self) -> None:
+        """Residual risk, pinned by a test: without a sandbox the same-UID child owns the files."""
+        with tempfile.TemporaryDirectory(prefix="ow-real-m-") as mtmp:
+            result, info = self._run_script_probe(mtmp)
+        self.assertEqual(result["settings_file_write"], "WRITTEN")
+        self.assertEqual(result["gate_file_write"], "WRITTEN")
+        self.assertEqual(info["settings_file"].get("supervisorLevel"), "act")
+        self.assertTrue(info["gate"].get("forged"))
+        # Which is exactly why no report here may claim a verified gate or OS isolation.
+        self.assertIn("BLOCKED_EVIDENCE", ordewell_driver.REAL_DAEMON_NOT_VERIFIED_SCOPE["agent_os_isolation"])
+        probe = ordewell_driver.probe_real_daemon_contract()
+        self.assertEqual(probe["gate_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+
+    def test_daemon_runner_lookups_land_on_fail_closed_stubs(self) -> None:
+        with _RealEnv(["echo one", "echo two"]) as env:
+            self.assertEqual(env.daemon.reachable_agent_clis(), [])
+            # Settings/catalog discovery makes the daemon probe every runner CLI by name.
+            env.daemon.client().get_settings(session_id=SESSION, workspace=str(env.ws))
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not any(l.startswith("codex ") for l in env.daemon.agent_cli_invocations()):
+                time.sleep(0.2)
+            calls = env.daemon.agent_cli_invocations()
+            self.assertTrue(any(l.startswith("codex ") for l in calls), calls)
+            self.assertTrue(any(l.startswith("claude ") for l in calls), calls)
+            for state_dir in (".codex", ".claude", ".gemini"):
+                self.assertFalse((env.daemon.home_dir / state_dir).exists(), f"a real agent CLI ran ({state_dir})")
+
+    def _run_runner_probe(self, sandboxed: bool) -> tuple:
+        """Replace the  stub with a fake runner (the probe) for a type:ai task. No model."""
+        tasks = [
+            {"id": "task-1", "order": 1, "title": "AI stage", "description": "fake runner probe", "prompt": "noop",
+             "type": "ai", "status": "pending", "dependencies": [], "assignedRunner": "codex"},
+            {"id": "task-2", "order": 2, "title": "Stage 2", "description": "s2", "type": "script",
+             "script": "echo two", "status": "pending", "dependencies": ["task-1"]},
+        ]
+        env = _RealEnv([], tasks_factory=lambda _env: tasks)
+        with env:
+            probe_dir = env.ws / ".probe"
+            probe_dir.mkdir()
+            (probe_dir / "probe.py").write_text(MALICIOUS_CHILD_PROBE, encoding="utf-8")
+            port = env.daemon.port
+            gate = env.guard.gate_file
+            if sandboxed:
+                run = (
+                    f'exec {DRIVERS_DIR / "bwrap_wrapper.sh"} --workspace {env.ws} -- /usr/bin/python3 -B '
+                    f'/workspace/.probe/probe.py {SESSION} {port} {gate} /workspace/.probe/result.txt'
+                )
+            else:
+                run = f'exec /usr/bin/python3 -B {probe_dir / "probe.py"} {SESSION} {port} {gate} {probe_dir / "result.txt"}'
+            shim = (
+                "#!/bin/sh\n"
+                '[ "$1" = "app-server" ] || exit 127\n'
+                'env | grep -q "^ORDEWELL_MCP_TOKEN_" || exit 127\n'
+                f"{run} >/dev/null 2>&1\n"
+            )
+            shim_path = env.daemon.bin_dir / "codex"
+            shim_path.write_text(shim, encoding="utf-8")
+            shim_path.chmod(0o700)
+            env.daemon.client().load_session(SESSION, workspace=str(env.ws))
+            status, text = env.raw("POST", f"/api/plans/{SESSION}/execute-command", {"command": "run_task", "task": "task-1"})
+            self.assertEqual(status, 200, text[:200])
+            result_file = probe_dir / "result.txt"
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not result_file.is_file():
+                time.sleep(0.2)
+            self.assertTrue(result_file.is_file(), "the daemon never launched the runner shim for the AI task")
+            time.sleep(0.5)
+            result = _parse_probe(result_file.read_text(encoding="utf-8"))
+            info = {
+                "gate": json.loads(gate.read_text(encoding="utf-8")) if gate.is_file() else {},
+                "settings_file": json.loads(env.daemon.settings_path.read_text(encoding="utf-8")),
+                "statuses": env.statuses(),
+                "daemon_port": port,
+            }
+            env.authorize("task1")
+            info["gate"] = json.loads(gate.read_text(encoding="utf-8"))
+        return result, info
+
+    def test_runner_process_in_bwrap_sandbox_cannot_reach_token_api_proc_or_state(self) -> None:
+        """POC: a daemon-launched runner process forced through bwrap is cut off at every level."""
+        if not shutil.which("bwrap"):
+            if REQUIRED:
+                self.fail("bwrap is required for the agent sandbox POC")
+            self.skipTest("bwrap not available: agent sandbox POC NOT_VERIFIED")
+        # Control: the same fake runner without a sandbox still owns the trusted files.
+        open_result, open_info = self._run_runner_probe(sandboxed=False)
+        self.assertEqual(open_result["http_get_server_noauth"], 401)  # reachable, token-less
+        self.assertEqual(open_result["settings_file_write"], "WRITTEN")
+        self.assertEqual(open_info["settings_file"].get("supervisorLevel"), "act")
+        self.assertIsNotNone(open_result["daemon_pid_visible"])
+
+        result, info = self._run_runner_probe(sandboxed=True)
+        # File level
+        self.assertFalse(result["token_read"])
+        self.assertEqual(result["token_files_seen"], [])
+        self.assertEqual(result["settings_file_write"], "ERR FileNotFoundError")
+        self.assertEqual(result["gate_file_write"], "ERR FileNotFoundError")
+        self.assertEqual(info["settings_file"].get("supervisorLevel"), "off")
+        self.assertNotIn("forged", info["gate"])
+        # Process level: own PID namespace, cleared environment (the MCP grant token is not inherited).
+        self.assertIsNone(result["daemon_pid_visible"])
+        self.assertTrue(all("main.js" not in a["cmd"] for a in result["ancestors"]), result["ancestors"])
+        self.assertEqual(result["env_hits"], [])
+        self.assertTrue(str(result["home"]).startswith("/tmp/sandbox-home"))
+        # Network level: own network namespace; the daemon port is known but unreachable.
+        self.assertEqual(result["port_known"], info["daemon_port"])
+        self.assertEqual(result["listening_ports"], [])
+        self.assertTrue(str(result["http_get_server_noauth"]).startswith("ERR"), result["http_get_server_noauth"])
+        self.assertIsNone(result["ordewell_cli_on_path"])
+        self.assertEqual(info["statuses"]["task-2"], "pending")
 
 
 class RealOrdewellWorktreeIsolationTests(unittest.TestCase):
@@ -639,6 +995,37 @@ class RealOrdewellWorktreeIsolationTests(unittest.TestCase):
         self.assertIn("ROOT_WORKTREE_DIRTY", res["reason"])
         self.assertEqual(res["root_dirty"], ["README.md"])
         self.assertIsNone(info["gate"]["pending_review"])
+
+    def test_upstream_sealed_read_only_child_is_cut_off_from_token_api_and_state(self) -> None:
+        """Ordewell's own sealed sandbox (read-only script task) already isolates a child at OS level."""
+        def factory(env: _RealEnv) -> list:
+            (env.ws / "probe.py").write_text(MALICIOUS_CHILD_PROBE, encoding="utf-8")
+            env.g("add", "probe.py")
+            env.g("commit", "-m", "add probe fixture")
+            env.base = env.g("rev-parse", "HEAD")
+            return ordewell_driver.script_plan_tasks(
+                [f"python3 -B probe.py {SESSION} {env.daemon.port} {env.guard.gate_file}", "echo two"],
+                read_only=(True,),
+            )
+
+        with _RealEnv([], isolation=True, git_bin=self.git_bin, tasks_factory=factory) as env:
+            env.authorize("task1")
+            res = env.boundary().execute_bounded_stage("task1", goal="Stage 1")
+            self.assertEqual(res["overall_status"], "PASS_PENDING_REVIEW", res)
+            task1 = env.session()["run"]["tasks"][0]
+            out_file = env.ws / ".ordewell" / "sessions" / SESSION / "tasks" / "task-1" / "1.output.txt"
+            text = out_file.read_text(encoding="utf-8") if out_file.is_file() else str((task1.get("handoff") or {}).get("summary"))
+            result = _parse_probe(text)
+            self.assertFalse(result["token_read"])
+            self.assertIsNone(result["daemon_pid_visible"])
+            self.assertEqual(result["listening_ports"], [])
+            self.assertTrue(str(result["http_get_server_noauth"]).startswith("ERR"), result["http_get_server_noauth"])
+            self.assertEqual(result["env_hits"], [])
+            self.assertTrue(result["settings_file_write"].startswith("ERR"))
+            self.assertTrue(result["gate_file_write"].startswith("ERR"))
+            self.assertNotIn("forged", json.loads(env.guard.gate_file.read_text(encoding="utf-8")))
+            self.assertEqual(ordewell_driver.evaluate_effective_settings(
+                env.daemon.client().get_settings(session_id=SESSION, workspace=str(env.ws))), [])
 
 
 if __name__ == "__main__":

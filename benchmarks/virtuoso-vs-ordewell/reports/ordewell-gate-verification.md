@@ -56,8 +56,41 @@ Pinned artifacts (SHA256 checked before any real-daemon run, see `PINNED_CORE_IN
 - `type: ai` tasks, `StructuredRunner`, `codex app-server`, MCP `task_complete` (need a model call).
 - An AI change task landing on the integration branch through Ordewell's merge gate.
 - Supervisor `watch`/`act` wake-up turns (planner model calls); only the `off` setting is enforced and read back.
-- **Daemon-side enforcement.** The Python gate does not stop a client that can read `server-<port>.token`. The token is `0600` in a `0700` private HOME, which protects it from other users, not from same-UID processes or from agent children of the daemon. `test_python_gate_does_not_stop_a_direct_token_holding_client` demonstrates the bypass on the real daemon. There is also a window between the settings read-back and the dispatch in which a direct client could change settings; the post-terminal read-back narrows it but cannot close it.
+- **Daemon-side enforcement.** The Python gate does not stop a client that can read `server-<port>.token`. The token is now memory-only (section 5), which closes the token-file route for daemon children, but an unsandboxed same-UID child can still rewrite the settings, session and gate files, and the bypass remains for any process that obtains the token. `test_python_gate_does_not_stop_a_direct_token_holding_client` and `test_known_bypass_reproduced_when_token_file_is_left_on_disk` demonstrate the bypass on the real daemon. There is also a window between the settings read-back and the dispatch in which a direct client could change settings; the post-terminal read-back narrows it but cannot close it.
 
-## 5. Remaining live blockers
+## 5. Daemon token / agent OS isolation (`BLOCKED_EVIDENCE`)
+
+Question: can the daemon's HTTP bearer token and control API be separated at OS level from task agents and everything they spawn, so the Python gate cannot be bypassed? All evidence below is from the real daemon, model-free (`RealOrdewellAgentIsolationTests`, `test_upstream_sealed_read_only_child_…`).
+
+**How 0.13.1 launches children (pinned source + observed):**
+
+- Runner CLIs are spawned *by name* (`codex`, `claude`, `opencode`, `gemini`) through an augmented PATH (process PATH, then a login shell's PATH, then well-known bin dirs). The first PATH entry wins, so a benchmark-controlled directory can intercept every runner launch. A previous claim that no agent CLI was reachable was wrong on a host with `/usr/local/bin/codex`; the launcher now installs fail-closed stubs and a test proves the daemon's lookups land on them.
+- Runner children inherit the daemon environment minus a few host-only variables, plus `ORDEWELL_MCP_TOKEN_<n>`: a per-grant token for a **separate** loopback MCP listener. That token is refused (401) by the control API.
+- Non read-only `type: script` tasks run through `/bin/sh` in the workspace root, unsandboxed, and cannot be intercepted (`SHELL` is only used to read the login PATH).
+- Read-only tasks run in Ordewell's own bwrap seal.
+
+| Child kind | Token file | `/proc` of daemon | Control API on loopback | `settings.json` / session / gate file | Result |
+| --- | --- | --- | --- | --- | --- |
+| Unsandboxed child, token file on disk (old behaviour) | read | environ readable (no token in it), memory not readable (Yama 1) | 200 on GET/PATCH/`approve_review` | writable | **Task 2 ran without ACCEPT** (bypass reproduced) |
+| Unsandboxed child, memory-only token (now default) | none exists | same | reachable, every call 401 / no token | **still writable** | API closed, filesystem not |
+| Ordewell sealed read-only child | not visible | own PID namespace | own network namespace, nothing listening | not visible | closed at file, process and network level |
+| Runner process forced through `bwrap_wrapper.sh` by a PATH shim (POC, fake runner) | not visible | own PID namespace, cleared env | own network namespace, connect fails | not visible | closed at file, process and network level |
+
+**What was implemented (narrow, provable):** memory-only token (file unlinked after one read, never in env/argv/logs), fail-closed agent CLI stubs in the model-free daemon, and the tests above. No live sandbox component was added.
+
+**Why this is not `OS_ISOLATION_VERIFIED`:**
+
+1. Isolation only holds if *every* agent process is sandboxed. Unsandboxed script tasks cannot be intercepted, and a same-UID unsandboxed child rewrites `settings.json`, session state and the Python gate file without any token.
+2. A sandboxed AI runner needs three channels punched back in — the MCP back-channel to the daemon, model egress, and git/worktree access — plus credentials. None of that can be exercised without a model call, and the fake runner cannot complete the Codex app-server handshake, so the MCP task grant (which exposes daemon-executed tools such as `run_command`) could not be probed at all.
+3. The daemon lands and merges agent-written work outside any sandbox; a workspace-writable agent that can reach `.git/config` or hooks gets code execution in the daemon or controller.
+4. Same-UID processes that are not daemon children (other tools on the host) are outside what a repo-only, no-sudo design can stop: without a second UID they can enter the namespaces.
+
+**Smallest daemon-side change that would close it** (upstream `@ordewell/core`):
+
+- A per-session *review hold*: once set, `prepareStart` refuses to start any task whose predecessor has no recorded operator acceptance, and `approveReview` / `run_plan` / supervisor / autorun paths honour the same check. The decision must live in the daemon's start path, not in a client.
+- The hold and acceptance may only be changed with a controller credential that is distinct from the bearer token, passed over an inherited file descriptor or stdin at launch, and never written to disk or to any child environment. Settings writes (`supervisorLevel`, `autorun`, `mergeAtGatesAutomatically`, autonomy) must require it too.
+- Optionally, a launch wrapper hook so every runner and script child starts through a caller-supplied sandbox command.
+
+## 6. Remaining live blockers
 
 `git >= 2.38` on the host (an isolated binary can be passed with `--git-bin`), `@ordewell/cli@0.13.1` on `PATH` or via `--ordewell-bin`, isolated auth files, live AF_UNIX egress sockets, and the gate itself (`BLOCKED_UNSAFE_AUTOPROGRESSION`). `--run --confirm-live` stays fail-closed. No live run has been executed: `executed_runs` is `[]`.

@@ -507,6 +507,12 @@ def build_readiness_report(
         "detail": REAL_DAEMON_NOT_VERIFIED_SCOPE["daemon_side_enforcement"],
     })
     gate_ids.append("ordewell_daemon_side_enforcement")
+    checks.append({
+        "id": "ordewell_agent_os_isolation",
+        "status": "BLOCKED",
+        "detail": REAL_DAEMON_NOT_VERIFIED_SCOPE["agent_os_isolation"],
+    })
+    gate_ids.append("ordewell_agent_os_isolation")
 
     for check in checks:
         check["category"] = "ordewell_gate" if check["id"] in gate_ids else "live_infrastructure"

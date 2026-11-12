@@ -33,6 +33,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -2598,10 +2599,21 @@ class IsolatedOrdewellDaemon:
       (settings, tokens, sessions) is never read or written.
     * Settings are pre-seeded *and* PATCHed to supervisor off / autorun off / merge-at-gates off, with
       ``ORDEWELL_AUTONOMOUS_MODE=false`` (Guarded, overrides any file) and ``ORDEWELL_APPROVAL_MODE=deny``.
-    * ``PATH`` holds only a private node symlink, the chosen git directory and ``/usr/bin:/bin`` so no
-      agent CLI (codex/claude/opencode) is reachable: script tasks are model-free by construction.
-    * The bearer token lives in the private HOME (0600 in a 0700 dir). That keeps it away from other
-      users, NOT from other same-UID processes: this launcher does not claim daemon-side enforcement.
+    * ``PATH`` starts with a private directory holding a node symlink and fail-closed stubs named
+      ``codex`` / ``claude`` / ``opencode`` / ``gemini``. The daemon resolves runners by name through an
+      *augmented* PATH (login shell + well-known bin dirs), so merely omitting directories is not
+      enough: the stubs shadow any real agent CLI, exit 127 and log each invocation. No model call is
+      possible through this daemon.
+    * The bearer token is memory-only: it is read once from the freshly minted 0600 token file, which
+      is then unlinked. The daemon keeps authenticating from memory; later children, the Ordewell
+      CLI and any other process can no longer read a token file. The token is never placed in an
+      environment variable, argv or log.
+
+    What this does NOT provide: an unsandboxed daemon child (a non read-only ``type: script`` task, or a
+    runner CLI started outside a sandbox) still shares the UID, mount, PID and network namespaces. It
+    cannot present a bearer token any more, but it can rewrite ``settings.json``, the session state and
+    the Python stage-gate file. Only a filesystem + network + PID sandbox around every agent process
+    closes that, and that is not verified for AI runners (see reports/ordewell-gate-verification.md).
 
     ``adversarial_env`` / ``adversarial_settings`` exist only so negative tests can prove the driver
     fails closed against an unsafely configured daemon.
@@ -2621,6 +2633,7 @@ class IsolatedOrdewellDaemon:
         adversarial_env: Optional[Dict[str, str]] = None,
         adversarial_settings: Optional[Dict[str, Any]] = None,
         enforce_safe_settings: bool = True,
+        keep_token_file: bool = False,
     ) -> None:
         self.web_server_main = Path(web_server_main)
         self.core_index_js = Path(core_index_js)
@@ -2639,6 +2652,10 @@ class IsolatedOrdewellDaemon:
         self.proc: Optional["subprocess.Popen[str]"] = None
         self.port: Optional[int] = None
         self.token_file: Optional[Path] = None
+        self.bearer_token: Optional[str] = None
+        # Negative-test knob only: leaves the token file on disk to reproduce the known bypass.
+        self.keep_token_file = keep_token_file
+        self.agent_cli_log = self.root / "agent-cli-stub.log"
         self.base_url: Optional[str] = None
         self.env: Dict[str, str] = {}
 
@@ -2652,6 +2669,19 @@ class IsolatedOrdewellDaemon:
         node_link = self.bin_dir / "node"
         if not node_link.exists():
             os.symlink(str(Path(self.node_exe).resolve()), node_link)
+        # Fail-closed agent CLI stubs: first on PATH, so they shadow anything the daemon's augmented
+        # PATH (login shell, well-known bin dirs) would otherwise find. They never exec a real CLI.
+        stub = (
+            "#!/bin/sh\n"
+            f"printf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> {shlex.quote(str(self.agent_cli_log))} 2>/dev/null\n"
+            "echo 'BLOCKED: agent CLI is disabled in the model-free benchmark daemon' >&2\n"
+            "exit 127\n"
+        )
+        for name in AGENT_CLI_NAMES:
+            stub_path = self.bin_dir / name
+            if not stub_path.exists():
+                stub_path.write_text(stub, encoding="utf-8")
+                stub_path.chmod(0o700)
         git_dir = str(Path(self.git_exe).resolve().parent)
         path_parts = [str(self.bin_dir)]
         if git_dir not in ("/usr/bin", "/bin"):
@@ -2669,10 +2699,28 @@ class IsolatedOrdewellDaemon:
         env.update(self.adversarial_env)
         return env
 
+    def reserve_port(self) -> int:
+        """Pick the loopback port before start() so a plan can be seeded exactly once, up front."""
+        if self.port is None:
+            self.port = _find_free_loopback_port()
+        return self.port
+
     def reachable_agent_clis(self) -> List[str]:
-        """Agent CLIs resolvable on the daemon PATH (must be empty for a provably model-free run)."""
+        """Agent CLI names that would NOT resolve to this launcher's fail-closed stub (must be empty)."""
         path = self.env.get("PATH") or self._build_env()["PATH"]
-        return [name for name in AGENT_CLI_NAMES if shutil.which(name, path=path)]
+        leaked = []
+        for name in AGENT_CLI_NAMES:
+            found = shutil.which(name, path=path)
+            if found is None or Path(found).resolve() != (self.bin_dir / name).resolve():
+                leaked.append(name)
+        return leaked
+
+    def agent_cli_invocations(self) -> List[str]:
+        """Stub invocations recorded so far (proof the daemon's runner lookups landed on the stubs)."""
+        try:
+            return self.agent_cli_log.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
 
     def seed_session(self, tasks: List[Dict[str, Any]], *, session_id: str, goal: str = "V2 model-free script plan") -> None:
         """Persist a ready, pre-approved plan through @ordewell/core saveSession (no planner, no model)."""
@@ -2702,7 +2750,7 @@ class IsolatedOrdewellDaemon:
         fd = os.open(self.settings_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(seeded, indent=2) + "\n")
-        self.port = _find_free_loopback_port()
+        self.reserve_port()
         self.proc = subprocess.Popen(
             [str(self.bin_dir / "node"), str(self.web_server_main), "--port", str(self.port)],
             env=self.env,
@@ -2726,7 +2774,15 @@ class IsolatedOrdewellDaemon:
             refusal = validate_private_token_file(token_path)
             if refusal:
                 raise PermissionError(f"BLOCKED_UNSAFE_DAEMON_TOKEN: {refusal}")
-            self.token_file = token_path
+            self.bearer_token = token_path.read_text(encoding="utf-8").strip()
+            if not self.bearer_token:
+                raise PermissionError("BLOCKED_UNSAFE_DAEMON_TOKEN: empty daemon token")
+            if self.keep_token_file:
+                self.token_file = token_path
+            else:
+                # Memory-only from here on: the daemon authenticates from its own in-memory copy.
+                os.unlink(token_path)
+                self.token_file = None
             self.base_url = f"http://127.0.0.1:{self.port}"
             client = self.client()
             while True:
@@ -2745,9 +2801,13 @@ class IsolatedOrdewellDaemon:
         return self
 
     def client(self, *, timeout_seconds: float = 10.0) -> OrdewellDaemonClient:
-        if self.base_url is None or self.token_file is None:
+        if self.base_url is None or self.bearer_token is None:
             raise RuntimeError("Isolated Ordewell daemon is not running")
-        return OrdewellDaemonClient(self.base_url, timeout_seconds=timeout_seconds, token_file=self.token_file)
+        return OrdewellDaemonClient(self.base_url, timeout_seconds=timeout_seconds, bearer_token=self.bearer_token)
+
+    def token_file_present(self) -> bool:
+        """True if any daemon token file exists in the private HOME (must be False after start)."""
+        return any((self.home_dir / ".ordewell").glob("server-*.token"))
 
     def kill(self) -> None:
         """SIGKILL the daemon process group (used by post-spawn disconnect tests)."""
@@ -2775,6 +2835,7 @@ class IsolatedOrdewellDaemon:
             except subprocess.TimeoutExpired:
                 self.kill()
         self.proc = None
+        self.bearer_token = None
 
     def __enter__(self) -> "IsolatedOrdewellDaemon":
         return self.start()
@@ -2816,6 +2877,12 @@ REAL_DAEMON_NOT_VERIFIED_SCOPE = {
     "ai_change_task_worktree_merge_gate": "NOT_VERIFIED: an AI change task landing on the integration branch through Ordewell's merge gate",
     "supervisor_act_wakeups": "NOT_VERIFIED: supervisor act/watch wake-up turns are planner model calls; only the off setting is enforced and read back",
     "daemon_side_enforcement": "BLOCKED: the daemon has no per-task review hook; any holder of the bearer token can bypass the Python gate",
+    "agent_os_isolation": (
+        "BLOCKED_EVIDENCE: the daemon token is memory-only and agent CLIs are stubbed in the model-free daemon, "
+        "but an unsandboxed daemon child still shares UID/mount/PID/net namespaces and can rewrite settings.json, "
+        "session state and the stage-gate file; sandboxing every AI runner (MCP back-channel, egress, git landing) "
+        "cannot be proven without a model call"
+    ),
 }
 
 
@@ -2917,9 +2984,18 @@ def probe_real_daemon_contract(
                 session_id=session_id,
             )
             reachable = daemon.reachable_agent_clis()
-            add("agent_cli_unreachable", not reachable, f"agent CLIs on daemon PATH: {reachable or 'none'}")
+            add(
+                "agent_cli_fail_closed_stubs",
+                not reachable,
+                f"agent CLI names not shadowed by fail-closed stubs: {reachable or 'none'}",
+            )
             daemon.start()
-            assert daemon.base_url is not None and daemon.token_file is not None
+            assert daemon.base_url is not None and daemon.bearer_token is not None
+            add(
+                "daemon_token_memory_only",
+                not daemon.token_file_present(),
+                f"token file present after start: {daemon.token_file_present()}",
+            )
 
             unauth_client = OrdewellDaemonClient(daemon.base_url, timeout_seconds=5.0)
             try:
@@ -2962,7 +3038,7 @@ def probe_real_daemon_contract(
                 guard=guard,
                 daemon_url=daemon.base_url,
                 session_id=session_id,
-                token_file=daemon.token_file,
+                bearer_token=daemon.bearer_token,
                 skip_generate_when_loaded=True,
                 allow_no_isolation_diff=True,
                 git_bin=resolved_git,
@@ -3032,6 +3108,12 @@ def probe_real_daemon_contract(
 
             stop_res = auth_client.stop_execution(session_id)
             add("stop_endpoint", stop_res.get("status") == "stopped", str(stop_res))
+            real_cli_state = [n for n in (".codex", ".claude", ".gemini") if (daemon.home_dir / n).exists()]
+            add(
+                "no_real_agent_cli_executed",
+                not real_cli_state,
+                f"agent CLI state dirs in daemon HOME: {real_cli_state or 'none'}; stub invocations={len(daemon.agent_cli_invocations())}",
+            )
 
         except Exception as exc:  # noqa: BLE001 - any failure is a NOT_VERIFIED result, never a pass
             return not_verified(
