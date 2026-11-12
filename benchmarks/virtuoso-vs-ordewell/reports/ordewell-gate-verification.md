@@ -1,32 +1,63 @@
 # Ordewell `0.13.1` Task 1 -> Task 2 Gate & Daemon Contract Decision Note
 
-- **Decision:** `ORDEWELL_GATE_VERIFIED` (single-task `run_task` boundary + atomic `StageGateGuard` + `OrdewellDaemonClient` payload/auth alignment)
-- **Live Prerequisite Status:** `BLOCKED` on current host (`git 2.34.1 < 2.38`, `@ordewell/cli@0.13.1` not on host `PATH`, isolated auth env vars & live egress sockets unprovisioned)
+- **Gate decision:** `BLOCKED_UNSAFE_AUTOPROGRESSION`. The stage gate is **driver-side only**; `@ordewell/web@0.13.1` has no daemon-side per-task review hook, so a client that holds the daemon bearer token can start Task 2 without operator ACCEPT. This repository does **not** claim `ORDEWELL_GATE_VERIFIED`.
+- **Real-daemon evidence:** `REAL_DAEMON_SCRIPT_SMOKE_VERIFIED` — model-free `type: script` tasks and the HTTP contract only (`model_calls = 0`).
+- **Live prerequisite status:** `BLOCKED` on the current host (`git 2.34.1 < 2.38`, `@ordewell/cli@0.13.1` not on host `PATH`, isolated auth files and live egress sockets unprovisioned).
 
-## 1. Upstream Source Analysis (`@ordewell/cli@0.13.1` / `@ordewell/core@0.13.1` / `@ordewell/web@0.13.1`)
+This note replaces the earlier `ORDEWELL_GATE_VERIFIED` wording, which overstated what a script/HTTP smoke and an in-process Python mock could prove (PR #17 security rework: 3 HIGH + 2 MEDIUM findings).
 
-Inspection of the pinned `0.13.1` bundle shows why multi-task auto-progression happens ONLY on full-plan paths and NOT on single-task `run_task` dispatch:
+## 1. What the pinned upstream code does
 
-1. **Full-plan paths (`run_plan`, `approve_review`) enable scheduler auto-progression:**
-   - `TaskOrchestrator.approveReview()` (`@ordewell/core/dist/index.js:46028-46038`) and `TaskOrchestrator.beginRun()` (`44788-44796`) set `this.reviewApproved = true` and call `this.start(origin)` -> `runState.kind = "scheduling"`.
-   - `TaskOrchestrator.startsOnTick` (`46295-46297`) returns `this.isScheduling || this.carriedOn().length > 0`, so `afterVerdict()` (`45085-45099`) calls `this.tick()` -> `selectReadyTasks()` (`46074-46118`), spawning dependent Task 2 automatically after Task 1 `task_complete`.
-2. **Single-task `run_task` path keeps `isScheduling = false`:**
-   - `POST /api/plans/:sessionId/execute-command` (`@ordewell/web/dist/server/main.js:1687-1699`) parses commands via `core.parseExecutionCommand(...)` (`@ordewell/core/dist/index.js:63390-63397`) and runs `session.execute(cmd, { kind: "user" })`.
-   - For `command: "run_task"`, `ExecutionCommands.prepareStart()` (`59050-59099`) calls `Session.startOneTask()` (`62767-62771`) -> `TaskOrchestrator.forceStartTask()` (`45742-45751`).
-   - `forceStartTask()` NEVER enters `"scheduling"`; when Task 1 finishes, `afterVerdict()` (`45091-45098`) sees `startsOnTick === false` and calls `settleRun("verdict")` (`46146-46162`), closing the run (`onExecutionComplete`) without starting Task 2.
-   - Downstream `force_start` MUST remain forbidden at the client boundary because `forceStartTask` on a blocked task invokes `queueBehindDependencies()` (`45819-45833`), queuing Task 2 in `queuedStarts` to start on `afterVerdict()`.
+Pinned artifacts (SHA256 checked before any real-daemon run, see `PINNED_CORE_INDEX_SHA256` / `PINNED_WEB_MAIN_SHA256`):
 
-## 2. Driver Contract Fixes (`ordewell_driver.py`)
+| Artifact | SHA256 |
+| --- | --- |
+| `@ordewell/core@0.13.1` `dist/index.js` | `e06b72b8263aa741158a5b0e473d5eb1a4f6741d14121524ad9312c281fd1712` |
+| `@ordewell/web@0.13.1` `dist/server/main.js` | `cb396605cb2c39f52cdc4f918205f079a133570a8b633430dae16b81540c03b9` |
 
-Five concrete wire/protocol defects in PR #16's initial client prevented real `@ordewell/web@0.13.1` interoperability and were resolved:
+1. **`run_task` is a spawn acknowledgement.** `POST /api/plans/:id/execute-command {"command":"run_task","task":"<id>"}` -> `Session.startOneTask` -> `TaskOrchestrator.forceStartTask` -> `Attempts.start` returns `"Started <label>."` as soon as the attempt is live. The task is `in_progress` when the HTTP call returns.
+2. **A single `run_task` does not schedule the plan**, but Task 2 can still start without a human through other upstream paths: supervisor level `act`, `ORDEWELL_AUTONOMOUS_MODE=true` (Full), `autorun`, `run_plan` / `POST /execute`, `approve_review`, `force_start`, `retry_task`, `run_script`, `answer_approval`, `answer_checkpoint`, `merge_all`, and any direct API/UI/CLI client.
+3. **`reviewDiff` is `git diff <baseRef> <integrationBranch>`** for an isolated run; the root checkout stays clean until an explicit merge. A plain (non read-only) `type: script` task is an *ops* task and runs in the workspace root; a `readOnly` script runs sealed in a throwaway worktree and lands nothing.
+4. **Settings:** `GET /api/settings` reports the *effective* values (`ORDEWELL_AUTONOMOUS_MODE` overrides the file; an open session reports what it runs with). `RUN_SETTINGS_DEFAULTS.supervisorLevel` is `"watch"`. `PATCH /api/settings` accepts `supervisorLevel: "act"`, `autorun: true`, `mergeAtGatesAutomatically: true` from any token holder.
+5. **Stop:** `POST /api/plans/:id/stop` kills a running script and puts its task back to `pending`.
 
-1. **Bearer Token & Admission (`decideAdmission`, `@ordewell/web/dist/server/main.js:2379-2402`):** Added `bearer_token` / `token_file` (`server-<port>.token` via `core.mintDaemonToken` at `13219`) and loopback `Host` header without `Origin`.
-2. **`execute-command` Payload Shape (`@ordewell/core/dist/index.js:63329-63397`):** Replaced invalid `"taskRef"` with required `"task"` field; added `"force_start"` and `"approve_review"` to `FORBIDDEN_COMMANDS`.
-3. **Session Load & Task Schema (`sessionsRoute`, `@ordewell/web/dist/server/main.js:1564-1600`):** Added `POST /api/sessions/{id}/load?workspace={ws}` (`load_session`) and `GET /api/server` (`get_server`); updated `_extract_session_tasks` and `_inspect_session_tasks` to handle `run.tasks`, `plan.tasks`, `plan.pendingTasks`, `run.activity.scheduled`, `run.activity.advancesOnItsOwn`, and `plan.autorun`.
-4. **Atomic Stage Lock (`StageGateGuard`):** Added thread + `fcntl.flock` serialization (`exclusive_lock`) plus one-shot `mark_stage_pending_review(stage)` revocation so concurrent threads/processes cannot double-dispatch or race Stage 2 before explicit operator acceptance.
-5. **Diff Cross-Check:** Supported unified git diff headers (`diff --git a/... b/...`) in addition to mock `changed_files`.
+## 2. Findings and what changed
 
-## 3. Model-Free Real Daemon Verification Scope & Remaining Blockers
+| Finding | Before | After |
+| --- | --- | --- |
+| **HIGH-1** premature `PASS_PENDING_REVIEW` | One `get_session` right after `run_task`, then review-pending + lock release while the task was still running. | `execute_bounded_stage` polls (bounded by `timeout_seconds`) until the task is `completed` with a passing verdict **and** the run is quiescent. `failed` / `skipped` / unknown / timeout fail closed with a best-effort stop and an explicit `background_state` (`not_running:<status>`, `still_running:<status>`, `unknown_daemon_unreachable`). Diff/review and the review-pending mark happen only after that. |
+| **HIGH-2** unauthorized auto-progression | `ordewell_env_contract()` injected `ORDEWELL_AUTONOMOUS_MODE=true` / `ORDEWELL_APPROVAL_MODE=auto`; no settings or HOME isolation; only `plan.autorun` was inspected. | `IsolatedOrdewellDaemon`: private `HOME` + `ORDEWELL_SETTINGS_PATH`, `ORDEWELL_AUTONOMOUS_MODE=false`, `ORDEWELL_APPROVAL_MODE=deny`, settings pre-seeded and PATCHed to `supervisorLevel=off`, `autorun=false`, `mergeAtGatesAutomatically=false`, `delegationTokens=0`. The boundary reads the effective settings back before dispatch and after the task settles and refuses anything else with `BLOCKED_UNSAFE_AUTOPROGRESSION`. The client is an allowlist: only `run_task`, only eight routes. |
+| **HIGH-3** worktree diff vs root `git status` | Required daemon diff == root `git status`, so every valid isolated stage would have been rejected. | Isolated runs are checked through an independent `git diff --name-status --no-renames <baseRef> refs/heads/<integrationBranch>` that must equal the daemon diff's path set. Root cleanliness and an unmoved root `HEAD` are separate checks. Symbolic/short/unknown refs, non-`ordewell/*/integration` branches, detached root, renames out of scope, quoted/unsafe paths and any mismatch fail closed. |
+| **MEDIUM-1** guard / client / runner gaps | Task 2 could be authorized without Task 1 being accepted; no context binding; lock/temp files followed symlinks; denylist of four commands; `ordewell run --stage` (does not exist). | `StageGateGuard` schema 3: `authorized -> in_flight -> pending_review -> accepted`. `accept_review` is explicit; Task N needs Task N-1 accepted and must start from the accepted commit; workspace + session + HEAD binding; fresh token per operator decision (replay refused); `O_NOFOLLOW`, owner/mode/hard-link checks, owner-only directory, atomic durable writes; corrupt or old state fails closed. Verify + consume is atomic (`begin_stage_execution`) and shares one lock scope with the review-pending mark. `OrdewellStageRunner.execute_stage` is disabled fail-closed. UUID/slug task ids are mapped from the plan's `order` + dependency chain; anything else is refused. |
+| **MEDIUM-2** over-claiming | `ORDEWELL_GATE_VERIFIED` hard-coded; `/tmp` auto-discovery counted as READY. | Gate status is computed and is `BLOCKED_UNSAFE_AUTOPROGRESSION`; smoke status is `REAL_DAEMON_SCRIPT_SMOKE_VERIFIED`; artifacts must be explicit and hash-pinned; `readiness_report.py` exits non-zero unless every check is READY (`LIVE_PREREQUISITES_READY`). |
 
-- **Verified (`REAL_DAEMON_VERIFIED`, `model_calls=0`):** Isolated `@ordewell/web@0.13.1` daemon probe verifies HTTP 401 without token, HTTP 403 on `Origin`, `GET /api/server` (`0.13.1`), `GET /api/sessions/:id`, `POST /api/sessions/:id/load`, HTTP 400 refusal on legacy `taskRef`, `run_task` on `task-1`, HTTP 400 refusal on racing `run_task` for dependent `task-2`, `task-1 -> completed` with `task-2 -> pending` (`scheduled=false`, zero Task 2 execution), and `POST /api/plans/:id/stop`.
-- **Host Blockers Remaining (`BLOCKED`):** `git 2.34.1 < 2.38` (Ordewell `canPreflight()` / `git merge-tree --write-tree`), `@ordewell/cli@0.13.1` absent from default `PATH`, and unprovisioned isolated auth files & live AF_UNIX egress sockets (never copied automatically from host credentials).
+## 3. Lock scope and crash recovery
+
+- `execute_bounded_stage` holds the gate's exclusive lock (thread `RLock` + `flock` on an `O_NOFOLLOW`, owner-checked lock file) for the whole stage: entry check -> dispatch -> terminal poll -> diff -> review-pending mark. Other threads and OS processes wait and then see a non-authorized gate.
+- The one-shot authorization is consumed and written to disk as `in_flight` **before** `run_task` is sent. If the driver crashes, the kernel drops the `flock`, but the durable `in_flight` record keeps Task 1 re-entry, Task 2 authorization and ACCEPT all refused until the operator re-authorizes the same stage with a fresh token (`recovered_in_flight` is recorded).
+- After a crash the daemon task may still be running. The driver refuses to dispatch when the task is not in a startable state or the run is not idle, and never infers success from a previous run.
+
+## 4. Verified scope vs. not verified
+
+**Real `@ordewell/web@0.13.1` daemon process, model-free (`tests/test_benchmark_ordewell_real_daemon.py`, `ordewell_driver.py --daemon-smoke`):**
+
+- HTTP admission (401 without bearer, 403 on `Origin`), version, session get/load, `task` vs `taskRef` payload.
+- A script that keeps running for seconds after `run_task` returned is polled to terminal; mid-run the gate is `in_flight`, not review-pending.
+- Failing script, timeout (the real process is gone after stop), and a daemon killed after spawn (`unknown_daemon_unreachable`) are all `BLOCKED`.
+- Task 1 terminal -> review pending -> Task 2 spawn count 0; after explicit ACCEPT + authorization Task 2 starts exactly once and Task 3 stays `pending`.
+- Adversarial settings (`act`, `watch`, `autorun`, merge-at-gates via direct PATCH; Full autonomy via environment; unsafe settings file) are refused before any dispatch.
+- Real OS processes racing through the driver: one Task 1 spawn, zero Task 2. Sixteen direct concurrent HTTP starts: the daemon accepts exactly one `task-1` and refuses every dependent `task-2`.
+- Real isolated worktree (git >= 2.38, read-only script task): the daemon mints `ordewell/<run>/integration`; the daemon's real `reviewDiff` equals the independent git diff, root stays clean, out-of-scope landed files and a dirtied root are refused. The landed commit is **synthetic** (written by the test harness with git plumbing), because a model-free script cannot land work through Ordewell's merge gate.
+
+**In-process Python mock only (`tests/test_benchmark_ordewell_gate_stress.py`):** the 12-thread barrier test, unknown/renamed/quoted diff shapes, UUID/slug mappings, guard storage attacks. These prove driver behaviour, not daemon behaviour.
+
+**NOT verified / BLOCKED:**
+
+- `type: ai` tasks, `StructuredRunner`, `codex app-server`, MCP `task_complete` (need a model call).
+- An AI change task landing on the integration branch through Ordewell's merge gate.
+- Supervisor `watch`/`act` wake-up turns (planner model calls); only the `off` setting is enforced and read back.
+- **Daemon-side enforcement.** The Python gate does not stop a client that can read `server-<port>.token`. The token is `0600` in a `0700` private HOME, which protects it from other users, not from same-UID processes or from agent children of the daemon. `test_python_gate_does_not_stop_a_direct_token_holding_client` demonstrates the bypass on the real daemon. There is also a window between the settings read-back and the dispatch in which a direct client could change settings; the post-terminal read-back narrows it but cannot close it.
+
+## 5. Remaining live blockers
+
+`git >= 2.38` on the host (an isolated binary can be passed with `--git-bin`), `@ordewell/cli@0.13.1` on `PATH` or via `--ordewell-bin`, isolated auth files, live AF_UNIX egress sockets, and the gate itself (`BLOCKED_UNSAFE_AUTOPROGRESSION`). `--run --confirm-live` stays fail-closed. No live run has been executed: `executed_runs` is `[]`.

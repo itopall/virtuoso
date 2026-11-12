@@ -21,12 +21,12 @@ Takip Issue: [itopall/virtuoso#13](https://github.com/itopall/virtuoso/issues/13
 | `verifier/verify_benchmark.py` | Aşama duyarlı V2 siyah kutu doğrulayıcı (`--stage task1\|task2\|task3\|all`, `--self-test`, JSON rapor, exit 0/1/2) | `NEW_INDEPENDENT_TESTS` |
 | `drivers/MISSING.json` | V1 kayıp sürücüler kaydı | `MISSING` (V1) |
 | `drivers/virtuoso_driver.py` | Virtuoso Python API (`CoordinationService`, `TaskSupervisor`, `GitWorktreeManager`, `ValidationPipeline`, `ReviewStore`) dry-run & preflight sürücüsü (`--run` `BLOCKED_NO_LIVE_RUN_MODE`) | `RECONSTRUCTED_V2` |
-| `drivers/ordewell_driver.py` | Ordewell `v0.13.1` preflight + `StageGateGuard` / `OrdewellOrchestrationBoundary` (`ORDEWELL_GATE_VERIFIED` via `run_task`, Bearer auth, `--daemon-smoke`) | `RECONSTRUCTED_V2` |
-| `drivers/readiness_report.py` | Tek komutluk modelsiz V2 canlı önkoşul kontrolü (`READY` / `BLOCKED` / `NOT_VERIFIED`, sıfır gizli veri sızıntısı) | `RECONSTRUCTED_V2` |
+| `drivers/ordewell_driver.py` | Ordewell `v0.13.1` preflight + `StageGateGuard` / `OrdewellOrchestrationBoundary` / `IsolatedOrdewellDaemon` (yalnız `run_task` allowlist'i, terminal duruma kadar poll, efektif ayar geri-okuması, entegrasyon dalı diff doğrulaması; kapı durumu `BLOCKED_UNSAFE_AUTOPROGRESSION`, `--daemon-smoke` = `REAL_DAEMON_SCRIPT_SMOKE_VERIFIED`) | `RECONSTRUCTED_V2` |
+| `drivers/readiness_report.py` | Tek komutluk modelsiz V2 canlı önkoşul kontrolü (`READY` / `BLOCKED` / `NOT_VERIFIED`; her kontrol READY değilse sıfır olmayan çıkış kodu, otomatik `/tmp` keşfi yok, sıfır gizli veri sızıntısı) | `RECONSTRUCTED_V2` |
 | `drivers/bwrap_wrapper.sh` | Fail-closed Bubblewrap (`--clearenv --unshare-net --unshare-pid --unshare-ipc`, `--ro-workspace`, loopback köprü) sarmalayıcısı | `RECONSTRUCTED_V2` |
 | `drivers/allowlist_proxy.py` | Tamponsuz AF_UNIX HTTP CONNECT allowlist proxy (`api.openai.com:443`, `chatgpt.com:443`, `api.anthropic.com:443`, `claude.ai:443`) + `--bridge-unix` loopback köprüsü | `RECONSTRUCTED_V2` |
 | `drivers/preflight_security_check.py` | Dosya, env (`--clearenv`), `--ro-workspace`, loopback egress köprü ve ağ izolasyonu negatif kontrol güvenlik paketi | `RECONSTRUCTED_V2` |
-| `reports/ordewell-gate-verification.md` | `@ordewell/cli@0.13.1` Task 1 -> Task 2 kapı doğrulaması ve daemon sözleşmesi teknik notu | `VERIFIED` |
+| `reports/ordewell-gate-verification.md` | `@ordewell/web@0.13.1` Task 1 -> Task 2 kapısı: sürücü tarafı kapsamı, gerçek daemon script/HTTP kanıtı ve doğrulanmayan kapsam (`BLOCKED_UNSAFE_AUTOPROGRESSION`) | `RECONSTRUCTED_V2` |
 | `results/historical-task1-results.json` | V1 tarihsel rapor değerleri | `REPORTED_UNVERIFIABLE_AFTER_TMP_LOSS` |
 | `results/v2-results-schema.json` | V2 sanitize edilmiş sonuç şeması (`0` koşu) | `READY` (V2) |
 
@@ -56,7 +56,10 @@ python3 -B benchmarks/virtuoso-vs-ordewell/drivers/virtuoso_driver.py --dry-run
 # 6. Ordewell sürücü preflight, harici StageGateGuard dry-run ve modelsiz gerçek daemon smoke
 python3 -B benchmarks/virtuoso-vs-ordewell/drivers/ordewell_driver.py --preflight
 python3 -B benchmarks/virtuoso-vs-ordewell/drivers/ordewell_driver.py --dry-run
-python3 -B benchmarks/virtuoso-vs-ordewell/drivers/ordewell_driver.py --daemon-smoke
+# (gerçek daemon artefaktları açıkça verilmelidir; SHA256 pinli değilse REAL_DAEMON_NOT_VERIFIED)
+python3 -B benchmarks/virtuoso-vs-ordewell/drivers/ordewell_driver.py --daemon-smoke \
+  --web-server-main <prefix>/node_modules/@ordewell/web/dist/server/main.js \
+  --core-index-js <prefix>/node_modules/@ordewell/core/dist/index.js
 
 # 7. Tek komutluk modelsiz canlı hazırlık raporu (READY / BLOCKED / NOT_VERIFIED)
 python3 -B benchmarks/virtuoso-vs-ordewell/drivers/readiness_report.py
@@ -71,7 +74,7 @@ python3 -B -m unittest discover -s tests -p "test_benchmark_*.py" -v
 
 1. **Enjekte Edilebilir Monotonik Saat (`clock=time.monotonic`):** `StockPool.__init__` varsayılan `time.monotonic` ile deterministik TTL ve sahte saat testlerine olanak tanır.
 2. **Belirgin `InsufficientStockError(ValueError)` İstisnası:** V1'de belirsiz olan yetersiz stok istisna sınıfı starter'da sabitlenmiştir.
-3. **Ordewell Otomatik Task 2 Koruması (`ORDEWELL_GATE_VERIFIED`):** Yukarı akış `@ordewell/core@0.13.1` içinde `run_plan` / `approve_review` (`isScheduling=true`) aksine tek-görev `POST /api/plans/{id}/execute-command` (`{"command": "run_task", "task": "<id>"}`) akışı `isScheduling=false` ve `startsOnTick=false` kalır; `TaskOrchestrator.afterVerdict` Task 2'yi başlatmadan oturumu kapatır. `OrdewellDaemonClient` Bearer token + `POST /api/sessions/{id}/load` + `"task"` şemasıyla hizalanmış, `run_plan`/`execute_plan`/`approve_review`/`force_start` yasaklanmış ve `StageGateGuard` `flock` tabanlı yarış kilidiyle güçlendirilmiştir. Canlı `--run` yine çift kilitli (`BLOCKED_LIVE_CONFIRMATION_REQUIRED` / `BLOCKED`) kalır; mevcut host üzerinde `git >= 2.38`, `PATH` üzerindeki `ordewell`, izole auth env ve egress soketi eksikleri nedeniyle canlı hazırlık `BLOCKED` raporlanır.
+3. **Ordewell Otomatik Task 2 Koruması (`BLOCKED_UNSAFE_AUTOPROGRESSION`, yalnız sürücü tarafı):** `@ordewell/core@0.13.1` içinde `run_task` yanıtı yalnızca *spawn onayıdır*; sürücü görevi terminal duruma (`completed` + geçen verdict + boşta koşu) kadar sınırlı süreyle poll eder, `failed`/zaman aşımı/bilinmeyen durumda fail-closed kalır. `IsolatedOrdewellDaemon` izole `HOME` + `ORDEWELL_SETTINGS_PATH`, `ORDEWELL_AUTONOMOUS_MODE=false`, `ORDEWELL_APPROVAL_MODE=deny`, `supervisorLevel=off`, `autorun=false`, `mergeAtGatesAutomatically=false` zorlar ve `GET /api/settings` ile efektif değerleri geri okur. `StageGateGuard` Task 2/3 için önceki aşamanın terminal + açık operatör `ACCEPT` + aynı workspace/oturum/commit bağlamını şart koşar. **Bu kapı yalnız Python sürücüsündedir:** daemon bearer token'ını okuyabilen herhangi bir istemci (CLI/UI/ajan alt süreci) Task 2'yi doğrudan başlatabilir; bu nedenle `ORDEWELL_GATE_VERIFIED` iddia edilmez. Modelsiz gerçek daemon kanıtı yalnız script/HTTP kapsamındadır (`REAL_DAEMON_SCRIPT_SMOKE_VERIFIED`); `type: ai` / `StructuredRunner` / AI worktree merge kapısı `NOT_VERIFIED`. Canlı `--run` çift kilitli ve fail-closed kalır (`BLOCKED_LIVE_CONFIRMATION_REQUIRED` / `BLOCKED_UNSAFE_AUTOPROGRESSION`); host üzerinde `git >= 2.38`, `ordewell` CLI, izole auth ve egress soketi eksikleri nedeniyle canlı hazırlık `BLOCKED` raporlanır. Ayrıntı: `reports/ordewell-gate-verification.md`.
 4. **Virtuoso Kanonik Orkestrasyon (`VirtuosoCanonicalOrchestrator`) ve Çift Kilitli `--run`:** `virtuoso_driver.py` gerçek `CoordinationService`, `PlanService`, `TaskSupervisor`, `GitWorktreeManager`, `CodexAdapter` (Task 1/3), `ClaudeCodeAdapter` (Task 2), `ValidationPipeline`, `ReviewStore` ve `PlanPublishService` (yalnızca preflight) bağlantılarını içerir. Task 2 yalnızca Task 1 `ReviewStatus.ACCEPTED` sonrası, Task 3 yalnızca Task 2 `ReviewStatus.ACCEPTED` sonrası açılır; incelemeler otomatik onaylanmaz (`PENDING` kalır). Canlı `--run` hem `--confirm-live` hem tam canlı preflight ile çift kilitlidir (`BLOCKED_LIVE_CONFIRMATION_REQUIRED` / `BLOCKED`).
 5. **Sıfır Çözüm Kuralı:** `starter/stock-reserve-service/` içinde çözüm bulunmaz; verifier kasıtlı olarak eksik starter üzerinde her aşamada `exit 1` döndürür.
 

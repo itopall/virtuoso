@@ -23,7 +23,7 @@ jobs:
   benchmark-fixtures:
     name: V2 Fixtures, Manifest, Verifier & Preflight (No Model Calls)
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,11 +40,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap
 
+      - name: Set up Node.js 22 for the real Ordewell daemon tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install hash-pinned @ordewell 0.13.1 into an isolated prefix (no global install, no scripts)
+        run: |
+          PREFIX="$RUNNER_TEMP/ordewell-0.13.1"
+          mkdir -p "$PREFIX"
+          npm install --prefix "$PREFIX" --ignore-scripts --no-audit --no-fund \
+            @ordewell/cli@0.13.1 @ordewell/core@0.13.1 @ordewell/web@0.13.1
+          WEB_MAIN="$PREFIX/node_modules/@ordewell/web/dist/server/main.js"
+          CORE_JS="$PREFIX/node_modules/@ordewell/core/dist/index.js"
+          echo "e06b72b8263aa741158a5b0e473d5eb1a4f6741d14121524ad9312c281fd1712  $CORE_JS" | sha256sum -c -
+          echo "cb396605cb2c39f52cdc4f918205f079a133570a8b633430dae16b81540c03b9  $WEB_MAIN" | sha256sum -c -
+          git --version
+          node --version
+          {
+            echo "ORDEWELL_REAL_WEB_MAIN=$WEB_MAIN"
+            echo "ORDEWELL_REAL_CORE_JS=$CORE_JS"
+            echo "ORDEWELL_REAL_DAEMON_REQUIRED=1"
+          } >> "$GITHUB_ENV"
+
       - name: Run Python syntax AST check (without writing __pycache__)
         run: |
           python3 -B -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for root in ('benchmarks/virtuoso-vs-ordewell', 'tests') for p in pathlib.Path(root).rglob('*.py')]"
 
-      - name: Run benchmark manifest and V2 reproducibility tests
+      - name: Run benchmark manifest, V2 reproducibility and real-daemon (model-free) tests
+        # ORDEWELL_REAL_DAEMON_REQUIRED=1 makes the real @ordewell/web@0.13.1 daemon tests fail instead
+        # of skip when the pinned daemon is unavailable. No model/agent CLI is reachable by the daemon.
         run: |
           python3 -B -m unittest discover -s tests -p "test_benchmark_*.py" -v
           python3 -B -m unittest discover -s tests -p "test_readiness_benchmark.py" -v
@@ -58,6 +83,14 @@ jobs:
           mkdir -p ci-reports
           python3 -B benchmarks/virtuoso-vs-ordewell/drivers/allowlist_proxy.py --self-test > ci-reports/proxy-selftest.json
           python3 -B benchmarks/virtuoso-vs-ordewell/drivers/preflight_security_check.py --json-out ci-reports/security-preflight.json
+
+      - name: Run model-free real Ordewell daemon script smoke (never upgrades the gate status)
+        run: |
+          mkdir -p ci-reports
+          python3 -B benchmarks/virtuoso-vs-ordewell/drivers/ordewell_driver.py --daemon-smoke \
+            --web-server-main "$ORDEWELL_REAL_WEB_MAIN" --core-index-js "$ORDEWELL_REAL_CORE_JS" \
+            --json-out ci-reports/ordewell-real-daemon-smoke.json > /dev/null
+          python3 -B -c "import json; d=json.load(open('ci-reports/ordewell-real-daemon-smoke.json')); print(d['status'], d['gate_status'], 'model_calls=%d' % d['model_calls']); assert d['status']=='REAL_DAEMON_SCRIPT_SMOKE_VERIFIED' and d['gate_status']=='BLOCKED_UNSAFE_AUTOPROGRESSION' and d['model_calls']==0"
 
       - name: Run independent verifier self-test (negative + positive control)
         run: |
@@ -84,4 +117,5 @@ jobs:
             ci-reports/verifier-selftest.json
             ci-reports/security-preflight.json
             ci-reports/proxy-selftest.json
+            ci-reports/ordewell-real-daemon-smoke.json
           retention-days: 14

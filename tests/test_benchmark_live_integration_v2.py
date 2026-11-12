@@ -125,12 +125,19 @@ class _MockOrdewellDaemonHandler(http.server.BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "plans"] and parts[3] == "generate":
             sid = urllib.parse.unquote(parts[2])
             state.setdefault("generated", []).append((sid, payload))
+            for t in state["sessions"][sid].get("tasks", []):
+                if t.get("stage") == payload.get("stage") and t.get("status") == "completed":
+                    t["status"] = "queued"
             self._send_json(200, {"sessionId": sid, "status": "planned", "stage": payload.get("stage")})
             return
         if len(parts) == 4 and parts[:2] == ["api", "plans"] and parts[3] == "execute-command":
             sid = urllib.parse.unquote(parts[2])
             cmd = payload.get("command")
             state.setdefault("commands", []).append((sid, payload))
+            if cmd == "run_task":
+                for t in state["sessions"][sid].get("tasks", []):
+                    if t.get("id") == payload.get("task"):
+                        t["status"] = "completed"
             if state.get("simulate_autoprogress_after_run_task") and cmd == "run_task":
                 # Simulate upstream TaskOrchestrator.tick() moving into task2 after task_complete.
                 state["sessions"][sid]["active_stage"] = "task2"
@@ -209,10 +216,12 @@ class BenchmarkV2LiveIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(o_confirm.returncode, 1)
         o_data = json.loads(o_confirm.stdout)
-        self.assertEqual(o_data["overall_status"], "BLOCKED")
+        # The per-task review hook is never assumed: live run stays BLOCKED_UNSAFE_AUTOPROGRESSION.
+        self.assertEqual(o_data["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
         o_checks = {c["id"]: c for c in o_data["preflight"]["checks"]}
-        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "PASS")
-        self.assertIn("ORDEWELL_GATE_VERIFIED", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "BLOCKED")
+        self.assertIn("BLOCKED_UNSAFE_AUTOPROGRESSION", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertNotIn("ORDEWELL_GATE_VERIFIED", o_confirm.stdout)
 
     def test_virtuoso_canonical_orchestrator_3_stage_model_free_integration(self) -> None:
         if not _bwrap_supported():
@@ -487,7 +496,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                     "sess-scope": {
                         "active_stage": "task1",
                         "tasks": [
-                            {"id": "task1", "stage": "task1", "status": "completed"},
+                            {"id": "task1", "stage": "task1", "status": "queued"},
                             {"id": "task2", "stage": "task2", "status": "held"},
                         ],
                     },
@@ -556,6 +565,15 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertTrue(res_autoadv["stop_issued"])
                 self.assertTrue(any(sid == "sess-neg-1" for sid, _ in daemon_state["stops"]))
 
+                # A dispatched-then-blocked stage consumed its one-shot authorization: it stays closed
+                # until the operator re-authorizes with a fresh token (token replay is refused).
+                self.assertEqual(
+                    b_autoadv.execute_bounded_stage("task1", goal="Stage 1")["overall_status"], "BLOCKED"
+                )
+                with self.assertRaises(ordewell_driver.StageGateError):
+                    guard.authorize_stage(stage="task1", operator_token="tok-1", base_commit=base_commit)
+                guard.authorize_stage(stage="task1", operator_token="tok-1b", base_commit=base_commit)
+
                 # Negative D: out-of-scope file change during task1 blocked and stopped
                 daemon_state["simulate_autoprogress_after_run_task"] = False
                 b_scope = ordewell_driver.OrdewellOrchestrationBoundary(
@@ -569,6 +587,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual(res_scope["overall_status"], "BLOCKED")
                 self.assertTrue(res_scope["stop_issued"])
                 self.assertEqual(res_scope["violations"], ["stock_reserve/server.py"])
+                guard.authorize_stage(stage="task1", operator_token="tok-1c", base_commit=base_commit)
 
                 # Positive 3-stage gated flow inside bwrap + egress proxy -> passes 26/26 without merge_run
                 b_clean = ordewell_driver.OrdewellOrchestrationBoundary(
@@ -605,8 +624,13 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 _git(ws, "commit", "-m", "Accept stage 1")
                 c1 = _git(ws, "rev-parse", "HEAD")
 
-                # Gate still blocks task2 until operator authorizes task2 from c1
+                # Gate still blocks task2 until the operator ACCEPTs task1 and authorizes task2 from c1
                 self.assertEqual(b_clean.execute_bounded_stage("task2", goal="Stage 2")["overall_status"], "BLOCKED")
+                with self.assertRaises(ordewell_driver.StageGateError):
+                    guard.authorize_stage(stage="task2", operator_token="tok-2-early", base_commit=c1)
+                guard.accept_review(stage="task1", operator_token="acc-1", accepted_commit=c1)
+                with self.assertRaises(ordewell_driver.StageGateError):
+                    guard.authorize_stage(stage="task2", operator_token="tok-2-wrong", base_commit=base_commit)
                 guard.authorize_stage(stage="task2", operator_token="tok-2", base_commit=c1)
                 daemon_state["sessions"]["sess-clean"]["active_stage"] = "task2"
                 daemon_state["diffs"]["sess-clean"] = {
@@ -635,6 +659,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 _git(ws, "commit", "-m", "Accept stage 2")
                 c2 = _git(ws, "rev-parse", "HEAD")
 
+                guard.accept_review(stage="task2", operator_token="acc-2", accepted_commit=c2)
                 guard.authorize_stage(stage="task3", operator_token="tok-3", base_commit=c2)
                 daemon_state["sessions"]["sess-clean"]["active_stage"] = "task3"
                 daemon_state["diffs"]["sess-clean"] = {
@@ -859,9 +884,16 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                         if fault_state["mode"] == "500_on_generate":
                             self._send_json(503, {"error": "daemon unavailable"})
                             return
+                        for t in fault_state["sessions"][sid].get("tasks", []):
+                            if t.get("stage") == payload.get("stage") and t.get("status") == "completed":
+                                t["status"] = "queued"
                         self._send_json(200, {"sessionId": sid, "status": "planned"})
                         return
                     if parts[3] == "execute-command":
+                        if fault_state["mode"] != "never_terminal":
+                            for t in fault_state["sessions"][sid].get("tasks", []):
+                                if t.get("id") == payload.get("task"):
+                                    t["status"] = fault_state.get("terminal_status", "completed")
                         self._send_json(200, {"sessionId": sid, "command": payload.get("command")})
                         return
                     if parts[3] == "stop":
@@ -900,6 +932,20 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual(r_diff500["exit_code"], 1)
                 self.assertTrue(r_diff500["stop_issued"])
                 self.assertIn("sess-ok", fault_state["stops"])
+                self.assertEqual(r_diff500["background_state"], "not_running:completed")
+
+                # A post-dispatch failure consumed the authorization: re-entry is refused with zero dispatch
+                # until the operator re-authorizes with a fresh (non-replayed) token.
+                n_cmds = sum(1 for r in fault_state["requests"] if r[1].endswith("/execute-command"))
+                r_consumed = b_diff500.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_consumed["overall_status"], "BLOCKED")
+                self.assertFalse(r_consumed["command_dispatched"])
+                self.assertEqual(
+                    sum(1 for r in fault_state["requests"] if r[1].endswith("/execute-command")), n_cmds
+                )
+                with self.assertRaises(ordewell_driver.StageGateError):
+                    guard.authorize_stage(stage="task1", operator_token="tok-neg", base_commit=base_commit)
+                guard.authorize_stage(stage="task1", operator_token="tok-neg-2", base_commit=base_commit)
 
                 # 3. Timeout after execute_command -> best-effort stop_execution + BLOCKED
                 fault_state["mode"] = "timeout_post_dispatch"
@@ -918,6 +964,52 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual(r_timeout["exit_code"], 1)
                 self.assertTrue(r_timeout["stop_issued"])
                 self.assertIn("sess-ok", fault_state["stops"])
+                self.assertEqual(r_timeout["background_state"], "unknown_daemon_unreachable")
+                guard.authorize_stage(stage="task1", operator_token="tok-neg-3", base_commit=base_commit)
+
+                # 3b. HIGH-1: run_task acknowledged but the task never reaches a terminal state ->
+                # bounded poll times out, stop attempted, liveness reported, never PASS_PENDING_REVIEW.
+                fault_state["mode"] = "never_terminal"
+                fault_state["stops"].clear()
+                b_never = ordewell_driver.OrdewellOrchestrationBoundary(
+                    workspace=ws,
+                    guard=guard,
+                    daemon_url=daemon_url,
+                    session_id="sess-ok",
+                    timeout_seconds=0.6,
+                    liveness_probe_seconds=0.4,
+                    poll_interval_seconds=0.05,
+                    metrics_path=metrics_path,
+                )
+                r_never = b_never.execute_bounded_stage("task1", goal="Stage 1")
+                self.assertEqual(r_never["overall_status"], "BLOCKED")
+                self.assertTrue(r_never["timed_out"])
+                self.assertTrue(r_never["stop_issued"])
+                self.assertEqual(r_never["background_state"], "still_running:queued")
+                guard.authorize_stage(stage="task1", operator_token="tok-neg-4", base_commit=base_commit)
+
+                # 3c. HIGH-1: failed / cancelled / unknown terminal states fail closed.
+                for bad_status in ("failed", "cancelled", "skipped", "mystery_state"):
+                    fault_state["mode"] = "ok"
+                    fault_state["terminal_status"] = bad_status
+                    fault_state["stops"].clear()
+                    b_bad = ordewell_driver.OrdewellOrchestrationBoundary(
+                        workspace=ws, guard=guard, daemon_url=daemon_url, session_id="sess-ok",
+                        metrics_path=metrics_path,
+                    )
+                    r_bad = b_bad.execute_bounded_stage("task1", goal="Stage 1")
+                    self.assertEqual(r_bad["overall_status"], "BLOCKED", r_bad)
+                    self.assertEqual(r_bad["task_status"], bad_status)
+                    self.assertIn("fail-closed", r_bad["reason"])
+                    ok_after, _ = guard.verify_can_enter_stage("task1")
+                    self.assertFalse(ok_after)
+                    for t in fault_state["sessions"]["sess-ok"]["tasks"]:
+                        if t["id"] == "task1":
+                            t["status"] = "queued"
+                    guard.authorize_stage(
+                        stage="task1", operator_token=f"tok-neg-bad-{bad_status}", base_commit=base_commit
+                    )
+                fault_state["terminal_status"] = "completed"
 
                 # 4. Missing or empty tasks list -> fail-closed BLOCKED + stop
                 fault_state["mode"] = "ok"
@@ -959,6 +1051,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual(r_mismatch["exit_code"], 1)
                 self.assertTrue(r_mismatch["stop_issued"])
                 self.assertEqual(r_mismatch["mismatch"]["disk_only"], ["tests/test_models.py"])
+                guard.authorize_stage(stage="task1", operator_token="tok-neg-5", base_commit=base_commit)
 
                 # 6b. Disk out-of-scope edit hidden by daemon diff -> caught by real git status cross-check
                 (ws / "tests" / "test_models.py").unlink()
@@ -968,6 +1061,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
                 self.assertEqual(r_hidden_scope["exit_code"], 1)
                 self.assertTrue(r_hidden_scope["stop_issued"])
                 self.assertEqual(r_hidden_scope["violations"], ["stock_reserve/server.py"])
+                guard.authorize_stage(stage="task1", operator_token="tok-neg-6", base_commit=base_commit)
 
                 # 7. stop_execution failure (HTTP 500 on /stop) -> structured non-zero error with stop_issued=False & stop_error
                 fault_state["mode"] = "stop_500"

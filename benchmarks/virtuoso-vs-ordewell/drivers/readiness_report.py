@@ -3,6 +3,14 @@
 
 Classifies every live prerequisite into READY, BLOCKED, or NOT_VERIFIED without
 making any model/API calls, reading auth secret bytes, or modifying host config.
+
+Reporting rules (PR #17 rework, MEDIUM-2):
+  * Nothing is auto-discovered from /tmp or environment variables: Ordewell binaries and the
+    real-daemon artifacts count only when passed explicitly, and the daemon artifacts must match
+    the pinned SHA256 values.
+  * The gate status is computed from the gate checks. A model-free script/HTTP smoke is reported as
+    REAL_DAEMON_SCRIPT_SMOKE_VERIFIED and can never produce ORDEWELL_GATE_VERIFIED on its own.
+  * The process exits non-zero unless every check is READY (LIVE_PREREQUISITES_READY).
 """
 
 from __future__ import annotations
@@ -37,6 +45,8 @@ from ordewell_driver import (  # noqa: E402
     MINIMUM_GIT_VERSION,
     OrdewellDaemonClient,
     PINNED_ORDEWELL_VERSION,
+    REAL_DAEMON_NOT_VERIFIED_SCOPE,
+    StageGateError,
     StageGateGuard,
     _run_sandboxed_process,
     compute_tree_sha256,
@@ -357,23 +367,32 @@ def build_readiness_report(
     checks.append(_check_cli_version("codex", None))
     checks.append(_check_cli_version("claude", None))
 
-    resolved_ow = ordewell_bin or os.environ.get("ORDEWELL_V0131_BIN") or shutil.which("ordewell")
+    # Only an explicit --ordewell-bin or a real PATH install counts; no /tmp or env-var discovery.
+    ordewell_source = "explicit --ordewell-bin" if ordewell_bin else "host PATH"
+    resolved_ow = ordewell_bin or shutil.which("ordewell")
     if not resolved_ow:
         checks.append({
             "id": "ordewell_cli_0_13_1",
             "status": "BLOCKED",
-            "detail": f"@ordewell/cli@{PINNED_ORDEWELL_VERSION} not installed on host PATH",
+            "detail": f"@ordewell/cli@{PINNED_ORDEWELL_VERSION} not installed on host PATH and no explicit --ordewell-bin",
         })
     else:
-        ov = subprocess.run([resolved_ow, "--version"], capture_output=True, text=True, timeout=5.0)
-        ov_out = (ov.stdout or ov.stderr).strip()
-        if ov.returncode == 0 and is_exact_ordewell_version(ov_out, PINNED_ORDEWELL_VERSION):
-            checks.append({"id": "ordewell_cli_0_13_1", "status": "READY", "detail": ov_out})
+        try:
+            ov = subprocess.run([resolved_ow, "--version"], capture_output=True, text=True, timeout=10.0)
+            ov_rc, ov_out = ov.returncode, (ov.stdout or ov.stderr).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            ov_rc, ov_out = -1, f"{type(exc).__name__}"
+        if ov_rc == 0 and is_exact_ordewell_version(ov_out, PINNED_ORDEWELL_VERSION):
+            checks.append({
+                "id": "ordewell_cli_0_13_1",
+                "status": "READY",
+                "detail": f"{ov_out} (source: {ordewell_source})",
+            })
         else:
             checks.append({
                 "id": "ordewell_cli_0_13_1",
                 "status": "BLOCKED",
-                "detail": f"Expected {PINNED_ORDEWELL_VERSION}, got rc={ov.returncode} out={ov_out!r}",
+                "detail": f"Expected {PINNED_ORDEWELL_VERSION}, got rc={ov_rc} out={ov_out!r} (source: {ordewell_source})",
             })
 
     # 2. git >= 2.38
@@ -395,7 +414,10 @@ def build_readiness_report(
             checks.append({
                 "id": "git_min_2_38",
                 "status": "READY",
-                "detail": f"git {parsed[0]}.{parsed[1]}.{parsed[2]}",
+                "detail": (
+                    f"git {parsed[0]}.{parsed[1]}.{parsed[2]} "
+                    f"(source: {'explicit --git-bin' if git_bin else 'host PATH'})"
+                ),
             })
 
     # 3. Isolated auth locations/permissions, proxy + CONNECT/TLS, PG timeout, workspace, manifest
@@ -403,32 +425,53 @@ def build_readiness_report(
     checks.extend(_check_proxy_and_timeout_pg(check_network_tls=check_network_tls))
     checks.extend(_check_workspace_and_manifest())
 
-    # 4. Ordewell gate verification + optional real daemon contract smoke
+    live_infra_ids = {c["id"] for c in checks}
+
+    # 4. Ordewell gate: driver-side invariants, real-daemon script smoke, and what stays unverified.
+    gate_ids: List[str] = []
     with tempfile.TemporaryDirectory(prefix="v2-gate-check-") as gtmp:
         guard = StageGateGuard(Path(gtmp) / "gate.json")
         guard.authorize_stage(stage="task1", operator_token="tok-check", base_commit="abc")
         ok1, _ = guard.verify_can_enter_stage("task1")
         ok2, _ = guard.verify_can_enter_stage("task2")
+        try:
+            guard.authorize_stage(stage="task2", operator_token="tok-check-2", base_commit="abc")
+            skip_refused = False
+        except StageGateError:
+            skip_refused = True
         client = OrdewellDaemonClient("http://127.0.0.1:3742")
         forbidden_blocked = True
-        for cmd in ("run_plan", "execute_plan", "approve_review", "force_start"):
+        for cmd in sorted(OrdewellDaemonClient.FORBIDDEN_COMMANDS):
             try:
-                client.execute_command("sess-1", command=cmd, workspace="/tmp")
+                client.execute_command("sess-1", command=cmd, workspace="/tmp", task_ref="task-2")
                 forbidden_blocked = False
             except PermissionError:
                 pass
-        if ok1 and not ok2 and forbidden_blocked:
-            checks.append({
-                "id": "ordewell_gate_contract",
-                "status": "READY",
-                "detail": "ORDEWELL_GATE_VERIFIED: StageGateGuard lock + run_task-only client + forbidden run_plan/approve_review/force_start",
-            })
-        else:
-            checks.append({
-                "id": "ordewell_gate_contract",
-                "status": "BLOCKED",
-                "detail": "StageGateGuard / forbidden-command invariant failed",
-            })
+        for method, route in (
+            ("POST", "/api/plans/sess-1/execute"),
+            ("POST", "/api/plans/sess-1/review/approve"),
+            ("POST", "/api/plans/sess-1/isolation/merge"),
+            ("POST", "/api/plans/sess-1/tasks/task-2/commands"),
+        ):
+            try:
+                client._request(method, route, {})
+                forbidden_blocked = False
+            except PermissionError:
+                pass
+            except Exception:
+                forbidden_blocked = False
+        driver_ok = ok1 and not ok2 and skip_refused and forbidden_blocked
+        checks.append({
+            "id": "ordewell_gate_contract",
+            "status": "READY" if driver_ok else "BLOCKED",
+            "detail": (
+                "Driver-side only: StageGateGuard sequential ACCEPT contract + run_task-only client allowlist "
+                f"({len(OrdewellDaemonClient.FORBIDDEN_COMMANDS)} commands and non-allowlisted routes refused locally)"
+                if driver_ok
+                else "StageGateGuard / client allowlist invariant failed"
+            ),
+        })
+        gate_ids.append("ordewell_gate_contract")
 
     daemon_probe = probe_real_daemon_contract(
         web_server_main=web_server_main,
@@ -436,15 +479,39 @@ def build_readiness_report(
         git_bin=resolved_git,
     )
     daemon_status = daemon_probe["status"]
+    smoke_ok = daemon_status == "REAL_DAEMON_SCRIPT_SMOKE_VERIFIED"
     checks.append({
         "id": "ordewell_real_daemon_smoke",
-        "status": "READY" if daemon_status == "REAL_DAEMON_VERIFIED" else "NOT_VERIFIED",
+        "status": "READY" if smoke_ok else "NOT_VERIFIED",
         "detail": (
-            f"{daemon_status}: all HTTP auth/session/load/run_task/no-Task2/stop checks passed"
-            if daemon_status == "REAL_DAEMON_VERIFIED"
-            else daemon_probe.get("reason", daemon_status)
+            f"{daemon_status}: model-free script/HTTP scope only (explicit hash-pinned artifacts; "
+            "auth/settings read-back/run_task polled to terminal/no Task 2 before ACCEPT/stop)"
+            if smoke_ok
+            else str(daemon_probe.get("reason", daemon_status))
         ),
     })
+    gate_ids.append("ordewell_real_daemon_smoke")
+    checks.append({
+        "id": "ordewell_ai_runner_scope",
+        "status": "NOT_VERIFIED",
+        "detail": (
+            REAL_DAEMON_NOT_VERIFIED_SCOPE["ai_tasks_structured_runner"]
+            + " | "
+            + REAL_DAEMON_NOT_VERIFIED_SCOPE["ai_change_task_worktree_merge_gate"]
+        ),
+    })
+    gate_ids.append("ordewell_ai_runner_scope")
+    checks.append({
+        "id": "ordewell_daemon_side_enforcement",
+        "status": "BLOCKED",
+        "detail": REAL_DAEMON_NOT_VERIFIED_SCOPE["daemon_side_enforcement"],
+    })
+    gate_ids.append("ordewell_daemon_side_enforcement")
+
+    for check in checks:
+        check["category"] = "ordewell_gate" if check["id"] in gate_ids else "live_infrastructure"
+    by_id = {c["id"]: c for c in checks}
+    gate_verified = all(by_id[cid]["status"] == "READY" for cid in gate_ids)
 
     counts = {
         "READY": sum(1 for c in checks if c["status"] == "READY"),
@@ -462,9 +529,20 @@ def build_readiness_report(
         "schema_version": 2,
         "report_type": "v2_live_readiness",
         "model_calls": 0,
-        "ordewell_gate_status": "ORDEWELL_GATE_VERIFIED",
+        # Computed from the gate checks above; a script/HTTP smoke alone can never make this VERIFIED.
+        "ordewell_gate_status": "ORDEWELL_GATE_VERIFIED" if gate_verified else "BLOCKED_UNSAFE_AUTOPROGRESSION",
+        "ordewell_gate_unmet": [cid for cid in gate_ids if by_id[cid]["status"] != "READY"],
         "real_daemon_status": daemon_status,
+        "real_daemon_scope": {
+            "artifacts": daemon_probe.get("artifacts"),
+            "verified": daemon_probe.get("verified_scope", []),
+            "not_verified": dict(REAL_DAEMON_NOT_VERIFIED_SCOPE),
+        },
         "live_prerequisites_status": overall,
+        "overall_verdict": "LIVE_PREREQUISITES_READY" if overall == "READY" else "BLOCKED",
+        "live_infrastructure_blockers": sorted(
+            c["id"] for c in checks if c["id"] in live_infra_ids and c["status"] == "BLOCKED"
+        ),
         "summary_counts": counts,
         "checks": checks,
     }
@@ -494,7 +572,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
-    return 0 if report["live_prerequisites_status"] == "READY" else 1
+    # Non-zero unless every single check is READY; BLOCKED and NOT_VERIFIED never exit 0.
+    return 0 if report.get("overall_verdict") == "LIVE_PREREQUISITES_READY" else 1
 
 
 if __name__ == "__main__":

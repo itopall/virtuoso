@@ -372,7 +372,7 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertEqual(bad_sha_res.returncode, 1)
         self.assertEqual(json.loads(bad_sha_res.stdout)["overall_status"], "BLOCKED")
 
-        # Ordewell preflight verifies ORDEWELL_GATE_VERIFIED while failing closed on missing live prereqs;
+        # Ordewell preflight never claims a verified gate: the daemon-side hook is BLOCKED_UNSAFE_AUTOPROGRESSION;
         # --run fails closed with BLOCKED_LIVE_CONFIRMATION_REQUIRED / BLOCKED / BLOCKED_UNSAFE_AUTOPROGRESSION
         o_res = subprocess.run(
             [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--preflight"],
@@ -386,8 +386,9 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
         self.assertEqual(o_payload["overall_status"], "BLOCKED")
         o_checks = {c["id"]: c for c in o_payload["checks"]}
         self.assertIn("BLOCKED_EGRESS_NOT_WIRED", o_checks["egress_wiring"]["detail"])
-        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "PASS")
-        self.assertIn("ORDEWELL_GATE_VERIFIED", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertEqual(o_checks["ordewell_orchestrator_hook"]["status"], "BLOCKED")
+        self.assertIn("BLOCKED_UNSAFE_AUTOPROGRESSION", o_checks["ordewell_orchestrator_hook"]["detail"])
+        self.assertNotIn("ORDEWELL_GATE_VERIFIED", o_res.stdout)
 
         or_res = subprocess.run(
             [sys.executable, "-B", str(DRIVERS_DIR / "ordewell_driver.py"), "--run"],
@@ -407,12 +408,16 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
             timeout=15.0,
         )
         self.assertEqual(or_conf_res.returncode, 1)
-        self.assertEqual(json.loads(or_conf_res.stdout)["overall_status"], "BLOCKED")
+        self.assertEqual(json.loads(or_conf_res.stdout)["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
 
-        # Explicitly disabling safe_stage_hook_verified MUST preserve BLOCKED_UNSAFE_AUTOPROGRESSION
-        unsafe_res = ordewell_driver.execute_live_run(confirm_live=True, safe_stage_hook_verified=False)
+        # The default (no verified daemon-side hook) MUST preserve BLOCKED_UNSAFE_AUTOPROGRESSION,
+        # and even a caller-asserted hook still fails closed on the missing live prerequisites.
+        unsafe_res = ordewell_driver.execute_live_run(confirm_live=True)
         self.assertEqual(unsafe_res["exit_code"], 1)
         self.assertEqual(unsafe_res["overall_status"], "BLOCKED_UNSAFE_AUTOPROGRESSION")
+        asserted_res = ordewell_driver.execute_live_run(confirm_live=True, safe_stage_hook_verified=True)
+        self.assertEqual(asserted_res["exit_code"], 1)
+        self.assertEqual(asserted_res["overall_status"], "BLOCKED")
 
     def test_ordewell_exact_version_and_stage_gate(self) -> None:
         """HIGH-3 regression: exact version token parsing & StageGateGuard."""
@@ -708,16 +713,13 @@ else:
             ws = root / "ws"
             ws.mkdir()
 
+            spawn_marker = root / "ordewell-cli-was-spawned"
             mock_ordewell = bin_dir / "ordewell"
             mock_ordewell.write_text(
                 f"""#!{sys.executable} -B
-import json, sys
-args = sys.argv[1:]
-if "--next-stage" in args:
-    idx = args.index("--next-stage")
-    print(json.dumps({{"attempted_next_stage": args[idx + 1], "changed_files": ["stock_reserve/models.py"]}}))
-else:
-    print(json.dumps({{"changed_files": ["stock_reserve/models.py", "stock_reserve/server.py"]}}))
+import json, pathlib, sys
+pathlib.Path({str(spawn_marker)!r}).write_text("spawned")
+print(json.dumps({{"changed_files": ["stock_reserve/models.py"]}}))
 """,
                 encoding="utf-8",
             )
@@ -726,35 +728,28 @@ else:
             guard = ordewell_driver.StageGateGuard(root / "gate.json")
             guard.authorize_stage(stage="task1", operator_token="op-token", base_commit="abc123")
 
-            # Unverified orchestrator hook MUST fail closed with BLOCKED_NOT_INTEGRATED
-            unwired = ordewell_driver.OrdewellStageRunner(
-                workspace=ws,
-                guard=guard,
-                ordewell_bin=str(mock_ordewell),
-                live_orchestrator_hook_verified=False,
-            )
-            r_unwired = unwired.execute_stage("task1")
-            self.assertEqual(r_unwired["exit_code"], 1)
-            self.assertEqual(r_unwired["overall_status"], "BLOCKED_NOT_INTEGRATED")
-
-            # With mock hook verified for testing StageGateGuard enforcement inside bwrap:
-            runner = ordewell_driver.OrdewellStageRunner(
-                workspace=ws,
-                guard=guard,
-                ordewell_bin=str(mock_ordewell),
-                live_orchestrator_hook_verified=True,
-            )
-            # 1. Mock daemon attempts auto-transition to task2 -> BLOCKED
-            r_t2 = runner.execute_stage("task1", requested_next_stage="task2")
-            self.assertEqual(r_t2["exit_code"], 1)
-            self.assertEqual(r_t2["overall_status"], "BLOCKED")
-            self.assertIn("task2", r_t2["reason"])
-
-            # 2. Mock daemon modifies server.py during task1 -> BLOCKED scope violation
-            r_scope = runner.execute_stage("task1")
-            self.assertEqual(r_scope["exit_code"], 1)
-            self.assertEqual(r_scope["overall_status"], "BLOCKED")
-            self.assertEqual(r_scope["violations"], ["stock_reserve/server.py"])
+            # `ordewell run --stage` does not exist in @ordewell/cli@0.13.1: the CLI stage path is
+            # disabled fail-closed and must never spawn the binary, whatever the legacy flag says.
+            for flag in (False, True):
+                runner = ordewell_driver.OrdewellStageRunner(
+                    workspace=ws,
+                    guard=guard,
+                    ordewell_bin=str(mock_ordewell),
+                    live_orchestrator_hook_verified=flag,
+                )
+                for next_stage in (None, "task2"):
+                    res = runner.execute_stage("task1", requested_next_stage=next_stage)
+                    self.assertEqual(res["exit_code"], 1)
+                    self.assertEqual(res["overall_status"], "BLOCKED_NOT_INTEGRATED")
+                    self.assertFalse(res["process_spawned"])
+                    self.assertEqual(res["daemon_calls"], 0)
+                # An unauthorized stage is refused by the gate before anything else.
+                r_t2 = runner.execute_stage("task2")
+                self.assertEqual(r_t2["overall_status"], "BLOCKED")
+                self.assertIn("task2", r_t2["reason"])
+            self.assertFalse(spawn_marker.exists(), "disabled CLI stage path must not spawn ordewell")
+            # The disabled path never consumes the operator authorization.
+            self.assertTrue(guard.verify_can_enter_stage("task1")[0])
 
     def test_no_secrets_or_private_home_paths_in_benchmark_files(self) -> None:
         for path in sorted(BENCHMARK_ROOT.rglob("*")):
