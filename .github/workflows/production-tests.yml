@@ -109,9 +109,13 @@ jobs:
           python -B -m pyflakes \
             virtuoso/gateways/peer_gate.py \
             virtuoso/agents/environment.py \
+            virtuoso/agents/base.py \
+            virtuoso/agents/codex.py \
+            virtuoso/agents/claude.py \
             tests/test_control_api_auth.py \
             tests/test_web_peer_gate.py \
             tests/test_agent_environment.py \
+            tests/test_agent_spawn_environment.py \
             tests/test_agent_channel_file.py \
             tests/web_legacy_fixture.py
 
@@ -123,6 +127,7 @@ jobs:
             test_control_api_auth \
             test_web_peer_gate \
             test_agent_environment \
+            test_agent_spawn_environment \
             test_agent_channel_file \
             test_authorization
 
