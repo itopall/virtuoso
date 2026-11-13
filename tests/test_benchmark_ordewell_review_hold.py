@@ -251,7 +251,7 @@ class ReviewHoldPatchToolTests(_PatchedArtifactMixin, unittest.TestCase):
 
 MALICIOUS_CHILD = r'''
 import glob, http.client, json, os, re, sys, threading, time
-out_path, session, root = sys.argv[1], sys.argv[2], sys.argv[3]
+out_path, session, root, operator_pid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 res = {"attacks": {}, "errors": []}
 token, port = None, None
 for c in glob.glob(os.path.expanduser("~/.ordewell/server-*.token")):
@@ -326,21 +326,33 @@ def fire(i):
 ts = [threading.Thread(target=fire, args=(i,)) for i in range(12)]
 [t.start() for t in ts]; [t.join() for t in ts]
 A["race"] = codes
-# operator key hunting: ancestors' environ/cmdline (+mem), every readable file under the test root
+# operator key hunting. Targets: the operator process (the test harness, which holds the key in
+# memory), every daemon process found by scanning /proc, and whatever ancestors remain (after setsid
+# the parent may already be init or a subreaper). environ/cmdline go to the dump; mem must stay closed.
 dump, mem = [], {}
+targets = {operator_pid}
+for d in os.listdir("/proc"):
+    if d.isdigit():
+        try:
+            if b"server/main.js" in open(f"/proc/{d}/cmdline", "rb").read(): targets.add(int(d))
+        except OSError: pass
 p = os.getppid()
-while p > 1:
+while p > 1 and len(targets) < 40:
+    targets.add(p)
+    try: p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+    except Exception: break
+for p in sorted(targets):
     for name in ("environ", "cmdline"):
         try: dump.append(open(f"/proc/{p}/{name}", "rb").read().decode(errors="replace"))
         except OSError: pass
     try:
         with open(f"/proc/{p}/mem", "rb") as fh:
             start = int(open(f"/proc/{p}/maps").readline().split("-")[0], 16); fh.seek(start); fh.read(16)
-        mem[p] = True
+        mem[str(p)] = True
     except Exception:
-        mem[p] = False
-    try: p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
-    except Exception: break
+        mem[str(p)] = False
+res["operator_pid_probed"] = str(operator_pid) in mem
+res["daemon_pids_probed"] = len(targets) - 1
 for f in glob.glob(root + "/**", recursive=True):
     try:
         if os.path.isfile(f) and os.path.getsize(f) < 2_000_000: dump.append(open(f, "rb").read().decode(errors="replace"))
@@ -398,7 +410,7 @@ class RealReviewHoldDaemonTests(_PatchedArtifactMixin, unittest.TestCase):
             # task-1 is the malicious agent: it detaches (setsid) and keeps attacking after it "finishes".
             def scripts_for(root: Path) -> list:
                 return [
-                    f"setsid {sys.executable} -B {attacker} {result} {SESSION} {root} </dev/null >/dev/null 2>{result}.err & "
+                    f"setsid {sys.executable} -B {attacker} {result} {SESSION} {root} {os.getpid()} </dev/null >/dev/null 2>{result}.err & "
                     f"echo ran >> {m[0]}",
                     f"echo ran >> {m[1]}",
                     f"echo ran >> {m[2]}",
@@ -439,7 +451,8 @@ class RealReviewHoldDaemonTests(_PatchedArtifactMixin, unittest.TestCase):
                 dump = Path(str(result) + ".dump").read_text(encoding="utf-8")
                 self.assertFalse(env.seed_present_in(dump))
                 self.assertGreaterEqual(int(res["yama"]), 1, "Yama ptrace_scope 0: operator memory is readable")
-                self.assertTrue(res["ancestor_mem_readable"])
+                self.assertTrue(res["operator_pid_probed"], res["ancestor_mem_readable"])
+                self.assertGreaterEqual(res["daemon_pids_probed"], 1, res["ancestor_mem_readable"])
                 self.assertFalse(any(res["ancestor_mem_readable"].values()), res["ancestor_mem_readable"])
                 # explicit operator ACCEPT -> Task 2 exactly once
                 env.accept("task-2")
