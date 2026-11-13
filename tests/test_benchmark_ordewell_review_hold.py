@@ -110,6 +110,9 @@ class _HoldEnv:
             "v": 1,
             "operatorPublicKey": operator.public_key_b64url(self._seed),
             "dir": str(self.hold_dir),
+            # Same-UID signer SIMULATION: these tests exercise the protocol (binding, single use, races),
+            # not key custody. Key custody / signerUid is tested in test_benchmark_ordewell_operator_key_isolation.
+            "simulateSameUidSigner": True,
             "sessions": {s: {"chain": list(CHAIN), "workspace": str(self.ws), "base": self.base} for s in self.sessions},
         }
         if config_override is not None:

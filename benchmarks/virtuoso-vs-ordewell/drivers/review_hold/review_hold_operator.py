@@ -8,6 +8,18 @@ argument, and the CLI reads it from the controlling terminal without echo (never
 file). Anything a same-UID agent can read (files, env, argv, pipes via /proc/<pid>/fd) must never
 carry the seed.
 
+Trust domain (option A of the PR #17 key-isolation study): a same-UID operator (option D: TTY +
+getpass on the host the agents run as) is NOT safe. A same-UID agent can rewrite this file or put a
+shim first on PATH, open the operator's TTY, use any signing socket (ssh-agent, a signer daemon) of
+that UID and, where Yama allows, read process memory. The CLI therefore refuses to touch a seed when
+it runs as the UID that owns the daemon's request file or hold directory, or when its own code path
+is writable by that UID (``trust_domain_problem``). The daemon independently honours only ACCEPT
+files the kernel attributes to its configured ``signerUid``. Neither check can be faked by a user
+namespace (unshare / bwrap ``--uid``) of the daemon UID: the kernel UID stays the same.
+
+Request substitution: ``show`` prints a digest of the exact signed context + task body; ``accept``
+requires ``--expect-digest`` and signs only the single in-memory copy whose digest matches it.
+
 Ed25519 is the RFC 8032 reference construction in pure Python (stdlib only, no dependency to pin);
 the daemon verifies with Node's built-in ``crypto.verify``. Signing is not constant-time: acceptable
 for a local, model-free POC, not for a hardened operator tool.
@@ -22,6 +34,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any, Dict, Optional
 
@@ -142,6 +155,56 @@ def check_request(request: Dict[str, Any], *, session: str, prev: str, task: str
         raise ReviewRequestError(f"request context differs from what the operator reviewed: {sorted(wrong)}")
 
 
+def request_digest(request: Dict[str, Any]) -> str:
+    """What the operator reviews and later pins: every signed field plus the task body."""
+    reviewed = {f: request[f] for f in SIGNED_FIELDS}
+    reviewed["taskBody"] = request["taskBody"]
+    return hashlib.sha256(canonical(reviewed).encode("utf-8")).hexdigest()
+
+
+def reviewed_request(path: Path, *, expect_digest: str, session: str, prev: str, task: str, workspace: Path,
+                     base: str, snapshot: str) -> Dict[str, Any]:
+    """Read the request ONCE, then check it is the very request the operator reviewed."""
+    request = load_request(path)
+    if request_digest(request) != expect_digest:
+        raise ReviewRequestError("the request changed after the operator reviewed it (digest mismatch)")
+    check_request(request, session=session, prev=prev, task=task, workspace=workspace, base=base, snapshot=snapshot)
+    return request
+
+
+def _writable_by(st: os.stat_result, uids) -> bool:
+    if st.st_uid in uids:
+        return True
+    if stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX:
+        return False  # sticky directory: others cannot replace an entry they do not own
+    return bool(st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+def trust_domain_problem(request_path: Path, *, euid: Optional[int] = None,
+                         code_paths: Optional[list] = None) -> Optional[str]:
+    """None only if this signer runs as a UID other than the daemon's and its code is out of reach.
+
+    The daemon UID is taken from the kernel's owner of the request file and its directory (a process
+    of that UID cannot create files owned by another UID). Fail closed on any error.
+    """
+    try:
+        euid = os.geteuid() if euid is None else euid
+        req = Path(request_path)
+        daemon_uids = {os.lstat(req).st_uid, os.stat(req.parent).st_uid}
+        if euid in daemon_uids:
+            return (f"SAME_UID_SIGNER: this signer runs as UID {euid}, the UID that owns the daemon's review "
+                    "files; any agent of that UID can steal or misuse the key. Run it as a separate UID or device.")
+        paths = code_paths if code_paths is not None else [Path(__file__), Path(sys.executable)]
+        for code in paths:
+            real = Path(os.path.realpath(code))
+            for item in (real, *real.parents):
+                if _writable_by(os.stat(item), daemon_uids):
+                    return f"SIGNER_CODE_WRITABLE: {item} is writable by the daemon UID {sorted(daemon_uids)}."
+        return None
+    except Exception as exc:  # noqa: BLE001 - any doubt refuses
+        return f"TRUST_DOMAIN_UNVERIFIABLE: {exc!r}"
+
+
 def build_accept(seed: bytes, request: Dict[str, Any], *, nonce: Optional[str] = None) -> Dict[str, Any]:
     payload = {f: request[f] for f in SIGNED_FIELDS}
     payload["nonce"] = nonce or os.urandom(16).hex()
@@ -171,7 +234,10 @@ def _seed_from_tty(prompt: str) -> bytes:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Operator ACCEPT for the Ordewell review hold POC")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("pubkey", help="print the base64url public key for the seed typed at the terminal")
+    p_pub = sub.add_parser("pubkey", help="print the base64url public key for the seed typed at the terminal")
+    p_pub.add_argument("--hold-dir", required=True, type=Path, help="the daemon's review hold directory")
+    p_show = sub.add_parser("show", help="print a request's context, task body and the digest to pin")
+    p_show.add_argument("--request", required=True, type=Path)
     p_acc = sub.add_parser("accept", help="verify a daemon request against what you reviewed, then sign it")
     p_acc.add_argument("--request", required=True, type=Path)
     p_acc.add_argument("--session", required=True)
@@ -180,14 +246,27 @@ def main(argv=None) -> int:
     p_acc.add_argument("--workspace", required=True, type=Path)
     p_acc.add_argument("--base", required=True)
     p_acc.add_argument("--snapshot", required=True, help="the commit you reviewed")
+    p_acc.add_argument("--expect-digest", required=True, help="the digest `show` printed for what you reviewed")
     args = parser.parse_args(argv)
     if args.cmd == "pubkey":
+        problem = trust_domain_problem(args.hold_dir)
+        if problem:
+            print("REFUSED " + problem, file=sys.stderr)
+            return 3
         print(public_key_b64url(_seed_from_tty("operator seed (hex, not echoed): ")))
         return 0
-    request = load_request(args.request)
-    check_request(request, session=args.session, prev=args.prev, task=args.task, workspace=args.workspace,
-                  base=args.base, snapshot=args.snapshot)
-    print(json.dumps(request["taskBody"], indent=2))
+    if args.cmd == "show":
+        request = load_request(args.request)
+        print(json.dumps({f: request[f] for f in SIGNED_FIELDS}, indent=2))
+        print(json.dumps(request["taskBody"], indent=2))
+        print("digest " + request_digest(request))
+        return 0
+    problem = trust_domain_problem(args.request)
+    if problem:
+        print("REFUSED " + problem, file=sys.stderr)
+        return 3
+    request = reviewed_request(args.request, expect_digest=args.expect_digest, session=args.session, prev=args.prev,
+                               task=args.task, workspace=args.workspace, base=args.base, snapshot=args.snapshot)
     seed = _seed_from_tty(f"ACCEPT {args.task} after {args.prev} at {args.snapshot[:12]}? operator seed: ")
     path = write_accept(args.request.parent, build_accept(seed, request))
     print(str(path))

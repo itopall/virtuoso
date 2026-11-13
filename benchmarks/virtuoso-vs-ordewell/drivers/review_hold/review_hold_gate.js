@@ -10,6 +10,14 @@
 // daemon instance (random, memory-only), session, plan digest, previous/next task, task body digest,
 // workspace, base commit and HEAD snapshot. Each signature starts at most one attempt per instance;
 // a restart mints a new instance, so every signature issued before it is void. Any error refuses.
+//
+// Signer trust domain: an ACCEPT file is honoured only if the KERNEL says it was written by
+// `signerUid`, a UID other than the daemon's own (regular file, opened O_NOFOLLOW, nlink 1, not
+// group/other-writable, same device + hold directory inode as at launch, so neither a symlink, a
+// hardlink, a swapped directory nor a FUSE mount can impersonate it). A process running as the daemon
+// UID (every agent / task child) cannot create such a file even with a stolen operator key, so on a
+// host without a second UID no ACCEPT is ever honoured (fail closed). `simulateSameUidSigner: true`
+// lifts only this owner check and exists solely for model-free tests of the rest of the protocol.
 var __owReviewHold = (() => {
   const crypto = require("crypto");
   const fs = require("fs");
@@ -38,8 +46,15 @@ var __owReviewHold = (() => {
       sessions.set(sid, { chain: [...chain], workspace: fs.realpathSync(s.workspace), base: s.base });
     }
     if (sessions.size === 0) throw new Error("no session is configured");
+    const daemonUid = process.getuid();
+    let acceptUid;
+    if (parsed.simulateSameUidSigner === true) acceptUid = daemonUid;
+    else if (Number.isInteger(parsed.signerUid) && parsed.signerUid >= 0 && parsed.signerUid !== daemonUid) acceptUid = parsed.signerUid;
+    else throw new Error("signerUid must be the UID of a separate signing trust domain, never the daemon's own UID");
     fs.mkdirSync(parsed.dir, { recursive: true, mode: 448 });
-    config = { key, dir: fs.realpathSync(parsed.dir), sessions };
+    const dir = fs.realpathSync(parsed.dir);
+    const dirStat = fs.statSync(dir);
+    config = { key, dir, dirDev: dirStat.dev, dirIno: dirStat.ino, acceptUid, sessions };
   } catch (err) {
     configError = String(err && err.message || err);
   }
@@ -131,18 +146,26 @@ var __owReviewHold = (() => {
     } catch {
     }
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, text6, { mode: 384 });
+    fs.writeFileSync(tmp, text6, { mode: 420 }); // public context, readable by a separate signer UID
     fs.renameSync(tmp, file);
   }
   function findAccept(ctx) {
     const want = canonical(ctx.signed);
+    const dirStat = fs.statSync(config.dir);
+    if (dirStat.dev !== config.dirDev || dirStat.ino !== config.dirIno) throw new Error("the review hold directory was replaced");
     for (const name of fs.readdirSync(config.dir).sort()) {
       if (!/^accept-[A-Za-z0-9._-]+\.json$/.test(name)) continue;
       let doc;
       try {
         const file = path.join(config.dir, name);
-        if (!fs.lstatSync(file).isFile()) continue;
-        doc = JSON.parse(fs.readFileSync(file, "utf8"));
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+          const st = fs.fstatSync(fd);
+          if (!st.isFile() || st.nlink !== 1 || st.uid !== config.acceptUid || st.dev !== config.dirDev || (st.mode & 18) !== 0) continue;
+          doc = JSON.parse(fs.readFileSync(fd, "utf8"));
+        } finally {
+          fs.closeSync(fd);
+        }
       } catch {
         continue;
       }

@@ -91,6 +91,24 @@ Question: can the daemon's HTTP bearer token and control API be separated at OS 
 - The hold and acceptance may only be changed with a controller credential that is distinct from the bearer token, passed over an inherited file descriptor or stdin at launch, and never written to disk or to any child environment. Settings writes (`supervisorLevel`, `autorun`, `mergeAtGatesAutomatically`, autonomy) must require it too.
 - Optionally, a launch wrapper hook so every runner and script child starts through a caller-supplied sandbox command.
 
+## 5b. Operator key isolation for the review-hold POC (`BLOCKED_EVIDENCE`)
+
+Tests: `tests/test_benchmark_ordewell_operator_key_isolation.py` (real patched daemon, synthetic keys, script tasks only, 0 model calls).
+
+| Option | Can a same-UID agent sign? | Proven on this host |
+| --- | --- | --- |
+| D. Same UID, TTY + `getpass` | Yes: rewrites the operator tool, PATH shim, opens the operator TTY, uses a same-UID ssh-agent as an oracle; Task 2 ran on a forged ACCEPT | Attack reproduced (real daemon) |
+| A. Separate Linux UID | No, if the signer's key, code and socket are owned by that UID | Not provable: no second account, no `newuidmap`, no sudo. `unshare -r` / `bwrap --uid` keep the agent's kernel UID (a 0600 key made there is readable by the agent) |
+| B. Offline / separate device | No: key never on the host; only the reviewed digest crosses | Not provable without a device |
+| C. Hardware non-exportable key | Key cannot be copied, but a same-UID agent can still ask the token to sign unless each signature needs physical presence; the host display can still be spoofed | `/dev/tpmrm0` is `tss`-only, HID devices root-only |
+
+What the POC now enforces (both fail closed on this host):
+
+- Daemon: `signerUid` (an integer other than the daemon UID) is required, or the test-only `simulateSameUidSigner: true`. An ACCEPT counts only if the kernel says `signerUid` owns it: regular file opened `O_NOFOLLOW`, `nlink == 1`, not group/other-writable, same device and hold-directory inode as at launch (so symlinks, hardlinks, a swapped directory or a FUSE mount are refused). A validly signed ACCEPT written by the daemon UID (stolen key) is refused. Requests are written `0644` so a separate signer UID can read them.
+- Operator CLI: refuses before any seed prompt when its UID owns the request / hold directory (also inside user namespaces) or when its code path is writable by that UID; `accept` needs `--expect-digest` from `show` and signs only the single in-memory copy that matches it.
+
+Not verified: an ACCEPT written by a real second UID being honoured; any of A/B/C end to end; MCP / AI runner paths (need a model). The daemon-side check only helps if the operator key is outside the daemon UID; a setup that needs a second account or device must be created by the operator.
+
 ## 6. Remaining live blockers
 
 `git >= 2.38` on the host (an isolated binary can be passed with `--git-bin`), `@ordewell/cli@0.13.1` on `PATH` or via `--ordewell-bin`, isolated auth files, live AF_UNIX egress sockets, and the gate itself (`BLOCKED_UNSAFE_AUTOPROGRESSION`). `--run --confirm-live` stays fail-closed. No live run has been executed: `executed_runs` is `[]`.
