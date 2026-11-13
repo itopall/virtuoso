@@ -70,6 +70,7 @@ class AgentRegistry:
         self.default_agent = default_agent
         self._definitions: Dict[str, AgentDefinition] = {}
         self._adapters: Dict[str, BaseAgentAdapter] = {}
+        self._process_runner: Optional[ProcessRunner] = None
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
@@ -177,15 +178,29 @@ class AgentRegistry:
             raise KeyError(f"Agent is disabled: {key}")
         return definition
 
+    def use_process_runner(self, runner: Optional[ProcessRunner]) -> None:
+        """Run every configured agent and its probes through ``runner``.
+
+        Must be called before any adapter is created, so no adapter keeps a
+        runner that inherits the daemon environment.
+        """
+        if self._adapters:
+            raise AgentConfigError("Agent process runner must be set before adapters are created")
+        self._process_runner = runner
+
     def get(self, key: str) -> BaseAgentAdapter:
         definition = self.get_definition(key)
         if key not in self._adapters:
             adapter_class = _load_adapter(definition.adapter_path)
+            options = {}
+            if self._process_runner is not None:
+                options["process_runner"] = self._process_runner
             self._adapters[key] = adapter_class(
                 key=definition.key,
                 display_name=definition.display_name,
                 executable=definition.executable,
                 timeout_seconds=definition.timeout_seconds,
+                **options,
             )
         return self._adapters[key]
 
@@ -230,7 +245,10 @@ class AgentRegistry:
 
     def probe_runtime_requirements(self, key: str) -> Tuple[AgentRuntimeProbe, ...]:
         definition = self.get_definition(key)
-        return tuple(_probe_runtime_requirement(item) for item in definition.runtime_requirements)
+        return tuple(
+            _probe_runtime_requirement(item, self._process_runner)
+            for item in definition.runtime_requirements
+        )
 
     def supports(
         self, key: str, required: Iterable[AgentTaskCapability]
@@ -369,6 +387,7 @@ def _runtime_requirements(value, key: str) -> Tuple[AgentRuntimeRequirement, ...
 
 def _probe_runtime_requirement(
     requirement: AgentRuntimeRequirement,
+    process_runner: Optional[ProcessRunner] = None,
 ) -> AgentRuntimeProbe:
     executable = shutil.which(requirement.executable)
     if not executable:
@@ -376,7 +395,7 @@ def _probe_runtime_requirement(
             requirement.name, False, None, None, False,
             f"Executable not found: {requirement.executable}",
         )
-    completed = ProcessRunner().run(
+    completed = (process_runner or ProcessRunner()).run(
         [executable, *requirement.version_arguments],
         actor=f"runtime-probe:{requirement.name}",
         timeout_seconds=10,

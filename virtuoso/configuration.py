@@ -88,6 +88,20 @@ class Settings:
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
     telegram_default_agent: Optional[str] = None
+    agent_environment_mode: str = "inherit"
+    agent_environment_passthrough: Tuple[str, ...] = ()
+    agent_path: Optional[str] = None
+    agent_home: Optional[str] = None
+
+    def agent_environment_policy(self):
+        from virtuoso.agents.environment import AgentEnvironmentPolicy
+
+        return AgentEnvironmentPolicy(
+            mode=self.agent_environment_mode,
+            passthrough=self.agent_environment_passthrough,
+            path=self.agent_path,
+            home=self.agent_home,
+        )
 
     def sanitized_summary(self) -> dict:
         """Return bounded non-secret settings suitable for operator support data."""
@@ -114,6 +128,8 @@ class Settings:
             "reviewer_configured": self.reviewer_config is not None,
             "planner_configured": self.planner_config is not None,
             "critic_configured": self.critic_config is not None,
+            "agent_environment_mode": self.agent_environment_mode,
+            "agent_environment_passthrough_count": len(self.agent_environment_passthrough),
         }
 
     def __post_init__(self) -> None:
@@ -207,6 +223,15 @@ class Settings:
                 ) from error
         if not self.web_principal or ":" not in self.web_principal:
             raise ConfigurationError("Web principal id is invalid")
+        try:
+            self.agent_environment_policy()
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from error
+        for name, value in (("VIRTUOSO_AGENT_PATH", self.agent_path), ("VIRTUOSO_AGENT_HOME", self.agent_home)):
+            if value is not None and (self.agent_environment_mode != "allowlist" or not value.strip()):
+                raise ConfigurationError(f"{name} requires VIRTUOSO_AGENT_ENV_MODE=allowlist and a value")
+        if self.agent_home is not None and not Path(self.agent_home).is_absolute():
+            raise ConfigurationError("VIRTUOSO_AGENT_HOME must be absolute")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -339,6 +364,14 @@ class Settings:
             github_pr_enabled=_boolean(
                 values.get("VIRTUOSO_GITHUB_PR_ENABLED", "false")
             ),
+            agent_environment_mode=values.get("VIRTUOSO_AGENT_ENV_MODE", "inherit").strip() or "inherit",
+            agent_environment_passthrough=tuple(
+                item.strip()
+                for item in values.get("VIRTUOSO_AGENT_ENV_PASSTHROUGH", "").split(",")
+                if item.strip()
+            ),
+            agent_path=values.get("VIRTUOSO_AGENT_PATH"),
+            agent_home=values.get("VIRTUOSO_AGENT_HOME"),
             allowed_remotes=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_ALLOWED_REMOTES", "").split(",")
