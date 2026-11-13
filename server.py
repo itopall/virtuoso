@@ -12,6 +12,11 @@ def main() -> None:
     import uvicorn
 
     settings = Settings.from_environment()
+    if settings.web_bind == "unix":
+        from virtuoso.gateways.peer_gate import serve_unix
+
+        serve_unix(app, settings.web_socket_path, settings.web_allowed_peer_uids)
+        return
     uvicorn.run(app, host=settings.web_host, port=settings.web_port)
 
 

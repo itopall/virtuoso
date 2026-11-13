@@ -11,6 +11,19 @@ class ConfigurationError(ValueError):
     pass
 
 
+def _uid_list(value: str) -> Tuple[int, ...]:
+    result = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if not item.isdigit():
+            raise ConfigurationError(f"Invalid UID in VIRTUOSO_WEB_ALLOWED_UIDS: {item!r}")
+        if int(item) not in result:
+            result.append(int(item))
+    return tuple(result)
+
+
 def _boolean(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {"1", "true", "yes", "on"}:
@@ -38,6 +51,9 @@ class Settings:
     web_host: str = "127.0.0.1"
     web_port: int = 8000
     allow_external_web: bool = False
+    web_bind: str = "tcp"
+    web_socket_path: Path = Path("/run/virtuoso/control.sock")
+    web_allowed_peer_uids: Tuple[int, ...] = ()
     max_upload_bytes: int = 10 * 1024 * 1024
     supervisor_enabled: bool = True
     supervisor_poll_interval_seconds: float = 1.0
@@ -122,6 +138,8 @@ class Settings:
             "allowed_remote_count": len(self.allowed_remotes),
             "publish_target_count": len(self.publish_targets),
             "external_web_enabled": self.allow_external_web,
+            "web_bind": self.web_bind,
+            "web_allowed_peer_uid_count": len(self.web_allowed_peer_uids),
             "authorization_configured": self.authorization_config is not None,
             "retention_configured": self.retention_config is not None,
             "analyzer_configured": self.analyzer_config is not None,
@@ -232,6 +250,17 @@ class Settings:
                 raise ConfigurationError(f"{name} requires VIRTUOSO_AGENT_ENV_MODE=allowlist and a value")
         if self.agent_home is not None and not Path(self.agent_home).is_absolute():
             raise ConfigurationError("VIRTUOSO_AGENT_HOME must be absolute")
+        if self.web_bind not in {"tcp", "unix"}:
+            raise ConfigurationError("VIRTUOSO_WEB_BIND must be tcp or unix")
+        if self.web_bind == "unix":
+            if not Path(self.web_socket_path).is_absolute():
+                raise ConfigurationError("VIRTUOSO_WEB_SOCKET must be an absolute path")
+            if not self.web_allowed_peer_uids:
+                raise ConfigurationError("VIRTUOSO_WEB_BIND=unix requires VIRTUOSO_WEB_ALLOWED_UIDS")
+            if any(uid < 0 for uid in self.web_allowed_peer_uids):
+                raise ConfigurationError("VIRTUOSO_WEB_ALLOWED_UIDS must be non-negative")
+        elif self.web_allowed_peer_uids:
+            raise ConfigurationError("VIRTUOSO_WEB_ALLOWED_UIDS requires VIRTUOSO_WEB_BIND=unix")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
             raise ConfigurationError(
                 "External Web bind requires VIRTUOSO_ALLOW_EXTERNAL_WEB=true"
@@ -275,6 +304,9 @@ class Settings:
             ).resolve(),
             web_host=values.get("VIRTUOSO_WEB_HOST", "127.0.0.1"),
             web_port=int(values.get("VIRTUOSO_WEB_PORT", "8000")),
+            web_bind=values.get("VIRTUOSO_WEB_BIND", "tcp").strip() or "tcp",
+            web_socket_path=Path(values.get("VIRTUOSO_WEB_SOCKET", "/run/virtuoso/control.sock")),
+            web_allowed_peer_uids=_uid_list(values.get("VIRTUOSO_WEB_ALLOWED_UIDS", "")),
             allow_external_web=_boolean(
                 values.get("VIRTUOSO_ALLOW_EXTERNAL_WEB", "false")
             ),

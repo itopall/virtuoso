@@ -6,8 +6,10 @@ import ast
 import json
 import os
 import grp
+import http.client
 import pwd
 import re
+import socket
 import stat
 import subprocess
 import urllib.request
@@ -104,7 +106,28 @@ def _service_snapshot(unit: str) -> Mapping[str, object]:
     }
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._unix_path)
+
+
 def _http_probe(url: str) -> Mapping[str, object]:
+    if url.startswith("http+unix://"):
+        connection = _UnixHTTPConnection(url[len("http+unix://"):], 3)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            return {"ok": response.status == 200, "status": response.status}
+        except Exception as error:  # bounded operator diagnostic
+            return {"ok": False, "error": str(error)[:200]}
+        finally:
+            connection.close()
     try:
         with urllib.request.urlopen(url, timeout=3) as response:
             return {"ok": response.status == 200, "status": response.status}
@@ -673,7 +696,11 @@ def verify_pilot_host(
 
     http = {"skipped": service_state != "active"}
     if service_state == "active":
-        http = dict(http_probe(f"http://{settings.web_host}:{settings.web_port}/"))
+        http = dict(http_probe(
+            f"http+unix://{settings.web_socket_path}"
+            if getattr(settings, "web_bind", "tcp") == "unix"
+            else f"http://{settings.web_host}:{settings.web_port}/"
+        ))
     checks.append(_check(
         "http_health", service_state != "active" or bool(http.get("ok")),
         "HTTP health is responsive or not required while stopped."
