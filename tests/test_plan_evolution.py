@@ -5,7 +5,8 @@ import test_planner_dag as dag_tests
 from virtuoso.core.authorization import AuthorizationDenied, Principal, PrincipalSource, PrincipalType
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.plan_service import InvalidPlanTransition
-from virtuoso.gateways.web import _comparison_page, _plan_evolution_page, create_app
+from virtuoso.gateways.web import _comparison_page, _plan_evolution_page
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore

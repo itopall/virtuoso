@@ -22,7 +22,7 @@ from virtuoso.core.authorization import (
     PrincipalType,
 )
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore

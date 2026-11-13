@@ -16,7 +16,7 @@ from virtuoso.core.authorization import (
 )
 from virtuoso.core.models import ExecutionResult, TaskStatus
 from virtuoso.gateways.telegram import _format_task
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.plan_store import PlanStore

@@ -8,7 +8,7 @@ from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore

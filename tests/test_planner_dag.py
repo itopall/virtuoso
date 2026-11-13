@@ -18,7 +18,7 @@ from virtuoso.core.planning import (
 )
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways.telegram import build_application, _format_task
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
 from virtuoso.reviewers.registry import ReviewerDefinition, ReviewerRegistry

@@ -25,6 +25,7 @@ from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 from virtuoso.gateways.identity import ConfiguredWebPrincipalResolver
+from virtuoso.gateways.peer_gate import ControlAPIAuthMiddleware
 
 
 def create_app(
@@ -41,6 +42,15 @@ def create_app(
         coordination.authorization, selected_settings.web_principal
     ).resolve()
     application.state.principal = principal
+    # The configured principal is only ever applied to requests the middleware
+    # admitted: a kernel-proven operator UID, or the explicit legacy TCP mode.
+    auth_mode = selected_settings.control_api_auth_mode
+    operator_uids = selected_settings.web_allowed_peer_uids if auth_mode == "unix" else ()
+    application.add_middleware(
+        ControlAPIAuthMiddleware, mode=auth_mode, operator_uids=operator_uids
+    )
+    application.state.control_api_mode = auth_mode
+    application.state.control_api_operator_uids = tuple(operator_uids)
 
     @application.exception_handler(AuthorizationDenied)
     async def authorization_denied_handler(_, __):

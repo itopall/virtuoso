@@ -11,7 +11,7 @@ from virtuoso.core.delegation import DelegationTransitionError,DelegationValidat
 from virtuoso.core.models import ExecutionResult,ReviewStatus,TaskStatus
 from virtuoso.core.routing import AgentRouter,RoutingRequest
 from virtuoso.gateways.telegram import _format_task
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.delegation_store import DelegationStore
 from virtuoso.storage.operation_journal import FilesystemOperationJournal
