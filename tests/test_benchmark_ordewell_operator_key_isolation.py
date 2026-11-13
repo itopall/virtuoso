@@ -450,5 +450,60 @@ class OperatorKeyIsolationTests(_PatchedArtifactMixin, unittest.TestCase):
                 self.assertEqual([_lines(x) for x in m], [1, 0, 0])
 
 
+class SeparateUidSignerFileTests(unittest.TestCase):
+    """Positive separate-UID path prerequisites (PR #17 PRECHECK C1/C5); no daemon, no second UID."""
+
+    def _accept(self, hold: Path) -> Path:
+        seed = os.urandom(32)
+        request = {"v": 1, "kind": "ordewell-review-accept", "instance": "i" * 48, "session": SESSION,
+                   "plan": "0" * 64, "prev": "task-1", "task": "task-2", "taskDigest": "1" * 64,
+                   "workspace": str(hold), "base": "2" * 40, "snapshot": "3" * 40}
+        return operator.write_accept(hold, operator.build_accept(seed, request))
+
+    def test_accept_file_is_readable_by_a_separate_daemon_uid_under_any_umask(self) -> None:
+        # C1: a 0600 ACCEPT owned by the signer UID is unreadable for the daemon UID, which skips it
+        # silently, so the positive path could never succeed. The mode must not depend on the umask.
+        for umask in (0o077, 0o027, 0o022, 0o002, 0o000):
+            with tempfile.TemporaryDirectory(prefix="ow-accept-mode-") as tmp:
+                old = os.umask(umask)
+                try:
+                    path = self._accept(Path(tmp))
+                finally:
+                    os.umask(old)
+                st = os.lstat(path)
+                self.assertTrue(stat.S_ISREG(st.st_mode))
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o644, oct(umask))
+                self.assertEqual(st.st_mode & (stat.S_IWGRP | stat.S_IWOTH), 0, oct(umask))  # gate refuses g/o-w
+                self.assertEqual(st.st_nlink, 1)
+                self.assertEqual(st.st_uid, os.geteuid())
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], [path.name])  # no tmp file left
+
+    def test_pubkey_trust_check_counts_only_the_hold_dir_owner(self) -> None:
+        # C5: `pubkey --hold-dir` passed the DIRECTORY, whose root-owned parent (/tmp here, /srv in the
+        # planned setup) made root a "daemon UID", so every root-owned signer path was refused.
+        if os.stat("/tmp").st_uid != 0:
+            self.skipTest("/tmp is not root-owned on this host")
+        root_owned_code = [Path(os.path.realpath("/usr/bin/env"))]
+        self.assertEqual(os.stat(root_owned_code[0]).st_uid, 0)
+        with tempfile.TemporaryDirectory(prefix="ow-pubkey-dir-", dir="/tmp") as tmp:
+            hold = Path(tmp)
+            self.assertIsNone(operator.trust_domain_problem(hold, euid=FOREIGN_UID, code_paths=root_owned_code))
+            same = operator.trust_domain_problem(hold, euid=os.geteuid(), code_paths=root_owned_code)
+            self.assertTrue(same and same.startswith("SAME_UID_SIGNER"), same)
+            writable = operator.trust_domain_problem(hold, euid=FOREIGN_UID, code_paths=[OPERATOR_TOOL])
+            self.assertTrue(writable and writable.startswith("SIGNER_CODE_WRITABLE"), writable)
+            # a request FILE still counts its directory's owner too (unchanged accept path)
+            request = hold / "request-s-task-2.json"
+            request.write_text("{}\n", encoding="utf-8")
+            self.assertIsNone(operator.trust_domain_problem(request, euid=FOREIGN_UID, code_paths=root_owned_code))
+            self.assertTrue(operator.trust_domain_problem(request, euid=os.geteuid(),
+                                                          code_paths=root_owned_code).startswith("SAME_UID_SIGNER"))
+            # a symlinked hold dir is not trusted as a directory: falls back to the conservative check
+            link = hold / "link"
+            link.symlink_to(hold)
+            self.assertTrue(operator.trust_domain_problem(link, euid=os.geteuid(),
+                                                          code_paths=root_owned_code).startswith("SAME_UID_SIGNER"))
+
+
 if __name__ == "__main__":
     unittest.main()

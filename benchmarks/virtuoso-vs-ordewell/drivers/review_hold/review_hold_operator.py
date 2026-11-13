@@ -185,12 +185,19 @@ def trust_domain_problem(request_path: Path, *, euid: Optional[int] = None,
     """None only if this signer runs as a UID other than the daemon's and its code is out of reach.
 
     The daemon UID is taken from the kernel's owner of the request file and its directory (a process
-    of that UID cannot create files owned by another UID). Fail closed on any error.
+    of that UID cannot create files owned by another UID). Given the hold directory itself (``pubkey``),
+    it is that directory's owner only: the parent of the hold directory (e.g. a root-owned ``/srv``) is
+    not the daemon, and counting it would flag every root-owned signer path as daemon-writable.
+    Fail closed on any error.
     """
     try:
         euid = os.geteuid() if euid is None else euid
         req = Path(request_path)
-        daemon_uids = {os.lstat(req).st_uid, os.stat(req.parent).st_uid}
+        st_req = os.lstat(req)
+        if stat.S_ISDIR(st_req.st_mode):
+            daemon_uids = {st_req.st_uid}
+        else:
+            daemon_uids = {st_req.st_uid, os.stat(req.parent).st_uid}
         if euid in daemon_uids:
             return (f"SAME_UID_SIGNER: this signer runs as UID {euid}, the UID that owns the daemon's review "
                     "files; any agent of that UID can steal or misuse the key. Run it as a separate UID or device.")
@@ -212,11 +219,17 @@ def build_accept(seed: bytes, request: Dict[str, Any], *, nonce: Optional[str] =
     return {"payload": payload, "signature": base64.b64encode(signature).decode("ascii")}
 
 
+ACCEPT_FILE_MODE = 0o644
+
+
 def write_accept(directory: Path, accept: Dict[str, Any]) -> Path:
     directory = Path(directory)
     final = directory / f"accept-{accept['payload']['task']}-{accept['payload']['nonce'][:16]}.json"
     tmp = directory / f".tmp-{os.getpid()}-{os.urandom(4).hex()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    # An ACCEPT carries no secret (public context + signature). The daemon runs as ANOTHER UID and must
+    # be able to read it; it refuses any group/other-writable file. Force 0644 regardless of the umask.
+    os.fchmod(fd, ACCEPT_FILE_MODE)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(accept) + "\n")
     os.rename(tmp, final)
