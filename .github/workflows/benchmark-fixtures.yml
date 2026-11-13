@@ -66,6 +66,18 @@ jobs:
             echo "ORDEWELL_REAL_DAEMON_REQUIRED=1"
           } >> "$GITHUB_ENV"
 
+      - name: Build the review-hold POC artifact (isolated copy, exact pre/post hash, idempotent, reversible)
+        run: |
+          OUT="$RUNNER_TEMP/ordewell-0.13.1-review-hold"
+          TOOL=benchmarks/virtuoso-vs-ordewell/drivers/review_hold/review_hold_patch.py
+          python3 -B "$TOOL" apply --source-prefix "$RUNNER_TEMP/ordewell-0.13.1" --out "$OUT"
+          python3 -B "$TOOL" apply --source-prefix "$RUNNER_TEMP/ordewell-0.13.1" --out "$OUT" | grep -q '"idempotent_noop": true'
+          python3 -B "$TOOL" verify --out "$OUT"
+          python3 -B "$TOOL" rollback --out "$OUT"
+          test ! -e "$OUT"
+          # the pristine artifact was never modified in place
+          echo "e06b72b8263aa741158a5b0e473d5eb1a4f6741d14121524ad9312c281fd1712  $ORDEWELL_REAL_CORE_JS" | sha256sum -c -
+
       - name: Run Python syntax AST check (without writing __pycache__)
         run: |
           python3 -B -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for root in ('benchmarks/virtuoso-vs-ordewell', 'tests') for p in pathlib.Path(root).rglob('*.py')]"

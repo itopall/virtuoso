@@ -24,6 +24,7 @@ REAL_DAEMON_SCRIPT_SMOKE_VERIFIED (script/HTTP scope), never as ORDEWELL_GATE_VE
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -2634,8 +2635,12 @@ class IsolatedOrdewellDaemon:
         adversarial_settings: Optional[Dict[str, Any]] = None,
         enforce_safe_settings: bool = True,
         keep_token_file: bool = False,
+        review_hold_config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.web_server_main = Path(web_server_main)
+        # Opt-in only (POC): public review-hold config for a daemon started from the patched artifact
+        # (drivers/review_hold). It carries the operator's PUBLIC key, never a secret.
+        self.review_hold_config = dict(review_hold_config) if review_hold_config else None
         self.core_index_js = Path(core_index_js)
         self.root = Path(root).resolve()
         self.workspace = Path(workspace).resolve()
@@ -2696,6 +2701,10 @@ class IsolatedOrdewellDaemon:
             "ORDEWELL_WORKTREE_ISOLATION": "true" if self.worktree_isolation else "false",
             **ordewell_env_contract(),
         }
+        if self.review_hold_config is not None:
+            env["ORDEWELL_REVIEW_HOLD_CONFIG"] = base64.b64encode(
+                json.dumps(self.review_hold_config, sort_keys=True).encode("utf-8")
+            ).decode("ascii")
         env.update(self.adversarial_env)
         return env
 
@@ -2876,7 +2885,12 @@ REAL_DAEMON_NOT_VERIFIED_SCOPE = {
     "ai_tasks_structured_runner": "NOT_VERIFIED: type:ai tasks, StructuredRunner, codex app-server and MCP task_complete need a model call",
     "ai_change_task_worktree_merge_gate": "NOT_VERIFIED: an AI change task landing on the integration branch through Ordewell's merge gate",
     "supervisor_act_wakeups": "NOT_VERIFIED: supervisor act/watch wake-up turns are planner model calls; only the off setting is enforced and read back",
-    "daemon_side_enforcement": "BLOCKED: the daemon has no per-task review hook; any holder of the bearer token can bypass the Python gate",
+    "daemon_side_enforcement": (
+        "BLOCKED: pristine 0.13.1 has no per-task review hook; any holder of the bearer token can bypass the Python gate. "
+        "The opt-in review_hold POC patch (drivers/review_hold, Ed25519 operator ACCEPT at TaskOrchestrator.claim) refuses "
+        "every model-free bypass on a real daemon, but operator-key custody on a same-UID host, the MCP transport and AI "
+        "runners are not proven (BLOCKED_EVIDENCE)"
+    ),
     "agent_os_isolation": (
         "BLOCKED_EVIDENCE: the daemon token is memory-only and agent CLIs are stubbed in the model-free daemon, "
         "but an unsandboxed daemon child still shares UID/mount/PID/net namespaces and can rewrite settings.json, "
