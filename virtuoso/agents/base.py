@@ -4,7 +4,7 @@ import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from virtuoso.core.models import (
     ExecutionResult,
@@ -13,6 +13,8 @@ from virtuoso.core.models import (
 )
 from virtuoso.core.artifacts import ExecutionContextDelivery
 from virtuoso.process import ProcessControl, ProcessRunner
+
+from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,10 @@ class BaseAgentAdapter(ABC):
     quota_error_markers: Sequence[str] = ("rate limit", "quota")
     bounded_workspace_write_supported = False
     workspace_access_contract = "read-only"
+    # Selects which operator-configured credentials this adapter may receive
+    # (see virtuoso.agents.environment.CREDENTIAL_VARIABLES). Bound to the
+    # trusted adapter class, never to configuration keys or agent output.
+    credential_kind: Optional[str] = None
 
     def __init__(
         self,
@@ -38,15 +44,59 @@ class BaseAgentAdapter(ABC):
         executable: str,
         timeout_seconds: float,
         process_runner: Optional[ProcessRunner] = None,
+        environment_policy: Optional[AgentEnvironmentPolicy] = None,
     ) -> None:
         self.key = key
         self.display_name = display_name
         self.executable_name = executable
         self.timeout_seconds = timeout_seconds
         self.process_runner = process_runner or ProcessRunner()
+        if environment_policy is not None and not isinstance(
+            environment_policy, AgentEnvironmentPolicy
+        ):
+            raise TypeError("environment_policy must be an AgentEnvironmentPolicy")
+        # Secure by default: an adapter built without a policy still spawns
+        # its agent with the allowlisted environment, never the daemon's.
+        self.environment_policy = environment_policy or AgentEnvironmentPolicy()
+
+    def agent_environment(self, *, include_credentials: bool) -> Tuple[Optional[dict], bool]:
+        """``(environment, inherit_environment)`` for one agent spawn.
+
+        Raises AgentEnvironmentError (without secret values) when the policy
+        cannot be satisfied; callers must then not start the process.
+        """
+        environment = self.environment_policy.build_for_agent(
+            self.credential_kind, include_credentials=include_credentials
+        )
+        return environment, environment is None
+
+    def _which(self, environment: Optional[dict]) -> Optional[str]:
+        if environment is None:
+            return shutil.which(self.executable_name)
+        return shutil.which(self.executable_name, path=environment.get("PATH", ""))
+
+    def _run_agent_process(self, argv, *, include_credentials: bool = False, **kwargs):
+        environment, inherit = self.agent_environment(include_credentials=include_credentials)
+        return self.process_runner.run(
+            argv, environment=environment, inherit_environment=inherit, **kwargs
+        )
+
+    def _environment_unavailable(self, error: AgentEnvironmentError) -> AgentCapability:
+        return AgentCapability(
+            available=False,
+            executable=None,
+            version=None,
+            supported=False,
+            reason=str(error),
+            workspace_write_supported=self.bounded_workspace_write_supported,
+        )
 
     def detect(self) -> AgentCapability:
-        executable = shutil.which(self.executable_name)
+        try:
+            environment, _ = self.agent_environment(include_credentials=False)
+        except AgentEnvironmentError as error:
+            return self._environment_unavailable(error)
+        executable = self._which(environment)
         if not executable:
             return AgentCapability(
                 available=False,
@@ -56,7 +106,7 @@ class BaseAgentAdapter(ABC):
                 reason=f"Executable not found: {self.executable_name}",
                 workspace_write_supported=self.bounded_workspace_write_supported,
             )
-        result = self.process_runner.run(
+        result = self._run_agent_process(
             [executable, *self.version_arguments],
             actor=self.key,
             timeout_seconds=10,
@@ -163,6 +213,21 @@ class BaseAgentAdapter(ABC):
                 workspace_access=access_evidence,
             )
 
+        # Build the execution environment first: a policy that cannot be
+        # satisfied (missing HOME/PATH or configured credential) fails closed
+        # before any probe or agent process is started.
+        try:
+            environment, inherit = self.agent_environment(include_credentials=True)
+        except AgentEnvironmentError as error:
+            return ExecutionResult(
+                success=False,
+                agent=self.key,
+                exit_code=None,
+                stderr=str(error),
+                error_type="agent_environment_invalid",
+                workspace_access=access_evidence,
+            )
+
         capability = self.detect()
         if (
             not capability.available
@@ -191,6 +256,8 @@ class BaseAgentAdapter(ABC):
             cwd=execution,
             timeout_seconds=self.timeout_seconds,
             control=control,
+            environment=environment,
+            inherit_environment=inherit,
         )
         result.process_success = result.success
         result.workspace_access = access_evidence

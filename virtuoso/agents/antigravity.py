@@ -4,11 +4,12 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from virtuoso.core.models import WorkspaceAccessPolicy
 
 from .base import AgentCapability, BaseAgentAdapter
+from .environment import AgentEnvironmentError
 
 
 class AntigravityAdapter(BaseAgentAdapter):
@@ -29,7 +30,7 @@ class AntigravityAdapter(BaseAgentAdapter):
         return self._detect_modes(("plan", "accept-edits"), self._help_contract)
 
     def detect_read_only(
-        self, *, environment=None, inherit_environment: bool = True,
+        self, *, environment=None, inherit_environment: Optional[bool] = None,
     ) -> AgentCapability:
         """Verify only the pinned plan-mode contract for advisory execution."""
         return self._detect_modes(
@@ -46,10 +47,20 @@ class AntigravityAdapter(BaseAgentAdapter):
 
     def _detect_modes(
         self, modes, help_contract, *, environment=None,
-        inherit_environment: bool = True,
+        inherit_environment: Optional[bool] = None,
         structured_read_only: bool = False,
         strict_output_encoding: bool = False,
     ) -> AgentCapability:
+        if inherit_environment is None:
+            # No explicit trusted caller environment: apply the adapter policy.
+            if environment is not None:
+                raise ValueError("An explicit environment requires inherit_environment")
+            try:
+                environment, inherit_environment = self.agent_environment(
+                    include_credentials=False
+                )
+            except AgentEnvironmentError as error:
+                return self._environment_unavailable(error)
         search_path = None
         if not inherit_environment:
             search_path = (environment or {}).get("PATH", os.defpath)
@@ -130,7 +141,7 @@ class AntigravityAdapter(BaseAgentAdapter):
 
     def _probe(
         self, executable: str, *arguments: str, environment=None,
-        inherit_environment: bool = True,
+        inherit_environment: bool = False,
         strict_output_encoding: bool = False,
     ):
         return self.process_runner.run(

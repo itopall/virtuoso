@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 from .base import AgentCapability, BaseAgentAdapter
+from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from .capabilities import (
     DEFAULT_TASK_CAPABILITIES,
     AgentTaskCapability,
@@ -71,6 +72,7 @@ class AgentRegistry:
         self._definitions: Dict[str, AgentDefinition] = {}
         self._adapters: Dict[str, BaseAgentAdapter] = {}
         self._process_runner: Optional[ProcessRunner] = None
+        self._environment_policy: Optional[AgentEnvironmentPolicy] = None
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
@@ -188,6 +190,22 @@ class AgentRegistry:
             raise AgentConfigError("Agent process runner must be set before adapters are created")
         self._process_runner = runner
 
+    def use_environment_policy(self, policy: AgentEnvironmentPolicy) -> None:
+        """Spawn every configured agent and probe under ``policy``.
+
+        Must be called before any adapter is created. Adapters created without
+        a policy still default to the secure allowlist policy.
+        """
+        if not isinstance(policy, AgentEnvironmentPolicy):
+            raise AgentConfigError("Agent environment policy is invalid")
+        if self._adapters:
+            raise AgentConfigError("Agent environment policy must be set before adapters are created")
+        self._environment_policy = policy
+
+    @property
+    def environment_policy(self) -> AgentEnvironmentPolicy:
+        return self._environment_policy or AgentEnvironmentPolicy()
+
     def get(self, key: str) -> BaseAgentAdapter:
         definition = self.get_definition(key)
         if key not in self._adapters:
@@ -195,6 +213,8 @@ class AgentRegistry:
             options = {}
             if self._process_runner is not None:
                 options["process_runner"] = self._process_runner
+            if self._environment_policy is not None:
+                options["environment_policy"] = self._environment_policy
             self._adapters[key] = adapter_class(
                 key=definition.key,
                 display_name=definition.display_name,
@@ -246,7 +266,7 @@ class AgentRegistry:
     def probe_runtime_requirements(self, key: str) -> Tuple[AgentRuntimeProbe, ...]:
         definition = self.get_definition(key)
         return tuple(
-            _probe_runtime_requirement(item, self._process_runner)
+            _probe_runtime_requirement(item, self._process_runner, self.environment_policy)
             for item in definition.runtime_requirements
         )
 
@@ -388,8 +408,18 @@ def _runtime_requirements(value, key: str) -> Tuple[AgentRuntimeRequirement, ...
 def _probe_runtime_requirement(
     requirement: AgentRuntimeRequirement,
     process_runner: Optional[ProcessRunner] = None,
+    environment_policy: Optional[AgentEnvironmentPolicy] = None,
 ) -> AgentRuntimeProbe:
-    executable = shutil.which(requirement.executable)
+    policy = environment_policy or AgentEnvironmentPolicy()
+    try:
+        environment = policy.build_for_agent(None, include_credentials=False)
+    except AgentEnvironmentError as error:
+        return AgentRuntimeProbe(requirement.name, False, None, None, False, str(error))
+    executable = (
+        shutil.which(requirement.executable)
+        if environment is None
+        else shutil.which(requirement.executable, path=environment.get("PATH", ""))
+    )
     if not executable:
         return AgentRuntimeProbe(
             requirement.name, False, None, None, False,
@@ -399,6 +429,8 @@ def _probe_runtime_requirement(
         [executable, *requirement.version_arguments],
         actor=f"runtime-probe:{requirement.name}",
         timeout_seconds=10,
+        environment=environment,
+        inherit_environment=environment is None,
         max_stdout_bytes=8192,
         max_stderr_bytes=8192,
     )

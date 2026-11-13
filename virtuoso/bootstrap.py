@@ -1,5 +1,6 @@
 """Composition root for gateways; infrastructure choices stay out of core."""
 
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,8 @@ from .vcs.worktree import GitWorktreeManager
 from .vcs.publish import GitPublishManager
 from .remote.git import GitRemoteDeliveryProvider
 from .remote.github import GhCliPullRequestProvider
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def create_service(
@@ -189,6 +192,19 @@ def create_supervisor(
 
 
 def _with_agent_environment(registry, settings: Settings):
-    """Route agent processes through the configured environment policy."""
-    registry.use_process_runner(agent_process_runner(settings.agent_environment_policy()))
+    """Bind the configured environment policy to every agent spawn.
+
+    Adapters build each agent's environment from the policy (``env -i`` plus
+    the allowlist and that agent kind's credentials). In allowlist mode the
+    controlled runner additionally guarantees that no agent call path can
+    fall back to inheriting the daemon environment.
+    """
+    policy = settings.agent_environment_policy()
+    if policy.insecure:
+        _LOGGER.warning(
+            "Agent environment mode %s is insecure: agents inherit the daemon environment",
+            policy.mode,
+        )
+    registry.use_environment_policy(policy)
+    registry.use_process_runner(agent_process_runner(policy))
     return registry

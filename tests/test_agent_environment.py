@@ -1,4 +1,4 @@
-"""P0a: agent processes get an allowlisted environment, not the daemon's."""
+"""P0a/P0.2: agent processes get an allowlisted environment, not the daemon's."""
 
 import json
 import os
@@ -59,15 +59,18 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(built, {"PATH": "/usr/bin:/bin", "HOME": "/home/daemon", "LANG": "C.UTF-8"})
 
     def test_passthrough_and_overrides(self):
-        policy = AgentEnvironmentPolicy("allowlist", ("OPENAI_API_KEY",), path="/opt/agent/bin", home="/var/lib/agent")
-        built = policy.build(HOSTILE)
-        self.assertEqual(built["OPENAI_API_KEY"], "sk-test-not-real")
+        policy = AgentEnvironmentPolicy("allowlist", ("TZ",), path="/opt/agent/bin", home="/var/lib/agent")
+        built = policy.build({**HOSTILE, "TZ": "UTC"})
+        self.assertEqual(built["TZ"], "UTC")
+        self.assertNotIn("OPENAI_API_KEY", built)
         self.assertEqual(built["PATH"], "/opt/agent/bin")
         self.assertEqual(built["HOME"], "/var/lib/agent")
 
     def test_denied_names_cannot_be_passed_through(self):
         for name in ("SSH_AUTH_SOCK", "LD_PRELOAD", "NODE_OPTIONS", "PYTHONPATH", "DBUS_SESSION_BUS_ADDRESS",
-                     "VIRTUOSO_WEB_PRINCIPAL", "TELEGRAM_TOKEN", "DISPLAY"):
+                     "VIRTUOSO_WEB_PRINCIPAL", "TELEGRAM_TOKEN", "DISPLAY",
+                     # P0.2: credentials and proxies have their own mechanisms.
+                     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "GH_TOKEN"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 AgentEnvironmentPolicy("allowlist", (name,))
 
@@ -77,9 +80,9 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             AgentEnvironmentPolicy("sometimes")
 
-    def test_inherit_mode_keeps_default_runner(self):
-        self.assertIsNone(agent_process_runner(AgentEnvironmentPolicy()))
-        self.assertIsInstance(agent_process_runner(AgentEnvironmentPolicy("allowlist")), EnvironmentControlledProcessRunner)
+    def test_only_legacy_mode_keeps_default_runner(self):
+        self.assertIsNone(agent_process_runner(AgentEnvironmentPolicy("insecure-legacy-inherit")))
+        self.assertIsInstance(agent_process_runner(AgentEnvironmentPolicy()), EnvironmentControlledProcessRunner)
 
 
 class ChildProcessTests(unittest.TestCase):
@@ -157,21 +160,22 @@ class SettingsTests(unittest.TestCase):
     def settings(self, **extra):
         return Settings.from_environment({**self.base, **extra})
 
-    def test_default_is_inherit(self):
+    def test_default_is_allowlist(self):
         settings = self.settings()
-        self.assertEqual(settings.agent_environment_mode, "inherit")
-        self.assertFalse(settings.agent_environment_policy().controlled)
+        self.assertEqual(settings.agent_environment_mode, "allowlist")
+        self.assertTrue(settings.agent_environment_policy().controlled)
+        self.assertFalse(settings.sanitized_summary()["agent_environment_insecure"])
 
     def test_allowlist_from_environment(self):
         settings = self.settings(
             VIRTUOSO_AGENT_ENV_MODE="allowlist",
-            VIRTUOSO_AGENT_ENV_PASSTHROUGH="OPENAI_API_KEY, HTTPS_PROXY",
+            VIRTUOSO_AGENT_ENV_PASSTHROUGH="TZ, LC_MESSAGES",
             VIRTUOSO_AGENT_PATH="/opt/agent/bin",
             VIRTUOSO_AGENT_HOME="/var/lib/agent",
         )
         policy = settings.agent_environment_policy()
         self.assertTrue(policy.controlled)
-        self.assertEqual(policy.passthrough, ("OPENAI_API_KEY", "HTTPS_PROXY"))
+        self.assertEqual(policy.passthrough, ("TZ", "LC_MESSAGES"))
         self.assertEqual(settings.sanitized_summary()["agent_environment_mode"], "allowlist")
 
     def test_invalid_settings_fail_closed(self):
@@ -179,7 +183,8 @@ class SettingsTests(unittest.TestCase):
             {"VIRTUOSO_AGENT_ENV_MODE": "maybe"},
             {"VIRTUOSO_AGENT_ENV_MODE": "allowlist", "VIRTUOSO_AGENT_ENV_PASSTHROUGH": "SSH_AUTH_SOCK"},
             {"VIRTUOSO_AGENT_ENV_MODE": "allowlist", "VIRTUOSO_AGENT_HOME": "relative"},
-            {"VIRTUOSO_AGENT_PATH": "/opt/agent/bin"},
+            {"VIRTUOSO_AGENT_ENV_MODE": "insecure-legacy-inherit", "VIRTUOSO_AGENT_PATH": "/opt/agent/bin"},
+            {"VIRTUOSO_AGENT_ENV_MODE": "inherit"},
         ):
             with self.subTest(extra=extra), self.assertRaises(ConfigurationError):
                 self.settings(**extra)

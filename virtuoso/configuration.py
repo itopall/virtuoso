@@ -33,6 +33,25 @@ def _boolean(value: str) -> bool:
     raise ConfigurationError(f"Invalid boolean value: {value!r}")
 
 
+_AGENT_CREDENTIALS_PREFIX = "VIRTUOSO_AGENT_CREDENTIALS_"
+
+
+def _agent_credentials(values) -> tuple:
+    """``VIRTUOSO_AGENT_CREDENTIALS_<KIND>=NAME[,NAME]`` -> ``((kind, names), ...)``.
+
+    Only the variable *names* are read here. Their values stay in the daemon
+    environment and are copied into one agent kind's process at execution time.
+    """
+    result = []
+    for key in sorted(values):
+        if not key.startswith(_AGENT_CREDENTIALS_PREFIX):
+            continue
+        kind = key[len(_AGENT_CREDENTIALS_PREFIX):].lower()
+        names = tuple(item.strip() for item in values[key].split(",") if item.strip())
+        result.append((kind, names))
+    return tuple(result)
+
+
 def _is_loopback(host: str) -> bool:
     if host.lower() == "localhost":
         return True
@@ -106,10 +125,13 @@ class Settings:
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
     telegram_default_agent: Optional[str] = None
-    agent_environment_mode: str = "inherit"
+    agent_environment_mode: str = "allowlist"
     agent_environment_passthrough: Tuple[str, ...] = ()
     agent_path: Optional[str] = None
     agent_home: Optional[str] = None
+    agent_proxy: Optional[str] = field(default=None, repr=False)
+    agent_no_proxy: Optional[str] = None
+    agent_credentials: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
 
     def agent_environment_policy(self):
         from virtuoso.agents.environment import AgentEnvironmentPolicy
@@ -119,6 +141,9 @@ class Settings:
             passthrough=self.agent_environment_passthrough,
             path=self.agent_path,
             home=self.agent_home,
+            proxy=self.agent_proxy,
+            no_proxy=self.agent_no_proxy,
+            credentials=self.agent_credentials,
         )
 
     @property
@@ -157,7 +182,13 @@ class Settings:
             "planner_configured": self.planner_config is not None,
             "critic_configured": self.critic_config is not None,
             "agent_environment_mode": self.agent_environment_mode,
+            "agent_environment_insecure": self.agent_environment_mode != "allowlist",
             "agent_environment_passthrough_count": len(self.agent_environment_passthrough),
+            "agent_proxy_configured": self.agent_proxy is not None,
+            # Names only, never values.
+            "agent_credential_names": {
+                kind: list(names) for kind, names in self.agent_credentials
+            },
         }
 
     def __post_init__(self) -> None:
@@ -416,7 +447,7 @@ class Settings:
             github_pr_enabled=_boolean(
                 values.get("VIRTUOSO_GITHUB_PR_ENABLED", "false")
             ),
-            agent_environment_mode=values.get("VIRTUOSO_AGENT_ENV_MODE", "inherit").strip() or "inherit",
+            agent_environment_mode=values.get("VIRTUOSO_AGENT_ENV_MODE", "allowlist").strip() or "allowlist",
             agent_environment_passthrough=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_AGENT_ENV_PASSTHROUGH", "").split(",")
@@ -424,6 +455,9 @@ class Settings:
             ),
             agent_path=values.get("VIRTUOSO_AGENT_PATH"),
             agent_home=values.get("VIRTUOSO_AGENT_HOME"),
+            agent_proxy=values.get("VIRTUOSO_AGENT_PROXY"),
+            agent_no_proxy=values.get("VIRTUOSO_AGENT_NO_PROXY"),
+            agent_credentials=_agent_credentials(values),
             allowed_remotes=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_ALLOWED_REMOTES", "").split(",")
