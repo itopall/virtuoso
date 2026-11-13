@@ -242,7 +242,7 @@
         },
         "ordewell_driver.py": {
           "path": "drivers/ordewell_driver.py",
-          "sha256": "79ce035b30e83006f0c2f0f35ac3ab5a03f48395215569d569b48f33502ff71c"
+          "sha256": "7f16b664d552b8b1c21f664191cd4128f4b521e3f6ca9bab9a3905c6b2073a63"
         },
         "readiness_report.py": {
           "path": "drivers/readiness_report.py",

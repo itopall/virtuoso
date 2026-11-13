@@ -1671,6 +1671,37 @@ class OrdewellOrchestrationBoundary:
                 return f"still_running:{status}"
             time.sleep(self.poll_interval_seconds)
 
+    HANDOFF_SETTLE_SECONDS = 10.0
+
+    def _settle_isolated_repos(self, stage: str, transitions: List[Dict[str, Any]]) -> Optional[List[Any]]:
+        """Bounded wait for ``run.handoff.repos`` when the daemon already serves an isolation diff.
+
+        Ordewell 0.13.1 can report the task terminal and the run idle a moment before it publishes
+        ``handoff.repos``. Only when the diff endpoint already answers do we re-read the session; any
+        unsafe or unmappable view, or the deadline, returns None and the caller fails closed
+        (ISOLATION_STATE_INCONSISTENT). A shared-root run (no isolation diff) returns None at once.
+        """
+        try:
+            self.client.review_run_diff(self.session_id, workspace=str(self.workspace))
+        except RuntimeError as exc:
+            if NO_ISOLATED_RUN_MARKER in str(exc):
+                return None
+            raise
+        started = time.monotonic()
+        deadline = started + self.HANDOFF_SETTLE_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(self.poll_interval_seconds)
+            session = self.client.get_session(self.session_id, workspace=str(self.workspace))
+            view = self._analyze_session(stage, session, phase="running")
+            if view["autoprog"] or view["structural"] or view["busy"]:
+                return None
+            if view["isolated_repos"]:
+                transitions.append({"stage": stage, "to": "handoff_repos_settled",
+                                    "gate": "GET /api/sessions/{id}",
+                                    "waited_seconds": round(time.monotonic() - started, 3)})
+                return view["isolated_repos"]
+        return None
+
     def _unsafe_settings(self) -> List[str]:
         settings = self.client.get_settings(session_id=self.session_id, workspace=str(self.workspace))
         return evaluate_effective_settings(settings)
@@ -1980,9 +2011,12 @@ class OrdewellOrchestrationBoundary:
 
                 evidence: Dict[str, Any]
                 failure: Optional[Dict[str, Any]] = None
-                if is_real and post_view["isolated_repos"]:
+                isolated_repos = post_view["isolated_repos"]
+                if is_real and not isolated_repos:
+                    isolated_repos = self._settle_isolated_repos(stage, transitions)
+                if is_real and isolated_repos:
                     diff_info = self.client.review_run_diff(self.session_id, workspace=str(self.workspace))
-                    outcome = self._verify_integration_diff(stage, post_view["isolated_repos"], diff_info, head_before)
+                    outcome = self._verify_integration_diff(stage, isolated_repos, diff_info, head_before)
                     if outcome["ok"]:
                         changed_files = list(outcome["changed_files"])
                         evidence = dict(outcome["evidence"])
