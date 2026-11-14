@@ -18,8 +18,9 @@ class ContinuationStatus(str,Enum):CREATED="created"
 class DelegationLimits:
     max_delegation_depth:int=1;max_delegations_per_task:int=3;max_delegated_tasks_per_plan:int=10
     max_proposals_per_manifest:int=3;max_title_chars:int=300;max_description_chars:int=8000;max_reason_chars:int=2000
+    max_continuation_instruction_chars:int=4000
     def __post_init__(self):
-        if self.max_delegation_depth<0 or min(self.max_delegations_per_task,self.max_delegated_tasks_per_plan,self.max_proposals_per_manifest,self.max_title_chars,self.max_description_chars,self.max_reason_chars)<=0:raise ValueError("Delegation limits are invalid")
+        if self.max_delegation_depth<0 or min(self.max_delegations_per_task,self.max_delegated_tasks_per_plan,self.max_proposals_per_manifest,self.max_title_chars,self.max_description_chars,self.max_reason_chars,self.max_continuation_instruction_chars)<=0:raise ValueError("Delegation limits are invalid")
 @dataclass(frozen=True)
 class DelegationProposal:
     schema_version:int;delegation_id:str;project:str;parent_task_id:str;parent_attempt:int;proposed_by_agent:str;title:str;description:str;reason:str;required_capabilities:Tuple[str,...];preferred_capabilities:Tuple[str,...];preferred_roles:Tuple[str,...];expected_artifact_types:Tuple[str,...];created_at:str;source_context_id:str;source_fingerprint:str;depth:int;status:DelegationProposalStatus;event_id:str
@@ -59,9 +60,31 @@ class DelegatedTaskLink:
 @dataclass(frozen=True)
 class TaskContinuationRequest:
     schema_version:int;continuation_id:str;parent_task_id:str;source_attempt:int;delegation_id:str;specialist_task_id:str;artifact_ids:Tuple[str,...];created_by:str;created_at:str;status:ContinuationStatus;event_id:str
+    # Optional operator-authored continuation instruction (BOŞLUK-5).  Legacy
+    # records omit both fields and keep the fixed continuation feedback.
+    instruction:Optional[str]=None;instruction_fingerprint:Optional[str]=None
+    # Optional explicit provenance of the parent's own source-attempt snapshot
+    # that the next parent attempt is composed from (BOŞLUK-4).  Keys:
+    # workspace_id, attempt, snapshot_commit, base_revision, validation_id.
+    source_snapshot:Optional[dict]=None
     def to_dict(self):v=asdict(self);v["artifact_ids"]=list(v["artifact_ids"]);v["status"]=self.status.value;return v
     @classmethod
-    def from_dict(cls,v):v=dict(v);v["artifact_ids"]=tuple(v.get("artifact_ids",()));v["status"]=ContinuationStatus(v["status"]);return cls(**v)
+    def from_dict(cls,v):
+        v=dict(v);v["artifact_ids"]=tuple(v.get("artifact_ids",()));v["status"]=ContinuationStatus(v["status"])
+        if v.get("source_snapshot") is not None and not isinstance(v["source_snapshot"],dict):raise ValueError("continuation_source_snapshot_invalid")
+        if v.get("instruction") is not None and (not isinstance(v["instruction"],str) or v.get("instruction_fingerprint")!=continuation_instruction_fingerprint(v["instruction"])):raise ValueError("continuation_instruction_fingerprint_mismatch")
+        return cls(**v)
+def continuation_instruction_fingerprint(text):return fingerprint({"continuation_instruction":text})
+_INSTRUCTION_CONTROL=re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+def normalize_continuation_instruction(value,limits):
+    """Validate an operator continuation instruction; ``None`` keeps legacy behavior."""
+    if value is None:return None
+    if not isinstance(value,str):raise DelegationTransitionError("continuation_instruction_invalid")
+    text=value.replace("\r\n","\n").strip()
+    if not text:raise DelegationTransitionError("continuation_instruction_empty")
+    if len(text)>limits.max_continuation_instruction_chars:raise DelegationTransitionError("continuation_instruction_too_long")
+    if _INSTRUCTION_CONTROL.search(text):raise DelegationTransitionError("continuation_instruction_invalid")
+    return text
 class DelegationValidationError(ValueError):pass
 class DelegationTransitionError(ValueError):pass
 class DelegationValidator:

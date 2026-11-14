@@ -258,6 +258,13 @@ class WorkspaceState:
     composed_base_commit: Optional[str] = None
     composition_order: list[str] = field(default_factory=list)
     dependency_conflicts: list[str] = field(default_factory=list)
+    # Explicit provenance of a parent continuation snapshot composed into this
+    # workspace (continuation_id, workspace_id, attempt, snapshot_commit,
+    # base_revision, validation_id, carry_commit).  The carried changes stay in
+    # the reviewed diff against ``base_revision``; ``delta_changed_files`` holds
+    # only this attempt's own changes on top of the carry commit.
+    carried_snapshot: Optional[Dict[str, Any]] = None
+    delta_changed_files: Optional[list[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)

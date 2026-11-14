@@ -1,13 +1,13 @@
 """Human-controlled delegation and fresh parent continuation service."""
-import hashlib,uuid
+import hashlib,re,uuid
 from dataclasses import replace
 from virtuoso.agents.capabilities import parse_agent_capabilities
 from virtuoso.agents.roles import parse_agent_roles
 from virtuoso.core.artifacts import ArtifactDecisionType,ArtifactType
 from virtuoso.core.authorization import Capability,PrincipalType
-from virtuoso.core.delegation import ApprovedDelegationSpec,ContinuationStatus,DelegatedTaskLink,DelegationDecision,DelegationDecisionType,DelegationLimits,DelegationProposal,DelegationTransitionError,DelegationValidator,TaskContinuationRequest,fingerprint,utc_now
+from virtuoso.core.delegation import continuation_instruction_fingerprint,normalize_continuation_instruction,ApprovedDelegationSpec,ContinuationStatus,DelegatedTaskLink,DelegationDecision,DelegationDecisionType,DelegationLimits,DelegationProposal,DelegationTransitionError,DelegationValidator,TaskContinuationRequest,fingerprint,utc_now
 from virtuoso.core.events import Event
-from virtuoso.core.models import ReviewStatus,TaskStatus
+from virtuoso.core.models import ReviewStatus,TaskStatus,WorkspaceStatus
 from virtuoso.core.planning import PlanExecutionStatus
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.delegation_store import DelegationStore
@@ -17,8 +17,11 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.routing_store import RoutingStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.validation_store import ValidationStore
+from virtuoso.storage.workspace_store import WorkspaceStore
 
 DELEGATION_PROPOSED="delegation.proposed";DELEGATION_APPROVED="delegation.approved";DELEGATION_REJECTED="delegation.rejected";DELEGATION_MATERIALIZED="delegation.materialized";DELEGATION_CONTINUATION_CREATED="delegation.continuation_created"
+_COMMIT=re.compile(r"[0-9a-f]{40,64}")
 DELEGATION_EVENTS=(DELEGATION_PROPOSED,DELEGATION_APPROVED,DELEGATION_REJECTED,DELEGATION_MATERIALIZED,DELEGATION_CONTINUATION_CREATED)
 class DelegationService:
     def __init__(self,*,projects_root,authorization,dispatcher_factory,artifact_service,limits=DelegationLimits(),policy_service=None):
@@ -35,6 +38,7 @@ class DelegationService:
         context=max(matches,key=lambda x:x.created_at);store=DelegationStore(project);existing,problems=store.proposals(parent_task_id)
         if problems:raise DelegationTransitionError("delegation_history_corrupt")
         proposals=self.validator.parse(manifest,project=project_name,parent_task_id=parent_task_id,parent_attempt=state.attempt,agent=source_agent,context_id=context.context_id,context_fingerprint=context.content_fingerprint,depth=state.delegation_depth)
+        self._reject_continued_duplicates(store,existing,parent_task_id,state,proposals)
         maximum=min(self.limits.max_delegations_per_task,policy.rules.delegation.max_delegations_per_task) if policy else self.limits.max_delegations_per_task
         if len(existing)+len(proposals)>maximum:raise DelegationTransitionError("delegation_parent_budget_exceeded")
         if policy:
@@ -43,6 +47,16 @@ class DelegationService:
         for value in proposals:
             store.create_proposal(value);self._event(project,DELEGATION_PROPOSED,value.event_id,parent_task_id,{"delegation_id":value.delegation_id,"agent":source_agent,"depth":value.depth})
         return proposals
+    @staticmethod
+    def _reject_continued_duplicates(store,existing,parent_task_id,state,proposals):
+        """A continued parent attempt must not re-request a delegation that already fed it."""
+        continuations,issues=store.continuations(parent_task_id)
+        if issues:raise DelegationTransitionError("delegation_history_corrupt")
+        fed={x.delegation_id for x in continuations if x.source_attempt<state.attempt}
+        if not fed:return
+        key=lambda x:(frozenset(x.required_capabilities),frozenset(x.expected_artifact_types))
+        used={key(x) for x in existing if x.delegation_id in fed}
+        if any(key(x) in used for x in proposals):raise DelegationTransitionError("delegation_duplicates_completed_continuation")
     def decide(self,project_name,parent_task_id,delegation_id,decision,*,principal,reason="",modified=None,allow_parent_agent=False):
         self.authorization.require(principal,Capability.DELEGATION_DECIDE,project_name)
         if principal.principal_type==PrincipalType.AGENT:raise DelegationTransitionError("agent_delegation_decision_forbidden")
@@ -72,9 +86,11 @@ class DelegationService:
         link=self._materialize(project,store,proposal,spec,record,parent)
         self._emit_materialization_events(project,proposal,record,link);journal.commit(op.operation_id,utc_now())
         return record,link
-    def continue_parent(self,project_name,parent_task_id,delegation_id,artifact_ids,*,principal):
+    def continue_parent(self,project_name,parent_task_id,delegation_id,artifact_ids,*,principal,instruction=None,carry_source_snapshot=False):
         self.authorization.require(principal,Capability.DELEGATION_CONTINUE,project_name)
         if principal.principal_type==PrincipalType.AGENT:raise DelegationTransitionError("agent_continuation_forbidden")
+        if not isinstance(carry_source_snapshot,bool):raise DelegationTransitionError("continuation_carry_flag_invalid")
+        instruction=normalize_continuation_instruction(instruction,self.limits)
         project=ProjectStore.from_name(self.projects_root,project_name);store=DelegationStore(project);link=store.get_link(parent_task_id,delegation_id);tasks=TaskStore(project);parent=tasks.get_task(parent_task_id).state;specialist=tasks.get_task(link.delegated_task_id).state
         self._require_parent_continuable(project,parent);self._require_human_accepted(project,specialist.id,"specialist_not_human_accepted")
         ids=tuple(dict.fromkeys(str(x) for x in artifact_ids))
@@ -83,13 +99,15 @@ class DelegationService:
         for aid in ids:
             artifact=artifacts.get_artifact(specialist.id,aid)
             if not self.artifact_service.is_fresh(project,artifact) or self.artifact_service._accepted_decision(artifacts,specialist.id,aid) is None:raise DelegationTransitionError("continuation_artifact_not_accepted")
+        source_snapshot=self.source_snapshot_binding(project,parent) if carry_source_snapshot else None
         cid="continuation_"+hashlib.sha256((delegation_id+":"+":".join(sorted(ids))+f":{parent.attempt}").encode()).hexdigest()[:24]
-        record=TaskContinuationRequest(1,cid,parent_task_id,parent.attempt,delegation_id,specialist.id,ids,principal.principal_id,utc_now(),ContinuationStatus.CREATED,f"event_{uuid.uuid4().hex}")
+        record=TaskContinuationRequest(1,cid,parent_task_id,parent.attempt,delegation_id,specialist.id,ids,principal.principal_id,utc_now(),ContinuationStatus.CREATED,f"event_{uuid.uuid4().hex}",instruction,continuation_instruction_fingerprint(instruction) if instruction is not None else None,source_snapshot)
         intent={"continuation":record.to_dict(),"artifact_ids":list(ids)};op=FilesystemOperation(1,"operation_"+hashlib.sha256(cid.encode()).hexdigest()[:24],"parent_continuation",cid,intent,utc_now());journal=FilesystemOperationJournal(project);journal.start(op)
         try:store.create_continuation(parent_task_id,record)
         except FileExistsError:
             old=next((x for x in store.continuations(parent_task_id)[0] if x.continuation_id==cid),None)
-            if old is None or old.artifact_ids!=ids:raise DelegationTransitionError("continuation_reconciliation_ambiguous")
+            if old is None or old.artifact_ids!=ids or old.instruction!=record.instruction or old.source_snapshot!=record.source_snapshot:raise DelegationTransitionError("continuation_reconciliation_ambiguous")
+            record=old
         self._resume_continuation(project,record)
         self._emit_continuation_event(project,record);journal.commit(op.operation_id,utc_now());return record
     def details(self,project_name,parent_task_id):
@@ -150,7 +168,9 @@ class DelegationService:
         current=tasks.get_task(record.parent_task_id).state
         if current.status==TaskStatus.SUCCEEDED and current.attempt==record.source_attempt:
             self._require_parent_continuable(project,current)
-            tasks.requeue_for_review(record.parent_task_id,f"Continue with specialist result from {record.delegation_id}")
+            feedback=f"Continue with specialist result from {record.delegation_id}"
+            if record.instruction is not None:feedback+=f". Operator continuation instruction is recorded in {record.continuation_id} and delivered in the execution context."
+            tasks.requeue_for_review(record.parent_task_id,feedback)
         elif current.status!=TaskStatus.QUEUED or current.attempt!=record.source_attempt:
             raise DelegationTransitionError("continuation_reconciliation_ambiguous")
         for artifact_id in record.artifact_ids:
@@ -158,6 +178,50 @@ class DelegationService:
                 project.project_name,specialist.id,artifact_id,record.parent_task_id,
                 created_by=record.created_by,
             )
+    def source_snapshot_binding(self,project,parent):
+        """Bind the parent's own source-attempt snapshot as explicit provenance.
+
+        Only a completed workspace of *this* parent task and *this* attempt, with
+        an operator-taken snapshot, a progression-allowing validation of that same
+        workspace and no rejected/rework review is eligible.  Anything else fails
+        closed; nothing is guessed.
+        """
+        workspaces,issues=WorkspaceStore(project).scan(parent.id)
+        if issues:raise DelegationTransitionError("continuation_source_workspace_history_corrupt")
+        candidates=[x for x in workspaces if x.task_id==parent.id and x.attempt==parent.attempt and x.project==project.project_name]
+        completed=[x for x in candidates if x.status==WorkspaceStatus.COMPLETED]
+        if len(completed)!=1:raise DelegationTransitionError("continuation_source_workspace_ambiguous" if completed else "continuation_source_workspace_missing")
+        workspace=completed[0]
+        if not workspace.snapshot_commit:raise DelegationTransitionError("continuation_source_snapshot_missing")
+        if not _COMMIT.fullmatch(workspace.snapshot_commit) or not _COMMIT.fullmatch(workspace.base_revision or ""):raise DelegationTransitionError("continuation_source_snapshot_invalid")
+        if not workspace.validation_id:raise DelegationTransitionError("continuation_source_validation_missing")
+        try:validation=ValidationStore(project).get(parent.id,workspace.validation_id)
+        except (OSError,ValueError,TypeError) as error:raise DelegationTransitionError("continuation_source_validation_missing") from error
+        if validation.workspace_id!=workspace.workspace_id or not validation.allows_progression:raise DelegationTransitionError("continuation_source_validation_not_passed")
+        reviews,review_issues=ReviewStore(project).scan(parent.id)
+        if review_issues:raise DelegationTransitionError("continuation_source_review_history_corrupt")
+        if any(x.workspace_id==workspace.workspace_id and x.status in {ReviewStatus.REJECTED,ReviewStatus.REWORK_REQUESTED} for x in reviews):raise DelegationTransitionError("continuation_source_snapshot_rejected")
+        return {"workspace_id":workspace.workspace_id,"attempt":workspace.attempt,"snapshot_commit":workspace.snapshot_commit,"base_revision":workspace.base_revision,"validation_id":workspace.validation_id}
+    def continuation_for_execution(self,project,state):
+        """Return the canonical continuation that requeued ``state`` for its next attempt, if any."""
+        store=DelegationStore(project);records,issues=store.continuations(state.id)
+        if issues:raise DelegationTransitionError("continuation_history_corrupt")
+        matches=[x for x in records if x.parent_task_id==state.id and x.source_attempt==state.attempt]
+        if len(matches)>1:raise DelegationTransitionError("continuation_reconciliation_ambiguous")
+        return matches[0] if matches else None
+    def verified_carry(self,project,state,record):
+        """Re-verify a continuation's bound snapshot immediately before composing it."""
+        bound=record.source_snapshot
+        if bound is None:return None
+        keys={"workspace_id","attempt","snapshot_commit","base_revision","validation_id"}
+        if set(bound)!=keys or bound["attempt"]!=record.source_attempt or record.source_attempt!=state.attempt:raise DelegationTransitionError("continuation_source_snapshot_mismatch")
+        try:workspace=WorkspaceStore(project).get(state.id,bound["workspace_id"])
+        except (OSError,ValueError,TypeError) as error:raise DelegationTransitionError("continuation_source_snapshot_mismatch") from error
+        current={"workspace_id":workspace.workspace_id,"attempt":workspace.attempt,"snapshot_commit":workspace.snapshot_commit,"base_revision":workspace.base_revision,"validation_id":workspace.validation_id}
+        if workspace.task_id!=state.id or workspace.project!=project.project_name or current!=bound:raise DelegationTransitionError("continuation_source_snapshot_stale")
+        reviews,issues=ReviewStore(project).scan(state.id)
+        if issues or any(x.workspace_id==workspace.workspace_id and x.status in {ReviewStatus.REJECTED,ReviewStatus.REWORK_REQUESTED} for x in reviews):raise DelegationTransitionError("continuation_source_snapshot_rejected")
+        return {"continuation_id":record.continuation_id,**bound}
     def _materialize(self,project,store,proposal,spec,decision,parent):
         try:store.create_spec(parent.id,spec)
         except FileExistsError:

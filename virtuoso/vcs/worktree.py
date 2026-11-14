@@ -63,6 +63,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
         owner_supervisor_id: Optional[str] = None,
         dependency_snapshots=(),
         composition_order=(),
+        carried_snapshot=None,
     ) -> WorkspaceState:
         if not SAFE_TASK_ID.fullmatch(task_id) or attempt <= 0:
             raise WorkspaceError(
@@ -179,6 +180,11 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 state = self._compose_dependencies(
                     project, store, state, destination, tuple(dependency_snapshots)
                 )
+            if carried_snapshot is not None:
+                state = self._carry_continuation_snapshot(
+                    project, store, state, destination, task_id, attempt,
+                    dict(carried_snapshot),
+                )
             state = store.update(
                 task_id, workspace_id, status=WorkspaceStatus.READY
             )
@@ -231,6 +237,119 @@ class GitWorktreeManager(TaskWorkspaceManager):
         if not resolved.success or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise WorkspaceError("Composed base commit is invalid", error_type="dependency_composition_failed")
         return store.update(state.task_id, state.workspace_id, base_revision=commit, composed_base_commit=commit)
+
+    def _carry_continuation_snapshot(
+        self, project, store, state, destination, task_id, attempt, carried
+    ):
+        """Compose the parent's own bound source-attempt snapshot (fail closed).
+
+        The caller has re-verified the canonical continuation binding.  Here the
+        Git objects themselves are checked: the snapshot must descend from the
+        bound source base, belong to the same task's earlier attempt, contain no
+        merges, symlinks, gitlinks or coordination paths, and apply cleanly.
+        """
+        def fail(message, error_type="continuation_snapshot_invalid"):
+            raise WorkspaceError(message, error_type=error_type)
+        commit_re = r"[0-9a-f]{40,64}"
+        snapshot = str(carried.get("snapshot_commit") or "")
+        source_base = str(carried.get("base_revision") or "")
+        source_attempt = carried.get("attempt")
+        if (
+            not re.fullmatch(commit_re, snapshot)
+            or not re.fullmatch(commit_re, source_base)
+            or not isinstance(source_attempt, int)
+            or source_attempt != attempt - 1
+            or not str(carried.get("continuation_id") or "").startswith("continuation_")
+        ):
+            fail("Continuation snapshot binding is invalid")
+        try:
+            source = store.get(task_id, str(carried.get("workspace_id")))
+        except (OSError, ValueError, TypeError):
+            fail("Continuation source workspace is unavailable")
+        if (
+            source.task_id != task_id
+            or source.project != project.project_name
+            or source.attempt != source_attempt
+            or source.snapshot_commit != snapshot
+            or source.base_revision != source_base
+        ):
+            fail("Continuation snapshot does not match its source workspace",
+                 "continuation_snapshot_mismatch")
+        for commit in (snapshot, source_base):
+            if not self._git(destination, ["cat-file", "-e", f"{commit}^{{commit}}"]).success:
+                fail("Continuation snapshot is unavailable")
+        if not self._git(destination, ["merge-base", "--is-ancestor", source_base, snapshot]).success:
+            fail("Continuation snapshot does not descend from its source base",
+                 "continuation_snapshot_mismatch")
+        merges = self._git(destination, ["rev-list", "--merges", f"{source_base}..{snapshot}"])
+        commits = self._git(destination, ["rev-list", "--reverse", f"{source_base}..{snapshot}"])
+        listed = [item for item in commits.stdout.split() if item] if commits.success else []
+        if not merges.success or merges.stdout.strip() or not commits.success or not listed:
+            fail("Continuation snapshot history is not a linear change set")
+        if len(listed) > 50:
+            fail("Continuation snapshot history is too long")
+        raw = self._git(destination, ["diff", "--raw", "-z", "--no-renames", source_base, snapshot])
+        if not raw.success:
+            fail(raw.stderr or "Cannot inspect continuation snapshot")
+        fields = raw.stdout.split("\0")
+        changed = []
+        index = 0
+        while index + 1 < len(fields):
+            meta, name = fields[index], fields[index + 1]
+            index += 2
+            if not meta.startswith(":"):
+                fail("Continuation snapshot diff is malformed")
+            parts = meta[1:].split()
+            modes = {parts[0], parts[1]} if len(parts) >= 2 else set()
+            if modes & {"120000", "160000"}:
+                fail("Continuation snapshot contains a symlink or gitlink",
+                     "continuation_snapshot_unsafe_path")
+            normalized = name.replace("\\", "/")
+            if (
+                normalized.startswith("/")
+                or any(part in {"", ".", "..", ".git"} for part in normalized.split("/"))
+                or normalized == ".ai" or normalized.startswith(".ai/")
+                or normalized.startswith(".virtuoso-")
+            ):
+                fail("Continuation snapshot contains an unsafe path",
+                     "continuation_snapshot_unsafe_path")
+            changed.append(normalized)
+        if not changed or set(changed) != set(self.product_filter.filter_paths(changed)):
+            fail("Continuation snapshot carries no product change or generated files",
+                 "continuation_snapshot_unsafe_path")
+        applied = self._git(destination, ["cherry-pick", "--no-commit", *listed], timeout_seconds=60)
+        if not applied.success:
+            conflicts = self._git(destination, ["diff", "--name-only", "--diff-filter=U"])
+            self._git(destination, ["cherry-pick", "--abort"])
+            store.update(task_id, state.workspace_id,
+                         dependency_conflicts=sorted(conflicts.stdout.splitlines()) if conflicts.success else [],
+                         last_error="continuation_snapshot_conflict")
+            fail("continuation_snapshot_conflict", "continuation_snapshot_conflict")
+        staged = self._git(destination, ["diff", "--cached", "--quiet"])
+        if staged.exit_code != 1:
+            fail("Continuation snapshot produced no change on the current base",
+                 "continuation_snapshot_conflict")
+        committed = self._git(
+            destination,
+            ["commit", "-m", f"virtuoso(continuation): carry {snapshot[:12]} into attempt {attempt}"],
+            timeout_seconds=60,
+        )
+        resolved = self._git(destination, ["rev-parse", "HEAD"])
+        carry_commit = resolved.stdout.strip()
+        if not committed.success or not resolved.success or not re.fullmatch(commit_re, carry_commit):
+            fail(committed.stderr or "Cannot commit continuation carry",
+                 "continuation_composition_failed")
+        provenance = {
+            "continuation_id": carried["continuation_id"],
+            "workspace_id": source.workspace_id,
+            "attempt": source_attempt,
+            "snapshot_commit": snapshot,
+            "base_revision": source_base,
+            "validation_id": carried.get("validation_id"),
+            "carry_commit": carry_commit,
+            "carried_files": sorted(changed),
+        }
+        return store.update(task_id, state.workspace_id, carried_snapshot=provenance)
 
     def validate_workspace(
         self, project: ProjectStore, workspace: WorkspaceState
@@ -324,6 +443,22 @@ class GitWorktreeManager(TaskWorkspaceManager):
             item for item in untracked.stdout.split("\0") if item
         ):
             insertions += self._untracked_text_insertions(path, raw)
+        delta = None
+        carry = (state.carried_snapshot or {}).get("carry_commit")
+        if state.carried_snapshot is not None:
+            delta_names = self._git(
+                path, ["diff", "--name-only", "-z", str(carry or ""), "--"]
+            ) if carry else None
+            if delta_names is None or not delta_names.success:
+                return store.update(
+                    task_id,
+                    workspace_id,
+                    status=WorkspaceStatus.INVALID,
+                    last_error="continuation carry commit is unavailable",
+                )
+            raw_delta = set(item for item in delta_names.stdout.split("\0") if item)
+            raw_delta.update(self._status_paths(status.stdout))
+            delta = sorted(self.product_filter.filter_paths(raw_delta))
         return store.update(
             task_id,
             workspace_id,
@@ -334,6 +469,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
             deletions=deletions,
             git_status="\0".join(sorted(changed))[:4000],
             last_error=None,
+            delta_changed_files=delta,
         )
 
     def list_workspaces(

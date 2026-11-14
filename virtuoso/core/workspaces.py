@@ -26,6 +26,7 @@ class TaskWorkspaceManager(ABC):
         owner_supervisor_id: Optional[str] = None,
         dependency_snapshots=(),
         composition_order=(),
+        carried_snapshot=None,
     ) -> WorkspaceState:
         raise NotImplementedError
 

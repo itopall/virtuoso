@@ -119,9 +119,11 @@ jobs:
             tests/test_agent_spawn_environment.py \
             tests/test_antigravity_offline_integration.py \
             tests/test_agent_channel_file.py \
+            tests/test_parent_continuation.py \
+            virtuoso/vcs/worktree.py \
             tests/web_legacy_fixture.py
 
-      - name: P0 security tests (control API auth, peer gate, agent env, delegation manifest)
+      - name: P0 security tests (control API auth, peer gate, agent env, delegation manifest, parent continuation)
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/tests
         run: |
@@ -132,6 +134,7 @@ jobs:
             test_agent_spawn_environment \
             test_antigravity_offline_integration \
             test_agent_channel_file \
+            test_parent_continuation \
             test_authorization
 
       - name: Full unittest suite
