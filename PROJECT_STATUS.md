@@ -18,7 +18,7 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [x] M4: Canlı görev sayfası `/tasks/{p}/{id}/live` (run, olaylar, redakte log, validation/review/snapshot; aktifken otomatik yenileme)
 - [ ] M4: Canlı sayfaya karar butonları (accept/rework/reject) — şu an panodaki satırdan
 - [ ] M4: Pano için form kaybetmeyen yenileme (ör. yalnızca görev tablosunu yenileme)
-- [ ] M4: Tarayıcı modunda okunur HTML hata sayfası (şu an 4xx JSON)
+- [x] M4: Tarayıcı modunda okunur HTML hata sayfası (HTML route veya `response_mode=html`; API JSON kalır)
 - [x] V1: TCP Web API için Host + Origin koruması (CSRF / DNS rebinding; `virtuoso/gateways/browser_guard.py`)
-- [ ] V1: Redaksiyon boşlukları (çıplak Telegram token, `Authorization: Basic`, PEM blokları, boşluklu tırnaklı değerler)
+- [x] V1: Redaksiyon boşlukları (çıplak Telegram token, `Authorization: Basic`, PEM blokları, boşluklu tırnaklı değerler)
 - [ ] V1: Kullanıcı düzeyinde Ubuntu kurulum/yükseltme betiği (venv + systemd --user + .desktop, veriyi yerinde korur)
