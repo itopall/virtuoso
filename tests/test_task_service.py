@@ -153,6 +153,43 @@ class CoordinationServiceTests(unittest.TestCase):
         state = TaskStore(project).get_task(submission.task_id).state
         self.assertEqual(state.status, TaskStatus.BLOCKED)
 
+    def test_new_project_initializes_git_repository_with_clean_baseline(self):
+        service = self.service()
+        submission = service.submit_task("Build feature", project_name="brand-new")
+        project_dir = service.projects_root / "brand-new"
+
+        self.assertTrue((project_dir / ".git").exists())
+        self.assertTrue((project_dir / ".gitignore").exists())
+        self.assertIn(".ai", (project_dir / ".gitignore").read_text(encoding="utf-8"))
+        self.assertTrue((project_dir / "README.md").exists())
+
+        status = subprocess.run(
+            ["git", "-C", str(project_dir), "status", "--porcelain=v1", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(status.stdout.strip(), "")
+
+        head = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(len(head.stdout.strip()), 40)
+
+        # Idempotence: re-running does not produce duplicate commits
+        project = ProjectStore.from_name(service.projects_root, "brand-new")
+        service.ensure_project_repository(project)
+        head_after = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(head.stdout.strip(), head_after.stdout.strip())
+
 
 if __name__ == "__main__":
     unittest.main()
