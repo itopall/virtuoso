@@ -85,7 +85,7 @@ class WorktreePanel(QWidget):
             self,
         )
         self.lbl_safety_notice.setStyleSheet(
-            "background-color: #f8f9fa; color: #495057; padding: 4px 8px; border: 1px solid #dee2e6; border-radius: 4px; font-size: 11px;"
+            "background-color: #161e2e; color: #94a3b8; padding: 6px 10px; border: 1px solid #1f2937; border-radius: 4px; font-size: 11px;"
         )
         info_bar.addWidget(self.lbl_safety_notice)
         layout.addLayout(info_bar)
@@ -95,7 +95,7 @@ class WorktreePanel(QWidget):
             self,
         )
         self.disconnect_banner.setStyleSheet(
-            "background-color: #fff3cd; color: #856404; font-weight: bold; padding: 6px; border: 1px solid #ffeeba; border-radius: 4px;"
+            "background-color: #78350f; color: #fef3c7; font-weight: bold; padding: 6px; border: 1px solid #92400e; border-radius: 4px;"
         )
         self.disconnect_banner.setVisible(False)
         layout.addWidget(self.disconnect_banner)
@@ -123,11 +123,22 @@ class WorktreePanel(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Interactive)
         header.setSectionResizeMode(1, QHeaderView.Interactive)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.Interactive)
         header.setSectionResizeMode(5, QHeaderView.Interactive)
         header.setSectionResizeMode(6, QHeaderView.Interactive)
+        header.setSectionResizeMode(7, QHeaderView.Interactive)
+        header.setSectionResizeMode(8, QHeaderView.Stretch)
+
+        self.table.setColumnWidth(0, 130)
+        self.table.setColumnWidth(1, 200)
+        self.table.setColumnWidth(2, 90)
+        self.table.setColumnWidth(3, 90)
+        self.table.setColumnWidth(4, 95)
+        self.table.setColumnWidth(5, 130)
+        self.table.setColumnWidth(6, 120)
+        self.table.setColumnWidth(7, 110)
         header.setSectionResizeMode(7, QHeaderView.Interactive)
         header.setSectionResizeMode(8, QHeaderView.Stretch)
 

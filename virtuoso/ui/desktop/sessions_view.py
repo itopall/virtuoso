@@ -94,7 +94,7 @@ class SessionsPanel(QWidget):
             self,
         )
         self.disconnect_banner.setStyleSheet(
-            "background-color: #fff3cd; color: #856404; font-weight: bold; padding: 6px; border: 1px solid #ffeeba; border-radius: 4px;"
+            "background-color: #78350f; color: #fef3c7; font-weight: bold; padding: 6px; border: 1px solid #92400e; border-radius: 4px;"
         )
         self.disconnect_banner.setVisible(False)
         layout.addWidget(self.disconnect_banner)
@@ -120,15 +120,24 @@ class SessionsPanel(QWidget):
         self.table.setAlternatingRowColors(True)
 
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.Interactive)
         header.setSectionResizeMode(2, QHeaderView.Interactive)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Interactive)
         header.setSectionResizeMode(4, QHeaderView.Interactive)
         header.setSectionResizeMode(5, QHeaderView.Interactive)
         header.setSectionResizeMode(6, QHeaderView.Interactive)
         header.setSectionResizeMode(7, QHeaderView.Interactive)
         header.setSectionResizeMode(8, QHeaderView.Stretch)
+
+        self.table.setColumnWidth(0, 105)
+        self.table.setColumnWidth(1, 95)
+        self.table.setColumnWidth(2, 210)
+        self.table.setColumnWidth(3, 70)
+        self.table.setColumnWidth(4, 120)
+        self.table.setColumnWidth(5, 140)
+        self.table.setColumnWidth(6, 140)
+        self.table.setColumnWidth(7, 130)
 
         self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
         self.table.itemDoubleClicked.connect(self._on_table_double_clicked)
@@ -266,19 +275,19 @@ class SessionsPanel(QWidget):
 
             if is_active:
                 status_text = "● AKTİF"
-                status_color = QColor("#198754")
+                status_color = QColor("#10b981")
             elif status_val in {"succeeded", "completed"} or s.get("exit_code") == 0:
                 status_text = "✓ Başarılı"
-                status_color = QColor("#0d6efd")
+                status_color = QColor("#38bdf8")
             elif status_val in {"failed"} or (s.get("exit_code") not in (None, 0)):
                 status_text = "✕ Hata"
-                status_color = QColor("#dc3545")
+                status_color = QColor("#ef4444")
             elif status_val in {"cancelled"}:
                 status_text = "⊘ İptal"
-                status_color = QColor("#6c757d")
+                status_color = QColor("#94a3b8")
             else:
                 status_text = status_val.capitalize() or "Sonlandı"
-                status_color = QColor("#495057")
+                status_color = QColor("#cbd5e1")
 
             item_status = QTableWidgetItem(status_text)
             item_status.setForeground(status_color)

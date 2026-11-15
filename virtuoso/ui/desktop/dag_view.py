@@ -33,17 +33,17 @@ class DagNodeItem(QGraphicsRectItem):
     HEIGHT = 74.0
 
     STATUS_COLORS = {
-        "queued": (QColor("#f8f9fa"), QColor("#6c757d"), QColor("#495057"), "[-] QUEUED"),
-        "ready": (QColor("#e8f4fd"), QColor("#0d6efd"), QColor("#084298"), "[•] READY"),
-        "running": (QColor("#cff4fc"), QColor("#0dcaf0"), QColor("#055160"), "[>] RUNNING"),
-        "review_pending": (QColor("#fff3cd"), QColor("#ffc107"), QColor("#664d03"), "[!] REVIEW_PENDING"),
-        "accepted": (QColor("#d1e7dd"), QColor("#198754"), QColor("#0f5132"), "[✓] ACCEPTED"),
-        "succeeded": (QColor("#d1e7dd"), QColor("#198754"), QColor("#0f5132"), "[✓] SUCCEEDED"),
-        "completed": (QColor("#d1e7dd"), QColor("#198754"), QColor("#0f5132"), "[✓] COMPLETED"),
-        "failed": (QColor("#f8d7da"), QColor("#dc3545"), QColor("#842029"), "[✕] FAILED"),
-        "cancelled": (QColor("#e2e3e5"), QColor("#6c757d"), QColor("#41464b"), "[✕] CANCELLED"),
-        "dependency_blocked": (QColor("#f8d7da"), QColor("#fd7e14"), QColor("#664d03"), "[⊘] BLOCKED"),
-        "missing": (QColor("#fff5f5"), QColor("#dc3545"), QColor("#dc3545"), "[?] MISSING"),
+        "queued": (QColor("#161e2e"), QColor("#475569"), QColor("#94a3b8"), "[-] QUEUED"),
+        "ready": (QColor("#0c2d48"), QColor("#0284c7"), QColor("#38bdf8"), "[•] READY"),
+        "running": (QColor("#083344"), QColor("#06b6d4"), QColor("#67e8f9"), "[>] RUNNING"),
+        "review_pending": (QColor("#451a03"), QColor("#d97706"), QColor("#fde68a"), "[!] REVIEW_PENDING"),
+        "accepted": (QColor("#064e3b"), QColor("#059669"), QColor("#6ee7b7"), "[✓] ACCEPTED"),
+        "succeeded": (QColor("#064e3b"), QColor("#059669"), QColor("#6ee7b7"), "[✓] SUCCEEDED"),
+        "completed": (QColor("#064e3b"), QColor("#059669"), QColor("#6ee7b7"), "[✓] COMPLETED"),
+        "failed": (QColor("#450a0a"), QColor("#dc2626"), QColor("#fca5a5"), "[✕] FAILED"),
+        "cancelled": (QColor("#1f2937"), QColor("#6b7280"), QColor("#9ca3af"), "[✕] CANCELLED"),
+        "dependency_blocked": (QColor("#431407"), QColor("#ea580c"), QColor("#fdba74"), "[⊘] BLOCKED"),
+        "missing": (QColor("#27272a"), QColor("#ef4444"), QColor("#f87171"), "[?] MISSING"),
     }
 
     def __init__(
@@ -93,8 +93,8 @@ class DagNodeItem(QGraphicsRectItem):
 
         # Selection highlighting
         if self.is_selected:
-            pen = QPen(QColor("#0d6efd"), 3.0)
-            fill = bg_color.lighter(105)
+            pen = QPen(QColor("#38bdf8"), 2.5)
+            fill = bg_color.lighter(120)
         else:
             if self.status == "missing":
                 pen = QPen(border_color, 1.5, Qt.DashLine)
@@ -108,12 +108,12 @@ class DagNodeItem(QGraphicsRectItem):
 
         # Status badge line
         painter.setFont(QFont("SansSerif", 8, QFont.Bold))
-        painter.setPen(QPen(border_color.darker(120)))
+        painter.setPen(QPen(border_color.lighter(130)))
         painter.drawText(QRectF(rect.x() + 8, rect.y() + 6, rect.width() - 16, 16), Qt.AlignLeft, badge_text)
 
         # Title line
         painter.setFont(QFont("SansSerif", 9, QFont.Bold))
-        painter.setPen(QPen(QColor("#212529")))
+        painter.setPen(QPen(QColor("#f8fafc")))
         title_text = self.title
         if len(title_text) > 22:
             title_text = title_text[:20] + "…"
@@ -121,7 +121,7 @@ class DagNodeItem(QGraphicsRectItem):
 
         # Metadata line (Agent and Attempt)
         painter.setFont(QFont("SansSerif", 8))
-        painter.setPen(QPen(QColor("#6c757d")))
+        painter.setPen(QPen(QColor("#94a3b8")))
         meta_str = f"Ajan: {self.agent} | Deneme: {self.attempt}"
         painter.drawText(QRectF(rect.x() + 8, rect.y() + 48, rect.width() - 16, 18), Qt.AlignLeft, meta_str)
 
@@ -165,7 +165,7 @@ class DagEdgeItem(QGraphicsPathItem):
         path.addPath(arrow_path)
         self.setPath(path)
 
-        color = QColor("#0d6efd") if self.is_highlighted else QColor("#6c757d")
+        color = QColor("#38bdf8") if self.is_highlighted else QColor("#475569")
         pen_width = 2.2 if self.is_highlighted else 1.5
         self.setPen(QPen(color, pen_width))
         self.setBrush(QBrush(color))
@@ -181,7 +181,7 @@ class DagGraphicsView(QGraphicsView):
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setStyleSheet("background-color: #fafbfc; border: 1px solid #dee2e6; border-radius: 4px;")
+        self.setStyleSheet("background-color: #0b0f17; border: 1px solid #1f2937; border-radius: 8px;")
 
     def wheelEvent(self, event) -> None:
         zoom_in_factor = 1.15
@@ -243,13 +243,14 @@ class DagPanel(QWidget):
         # Warning Banner (Cycles / Missing Nodes)
         self.warning_banner = QLabel("", self)
         self.warning_banner.setStyleSheet(
-            "background-color: #fff3cd; color: #664d03; padding: 4px 8px; border-radius: 4px; font-weight: bold; border: 1px solid #ffe69c;"
+            "background-color: #78350f; color: #fef3c7; padding: 6px 12px; border-radius: 6px; font-weight: bold; border: 1px solid #92400e;"
         )
         self.warning_banner.setVisible(False)
         layout.addWidget(self.warning_banner)
 
         # Graphics Scene & View
         self.scene = QGraphicsScene(self)
+        self.scene.setBackgroundBrush(QBrush(QColor("#0b0f17")))
         self.view = DagGraphicsView(self.scene, self)
         layout.addWidget(self.view)
 

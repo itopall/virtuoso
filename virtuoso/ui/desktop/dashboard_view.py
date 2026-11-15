@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -19,33 +20,33 @@ from PySide6.QtWidgets import (
 
 
 class StatCard(QFrame):
-    """Modern metric card with title, large value, and subtitle."""
+    """Modern streamlined metric card with clean typography and subtle borders."""
 
     def __init__(self, title: str, initial_value: str = "0", subtitle: str = "", border_color: str = "#243047", parent=None):
         super().__init__(parent)
         self.setProperty("class", "StatCard")
         self.setStyleSheet(f"""
             QFrame {{
-                background-color: #161e2e;
+                background-color: #131b2a;
                 border: 1px solid {border_color};
                 border-radius: 8px;
-                padding: 10px;
             }}
             QFrame:hover {{
                 border-color: #38bdf8;
+                background-color: #162032;
             }}
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(3)
 
         self.lbl_title = QLabel(title.upper(), self)
         self.lbl_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: 0.5px;")
         layout.addWidget(self.lbl_title)
 
         self.lbl_value = QLabel(initial_value, self)
-        self.lbl_value.setStyleSheet("font-size: 22px; font-weight: 800; color: #f8fafc;")
+        self.lbl_value.setStyleSheet("font-size: 24px; font-weight: 800; color: #f8fafc;")
         layout.addWidget(self.lbl_value)
 
         self.lbl_subtitle = QLabel(subtitle, self)
@@ -135,13 +136,22 @@ class DashboardView(QWidget):
 
         self.tasks_table = QTableWidget(self)
         self.tasks_table.setColumnCount(6)
-        self.tasks_table.setHorizontalHeaderLabels(["Proje", "Görev ID", "Durum", "Ajan", "Attempt", "İncele"])
-        self.tasks_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.tasks_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tasks_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.tasks_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.tasks_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.tasks_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.tasks_table.setHorizontalHeaderLabels(["Proje", "Görev ID", "Durum", "Ajan", "Attempt", "İşlem"])
+        header = self.tasks_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.Interactive)
+        header.setSectionResizeMode(5, QHeaderView.Interactive)
+        self.tasks_table.setColumnWidth(0, 140)
+        self.tasks_table.setColumnWidth(2, 130)
+        self.tasks_table.setColumnWidth(3, 95)
+        self.tasks_table.setColumnWidth(4, 75)
+        self.tasks_table.setColumnWidth(5, 75)
+        self.tasks_table.verticalHeader().setDefaultSectionSize(34)
+        self.tasks_table.verticalHeader().setVisible(False)
+        self.tasks_table.setAlternatingRowColors(True)
         self.tasks_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tasks_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.tasks_table.cellDoubleClicked.connect(self._on_table_double_clicked)
@@ -284,13 +294,15 @@ class DashboardView(QWidget):
 
             # Color badge for status
             if "REVIEW" in status:
-                item_status.setForeground(Qt.yellow)
-            elif "SUCCEED" in status or "ACCEPT" in status:
-                item_status.setForeground(Qt.green)
-            elif "FAIL" in status:
-                item_status.setForeground(Qt.red)
+                item_status.setForeground(QColor("#f59e0b"))
+            elif "SUCCEED" in status or "ACCEPT" in status or "COMPLETED" in status:
+                item_status.setForeground(QColor("#10b981"))
+            elif "FAIL" in status or "ERROR" in status:
+                item_status.setForeground(QColor("#ef4444"))
             elif "RUN" in status:
-                item_status.setForeground(Qt.cyan)
+                item_status.setForeground(QColor("#38bdf8"))
+            else:
+                item_status.setForeground(QColor("#94a3b8"))
 
             self.tasks_table.setItem(row_idx, 0, item_proj)
             self.tasks_table.setItem(row_idx, 1, item_id)

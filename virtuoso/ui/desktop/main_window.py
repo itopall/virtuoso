@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -253,6 +254,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         # --- Left Panel: Projects & Tasks Tree ---
         left_widget = QWidget(self)
+        self.left_widget = left_widget
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(QLabel("<b>PROJELER VE GÖREVLER</b>", self))
@@ -293,28 +295,44 @@ class VirtuosoMainWindow(QMainWindow):
 
         top_splitter.addWidget(self.center_tabs)
 
-        # --- Right Panel: Task Details & Live Agent Sessions & Decisions ---
+        # --- Right Panel: Task Details & Live Agent Sessions & Decisions (Scrollable) ---
         right_widget = QWidget(self)
+        self.right_widget = right_widget
         right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setContentsMargins(4, 4, 8, 4)
+        right_layout.setSpacing(8)
 
         detail_group = QGroupBox("GÖREV VE CANLI AJAN DETAYI", self)
         self.form_layout = QFormLayout(detail_group)
+        self.form_layout.setSpacing(6)
 
         self.lbl_session_mode = QLabel("● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)", self)
         self.lbl_session_mode.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: bold;")
         self.lbl_task_id = QLabel("-", self)
+        self.lbl_task_id.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_project = QLabel("-", self)
+        self.lbl_project.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_status = QLabel("-", self)
         self.lbl_agent = QLabel("-", self)
         self.lbl_attempt = QLabel("-", self)
         self.lbl_run_id = QLabel("-", self)
+        self.lbl_run_id.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_timestamps = QLabel("-", self)
+        self.lbl_timestamps.setWordWrap(True)
+        self.lbl_timestamps.setStyleSheet("font-size: 11px; color: #94a3b8;")
         self.lbl_created = QLabel("-", self)
+        self.lbl_created.setStyleSheet("font-size: 11px; color: #94a3b8;")
         self.lbl_fingerprint = QLabel("-", self)
+        self.lbl_fingerprint.setWordWrap(True)
+        self.lbl_fingerprint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_fingerprint.setStyleSheet("font-family: Monospace; font-size: 10px; color: #94a3b8;")
         self.lbl_worktree = QLabel("-", self)
+        self.lbl_worktree.setWordWrap(True)
+        self.lbl_worktree.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_worktree.setStyleSheet("font-family: Monospace; font-size: 10px; color: #94a3b8;")
         self.lbl_error = QLabel("-", self)
         self.lbl_error.setWordWrap(True)
+        self.lbl_error.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         self.form_layout.addRow("Oturum Modu:", self.lbl_session_mode)
         self.form_layout.addRow("Görev ID:", self.lbl_task_id)
@@ -416,13 +434,24 @@ class VirtuosoMainWindow(QMainWindow):
 
         right_layout.addWidget(review_group)
         right_layout.addStretch()
-        top_splitter.addWidget(right_widget)
 
-        top_splitter.setSizes([260, 560, 380])
+        right_scroll = QScrollArea(self)
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        right_scroll.setWidget(right_widget)
+        self.right_scroll = right_scroll
+        top_splitter.addWidget(right_scroll)
+
+        self.top_splitter = top_splitter
+        top_splitter.setSizes([260, 680, 400])
+
+        self.vertical_splitter = vertical_splitter
         vertical_splitter.addWidget(top_splitter)
 
         # --- Bottom Panel: Logs Viewer ---
         bottom_widget = QWidget(self)
+        self.bottom_widget = bottom_widget
         bottom_layout = QVBoxLayout(bottom_widget)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -494,25 +523,43 @@ class VirtuosoMainWindow(QMainWindow):
         root_layout.addWidget(content_area, 1)
 
     def _set_active_view(self, view_name: str) -> None:
-        """Switch views via sidebar navigation."""
+        """Switch views via sidebar navigation with spacious dedicated layouts."""
         if view_name == "dashboard":
             self.btn_side_dashboard.setChecked(True)
             self.main_stack.setCurrentIndex(0)
         elif view_name == "projects":
             self.btn_side_projects.setChecked(True)
             self.main_stack.setCurrentIndex(1)
+            self.left_widget.setVisible(True)
+            self.right_scroll.setVisible(True)
+            self.bottom_widget.setVisible(True)
+            self.top_splitter.setSizes([260, 680, 400])
+            self.vertical_splitter.setSizes([520, 260])
         elif view_name == "workflows":
             self.btn_side_workflows.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.center_tabs.setCurrentIndex(0)
+            self.left_widget.setVisible(False)
+            self.right_scroll.setVisible(False)
+            self.bottom_widget.setVisible(False)
+            self.top_splitter.setSizes([0, 10000, 0])
+            self.dag_panel.fit_view()
         elif view_name == "agents":
             self.btn_side_agents.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.center_tabs.setCurrentIndex(1)
+            self.left_widget.setVisible(False)
+            self.right_scroll.setVisible(False)
+            self.bottom_widget.setVisible(False)
+            self.top_splitter.setSizes([0, 10000, 0])
         elif view_name == "reviews":
             self.btn_side_reviews.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.center_tabs.setCurrentIndex(3)
+            self.left_widget.setVisible(False)
+            self.right_scroll.setVisible(True)
+            self.bottom_widget.setVisible(False)
+            self.top_splitter.setSizes([0, 900, 380])
         elif view_name == "settings":
             self.btn_side_settings.setChecked(True)
             self.main_stack.setCurrentIndex(2)

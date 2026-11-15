@@ -23,3 +23,4 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [x] V1: Redaksiyon boşlukları (çıplak Telegram token, `Authorization: Basic`, PEM blokları, boşluklu tırnaklı değerler)
 - [x] V1: Kullanıcı düzeyinde Ubuntu kurulum/yükseltme betiği (venv + systemd --user + .desktop, veriyi yerinde korur)
 - [x] V2: Modern Desktop Shell (PySide6 koyu tema, sol navigasyon, dashboard, görev oluşturma ve gerçek servis telemetrisi)
+- [x] V2: UI/UX Rework (Koyu DAG arka planı, bağımsız geniş çalışma alanı, kaydırılabilir görev detayı, okunabilir ajan tabloları ve 1200x750 / 1440x900 / 1920x1080 desteği)
