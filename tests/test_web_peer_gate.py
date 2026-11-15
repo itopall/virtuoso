@@ -1,0 +1,269 @@
+"""P0b: the Web control API on a Unix socket only answers allowed peer UIDs."""
+
+import dataclasses
+import os
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import uvicorn
+
+import test_pilot_deployment as deployment
+from virtuoso.configuration import ConfigurationError, Settings
+from virtuoso.gateways.peer_gate import (
+    ControlSocketError,
+    bind_control_socket,
+    peer_gate_protocol,
+)
+from virtuoso.pilot_host_verification import _http_probe
+from virtuoso.pilot_operations import run_host_preflight
+
+
+class RecordingApp:
+    """Minimal ASGI app that records every request it is asked to handle."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        self.requests.append((scope["method"], scope["path"]))
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+
+class RunningGate:
+    def __init__(self, directory: Path, allowed, on_reject=None):
+        self.path = directory / "control.sock"
+        self.app = RecordingApp()
+        self.listener = bind_control_socket(self.path)
+        config = uvicorn.Config(
+            self.app, fd=self.listener.fileno(), http=peer_gate_protocol(allowed, on_reject),
+            ws="none", log_level="critical",
+        )
+        self.server = uvicorn.Server(config)
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        deadline = time.monotonic() + 10
+        while not self.server.started:
+            if time.monotonic() > deadline:
+                raise RuntimeError("server did not start")
+            time.sleep(0.02)
+        return self
+
+    def __exit__(self, *exc):
+        self.server.should_exit = True
+        self.thread.join(10)
+        self.listener.close()
+
+    def raw(self, request: bytes) -> bytes:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(self.path))
+            try:
+                client.sendall(request)
+            except (BrokenPipeError, ConnectionResetError):
+                return b""
+            chunks = []
+            while True:
+                try:
+                    chunk = client.recv(65536)
+                except ConnectionResetError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+
+GET = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+POST = (b"POST /tasks/demo/task_x/accept HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n"
+        b"Connection: close\r\n\r\n")
+
+
+class PeerGateServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        os.chmod(self.dir, 0o700)
+        self.uid = os.geteuid()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_allowed_uid_gets_responses(self):
+        with RunningGate(self.dir, {self.uid}) as gate:
+            self.assertTrue(gate.raw(GET).startswith(b"HTTP/1.1 200"))
+            self.assertTrue(gate.raw(POST).startswith(b"HTTP/1.1 200"))
+            self.assertEqual(gate.app.requests, [("GET", "/"), ("POST", "/tasks/demo/task_x/accept")])
+
+    def test_other_uid_is_dropped_before_the_app_sees_anything(self):
+        rejected = []
+        with self.assertLogs("virtuoso.web.peer_gate", "WARNING") as logs, \
+                RunningGate(self.dir, {self.uid + 1}, on_reject=lambda uid, pid: rejected.append((uid, pid))) as gate:
+            self.assertEqual(gate.raw(POST), b"")
+            self.assertEqual(gate.raw(GET), b"")
+            self.assertEqual(gate.app.requests, [])
+        self.assertTrue(any(f"uid={self.uid}" in line for line in logs.output))
+        self.assertEqual([uid for uid, _ in rejected], [self.uid, self.uid])
+        self.assertEqual(rejected[0][1], os.getpid())
+
+    def test_failing_reject_hook_still_drops(self):
+        def hook(uid, pid):
+            raise RuntimeError("audit store down")
+
+        with self.assertLogs("virtuoso.web.peer_gate", "WARNING"), \
+                RunningGate(self.dir, {self.uid + 1}, on_reject=hook) as gate:
+            self.assertEqual(gate.raw(GET), b"")
+            self.assertEqual(gate.app.requests, [])
+
+    def test_host_verification_probe_speaks_http_over_the_socket(self):
+        with RunningGate(self.dir, {self.uid}) as gate:
+            self.assertEqual(_http_probe(f"http+unix://{gate.path}"), {"ok": True, "status": 200})
+        with self.assertLogs("virtuoso.web.peer_gate", "WARNING"), RunningGate(self.dir, {self.uid + 1}) as gate:
+            self.assertFalse(_http_probe(f"http+unix://{gate.path}")["ok"])
+
+    def test_empty_allowed_set_is_refused(self):
+        with self.assertRaises(ControlSocketError):
+            peer_gate_protocol(())
+
+
+class BindControlSocketTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        os.chmod(self.dir, 0o700)
+        self.path = self.dir / "control.sock"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_mode_is_0660_whatever_the_umask(self):
+        previous = os.umask(0)
+        try:
+            listener = bind_control_socket(self.path)
+        finally:
+            os.umask(previous)
+        listener.close()
+        metadata = os.lstat(self.path)
+        self.assertTrue(stat.S_ISSOCK(metadata.st_mode))
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o660)
+        self.assertEqual(os.umask(previous), previous)
+
+    def test_refuses_symlink_and_regular_file(self):
+        target = self.dir / "target"
+        target.write_text("keep")
+        self.path.symlink_to(target)
+        with self.assertRaises(ControlSocketError):
+            bind_control_socket(self.path)
+        self.path.unlink()
+        self.path.write_text("keep")
+        with self.assertRaises(ControlSocketError):
+            bind_control_socket(self.path)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertEqual(self.path.read_text(), "keep")
+
+    def test_replaces_a_stale_socket_of_its_own(self):
+        bind_control_socket(self.path).close()
+        bind_control_socket(self.path).close()
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.path).st_mode))
+
+    def test_refuses_shared_writable_or_relative_location(self):
+        os.chmod(self.dir, 0o777)
+        with self.assertRaises(ControlSocketError):
+            bind_control_socket(self.path)
+        with self.assertRaises(ControlSocketError):
+            bind_control_socket(Path("control.sock"))
+        with self.assertRaises(ControlSocketError):
+            bind_control_socket(self.dir / "missing" / "control.sock")
+
+
+class SettingsTests(unittest.TestCase):
+    base = {"VIRTUOSO_REPOSITORY_ROOT": "/tmp/virtuoso-settings-test", "VIRTUOSO_PROJECTS_ROOT": "/tmp/virtuoso-settings-test/p"}
+
+    def settings(self, **extra):
+        return Settings.from_environment({**self.base, **extra})
+
+    def test_default_is_tcp(self):
+        settings = self.settings()
+        self.assertEqual(settings.web_bind, "tcp")
+        self.assertEqual(settings.web_allowed_peer_uids, ())
+
+    def test_unix_mode_from_environment(self):
+        settings = self.settings(
+            VIRTUOSO_WEB_BIND="unix", VIRTUOSO_WEB_SOCKET="/run/v/c.sock", VIRTUOSO_WEB_ALLOWED_UIDS="1001, 1001,0",
+        )
+        self.assertEqual(settings.web_socket_path, Path("/run/v/c.sock"))
+        self.assertEqual(settings.web_allowed_peer_uids, (1001, 0))
+        self.assertEqual(settings.sanitized_summary()["web_bind"], "unix")
+
+    def test_invalid_settings_fail_closed(self):
+        for extra in (
+            {"VIRTUOSO_WEB_BIND": "udp"},
+            {"VIRTUOSO_WEB_BIND": "unix"},
+            {"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_ALLOWED_UIDS": "operator"},
+            {"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_ALLOWED_UIDS": "-1"},
+            {"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_ALLOWED_UIDS": "1001", "VIRTUOSO_WEB_SOCKET": "rel.sock"},
+            {"VIRTUOSO_WEB_ALLOWED_UIDS": "1001"},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ConfigurationError):
+                self.settings(**extra)
+
+
+class ServerEntrypointTests(unittest.TestCase):
+    def test_unix_mode_never_opens_tcp(self):
+        import server
+
+        settings = SettingsTests().settings(
+            VIRTUOSO_WEB_BIND="unix", VIRTUOSO_WEB_SOCKET="/run/v/c.sock", VIRTUOSO_WEB_ALLOWED_UIDS="1001",
+        )
+        with mock.patch.object(server.Settings, "from_environment", return_value=settings), \
+                mock.patch("virtuoso.gateways.peer_gate.serve_unix") as serve_unix, \
+                mock.patch("uvicorn.run") as tcp_run:
+            server.main()
+        tcp_run.assert_not_called()
+        serve_unix.assert_called_once_with(server.app, Path("/run/v/c.sock"), (1001,))
+
+    def test_tcp_mode_is_unchanged(self):
+        import server
+
+        settings = SettingsTests().settings()
+        with mock.patch.object(server.Settings, "from_environment", return_value=settings), \
+                mock.patch("virtuoso.gateways.peer_gate.serve_unix") as serve_unix, \
+                mock.patch("uvicorn.run") as tcp_run:
+            server.main()
+        serve_unix.assert_not_called()
+        tcp_run.assert_called_once_with(server.app, host="127.0.0.1", port=8000)
+
+
+class HostPreflightTests(unittest.TestCase):
+    setUp = deployment.PilotDeploymentTests.setUp
+    tearDown = deployment.PilotDeploymentTests.tearDown
+    _settings = deployment.PilotDeploymentTests._settings
+
+    def test_unix_mode_reports_socket_and_never_binds_tcp(self):
+        settings = dataclasses.replace(self._settings(), web_bind="unix", web_allowed_peer_uids=(os.geteuid(),))
+        with mock.patch("virtuoso.pilot_operations.socket.socket") as socket_type:
+            report = run_host_preflight(settings, minimum_free_gb=0, hard_fail_free_gb=0, probe_web_port=True)
+        socket_type.assert_not_called()
+        checks = [item for item in report.checks if item.name == "web_bind_port"]
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0].details["bind"], "unix")
+
+
+if __name__ == "__main__":
+    unittest.main()

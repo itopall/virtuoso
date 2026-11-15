@@ -291,6 +291,19 @@ def run_host_preflight(
     ))
     port_available = True
     port_error = None
+    if settings.web_bind == "unix":
+        checks.append(PilotCheck(
+            "web_bind_port",
+            PilotCheckStatus.PASS,
+            "Web control is served on a peer-checked Unix socket; no TCP port is opened.",
+            {
+                "bind": "unix",
+                "socket": str(settings.web_socket_path),
+                "allowed_peer_uid_count": len(settings.web_allowed_peer_uids),
+                "service_running": web_service_running,
+            },
+        ))
+        return HostPreflightReport.create(utc_now(), system, checks)
     if probe_web_port:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:

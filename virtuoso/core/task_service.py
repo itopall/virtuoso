@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import unicodedata
 import uuid
@@ -24,7 +25,11 @@ from virtuoso.critics.registry import CriticRegistry
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
-from virtuoso.storage.filesystem import atomic_write_bytes
+from virtuoso.storage.filesystem import (
+    UnsafeChannelFile,
+    atomic_write_bytes,
+    read_agent_channel_file,
+)
 from virtuoso.storage.locking import FileLock, LockManager, LockTimeoutError
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.project_store import ProjectStore
@@ -2973,12 +2978,20 @@ class CoordinationService:
                     error=str(error),
                 )
 
+    # UID expected to own agent-written channel files. None means this
+    # process's own UID (agents share it until separate agent UIDs exist).
+    agent_channel_owner_uid: Optional[int] = None
+
     def _take_delegation_manifest(self,project,execution_path):
         manifest_path=Path(execution_path)/".virtuoso-delegations.json"
-        if not manifest_path.is_file():return None
+        if not os.path.lexists(manifest_path):return None
+        owner=self.agent_channel_owner_uid if self.agent_channel_owner_uid is not None else os.geteuid()
         try:
-            if manifest_path.stat().st_size>64*1024:raise DelegationValidationError("delegation_manifest_too_large")
-            return json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw=read_agent_channel_file(manifest_path,max_bytes=64*1024,expected_uid=owner)
+            if raw is None:return None
+            return json.loads(raw.decode("utf-8"))
+        except UnsafeChannelFile as error:
+            self.runtime.record_issue(project=project.project_name,path=str(manifest_path),record_type="delegation_manifest",error="delegation_manifest_"+str(error).removeprefix("channel_file_"));return None
         except (OSError,ValueError,json.JSONDecodeError) as error:
             self.runtime.record_issue(project=project.project_name,path=str(manifest_path),record_type="delegation_manifest",error=str(error) or error.__class__.__name__);return None
         finally:

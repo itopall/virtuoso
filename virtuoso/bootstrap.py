@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Optional
 
+from .agents.environment import agent_process_runner
 from .agents.policy import load_compatible_agent_registry
 from .agents.registry import default_agent_config_path
 from .analyzers.registry import AnalyzerRegistry
@@ -92,9 +93,12 @@ def create_service(
         # Use the exact registry instance that passed the immutable release
         # policy upper-bound check. Re-reading after checking would create a
         # config-change race before routing becomes authoritative.
-        agent_registry=load_compatible_agent_registry(
-            settings.agent_config,
-            release_policy_path=selected_agent_baseline,
+        agent_registry=_with_agent_environment(
+            load_compatible_agent_registry(
+                settings.agent_config,
+                release_policy_path=selected_agent_baseline,
+            ),
+            settings,
         ),
         plugin_roots=[settings.plugin_root],
         vcs=selected_vcs,
@@ -182,3 +186,9 @@ def create_supervisor(
         drain_seconds=settings.supervisor_drain_seconds,
         max_parallel_tasks=settings.max_parallel_tasks,
     )
+
+
+def _with_agent_environment(registry, settings: Settings):
+    """Route agent processes through the configured environment policy."""
+    registry.use_process_runner(agent_process_runner(settings.agent_environment_policy()))
+    return registry
