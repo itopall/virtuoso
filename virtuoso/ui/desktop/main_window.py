@@ -1,14 +1,16 @@
-"""Main window of Virtuoso Desktop (PySide6 M1b / M2 Operations & Unified Operator Screen)."""
+"""Main window of Virtuoso Desktop V2 — Modern AI Orchestration Studio Shell."""
 
 import os
 from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QFont, QColor
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTabWidget,
     QTreeWidget,
@@ -29,15 +32,18 @@ from PySide6.QtWidgets import (
 
 from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
 from .dag_view import DagPanel
-from .dialogs import PublishDialog, ReworkDialog
+from .dashboard_view import DashboardView
+from .dialogs import CreateTaskDialog, PublishDialog, ReworkDialog
 from .pr_review_view import PRReviewPanel
 from .sessions_view import SessionsPanel
+from .settings_view import SettingsView
+from .theme import DARK_THEME_QSS
 from .worker import AsyncWorker
 from .worktree_view import WorktreePanel
 
 
 class VirtuosoMainWindow(QMainWindow):
-    """Virtuoso Desktop primary window adhering to M1a and M1b specifications."""
+    """Virtuoso Desktop Shell V2 — Modern PySide6 AI Orchestration Studio."""
 
     def __init__(
         self,
@@ -66,6 +72,10 @@ class VirtuosoMainWindow(QMainWindow):
         self._refresh_pending: bool = False
         self._sessions_fetch_generation: int = 0
         self._task_request_id: int = 0
+        self.raw_logs_content: str = ""
+
+        # Apply Modern Dark Theme
+        self.setStyleSheet(DARK_THEME_QSS)
 
         self._init_ui()
         if refresh_interval_ms > 0:
@@ -80,42 +90,164 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _init_ui(self) -> None:
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
-        self.setWindowTitle(f"Virtuoso Desktop [M2] - Daemon: {target_str}")
-        self.resize(1280, 820)
+        self.setWindowTitle(f"Virtuoso AI Orchestration Studio V2 — [{target_str}]")
+        self.resize(1340, 860)
         self.setMinimumSize(980, 680)
 
-        central_widget = QWidget(self)
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(8, 8, 8, 8)
-        main_layout.setSpacing(6)
+        # Central Root Layout: Left Navigation Sidebar + Right Main Area (Header + Stack + Status)
+        root_widget = QWidget(self)
+        self.setCentralWidget(root_widget)
+        root_layout = QHBoxLayout(root_widget)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # 1. Top Header Bar
-        header_bar = QHBoxLayout()
+        # ==========================================
+        # 1. SOL NAVİGASYON (Sidebar Navigation)
+        # ==========================================
+        sidebar = QFrame(self)
+        sidebar.setObjectName("SidebarFrame")
+        sidebar.setFixedWidth(210)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(10, 14, 10, 14)
+        sidebar_layout.setSpacing(6)
+
+        # App Brand Header
+        brand_layout = QHBoxLayout()
+        lbl_logo = QLabel("🎼", sidebar)
+        lbl_logo.setStyleSheet("font-size: 22px;")
+        brand_layout.addWidget(lbl_logo)
+
+        brand_text = QLabel("<b>VIRTUOSO</b><br><span style='font-size:10px; color:#38bdf8; font-weight:600;'>STUDIO SHELL V2</span>", sidebar)
+        brand_text.setStyleSheet("color: #f8fafc;")
+        brand_layout.addWidget(brand_text)
+        brand_layout.addStretch()
+        sidebar_layout.addLayout(brand_layout)
+
+        sidebar_layout.addSpacing(16)
+
+        # Sidebar Buttons Group
+        self.nav_button_group = QButtonGroup(self)
+        self.nav_button_group.setExclusive(True)
+
+        self.btn_side_dashboard = QPushButton("  📊  Dashboard", sidebar)
+        self.btn_side_dashboard.setProperty("class", "NavBtn")
+        self.btn_side_dashboard.setCheckable(True)
+        self.btn_side_dashboard.clicked.connect(lambda: self._set_active_view("dashboard"))
+        self.nav_button_group.addButton(self.btn_side_dashboard)
+        sidebar_layout.addWidget(self.btn_side_dashboard)
+
+        self.btn_side_projects = QPushButton("  📁  Projeler & Görevler", sidebar)
+        self.btn_side_projects.setProperty("class", "NavBtn")
+        self.btn_side_projects.setCheckable(True)
+        self.btn_side_projects.clicked.connect(lambda: self._set_active_view("projects"))
+        self.nav_button_group.addButton(self.btn_side_projects)
+        sidebar_layout.addWidget(self.btn_side_projects)
+
+        self.btn_side_workflows = QPushButton("  ⚡  İş Akışları (DAG)", sidebar)
+        self.btn_side_workflows.setProperty("class", "NavBtn")
+        self.btn_side_workflows.setCheckable(True)
+        self.btn_side_workflows.clicked.connect(lambda: self._set_active_view("workflows"))
+        self.nav_button_group.addButton(self.btn_side_workflows)
+        sidebar_layout.addWidget(self.btn_side_workflows)
+
+        self.btn_side_agents = QPushButton("  🤖  Ajanlar & Oturumlar", sidebar)
+        self.btn_side_agents.setProperty("class", "NavBtn")
+        self.btn_side_agents.setCheckable(True)
+        self.btn_side_agents.clicked.connect(lambda: self._set_active_view("agents"))
+        self.nav_button_group.addButton(self.btn_side_agents)
+        sidebar_layout.addWidget(self.btn_side_agents)
+
+        self.btn_side_reviews = QPushButton("  🔍  İnceleme & Onay", sidebar)
+        self.btn_side_reviews.setProperty("class", "NavBtn")
+        self.btn_side_reviews.setCheckable(True)
+        self.btn_side_reviews.clicked.connect(lambda: self._set_active_view("reviews"))
+        self.nav_button_group.addButton(self.btn_side_reviews)
+        sidebar_layout.addWidget(self.btn_side_reviews)
+
+        sidebar_layout.addSpacing(10)
+
+        self.btn_side_settings = QPushButton("  ⚙️  Sistem Ayarları", sidebar)
+        self.btn_side_settings.setProperty("class", "NavBtn")
+        self.btn_side_settings.setCheckable(True)
+        self.btn_side_settings.clicked.connect(lambda: self._set_active_view("settings"))
+        self.nav_button_group.addButton(self.btn_side_settings)
+        sidebar_layout.addWidget(self.btn_side_settings)
+
+        sidebar_layout.addStretch()
+
+        # Quick New Task button in sidebar
+        btn_quick_new = QPushButton("＋ Yeni Görev", sidebar)
+        btn_quick_new.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 8px; border-radius: 6px;")
+        btn_quick_new.clicked.connect(self._open_create_task_dialog)
+        sidebar_layout.addWidget(btn_quick_new)
+
+        version_badge = QLabel("<center style='color:#64748b; font-size:10px;'>Virtuoso Desktop v2.0<br>PySide6 Studio Shell</center>", sidebar)
+        sidebar_layout.addWidget(version_badge)
+
+        root_layout.addWidget(sidebar)
+
+        # ==========================================
+        # 2. SAĞ İÇERİK ALANI (Header + Stacked Views)
+        # ==========================================
+        content_area = QWidget(self)
+        content_layout = QVBoxLayout(content_area)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        # --- Top Header Bar ---
+        header_bar = QFrame(self)
+        header_bar.setObjectName("HeaderBar")
+        header_layout = QHBoxLayout(header_bar)
+        header_layout.setContentsMargins(12, 6, 12, 6)
+        header_layout.setSpacing(12)
+
         self.status_indicator = QLabel("● Başlatılıyor...", self)
-        self.status_indicator.setStyleSheet("font-weight: bold; color: #6c757d;")
-        header_bar.addWidget(self.status_indicator)
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #6c757d; font-size: 12px;")
+        header_layout.addWidget(self.status_indicator)
 
-        header_bar.addSpacing(15)
-        header_bar.addWidget(QLabel("Proje:", self))
+        header_layout.addSpacing(10)
+        header_layout.addWidget(QLabel("Proje:", self))
         self.project_combo = QComboBox(self)
         self.project_combo.addItem("Tüm Projeler", None)
         self.project_combo.currentIndexChanged.connect(self._on_project_changed)
-        header_bar.addWidget(self.project_combo)
+        header_layout.addWidget(self.project_combo)
 
-        header_bar.addStretch()
+        header_layout.addStretch()
 
-        self.refresh_btn = QPushButton("Yenile (Refresh)", self)
+        self.btn_header_new_task = QPushButton("＋ Yeni Görev", self)
+        self.btn_header_new_task.setStyleSheet("background-color: #0284c7; color: white; font-weight: 600; padding: 5px 12px;")
+        self.btn_header_new_task.clicked.connect(self._open_create_task_dialog)
+        header_layout.addWidget(self.btn_header_new_task)
+
+        self.refresh_btn = QPushButton("⟳ Yenile", self)
         self.refresh_btn.clicked.connect(self.refresh_all)
-        header_bar.addWidget(self.refresh_btn)
+        header_layout.addWidget(self.refresh_btn)
 
-        main_layout.addLayout(header_bar)
+        self.lbl_principal = QLabel("👤 operator:local", self)
+        self.lbl_principal.setStyleSheet("background-color: #161e2e; color: #94a3b8; padding: 4px 10px; border-radius: 4px; font-size: 11px;")
+        header_layout.addWidget(self.lbl_principal)
 
-        # 2. Main Vertical Splitter: Top (3 panels: Tree | Multi-View Tabs | Details) / Bottom (Logs)
+        content_layout.addWidget(header_bar)
+
+        # --- Stacked Views (Dashboard, Projects, Settings) ---
+        self.main_stack = QStackedWidget(self)
+
+        # View 0: Dashboard View
+        self.dashboard_view = DashboardView(self)
+        self.dashboard_view.navigate_requested.connect(self._set_active_view)
+        self.dashboard_view.task_selected.connect(self._on_jump_to_task)
+        self.dashboard_view.new_task_requested.connect(self._open_create_task_dialog)
+        self.main_stack.addWidget(self.dashboard_view)
+
+        # View 1: Projects & Operations View (Holds existing core Unified Operator Screen)
+        self.projects_view = QWidget(self)
+        proj_view_layout = QVBoxLayout(self.projects_view)
+        proj_view_layout.setContentsMargins(8, 8, 8, 8)
+        proj_view_layout.setSpacing(6)
+
         vertical_splitter = QSplitter(Qt.Vertical, self)
         vertical_splitter.setChildrenCollapsible(False)
 
-        # Top Horizontal Splitter
         top_splitter = QSplitter(Qt.Horizontal, self)
         top_splitter.setChildrenCollapsible(False)
 
@@ -170,7 +302,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.form_layout = QFormLayout(detail_group)
 
         self.lbl_session_mode = QLabel("● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)", self)
-        self.lbl_session_mode.setStyleSheet("color: #0d6efd; font-size: 11px; font-weight: bold;")
+        self.lbl_session_mode.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: bold;")
         self.lbl_task_id = QLabel("-", self)
         self.lbl_project = QLabel("-", self)
         self.lbl_status = QLabel("-", self)
@@ -234,11 +366,13 @@ class VirtuosoMainWindow(QMainWindow):
         plan_btn_layout = QHBoxLayout()
         self.btn_approve_plan = QPushButton("Planı Onayla", self)
         self.btn_approve_plan.setEnabled(False)
+        self.btn_approve_plan.setStyleSheet("QPushButton:enabled { background-color: #059669; color: white; font-weight: bold; }")
         self.btn_approve_plan.clicked.connect(self._approve_plan)
         plan_btn_layout.addWidget(self.btn_approve_plan)
 
         self.btn_replan = QPushButton("Revizyon İste", self)
         self.btn_replan.setEnabled(False)
+        self.btn_replan.setStyleSheet("QPushButton:enabled { background-color: #d97706; color: white; font-weight: bold; }")
         self.btn_replan.clicked.connect(self._request_replan)
         plan_btn_layout.addWidget(self.btn_replan)
 
@@ -255,19 +389,19 @@ class VirtuosoMainWindow(QMainWindow):
 
         action_btns_layout = QHBoxLayout()
         self.btn_accept = QPushButton("✓ Kabul Et", self)
-        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #28a745; color: white; font-weight: bold; padding: 5px; }")
+        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #059669; color: white; font-weight: bold; padding: 5px; }")
         self.btn_accept.setEnabled(False)
         self.btn_accept.clicked.connect(self._accept_task)
         action_btns_layout.addWidget(self.btn_accept)
 
         self.btn_rework = QPushButton("↺ Rework", self)
-        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #ffc107; color: black; font-weight: bold; padding: 5px; }")
+        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #d97706; color: white; font-weight: bold; padding: 5px; }")
         self.btn_rework.setEnabled(False)
         self.btn_rework.clicked.connect(self._request_rework)
         action_btns_layout.addWidget(self.btn_rework)
 
         self.btn_reject = QPushButton("✕ Reddet", self)
-        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc3545; color: white; padding: 5px; }")
+        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc2626; color: white; padding: 5px; }")
         self.btn_reject.setEnabled(False)
         self.btn_reject.clicked.connect(self._reject_task)
         action_btns_layout.addWidget(self.btn_reject)
@@ -276,6 +410,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.btn_publish = QPushButton("🚀 Yayınla... (Publish Modal)", self)
         self.btn_publish.setEnabled(False)
+        self.btn_publish.setStyleSheet("QPushButton:enabled { background-color: #1d4ed8; color: white; font-weight: bold; padding: 5px; }")
         self.btn_publish.clicked.connect(self._open_publish_dialog)
         review_layout.addWidget(self.btn_publish)
 
@@ -283,11 +418,10 @@ class VirtuosoMainWindow(QMainWindow):
         right_layout.addStretch()
         top_splitter.addWidget(right_widget)
 
-        # Splitter sizing (Tree 20% : Multi-View Tabs 52% : Detail/Review 28%)
         top_splitter.setSizes([260, 560, 380])
         vertical_splitter.addWidget(top_splitter)
 
-        # --- Bottom Panel: Logs Viewer (M1b Read-Only Terminal-like Log Viewer) ---
+        # --- Bottom Panel: Logs Viewer ---
         bottom_widget = QWidget(self)
         bottom_layout = QVBoxLayout(bottom_widget)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
@@ -307,7 +441,7 @@ class VirtuosoMainWindow(QMainWindow):
         log_header.addWidget(QLabel("Tail:", self))
         self.log_tail_combo = QComboBox(self)
         self.log_tail_combo.addItems(["100 satır", "500 satır", "1000 satır", "2000 satır", "5000 satır"])
-        self.log_tail_combo.setCurrentIndex(2)  # default 1000
+        self.log_tail_combo.setCurrentIndex(2)
         self.log_tail_combo.currentIndexChanged.connect(self._on_tail_changed)
         log_header.addWidget(self.log_tail_combo)
 
@@ -339,12 +473,65 @@ class VirtuosoMainWindow(QMainWindow):
         vertical_splitter.addWidget(bottom_widget)
         vertical_splitter.setSizes([490, 250])
 
-        main_layout.addWidget(vertical_splitter)
+        proj_view_layout.addWidget(vertical_splitter)
+        self.main_stack.addWidget(self.projects_view)
+
+        # View 2: Settings View
+        self.settings_view = SettingsView(self.client, self.refresh_interval_ms, self)
+        self.settings_view.refresh_interval_changed.connect(self._on_refresh_interval_changed)
+        self.main_stack.addWidget(self.settings_view)
+
+        # Initial view: Projects view for maximum immediate productivity and test readiness
+        self._set_active_view("projects")
+
+        content_layout.addWidget(self.main_stack, 1)
 
         # Status Bar
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Hazır")
+
+        root_layout.addWidget(content_area, 1)
+
+    def _set_active_view(self, view_name: str) -> None:
+        """Switch views via sidebar navigation."""
+        if view_name == "dashboard":
+            self.btn_side_dashboard.setChecked(True)
+            self.main_stack.setCurrentIndex(0)
+        elif view_name == "projects":
+            self.btn_side_projects.setChecked(True)
+            self.main_stack.setCurrentIndex(1)
+        elif view_name == "workflows":
+            self.btn_side_workflows.setChecked(True)
+            self.main_stack.setCurrentIndex(1)
+            self.center_tabs.setCurrentIndex(0)
+        elif view_name == "agents":
+            self.btn_side_agents.setChecked(True)
+            self.main_stack.setCurrentIndex(1)
+            self.center_tabs.setCurrentIndex(1)
+        elif view_name == "reviews":
+            self.btn_side_reviews.setChecked(True)
+            self.main_stack.setCurrentIndex(1)
+            self.center_tabs.setCurrentIndex(3)
+        elif view_name == "settings":
+            self.btn_side_settings.setChecked(True)
+            self.main_stack.setCurrentIndex(2)
+
+    def _open_create_task_dialog(self) -> None:
+        """Launch the modern task creation dialog."""
+        dialog = CreateTaskDialog(
+            api_client=self.client,
+            projects=self.projects,
+            default_project=self.selected_project,
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self.refresh_all()
+
+    def _on_refresh_interval_changed(self, new_interval: int) -> None:
+        self.refresh_interval_ms = new_interval
+        if self.timer:
+            self.timer.setInterval(new_interval)
 
     def _init_timer(self) -> None:
         self.timer = QTimer(self)
@@ -353,7 +540,6 @@ class VirtuosoMainWindow(QMainWindow):
         self.timer.start()
 
     def _on_timer_tick(self) -> None:
-        # Periodic poll with guard against worker pile-up
         if self._fetch_in_progress:
             return
         self._async_fetch_data(silent=True)
@@ -379,7 +565,6 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _async_fetch_data(self, silent: bool = False) -> None:
         if self._fetch_in_progress:
-            # Polling backpressure: record that another refresh was requested
             self._refresh_pending = True
             return
 
@@ -448,6 +633,18 @@ class VirtuosoMainWindow(QMainWindow):
                 except Exception as e:
                     pr_data = {"error": str(e), "provider_status": {"available": False, "message": str(e)}}
 
+            supervisor_data = None
+            try:
+                supervisor_data = self.client.get_supervisor()
+            except Exception:
+                pass
+
+            outbox_data = None
+            try:
+                outbox_data = self.client.get_outbox(selected_proj)
+            except Exception:
+                pass
+
             return (
                 health,
                 projects,
@@ -460,6 +657,8 @@ class VirtuosoMainWindow(QMainWindow):
                 selected_proj,
                 workspaces_error,
                 sessions_error,
+                supervisor_data,
+                outbox_data,
             )
 
         worker = AsyncWorker(fetch)
@@ -480,8 +679,10 @@ class VirtuosoMainWindow(QMainWindow):
         fetch_proj = result[8] if len(result) > 8 else self.selected_project
         workspaces_error = result[9] if len(result) > 9 else None
         sessions_error = result[10] if len(result) > 10 else None
+        supervisor_data = result[11] if len(result) > 11 else None
+        outbox_data = result[12] if len(result) > 12 else None
 
-        # Stale response guard: check generation and project mismatch
+        # Stale response guard
         if gen_id != self._refresh_generation or fetch_proj != self.selected_project:
             if self._refresh_pending:
                 self._refresh_pending = False
@@ -494,7 +695,10 @@ class VirtuosoMainWindow(QMainWindow):
 
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"● Connected ({target_str})")
-        self.status_indicator.setStyleSheet("font-weight: bold; color: #28a745;")
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #10b981;")
+
+        if isinstance(health, dict) and "principal" in health:
+            self.lbl_principal.setText(f"👤 {health['principal']}")
 
         # Update M2 operator views
         if sessions_error is not None:
@@ -513,7 +717,6 @@ class VirtuosoMainWindow(QMainWindow):
             self.sessions_panel.set_connection_status(True)
 
         if workspaces_error is not None:
-            # Preserve existing worktrees cache; never wipe with empty list on error!
             self.worktree_panel.set_connection_status(False, message=workspaces_error)
             self.status_bar.showMessage(workspaces_error, 5000)
         else:
@@ -542,7 +745,6 @@ class VirtuosoMainWindow(QMainWindow):
             if dag_data.get("error"):
                 self.status_bar.showMessage(f"DAG Hatası: {dag_data['error']}", 5000)
         elif self.selected_project:
-            # Construct fallback graph from tasks_cache
             nodes = []
             for t in self.tasks_cache:
                 st = t.get("state", t)
@@ -560,6 +762,20 @@ class VirtuosoMainWindow(QMainWindow):
             self.dag_panel.set_graph_data({"nodes": [], "edges": []})
 
         self._populate_tree()
+
+        # Update Studio Dashboard and Settings Views
+        self.dashboard_view.update_data(
+            projects=self.projects,
+            tasks=self.tasks_cache,
+            supervisor=supervisor_data,
+            outbox=outbox_data,
+            health=health,
+        )
+        self.settings_view.update_diagnostics(
+            health=health,
+            supervisor=supervisor_data,
+            outbox=outbox_data,
+        )
 
         # Re-fetch selected task if present
         if self.selected_task_id and self.selected_project:
@@ -580,7 +796,6 @@ class VirtuosoMainWindow(QMainWindow):
         self.status_indicator.setStyleSheet("font-weight: bold; color: #dc3545;")
         self.status_bar.showMessage(f"Bağlantı hatası: {error_message}")
 
-        # Update connection status across all panels while preserving buffer/cache
         self.sessions_panel.set_connection_status(False, error_message)
         self.worktree_panel.set_connection_status(False, error_message)
         self.pr_panel.set_connection_status(False, error_message)
@@ -673,7 +888,6 @@ class VirtuosoMainWindow(QMainWindow):
         self.tree_widget.blockSignals(True)
         self.tree_widget.clear()
 
-        # Group tasks by project
         project_map: Dict[str, List[Dict[str, Any]]] = {}
         for p in self.projects:
             project_map[p] = []
@@ -741,8 +955,8 @@ class VirtuosoMainWindow(QMainWindow):
     def _on_jump_to_task(self, task_id: str) -> None:
         """Universal synchronization across Tree, DAG, Sessions, Worktrees, PRs, and Details."""
         self.selected_task_id = task_id
+        self._set_active_view("projects")
 
-        # Find matching item in tree and select it
         found_project = None
         for i in range(self.tree_widget.topLevelItemCount()):
             proj_item = self.tree_widget.topLevelItem(i)
@@ -759,15 +973,11 @@ class VirtuosoMainWindow(QMainWindow):
             if found_project:
                 break
 
-        # Sync DAG node highlight
         self.dag_panel.select_node(task_id)
-
-        # Sync filter in multi-view panels
         self.sessions_panel.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
 
-        # Enable navigation buttons
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
         self.btn_nav_pr.setEnabled(True)
@@ -777,7 +987,6 @@ class VirtuosoMainWindow(QMainWindow):
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
     def _on_dag_node_selected(self, task_id: str) -> None:
-        """Handle user clicking a node on the visual DAG."""
         self._on_jump_to_task(task_id)
 
     def _on_tree_selection_changed(self) -> None:
@@ -793,15 +1002,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.selected_project = project
         self.selected_task_id = task_id
 
-        # Sync DAG node highlight
         self.dag_panel.select_node(task_id)
-
-        # Sync filter in multi-view panels
         self.sessions_panel.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
 
-        # Enable navigation buttons
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
         self.btn_nav_pr.setEnabled(True)
@@ -827,7 +1032,6 @@ class VirtuosoMainWindow(QMainWindow):
         detail, logs = result[0], result[1]
         req_token = result[4] if len(result) > 4 else self._task_request_id
 
-        # Stale response guard: ignore if a newer task selection occurred
         if req_token != self._task_request_id:
             return
 
@@ -845,7 +1049,6 @@ class VirtuosoMainWindow(QMainWindow):
         worktree = (detail.get("workspace") or {}).get("worktree_path") or state.get("active_run_id") or "-"
         run_id = state.get("active_run_id") or "-"
 
-        # Timestamps and error
         started = state.get("started_at") or "-"
         completed = state.get("completed_at") or "-"
         timestamps_str = f"Başlangıç: {started} | Bitiş: {completed}"
@@ -863,26 +1066,24 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_worktree.setText(str(worktree))
 
         if error_msg != "-":
-            self.lbl_error.setText(f"<font color='#dc3545'>{error_msg}</font>")
+            self.lbl_error.setText(f"<font color='#ef4444'>{error_msg}</font>")
         else:
             self.lbl_error.setText("-")
 
-        # Update Review & Decisions Buttons
         status_norm = str(status).lower().strip()
         is_review_pending = status_norm == "review_pending" or status_norm.endswith(".review_pending")
 
         self.lbl_review_status.setText(f"Durum: {status_norm.upper()}")
         if is_review_pending:
-            self.lbl_review_status.setStyleSheet("background-color: #fff3cd; color: #856404; font-weight: bold; padding: 4px; border-radius: 3px;")
+            self.lbl_review_status.setStyleSheet("background-color: #78350f; color: #fef3c7; font-weight: bold; padding: 4px; border-radius: 4px;")
         else:
-            self.lbl_review_status.setStyleSheet("background-color: #e9ecef; color: #495057; font-weight: bold; padding: 4px; border-radius: 3px;")
+            self.lbl_review_status.setStyleSheet("background-color: #1e293b; color: #94a3b8; font-weight: bold; padding: 4px; border-radius: 4px;")
 
         self.btn_accept.setEnabled(is_review_pending)
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
-        self.btn_publish.setEnabled(True)  # Protected dialog handles internal state
+        self.btn_publish.setEnabled(True)
 
-        # Plan Info and Buttons
         goal_id = state.get("goal_id")
         plan_id = state.get("plan_id")
         plan_version_id = state.get("plan_version_id")
@@ -895,12 +1096,10 @@ class VirtuosoMainWindow(QMainWindow):
             self.btn_approve_plan.setEnabled(False)
             self.btn_replan.setEnabled(False)
 
-        # Enable navigation buttons
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
         self.btn_nav_pr.setEnabled(True)
 
-        # Update Logs Viewer
         content = logs.get("content", "")
         self.raw_logs_content = content
         self.lbl_logs_title.setText(f"<b>GÖREV VE AJAN LOGLARI</b> ({task_id} - {logs.get('returned_lines', 0)} satır)")
@@ -912,7 +1111,6 @@ class VirtuosoMainWindow(QMainWindow):
         logs_data = self.current_task_logs or {}
         attempts = logs_data.get("attempts", [])
 
-        # If stdout/stderr distinction is available from attempts
         if attempts and stream_filter in (1, 2):
             stream_lines = []
             for att in attempts:
@@ -938,7 +1136,6 @@ class VirtuosoMainWindow(QMainWindow):
             lines = [l for l in content.splitlines() if query in l.lower()]
             self.log_text_edit.setPlainText("\n".join(lines))
 
-        # Auto-scroll handling
         if hasattr(self, "auto_scroll_checkbox") and self.auto_scroll_checkbox.isChecked():
             sb = self.log_text_edit.verticalScrollBar()
             sb.setValue(sb.maximum())

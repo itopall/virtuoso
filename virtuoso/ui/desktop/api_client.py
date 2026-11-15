@@ -282,3 +282,37 @@ class DesktopApiClient:
     ) -> Dict[str, Any]:
         """Execute publish with explicit approval."""
         return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/publish", data={})
+
+    def get_supervisor(self) -> Dict[str, Any]:
+        """Fetch supervisor health and active runtime state."""
+        return self.request("GET", "/supervisor")
+
+    def get_outbox(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch outbox health and event queue status."""
+        params = {"project": project} if project else None
+        return self.request("GET", "/outbox", params=params)
+
+    def submit_task(
+        self,
+        description: str,
+        project: Optional[str] = None,
+        agent: str = "auto",
+        required_capabilities: str = "",
+        preferred_capabilities: str = "",
+        excluded_agents: str = "",
+    ) -> Dict[str, Any]:
+        """Submit a new task to Virtuoso orchestration."""
+        data: Dict[str, Any] = {
+            "description": description.strip(),
+            "agent": agent.strip() or "auto",
+        }
+        if project and project.strip():
+            data["selected_project"] = project.strip()
+        if required_capabilities:
+            data["required_capabilities"] = required_capabilities.strip()
+        if preferred_capabilities:
+            data["preferred_capabilities"] = preferred_capabilities.strip()
+        if excluded_agents:
+            data["excluded_agents"] = excluded_agents.strip()
+        return self.request("POST", "/upload", data=data)
+
