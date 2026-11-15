@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
@@ -22,6 +23,7 @@ from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
 from virtuoso.critics.registry import CriticRegistry
+from virtuoso.process import ProcessRunner
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.audit import AuditLogger
@@ -1165,8 +1167,78 @@ class CoordinationService:
             ProjectStore.from_name(self.projects_root, name)
         return names
 
+    def ensure_project_repository(self, project: ProjectStore) -> None:
+        git_dir = project.project_path / ".git"
+        git_executable = shutil.which("git") or "git"
+        runner = ProcessRunner()
+        if not git_dir.exists():
+            init_res = runner.run(
+                [git_executable, "init", "-b", "main", str(project.project_path)],
+                actor="git:init",
+                timeout_seconds=30,
+            )
+            if not init_res.success:
+                runner.run(
+                    [git_executable, "init", str(project.project_path)],
+                    actor="git:init",
+                    timeout_seconds=30,
+                )
+        check_name = runner.run(
+            [git_executable, "-C", str(project.project_path), "config", "user.name"],
+            actor="git:config",
+            timeout_seconds=10,
+        )
+        if not check_name.success or not check_name.stdout.strip():
+            runner.run(
+                [git_executable, "-C", str(project.project_path), "config", "user.name", "Virtuoso"],
+                actor="git:config",
+                timeout_seconds=10,
+            )
+        check_email = runner.run(
+            [git_executable, "-C", str(project.project_path), "config", "user.email"],
+            actor="git:config",
+            timeout_seconds=10,
+        )
+        if not check_email.success or not check_email.stdout.strip():
+            runner.run(
+                [git_executable, "-C", str(project.project_path), "config", "user.email", "virtuoso@local"],
+                actor="git:config",
+                timeout_seconds=10,
+            )
+        gitignore_path = project.project_path / ".gitignore"
+        if not gitignore_path.exists():
+            gitignore_path.write_text(".ai/\n", encoding="utf-8")
+        else:
+            try:
+                content = gitignore_path.read_text(encoding="utf-8")
+                if ".ai" not in content:
+                    gitignore_path.write_text(content.rstrip() + "\n.ai/\n", encoding="utf-8")
+            except OSError:
+                pass
+        head_res = runner.run(
+            [git_executable, "-C", str(project.project_path), "rev-parse", "HEAD"],
+            actor="git:head",
+            timeout_seconds=10,
+        )
+        if not head_res.success or not head_res.stdout.strip():
+            readme_path = project.project_path / "README.md"
+            if not readme_path.exists():
+                readme_path.write_text(f"# {project.project_name}\n", encoding="utf-8")
+            runner.run(
+                [git_executable, "-C", str(project.project_path), "add", ".gitignore", "README.md"],
+                actor="git:add",
+                timeout_seconds=10,
+            )
+            runner.run(
+                [git_executable, "-C", str(project.project_path), "commit", "-m", "chore: initialize project repository"],
+                actor="git:commit",
+                timeout_seconds=30,
+            )
+
     def ensure_project(self, project_name: str) -> str:
-        return ProjectStore.from_name(self.projects_root, project_name).project_name
+        project = ProjectStore.from_name(self.projects_root, project_name)
+        self.ensure_project_repository(project)
+        return project.project_name
 
     def read_context(self, project_name: str) -> str:
         project = ProjectStore.from_name(self.projects_root, project_name)
@@ -2233,6 +2305,8 @@ class CoordinationService:
         project_path = self.projects_root / selected_project
         project_existed = project_path.exists()
         project = ProjectStore.from_name(self.projects_root, selected_project)
+        if not project_existed:
+            self.ensure_project_repository(project)
         tasks = TaskStore(project)
         task_id = tasks.generate_task_id()
         lock_manager = LockManager(project.ai_dir)

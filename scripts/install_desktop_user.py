@@ -199,6 +199,7 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
         "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL": "true",
         "PATH": path_value,
         "VIRTUOSO_AGENT_PATH": path_value,
+        "VIRTUOSO_WORKSPACE_MODE": "worktree",
     }
     for key, value in values.items():
         if "\n" in value or value != value.strip():
