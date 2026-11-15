@@ -1,7 +1,9 @@
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fakes import FakeAdapter
 from virtuoso.agents.antigravity import AntigravityAdapter
@@ -20,6 +22,25 @@ from virtuoso.core.orchestrator import Orchestrator
 from virtuoso.core.routing import AgentRouter, RoutingRequest
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
+
+
+def use_stub_executables(testcase, *names):
+    """Put inert stubs for ``names`` on a test-only PATH.
+
+    Contract-probe tests drive a fake process runner, but ``detect()`` still
+    resolves the executable name with ``shutil.which``. Without this, those
+    tests depend on whether the real CLI happens to be installed on the host.
+    The stubs are never executed: they exit non-zero if anything runs them.
+    """
+    directory = tempfile.TemporaryDirectory()
+    testcase.addCleanup(directory.cleanup)
+    for name in names:
+        stub = Path(directory.name) / name
+        stub.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
+        stub.chmod(0o755)
+    patcher = mock.patch.dict(os.environ, {"PATH": directory.name})
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
 
 
 class UnsupportedWriteAdapter(BaseAgentAdapter):
@@ -355,6 +376,7 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(any("/home/" in item for item in argv))
 
     def test_codex_0147_contract_probe_accepts_bounded_noninteractive_modes(self):
+        use_stub_executables(self, "codex")
         runner = CodexContractRunner()
         adapter = CodexAdapter(
             "codex", "Codex", "codex", 1, process_runner=runner
@@ -380,6 +402,7 @@ class AgentTests(unittest.TestCase):
             self.assertNotIn("--approve-for-me", argv)
 
     def test_codex_contract_probe_fails_closed_for_ambiguous_or_missing_contract(self):
+        use_stub_executables(self, "codex")
         ambiguous = CodexAdapter(
             "codex",
             "Codex",
@@ -431,6 +454,7 @@ class AgentTests(unittest.TestCase):
             self.assertIn("codex-cli-exec 0.147.0", parsed.stdout)
 
     def test_antigravity_1112_contract_probe_accepts_bounded_headless_modes(self):
+        use_stub_executables(self, "agy")
         runner = AntigravityContractRunner()
         adapter = AntigravityAdapter(
             "antigravity", "Antigravity", "agy", 1, process_runner=runner
@@ -457,6 +481,7 @@ class AgentTests(unittest.TestCase):
     def test_antigravity_contract_probe_fails_closed_for_unknown_or_incomplete_contract(
         self,
     ):
+        use_stub_executables(self, "agy")
         unknown = AntigravityAdapter(
             "antigravity",
             "Antigravity",
@@ -592,6 +617,7 @@ class AgentTests(unittest.TestCase):
             )
 
     def test_antigravity_read_only_execution_binds_exact_cwd(self):
+        use_stub_executables(self, "agy")
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory).resolve()
             task = project / "task.md"

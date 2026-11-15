@@ -1,0 +1,144 @@
+name: Production Code & Security Tests
+
+# Model-free CI for production Python code (virtuoso/, entry points, scripts)
+# and the full unittest suite, including the P0 control-API/peer-UID security
+# tests. Separate from benchmark-fixtures.yml on purpose.
+#
+# Security posture:
+# - pull_request (never pull_request_target): fork PRs run with a read-only
+#   token and no secrets. No secrets are referenced anywhere in this file.
+# - Least privilege: contents: read only.
+# - Third-party actions pinned to full commit SHAs.
+# - No real model/AI calls, no network service beyond PyPI and the Ubuntu
+#   archive. The only sudo is an apt install on the ephemeral GitHub runner
+#   (operator-approved): libegl1 for the PySide6 desktop tests and bubblewrap
+#   for the fail-closed sandbox tests. Nothing touches a developer/pilot host.
+
+on:
+  pull_request:
+    paths:
+      - 'virtuoso/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'config/**'
+      - '*.py'
+      - 'requirements*.txt'
+      - '.github/workflows/production-tests.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'virtuoso/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'config/**'
+      - '*.py'
+      - 'requirements*.txt'
+      - '.github/workflows/production-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: unittest (py3.10, PYTHONDONTWRITEBYTECODE=${{ matrix.dont_write_bytecode || 'unset' }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      # Report both variants even if one fails.
+      fail-fast: false
+      matrix:
+        # The suite must pass whether or not the caller exports
+        # PYTHONDONTWRITEBYTECODE (an empty value means "unset" to Python).
+        dont_write_bytecode: ['', '1']
+    env:
+      PYTHONDONTWRITEBYTECODE: ${{ matrix.dont_write_bytecode }}
+      PYTHONHASHSEED: '0'
+      PYTHONUNBUFFERED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      QT_QPA_PLATFORM: offscreen
+      # Fail closed if anything tries to reach a model provider.
+      ANTHROPIC_API_KEY: ''
+      OPENAI_API_KEY: ''
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10.12'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install runner system packages (libEGL for Qt, bubblewrap)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 bubblewrap
+          bwrap --version
+
+      - name: Install pinned dependencies
+        run: python -m pip install --no-input -r requirements-ci.txt
+
+      - name: Show environment
+        run: |
+          python --version
+          echo "PYTHONDONTWRITEBYTECODE='${PYTHONDONTWRITEBYTECODE}'"
+          git --version
+          python -m pip freeze
+
+      - name: Syntax check (all tracked Python files)
+        run: |
+          git ls-files -z '*.py' | xargs -0 python -B -c '
+          import ast, sys
+          for path in sys.argv[1:]:
+              with open(path, encoding="utf-8") as fh:
+                  ast.parse(fh.read(), filename=path)
+          print(f"parsed {len(sys.argv) - 1} files")
+          '
+
+      - name: Pyflakes (P0 security modules and tests)
+        run: |
+          python -B -m pyflakes \
+            virtuoso/gateways/peer_gate.py \
+            virtuoso/agents/environment.py \
+            tests/test_control_api_auth.py \
+            tests/test_web_peer_gate.py \
+            tests/test_agent_environment.py \
+            tests/test_agent_channel_file.py \
+            tests/web_legacy_fixture.py
+
+      - name: P0 security tests (control API auth, peer gate, agent env, delegation manifest)
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/tests
+        run: |
+          python -B -m unittest -v \
+            test_control_api_auth \
+            test_web_peer_gate \
+            test_agent_environment \
+            test_agent_channel_file \
+            test_authorization
+
+      - name: Full unittest suite
+        run: python -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest-full.log"; exit "${PIPESTATUS[0]}"
+        shell: bash
+
+      - name: Failure summary
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/unittest-full.log" ]; then
+            {
+              echo "### Failing tests (PYTHONDONTWRITEBYTECODE='${PYTHONDONTWRITEBYTECODE}')"
+              echo '```'
+              grep -E '^(FAIL|ERROR):|^Ran |^FAILED|^OK' "$RUNNER_TEMP/unittest-full.log" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

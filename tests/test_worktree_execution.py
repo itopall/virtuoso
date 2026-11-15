@@ -241,7 +241,7 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
     def build_command(self, executable, prompt, project_path, workspace_access):
         self.prompts.append(prompt)
         script = (
-            "from pathlib import Path; import subprocess, sys; "
+            "from pathlib import Path; import os, subprocess, sys; "
             "Path('calculator.py').write_text('def add(a, b):\\n    return a + b\\n\\n'"
             "+ 'def subtract(a, b):\\n    return a - b\\n'); "
             "Path('test_calculator.py').write_text('import unittest\\n'"
@@ -249,7 +249,14 @@ class ContextAwareWritingAdapter(BaseAgentAdapter):
             "+ 'class CalculatorTests(unittest.TestCase):\\n'"
             "+ '    def test_add(self): self.assertEqual(add(2, 3), 5)\\n'"
             "+ '    def test_subtract(self): self.assertEqual(subtract(5, 3), 2)\\n'); "
-            "subprocess.run([sys.executable, '-m', 'unittest', 'discover'], check=True)"
+            # The fake agent deliberately leaves a __pycache__ behind so the
+            # test can prove generated runtime artifacts are tolerated. Drop an
+            # inherited PYTHONDONTWRITEBYTECODE so that outcome does not depend
+            # on the caller's environment.
+            "env = {k: v for k, v in os.environ.items() "
+            "if k != 'PYTHONDONTWRITEBYTECODE'}; "
+            "subprocess.run([sys.executable, '-m', 'unittest', 'discover'], "
+            "check=True, env=env)"
         )
         return [executable, "-c", script]
 
