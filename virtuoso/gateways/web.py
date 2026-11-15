@@ -2,10 +2,13 @@
 
 import html
 import json
+import re
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (
+    HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse,
+)
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
@@ -266,7 +269,7 @@ def create_app(
         submit_form = ""
         if coordination.can(principal, Capability.TASK_SUBMIT):
             submit_form = f"""
-<form action="/upload" method="post" enctype="multipart/form-data">
+<form action="/upload" method="post" enctype="multipart/form-data">{_BROWSER_FORM_FIELD}
 <label>Var Olan Proje</label><select name="selected_project"><option value="">Otomatik yeni proje</option>{options}</select>
 <label>Görev Açıklaması</label><textarea name="description" required></textarea>
 <label>Agent</label><select name="agent">{agent_options}</select>
@@ -348,6 +351,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         preferred_capabilities: str = Form(""),
         excluded_agents: str = Form(""),
         file: Optional[UploadFile] = File(None),
+        response_mode: Optional[str] = Form(None),
     ):
         project = selected_project.strip() if selected_project else None
         if project and project not in coordination.list_projects():
@@ -376,12 +380,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise _forbidden(error) from error
         except (KeyError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        return {
+        return _browser_redirect(response_mode, submission.task_id, {
             "status": "queued",
             "project": submission.project,
             "task_id": submission.task_id,
             "task_file": f"{submission.task_id}/task.md",
-        }
+        })
 
     @application.get("/health")
     def health():
@@ -834,12 +838,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         )
 
     @application.post("/workspaces/{project}/{workspace_id}/snapshot")
-    def snapshot_workspace(project: str, workspace_id: str):
+    def snapshot_workspace(
+        project: str,
+        workspace_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
         try:
             result = coordination.snapshot_workspace(
                 project, workspace_id, principal=principal
             )
-            return {"commit": result.commit, "created": result.created}
+            return _browser_redirect(
+                response_mode,
+                _workspace_task_id(coordination, project, workspace_id, response_mode),
+                {"commit": result.commit, "created": result.created},
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidReviewTransition as error:
@@ -848,11 +860,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post("/workspaces/{project}/{workspace_id}/revalidate")
-    def revalidate_workspace(project: str, workspace_id: str):
+    def revalidate_workspace(
+        project: str,
+        workspace_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
         try:
-            return coordination.revalidate_workspace(
+            result = coordination.revalidate_workspace(
                 project, workspace_id, principal=principal
             ).to_dict()
+            return _browser_redirect(
+                response_mode,
+                _workspace_task_id(coordination, project, workspace_id, response_mode),
+                result,
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidReviewTransition as error:
@@ -902,6 +923,33 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=404, detail="Task not found") from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get(
+        "/tasks/{project}/{task_id}/live", response_class=HTMLResponse
+    )
+    def task_live(project: str, task_id: str):
+        """Read-only live view built from canonical task, timeline and log APIs."""
+        try:
+            _require(
+                coordination, principal, Capability.TASK_READ, project,
+                resource_type="task", resource_id=task_id,
+            )
+            task = coordination.get_task(project, task_id).to_dict()
+            logs = coordination.get_task_logs(
+                project, task_id, principal=principal, tail=_LIVE_LOG_TAIL
+            )
+            events = (
+                _recent_task_events(coordination, principal, project, task_id)
+                if coordination.can(principal, Capability.OBSERVABILITY_READ, project)
+                else None
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _task_live_page(task, logs, events)
 
     @application.get("/tasks/{project}/{task_id}/logs")
     def task_logs(project: str, task_id: str, tail: int = 1000):
@@ -1265,27 +1313,43 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post("/tasks/{project}/{task_id}/cancel")
-    def cancel_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "cancel", project, task_id)
+    def cancel_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "cancel", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/retry")
-    def retry_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "retry", project, task_id)
+    def retry_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "retry", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/resume")
-    def resume_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "resume", project, task_id)
+    def resume_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "resume", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/accept")
     def accept_review(
         project: str,
         task_id: str,
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "accepted", project, task_id, None,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/rework")
     def rework_review(
@@ -1293,11 +1357,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         task_id: str,
         reason: str = Form(...),
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "rework_requested", project, task_id, reason,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/reject")
     def reject_review(
@@ -1305,11 +1370,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         task_id: str,
         reason: str = Form(...),
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "rejected", project, task_id, reason,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/advisory-reviews")
     def run_advisory_review(
@@ -1343,12 +1409,16 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         project: str,
         task_id: str,
         target_branch: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
         try:
             selected = target_branch.strip() if target_branch else None
-            return coordination.create_publish_proposal(
+            record = coordination.create_publish_proposal(
                 project, task_id, selected, principal=principal
             ).to_dict()
+            return _browser_redirect(
+                response_mode, task_id, record, publish_id=record.get("publish_id")
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidPublishTransition as error:
@@ -1359,30 +1429,47 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     @application.post(
         "/publishes/{project}/{task_id}/{publish_id}/preflight"
     )
-    def run_publish_preflight(project: str, task_id: str, publish_id: str):
-        try:
-            return coordination.run_publish_preflight(
-                project, task_id, publish_id, principal=principal
-            ).to_dict()
-        except AuthorizationDenied as error:
-            raise _forbidden(error) from error
-        except InvalidPublishTransition as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+    def run_publish_preflight(
+        project: str, task_id: str, publish_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
+        # A failed preflight (conflicted / validation_failed / failed) is a
+        # recorded outcome, not an HTTP error; the row shows it and offers no
+        # publish action.
+        return _publish_operation(
+            coordination.run_publish_preflight, principal,
+            project, task_id, publish_id, response_mode,
+        )
+
+    @application.post("/publishes/{project}/{task_id}/{publish_id}/authorize")
+    def authorize_publish(
+        project: str, task_id: str, publish_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
+        return _publish_operation(
+            coordination.authorize_publish, principal,
+            project, task_id, publish_id, response_mode,
+        )
 
     @application.post("/publishes/{project}/{task_id}/{publish_id}/publish")
-    def publish(project: str, task_id: str, publish_id: str):
-        try:
-            return coordination.publish(
-                project, task_id, publish_id, principal=principal
-            ).to_dict()
-        except AuthorizationDenied as error:
-            raise _forbidden(error) from error
-        except InvalidPublishTransition as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+    def publish(
+        project: str, task_id: str, publish_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
+        return _publish_operation(
+            coordination.publish, principal,
+            project, task_id, publish_id, response_mode,
+        )
+
+    @application.post("/publishes/{project}/{task_id}/{publish_id}/cancel")
+    def cancel_publish(
+        project: str, task_id: str, publish_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
+        return _publish_operation(
+            coordination.cancel_publish, principal,
+            project, task_id, publish_id, response_mode,
+        )
 
     @application.get("/cleanup/{project}")
     def cleanup_status(project: str):
@@ -1721,6 +1808,97 @@ app = create_app()
 
 def get_active_projects():
     return app.state.coordination.list_projects()
+
+
+# Browser forms opt in to Post/Redirect/Get with this hidden field. API clients
+# (desktop, scripts) never send it and keep receiving the JSON payload.
+_BROWSER_RESPONSE_MODE = "html"
+_BROWSER_FORM_FIELD = (
+    f'<input type="hidden" name="response_mode" value="{_BROWSER_RESPONSE_MODE}">'
+)
+_TASK_ANCHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _browser_redirect(response_mode, task_id, payload, *, publish_id=None):
+    """Return ``payload`` unchanged unless a browser form asked for a redirect.
+
+    The target is always the local dashboard; only a validated publish or task
+    id is used as a same-page fragment, so no client-supplied URL is followed.
+    """
+    if response_mode != _BROWSER_RESPONSE_MODE:
+        return payload
+    if isinstance(publish_id, str) and _TASK_ANCHOR_ID.fullmatch(publish_id):
+        anchor = f"#publish-{publish_id}"
+    elif isinstance(task_id, str) and _TASK_ANCHOR_ID.fullmatch(task_id):
+        anchor = f"#task-{task_id}"
+    else:
+        anchor = ""
+    return RedirectResponse(f"/{anchor}", status_code=303)
+
+
+def _publish_operation(
+    operation, principal, project, task_id, publish_id, response_mode
+):
+    try:
+        record = operation(
+            project, task_id, publish_id, principal=principal
+        ).to_dict()
+    except AuthorizationDenied as error:
+        raise _forbidden(error) from error
+    except InvalidPublishTransition as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _browser_redirect(response_mode, task_id, record, publish_id=publish_id)
+
+
+_PUBLISH_STAGES = ("Proposal", "Preflight", "Authorization", "Publish")
+_PUBLISH_REACHED = {"proposed": 0, "checking": 0, "ready": 1, "authorized": 2, "published": 3}
+
+
+def _publish_stages(publish: dict) -> str:
+    """Render the publish lifecycle as done/current/failed/pending stages."""
+    status = str(publish.get("status") or "")
+    marks = []
+    if status in {"conflicted", "validation_failed"} or (
+        status == "failed" and not publish.get("authorized_by")
+    ):
+        failed_at = 1
+    elif status == "failed":
+        failed_at = 3
+    else:
+        failed_at = None
+    for index, label in enumerate(_PUBLISH_STAGES):
+        if status == "cancelled":
+            mark = "✓" if index == 0 else "–"
+        elif failed_at is not None:
+            mark = "✓" if index < failed_at else ("✗" if index == failed_at else "○")
+        elif status == "checking" and index == 1:
+            mark = "…"
+        else:
+            reached = _PUBLISH_REACHED.get(status, -1)
+            mark = "✓" if index <= reached else ("●" if index == reached + 1 else "○")
+        marks.append(f"{mark} {label}")
+    # failure_reason is already rendered in the same cell; not repeated here.
+    return (
+        f'<div id="publish-{html.escape(str(publish.get("publish_id") or ""))}" '
+        'class="publish-stages"><strong>Publish stages:</strong> '
+        + " → ".join(marks)
+        + f" <em>({html.escape(status or 'unknown')})</em></div>"
+    )
+
+
+def _workspace_task_id(coordination, project, workspace_id, response_mode):
+    if response_mode != _BROWSER_RESPONSE_MODE:
+        return None
+    try:
+        workspaces = coordination.list_workspaces(project)
+    except (ValueError, FileNotFoundError):
+        return None
+    return next(
+        (item.task_id for item in workspaces if item.workspace_id == workspace_id),
+        None,
+    )
 
 
 def _task_operation(
@@ -2322,6 +2500,7 @@ def _task_row(task, permissions=None):
         actions.append("resume")
     buttons = "".join(
         f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
+        f'{_BROWSER_FORM_FIELD}'
         f'<button type="submit">{html.escape(action.title())}</button></form>'
         for action in actions
     )
@@ -2350,6 +2529,7 @@ def _task_row(task, permissions=None):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/revalidate">'
+                f'{_BROWSER_FORM_FIELD}'
                 '<button type="submit">Revalidate</button></form>'
             )
         if (
@@ -2360,6 +2540,7 @@ def _task_row(task, permissions=None):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/snapshot">'
+                f'{_BROWSER_FORM_FIELD}'
                 '<button type="submit">Snapshot</button></form>'
             )
         if (
@@ -2369,7 +2550,7 @@ def _task_row(task, permissions=None):
         ):
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
-                f'{advisory_link}'
+                f'{_BROWSER_FORM_FIELD}{advisory_link}'
                 '<button type="submit">Accept</button></form>'
             )
         decisions = (
@@ -2381,18 +2562,20 @@ def _task_row(task, permissions=None):
                 continue
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
-                f'{advisory_link}'
+                f'{_BROWSER_FORM_FIELD}{advisory_link}'
                 '<input name="reason" maxlength="2000" required placeholder="Reason" '
                 f'value="{html.escape(str((fresh_advisory or {}).get("summary") or ""))}">'
                 f'<button type="submit">{action.title()}</button></form>'
             )
     if (
         review.get("status") == "accepted"
-        and not publish
+        # A cancelled proposal is terminal; the service accepts a new one.
+        and (not publish or publish.get("status") == "cancelled")
         and _has(permissions, Capability.PUBLISH_PROPOSE)
     ):
         buttons += (
             f'<form method="post" action="/tasks/{project}/{task_id}/publishes">'
+            f'{_BROWSER_FORM_FIELD}'
             '<input name="target_branch" maxlength="200" '
             'placeholder="Default target branch">'
             '<button type="submit">Create Publish Proposal</button></form>'
@@ -2404,7 +2587,7 @@ def _task_row(task, permissions=None):
     } and _has(permissions, Capability.PUBLISH_PREFLIGHT):
         buttons += (
             f'<form method="post" action="/publishes/{project}/{task_id}/'
-            f'{publish_id}/preflight">'
+            f'{publish_id}/preflight">{_BROWSER_FORM_FIELD}'
             '<button type="submit">Run/Re-run Preflight</button></form>'
         )
     if (
@@ -2413,12 +2596,35 @@ def _task_row(task, permissions=None):
     ):
         buttons += (
             f'<form method="post" action="/publishes/{project}/{task_id}/'
+            f'{publish_id}/authorize" '
+            'onsubmit="return confirm(\'Authorize publishing this exact snapshot?\')">'
+            f'{_BROWSER_FORM_FIELD}'
+            '<button type="submit">Authorize</button></form>'
+        )
+    if (
+        publish_status in {"ready", "authorized"}
+        and _has(permissions, Capability.PUBLISH_EXECUTE)
+    ):
+        buttons += (
+            f'<form method="post" action="/publishes/{project}/{task_id}/'
             f'{publish_id}/publish" '
             'onsubmit="return confirm(\'Publish this exact snapshot to the target branch?\')">'
+            f'{_BROWSER_FORM_FIELD}'
             '<button type="submit">Publish</button></form>'
         )
+    if publish_status in {
+        "proposed", "ready", "conflicted", "validation_failed", "failed"
+    } and _has(permissions, Capability.PUBLISH_CANCEL):
+        buttons += (
+            f'<form method="post" action="/publishes/{project}/{task_id}/'
+            f'{publish_id}/cancel" '
+            'onsubmit="return confirm(\'Cancel this publish proposal?\')">'
+            f'{_BROWSER_FORM_FIELD}'
+            '<button type="submit">Cancel Publish</button></form>'
+        )
     return (
-        f'<tr><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
+        f'<tr id="task-{task_id}"><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a>'
+        f'<br><a href="/tasks/{project}/{task_id}/live">Live view</a></td>'
         f"<td>{project}</td><td>{status}</td>"
         f"<td>{html.escape(str(task.get('selected_agent') or '-'))}<br>"
         f"<small>{html.escape(str(routing.get('mode') or task.get('routing_mode') or '-'))}: "
@@ -2439,7 +2645,8 @@ def _task_row(task, permissions=None):
         f"<code>{html.escape(str(publish.get('integration_validation_id') or '-'))}</code>"
         f"<br>{html.escape(publish_summary)}"
         f"<br>{html.escape(', '.join(str(item) for item in conflicts)[:500])} "
-        f"{html.escape(str(publish.get('failure_reason') or ''))}</td>"
+        f"{html.escape(str(publish.get('failure_reason') or ''))}"
+        f"{_publish_stages(publish) if publish else ''}</td>"
         f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code>"
         f"<br><small>{html.escape(product_summary)}<br>"
         f"{html.escape(', '.join(str(item) for item in product_files) or '-')}<br>"
@@ -2450,6 +2657,109 @@ def _task_row(task, permissions=None):
         f"<td>{html.escape(str(task.get('last_error') or '-')[:160])}</td>"
         f'<td class="actions">{buttons}</td></tr>'
     )
+
+
+_LIVE_LOG_TAIL = 200
+_LIVE_EVENT_LIMIT = 20
+_LIVE_REFRESH_SECONDS = 5
+# Non-terminal task states: the page reloads itself while the run can change.
+_LIVE_ACTIVE_STATUSES = frozenset({
+    TaskStatus.QUEUED.value, TaskStatus.RUNNING.value,
+    TaskStatus.CANCEL_REQUESTED.value, TaskStatus.RETRY_WAIT.value,
+})
+
+
+def _recent_task_events(coordination, principal, project, task_id):
+    """Return the newest timeline page and trace via the canonical observability API."""
+    first = coordination.get_task_observability(
+        project, task_id, principal=principal, limit=1
+    )
+    total = int((first.get("timeline") or {}).get("total") or 0)
+    offset = max(0, total - _LIVE_EVENT_LIMIT)
+    details = coordination.get_task_observability(
+        project, task_id, principal=principal,
+        cursor=f"offset:{offset}" if offset else None,
+        limit=_LIVE_EVENT_LIMIT,
+    )
+    return details
+
+
+def _live_value(value, limit=200):
+    return html.escape(str(value if value not in (None, "") else "-")[:limit])
+
+
+def _task_live_page(task: dict, logs: dict, events) -> str:
+    project = html.escape(str(task.get("project") or ""))
+    task_id = html.escape(str(task.get("id") or ""))
+    status = str(task.get("status") or "")
+    active = status in _LIVE_ACTIVE_STATUSES
+    validation = task.get("validation") or {}
+    review = task.get("review") or {}
+    workspace = task.get("workspace") or {}
+    publish = task.get("publish") or {}
+    trace = (events or {}).get("trace") or {}
+    run_rows = "".join(
+        f"<tr><th>{label}</th><td>{value}</td></tr>"
+        for label, value in (
+            ("Status", f"<strong>{_live_value(status)}</strong>"),
+            ("Selected agent", _live_value(task.get("selected_agent"))),
+            ("Active agent", _live_value(task.get("current_agent"))),
+            ("Attempt / retries", f"{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}"),
+            ("Run", f"<code>{_live_value(trace.get('run_id'))}</code>"),
+            ("PID", _live_value(task.get("active_pid"))),
+            ("Heartbeat", _live_value(task.get("last_heartbeat"))),
+            ("Updated", _live_value(task.get("updated_at"))),
+            ("Last error", _live_value(task.get("last_error"), 300)),
+        )
+    )
+    checks = ", ".join(
+        f"{item.get('name', '?')}={item.get('status', '?')}"
+        for item in validation.get("checks") or []
+    ) or "no checks ran"
+    changed = workspace.get("changed_files") or []
+    outcome_rows = "".join(
+        f"<tr><th>{label}</th><td>{value}</td></tr>"
+        for label, value in (
+            ("Validation", f"{_live_value(validation.get('status'))}<br><small>{_live_value(validation.get('summary'), 300)} · {html.escape(checks[:500])}</small>"),
+            ("Review", f"{_live_value(review.get('status') or 'not reviewed')}<br><small>{_live_value(review.get('reason'), 300)}</small>"),
+            ("Snapshot", f"<code>{_live_value(workspace.get('snapshot_commit'))}</code><br><small>{len(changed)} files · +{int(workspace.get('insertions') or 0)} -{int(workspace.get('deletions') or 0)} · {html.escape(', '.join(str(item) for item in changed)[:500] or '-')}</small>"),
+            ("Publish", _publish_stages(publish) if publish else "not proposed"),
+        )
+    )
+    if events is None:
+        events_html = "<p>Not authorized to read execution events.</p>"
+    else:
+        events_html = _timeline_table(events.get("timeline") or {})
+    log_text = str(logs.get("content") or "")
+    refresh = (
+        f'<meta http-equiv="refresh" content="{_LIVE_REFRESH_SECONDS}">' if active else ""
+    )
+    refresh_note = (
+        f"Auto-refreshing every {_LIVE_REFRESH_SECONDS}s while the task is {html.escape(status)}."
+        if active else "Task is not active; auto-refresh is off."
+    )
+    links = (
+        f'<a href="/#task-{task_id}">Dashboard row</a> · '
+        f'<a href="/tasks/{project}/{task_id}/observability">Timeline / Decision Trace / Usage</a> · '
+        f'<a href="/tasks/{project}/{task_id}">JSON</a>'
+    )
+    if workspace.get("workspace_id"):
+        links += (
+            f' · <a href="/workspaces/{project}/'
+            f'{html.escape(str(workspace["workspace_id"]))}/diff">Diff</a>'
+        )
+    body = (
+        f'<p id="live-status" data-status="{html.escape(status)}" data-active="{str(active).lower()}">'
+        f"{refresh_note}</p><p>{links}</p>"
+        f'<section id="live-run"><h2>Run</h2><table>{run_rows}</table></section>'
+        f'<section id="live-outcome"><h2>Validation / Review / Snapshot</h2><table>{outcome_rows}</table></section>'
+        f'<section id="live-events"><h2>Recent execution events</h2>{events_html}</section>'
+        f'<section id="live-logs"><h2>Logs</h2><p>Redacted; last {int(logs.get("returned_lines") or 0)} '
+        f'of {int(logs.get("total_lines") or 0)} lines across {int(logs.get("attempts_count") or 0)} attempts.</p>'
+        f"<pre>{html.escape(log_text)}</pre></section>"
+    )
+    page = _observability_shell(f"Live task {task.get('id') or ''}", body)
+    return page.replace("<head>", f"<head>{refresh}", 1)
 
 
 def _observability_shell(title: str, body: str) -> str:

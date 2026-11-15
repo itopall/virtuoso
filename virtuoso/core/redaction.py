@@ -9,14 +9,19 @@ SECRET_KEY = re.compile(
     r"(?:api[_-]?(?:key|token)|token|password|passwd|secret|credential|private[_-]?key)",
     re.IGNORECASE,
 )
+# The secret word may carry an environment-style prefix (ANTHROPIC_API_KEY,
+# CLAUDE_CODE_OAUTH_TOKEN) but must end the name, so counters such as
+# ``input_tokens=12`` stay readable. A quote may close a JSON-style key.
 SECRET_ASSIGNMENT = re.compile(
-    r"(?im)\b(api[_-]?(?:key|token)|token|password|passwd|secret|credential|private[_-]?key)"
-    r"\s*[:=]\s*([^\s,;]+)"
+    r"(?im)(?<![A-Za-z0-9_])([A-Za-z0-9_]*?"
+    r"(?:api[_-]?(?:key|token)|token|password|passwd|secret|credential|private[_-]?key))"
+    r"[\"']?\s*[:=]\s*[\"']?([^\s,;\"']+)"
 )
 BEARER_TOKEN = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2}")
 URL_USERINFO = re.compile(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]*)?@")
 KNOWN_TOKEN = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9_-]{16,})\b"
 )
 
 
