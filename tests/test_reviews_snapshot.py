@@ -17,7 +17,7 @@ from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.configuration import Settings
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.gateways.telegram import (
     accept_review as telegram_accept,
     review_task as telegram_review,

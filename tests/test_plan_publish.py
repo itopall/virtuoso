@@ -14,7 +14,7 @@ from virtuoso.core.planning import PlanIntegrationStatus, PlanPublishStatus
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.configuration import Settings
 from virtuoso.gateways.telegram import build_application
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.plan_store import PlanStore
 from virtuoso.storage.retention import preserve_all_retention_policy

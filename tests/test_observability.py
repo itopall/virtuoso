@@ -19,7 +19,8 @@ from virtuoso.core.observability import (
 )
 from virtuoso.core.plan_publish import PlanPublishService
 from virtuoso.gateways.telegram import build_application
-from virtuoso.gateways.web import create_app, _task_observability_page
+from virtuoso.gateways.web import _task_observability_page
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.operation_journal import FilesystemOperationJournal
 from virtuoso.storage.task_store import TaskStore

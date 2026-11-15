@@ -30,7 +30,8 @@ from virtuoso.core.project_policy_service import ProjectPolicyService
 from virtuoso.core.publish import PublishService
 from virtuoso.core.remote_delivery_service import RemoteDeliveryError, RemoteDeliveryService
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.gateways.web import _operations_page, create_app
+from virtuoso.gateways.web import _operations_page
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.runtime import RuntimeStore
 

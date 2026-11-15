@@ -28,7 +28,8 @@ from virtuoso.core.planning import (
 )
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.configuration import Settings
-from virtuoso.gateways.web import _goal_rows, _plan_evolution_page, create_app
+from virtuoso.gateways.web import _goal_rows, _plan_evolution_page
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.core.validation import ValidationCheck, ValidationPipeline, ValidationProfile
 from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
 from virtuoso.storage.plan_store import PlanStore

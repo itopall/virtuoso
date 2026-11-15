@@ -21,7 +21,7 @@ from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.validation import ValidationCheck, ValidationPipeline, ValidationProfile
 from virtuoso.gateways.telegram import _format_task
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.project_store import ProjectStore

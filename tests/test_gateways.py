@@ -28,7 +28,7 @@ from virtuoso.gateways.telegram import (
     tasks as telegram_tasks,
     issues as telegram_issues,
 )
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.lease import SupervisorLease
 from virtuoso.storage.outbox import OutboxStore

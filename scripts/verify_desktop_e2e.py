@@ -90,6 +90,9 @@ def run_e2e_verification():
         agent_config=default_agent_config_path(),
         plugin_root=root / "plugins",
         web_principal="operator:local",
+        # The desktop client speaks HTTP over TCP; this local verification run
+        # deliberately uses the unauthenticated legacy mode (P0.1).
+        web_legacy_tcp_principal=True,
     )
     auth_store = bootstrap_authorization_policy(web_principal_id="operator:local", telegram_user_id=0)
     coordination = CoordinationService(

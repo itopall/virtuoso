@@ -54,6 +54,8 @@ class Settings:
     web_bind: str = "tcp"
     web_socket_path: Path = Path("/run/virtuoso/control.sock")
     web_allowed_peer_uids: Tuple[int, ...] = ()
+    web_legacy_tcp_principal: bool = False
+    web_allow_daemon_uid_operator: bool = False
     max_upload_bytes: int = 10 * 1024 * 1024
     supervisor_enabled: bool = True
     supervisor_poll_interval_seconds: float = 1.0
@@ -119,6 +121,13 @@ class Settings:
             home=self.agent_home,
         )
 
+    @property
+    def control_api_auth_mode(self) -> str:
+        """unix: kernel peer UID; legacy_tcp: explicit unauthenticated opt-in; deny: fail closed."""
+        if self.web_bind == "unix":
+            return "unix"
+        return "legacy_tcp" if self.web_legacy_tcp_principal else "deny"
+
     def sanitized_summary(self) -> dict:
         """Return bounded non-secret settings suitable for operator support data."""
         return {
@@ -140,6 +149,7 @@ class Settings:
             "external_web_enabled": self.allow_external_web,
             "web_bind": self.web_bind,
             "web_allowed_peer_uid_count": len(self.web_allowed_peer_uids),
+            "web_auth_mode": self.control_api_auth_mode,
             "authorization_configured": self.authorization_config is not None,
             "retention_configured": self.retention_config is not None,
             "analyzer_configured": self.analyzer_config is not None,
@@ -259,6 +269,12 @@ class Settings:
                 raise ConfigurationError("VIRTUOSO_WEB_BIND=unix requires VIRTUOSO_WEB_ALLOWED_UIDS")
             if any(uid < 0 for uid in self.web_allowed_peer_uids):
                 raise ConfigurationError("VIRTUOSO_WEB_ALLOWED_UIDS must be non-negative")
+            if 0 in self.web_allowed_peer_uids:
+                raise ConfigurationError("VIRTUOSO_WEB_ALLOWED_UIDS must not contain root (0)")
+            if self.web_legacy_tcp_principal:
+                raise ConfigurationError("VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL requires VIRTUOSO_WEB_BIND=tcp")
+        elif self.web_allow_daemon_uid_operator:
+            raise ConfigurationError("VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR requires VIRTUOSO_WEB_BIND=unix")
         elif self.web_allowed_peer_uids:
             raise ConfigurationError("VIRTUOSO_WEB_ALLOWED_UIDS requires VIRTUOSO_WEB_BIND=unix")
         if not _is_loopback(self.web_host) and not self.allow_external_web:
@@ -307,6 +323,10 @@ class Settings:
             web_bind=values.get("VIRTUOSO_WEB_BIND", "tcp").strip() or "tcp",
             web_socket_path=Path(values.get("VIRTUOSO_WEB_SOCKET", "/run/virtuoso/control.sock")),
             web_allowed_peer_uids=_uid_list(values.get("VIRTUOSO_WEB_ALLOWED_UIDS", "")),
+            web_legacy_tcp_principal=_boolean(values.get("VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL", "false")),
+            web_allow_daemon_uid_operator=_boolean(
+                values.get("VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR", "false")
+            ),
             allow_external_web=_boolean(
                 values.get("VIRTUOSO_ALLOW_EXTERNAL_WEB", "false")
             ),

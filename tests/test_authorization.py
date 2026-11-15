@@ -26,7 +26,7 @@ from virtuoso.gateways.identity import (
     ConfiguredWebPrincipalResolver,
     TelegramPrincipalResolver,
 )
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.authorization_policy import (
     AuthorizationConfigurationError,

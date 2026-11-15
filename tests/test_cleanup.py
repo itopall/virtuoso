@@ -30,7 +30,7 @@ from virtuoso.core.models import (
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.configuration import Settings
-from virtuoso.gateways.web import create_app
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.gateways.telegram import cleanup_status as telegram_cleanup_status
 from virtuoso.storage.audit import read_audit_log
 from virtuoso.storage.cleanup_store import CleanupStore

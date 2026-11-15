@@ -17,7 +17,8 @@ from virtuoso.core.project_policy import (
     legacy_effective_policy, policy_fingerprint, profile_rules, WorkflowProfile,
 )
 from virtuoso.core.remote_delivery_service import RemoteDeliveryError
-from virtuoso.gateways.web import _project_policy_diff_page, _project_policy_page, create_app
+from virtuoso.gateways.web import _project_policy_diff_page, _project_policy_page
+from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.operation_journal import FilesystemOperationJournal
 from virtuoso.storage.plan_store import PlanStore
