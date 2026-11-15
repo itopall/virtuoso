@@ -924,6 +924,33 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get(
+        "/tasks/{project}/{task_id}/live", response_class=HTMLResponse
+    )
+    def task_live(project: str, task_id: str):
+        """Read-only live view built from canonical task, timeline and log APIs."""
+        try:
+            _require(
+                coordination, principal, Capability.TASK_READ, project,
+                resource_type="task", resource_id=task_id,
+            )
+            task = coordination.get_task(project, task_id).to_dict()
+            logs = coordination.get_task_logs(
+                project, task_id, principal=principal, tail=_LIVE_LOG_TAIL
+            )
+            events = (
+                _recent_task_events(coordination, principal, project, task_id)
+                if coordination.can(principal, Capability.OBSERVABILITY_READ, project)
+                else None
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _task_live_page(task, logs, events)
+
     @application.get("/tasks/{project}/{task_id}/logs")
     def task_logs(project: str, task_id: str, tail: int = 1000):
         try:
@@ -2596,7 +2623,8 @@ def _task_row(task, permissions=None):
             '<button type="submit">Cancel Publish</button></form>'
         )
     return (
-        f'<tr id="task-{task_id}"><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
+        f'<tr id="task-{task_id}"><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a>'
+        f'<br><a href="/tasks/{project}/{task_id}/live">Live view</a></td>'
         f"<td>{project}</td><td>{status}</td>"
         f"<td>{html.escape(str(task.get('selected_agent') or '-'))}<br>"
         f"<small>{html.escape(str(routing.get('mode') or task.get('routing_mode') or '-'))}: "
@@ -2629,6 +2657,109 @@ def _task_row(task, permissions=None):
         f"<td>{html.escape(str(task.get('last_error') or '-')[:160])}</td>"
         f'<td class="actions">{buttons}</td></tr>'
     )
+
+
+_LIVE_LOG_TAIL = 200
+_LIVE_EVENT_LIMIT = 20
+_LIVE_REFRESH_SECONDS = 5
+# Non-terminal task states: the page reloads itself while the run can change.
+_LIVE_ACTIVE_STATUSES = frozenset({
+    TaskStatus.QUEUED.value, TaskStatus.RUNNING.value,
+    TaskStatus.CANCEL_REQUESTED.value, TaskStatus.RETRY_WAIT.value,
+})
+
+
+def _recent_task_events(coordination, principal, project, task_id):
+    """Return the newest timeline page and trace via the canonical observability API."""
+    first = coordination.get_task_observability(
+        project, task_id, principal=principal, limit=1
+    )
+    total = int((first.get("timeline") or {}).get("total") or 0)
+    offset = max(0, total - _LIVE_EVENT_LIMIT)
+    details = coordination.get_task_observability(
+        project, task_id, principal=principal,
+        cursor=f"offset:{offset}" if offset else None,
+        limit=_LIVE_EVENT_LIMIT,
+    )
+    return details
+
+
+def _live_value(value, limit=200):
+    return html.escape(str(value if value not in (None, "") else "-")[:limit])
+
+
+def _task_live_page(task: dict, logs: dict, events) -> str:
+    project = html.escape(str(task.get("project") or ""))
+    task_id = html.escape(str(task.get("id") or ""))
+    status = str(task.get("status") or "")
+    active = status in _LIVE_ACTIVE_STATUSES
+    validation = task.get("validation") or {}
+    review = task.get("review") or {}
+    workspace = task.get("workspace") or {}
+    publish = task.get("publish") or {}
+    trace = (events or {}).get("trace") or {}
+    run_rows = "".join(
+        f"<tr><th>{label}</th><td>{value}</td></tr>"
+        for label, value in (
+            ("Status", f"<strong>{_live_value(status)}</strong>"),
+            ("Selected agent", _live_value(task.get("selected_agent"))),
+            ("Active agent", _live_value(task.get("current_agent"))),
+            ("Attempt / retries", f"{int(task.get('attempt_count') or 0)} / {int(task.get('retry_count') or 0)}"),
+            ("Run", f"<code>{_live_value(trace.get('run_id'))}</code>"),
+            ("PID", _live_value(task.get("active_pid"))),
+            ("Heartbeat", _live_value(task.get("last_heartbeat"))),
+            ("Updated", _live_value(task.get("updated_at"))),
+            ("Last error", _live_value(task.get("last_error"), 300)),
+        )
+    )
+    checks = ", ".join(
+        f"{item.get('name', '?')}={item.get('status', '?')}"
+        for item in validation.get("checks") or []
+    ) or "no checks ran"
+    changed = workspace.get("changed_files") or []
+    outcome_rows = "".join(
+        f"<tr><th>{label}</th><td>{value}</td></tr>"
+        for label, value in (
+            ("Validation", f"{_live_value(validation.get('status'))}<br><small>{_live_value(validation.get('summary'), 300)} · {html.escape(checks[:500])}</small>"),
+            ("Review", f"{_live_value(review.get('status') or 'not reviewed')}<br><small>{_live_value(review.get('reason'), 300)}</small>"),
+            ("Snapshot", f"<code>{_live_value(workspace.get('snapshot_commit'))}</code><br><small>{len(changed)} files · +{int(workspace.get('insertions') or 0)} -{int(workspace.get('deletions') or 0)} · {html.escape(', '.join(str(item) for item in changed)[:500] or '-')}</small>"),
+            ("Publish", _publish_stages(publish) if publish else "not proposed"),
+        )
+    )
+    if events is None:
+        events_html = "<p>Not authorized to read execution events.</p>"
+    else:
+        events_html = _timeline_table(events.get("timeline") or {})
+    log_text = str(logs.get("content") or "")
+    refresh = (
+        f'<meta http-equiv="refresh" content="{_LIVE_REFRESH_SECONDS}">' if active else ""
+    )
+    refresh_note = (
+        f"Auto-refreshing every {_LIVE_REFRESH_SECONDS}s while the task is {html.escape(status)}."
+        if active else "Task is not active; auto-refresh is off."
+    )
+    links = (
+        f'<a href="/#task-{task_id}">Dashboard row</a> · '
+        f'<a href="/tasks/{project}/{task_id}/observability">Timeline / Decision Trace / Usage</a> · '
+        f'<a href="/tasks/{project}/{task_id}">JSON</a>'
+    )
+    if workspace.get("workspace_id"):
+        links += (
+            f' · <a href="/workspaces/{project}/'
+            f'{html.escape(str(workspace["workspace_id"]))}/diff">Diff</a>'
+        )
+    body = (
+        f'<p id="live-status" data-status="{html.escape(status)}" data-active="{str(active).lower()}">'
+        f"{refresh_note}</p><p>{links}</p>"
+        f'<section id="live-run"><h2>Run</h2><table>{run_rows}</table></section>'
+        f'<section id="live-outcome"><h2>Validation / Review / Snapshot</h2><table>{outcome_rows}</table></section>'
+        f'<section id="live-events"><h2>Recent execution events</h2>{events_html}</section>'
+        f'<section id="live-logs"><h2>Logs</h2><p>Redacted; last {int(logs.get("returned_lines") or 0)} '
+        f'of {int(logs.get("total_lines") or 0)} lines across {int(logs.get("attempts_count") or 0)} attempts.</p>'
+        f"<pre>{html.escape(log_text)}</pre></section>"
+    )
+    page = _observability_shell(f"Live task {task.get('id') or ''}", body)
+    return page.replace("<head>", f"<head>{refresh}", 1)
 
 
 def _observability_shell(title: str, body: str) -> str:
