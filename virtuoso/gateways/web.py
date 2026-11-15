@@ -2,10 +2,13 @@
 
 import html
 import json
+import re
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (
+    HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse,
+)
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
@@ -266,7 +269,7 @@ def create_app(
         submit_form = ""
         if coordination.can(principal, Capability.TASK_SUBMIT):
             submit_form = f"""
-<form action="/upload" method="post" enctype="multipart/form-data">
+<form action="/upload" method="post" enctype="multipart/form-data">{_BROWSER_FORM_FIELD}
 <label>Var Olan Proje</label><select name="selected_project"><option value="">Otomatik yeni proje</option>{options}</select>
 <label>Görev Açıklaması</label><textarea name="description" required></textarea>
 <label>Agent</label><select name="agent">{agent_options}</select>
@@ -348,6 +351,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         preferred_capabilities: str = Form(""),
         excluded_agents: str = Form(""),
         file: Optional[UploadFile] = File(None),
+        response_mode: Optional[str] = Form(None),
     ):
         project = selected_project.strip() if selected_project else None
         if project and project not in coordination.list_projects():
@@ -376,12 +380,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise _forbidden(error) from error
         except (KeyError, ValueError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        return {
+        return _browser_redirect(response_mode, submission.task_id, {
             "status": "queued",
             "project": submission.project,
             "task_id": submission.task_id,
             "task_file": f"{submission.task_id}/task.md",
-        }
+        })
 
     @application.get("/health")
     def health():
@@ -834,12 +838,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         )
 
     @application.post("/workspaces/{project}/{workspace_id}/snapshot")
-    def snapshot_workspace(project: str, workspace_id: str):
+    def snapshot_workspace(
+        project: str,
+        workspace_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
         try:
             result = coordination.snapshot_workspace(
                 project, workspace_id, principal=principal
             )
-            return {"commit": result.commit, "created": result.created}
+            return _browser_redirect(
+                response_mode,
+                _workspace_task_id(coordination, project, workspace_id, response_mode),
+                {"commit": result.commit, "created": result.created},
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidReviewTransition as error:
@@ -848,11 +860,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post("/workspaces/{project}/{workspace_id}/revalidate")
-    def revalidate_workspace(project: str, workspace_id: str):
+    def revalidate_workspace(
+        project: str,
+        workspace_id: str,
+        response_mode: Optional[str] = Form(None),
+    ):
         try:
-            return coordination.revalidate_workspace(
+            result = coordination.revalidate_workspace(
                 project, workspace_id, principal=principal
             ).to_dict()
+            return _browser_redirect(
+                response_mode,
+                _workspace_task_id(coordination, project, workspace_id, response_mode),
+                result,
+            )
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
         except InvalidReviewTransition as error:
@@ -1265,27 +1286,43 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post("/tasks/{project}/{task_id}/cancel")
-    def cancel_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "cancel", project, task_id)
+    def cancel_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "cancel", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/retry")
-    def retry_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "retry", project, task_id)
+    def retry_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "retry", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/resume")
-    def resume_task(project: str, task_id: str):
-        return _task_operation(coordination, principal, "resume", project, task_id)
+    def resume_task(
+        project: str, task_id: str, response_mode: Optional[str] = Form(None)
+    ):
+        return _browser_redirect(
+            response_mode, task_id,
+            _task_operation(coordination, principal, "resume", project, task_id),
+        )
 
     @application.post("/tasks/{project}/{task_id}/accept")
     def accept_review(
         project: str,
         task_id: str,
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "accepted", project, task_id, None,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/rework")
     def rework_review(
@@ -1293,11 +1330,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         task_id: str,
         reason: str = Form(...),
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "rework_requested", project, task_id, reason,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/reject")
     def reject_review(
@@ -1305,11 +1343,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         task_id: str,
         reason: str = Form(...),
         advisory_suggestion_id: Optional[str] = Form(None),
+        response_mode: Optional[str] = Form(None),
     ):
-        return _review_operation(
+        return _browser_redirect(response_mode, task_id, _review_operation(
             coordination, principal, "rejected", project, task_id, reason,
             advisory_suggestion_id,
-        )
+        ))
 
     @application.post("/tasks/{project}/{task_id}/advisory-reviews")
     def run_advisory_review(
@@ -1721,6 +1760,44 @@ app = create_app()
 
 def get_active_projects():
     return app.state.coordination.list_projects()
+
+
+# Browser forms opt in to Post/Redirect/Get with this hidden field. API clients
+# (desktop, scripts) never send it and keep receiving the JSON payload.
+_BROWSER_RESPONSE_MODE = "html"
+_BROWSER_FORM_FIELD = (
+    f'<input type="hidden" name="response_mode" value="{_BROWSER_RESPONSE_MODE}">'
+)
+_TASK_ANCHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _browser_redirect(response_mode, task_id, payload):
+    """Return ``payload`` unchanged unless a browser form asked for a redirect.
+
+    The target is always the local dashboard; only a validated task id is used
+    as a same-page fragment, so no client-supplied URL is ever followed.
+    """
+    if response_mode != _BROWSER_RESPONSE_MODE:
+        return payload
+    anchor = (
+        f"#task-{task_id}"
+        if isinstance(task_id, str) and _TASK_ANCHOR_ID.fullmatch(task_id)
+        else ""
+    )
+    return RedirectResponse(f"/{anchor}", status_code=303)
+
+
+def _workspace_task_id(coordination, project, workspace_id, response_mode):
+    if response_mode != _BROWSER_RESPONSE_MODE:
+        return None
+    try:
+        workspaces = coordination.list_workspaces(project)
+    except (ValueError, FileNotFoundError):
+        return None
+    return next(
+        (item.task_id for item in workspaces if item.workspace_id == workspace_id),
+        None,
+    )
 
 
 def _task_operation(
@@ -2322,6 +2399,7 @@ def _task_row(task, permissions=None):
         actions.append("resume")
     buttons = "".join(
         f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
+        f'{_BROWSER_FORM_FIELD}'
         f'<button type="submit">{html.escape(action.title())}</button></form>'
         for action in actions
     )
@@ -2350,6 +2428,7 @@ def _task_row(task, permissions=None):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/revalidate">'
+                f'{_BROWSER_FORM_FIELD}'
                 '<button type="submit">Revalidate</button></form>'
             )
         if (
@@ -2360,6 +2439,7 @@ def _task_row(task, permissions=None):
             buttons += (
                 f'<form method="post" action="/workspaces/{project}/'
                 f'{html.escape(str(workspace.get("workspace_id") or ""))}/snapshot">'
+                f'{_BROWSER_FORM_FIELD}'
                 '<button type="submit">Snapshot</button></form>'
             )
         if (
@@ -2369,7 +2449,7 @@ def _task_row(task, permissions=None):
         ):
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
-                f'{advisory_link}'
+                f'{_BROWSER_FORM_FIELD}{advisory_link}'
                 '<button type="submit">Accept</button></form>'
             )
         decisions = (
@@ -2381,7 +2461,7 @@ def _task_row(task, permissions=None):
                 continue
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/{action}">'
-                f'{advisory_link}'
+                f'{_BROWSER_FORM_FIELD}{advisory_link}'
                 '<input name="reason" maxlength="2000" required placeholder="Reason" '
                 f'value="{html.escape(str((fresh_advisory or {}).get("summary") or ""))}">'
                 f'<button type="submit">{action.title()}</button></form>'
@@ -2418,7 +2498,7 @@ def _task_row(task, permissions=None):
             '<button type="submit">Publish</button></form>'
         )
     return (
-        f'<tr><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
+        f'<tr id="task-{task_id}"><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a></td>'
         f"<td>{project}</td><td>{status}</td>"
         f"<td>{html.escape(str(task.get('selected_agent') or '-'))}<br>"
         f"<small>{html.escape(str(routing.get('mode') or task.get('routing_mode') or '-'))}: "
