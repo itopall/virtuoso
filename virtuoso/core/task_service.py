@@ -180,7 +180,7 @@ from .plan_service import PlanService, PLAN_EVENTS, InvalidPlanTransition
 from .plan_publish import PlanPublishService, PLAN_PUBLISH_EVENTS
 from .artifact_service import ArtifactService, ARTIFACT_EVENTS
 from .artifacts import ArtifactLimits, ArtifactValidationError
-from .delegation import DelegationLimits, DelegationValidationError
+from .delegation import DelegationLimits, DelegationTransitionError, DelegationValidationError
 from .delegation_service import DelegationService, DELEGATION_EVENTS
 from .observability import UsageCostRates
 from .observability_service import ObservabilityService, OBSERVABILITY_EVENTS
@@ -1424,8 +1424,8 @@ class CoordinationService:
     def decide_delegation(self,project_name,task_id,delegation_id,decision,*,principal,reason="",modified=None,allow_parent_agent=False):
         return self.delegation_service.decide(project_name,task_id,delegation_id,decision,principal=principal,reason=reason,modified=modified,allow_parent_agent=allow_parent_agent)
 
-    def continue_parent_with_delegation(self,project_name,task_id,delegation_id,artifact_ids,*,principal):
-        return self.delegation_service.continue_parent(project_name,task_id,delegation_id,artifact_ids,principal=principal)
+    def continue_parent_with_delegation(self,project_name,task_id,delegation_id,artifact_ids,*,principal,instruction=None,carry_source_snapshot=False):
+        return self.delegation_service.continue_parent(project_name,task_id,delegation_id,artifact_ids,principal=principal,instruction=instruction,carry_source_snapshot=carry_source_snapshot)
 
     def get_task_observability(self,project_name,task_id,*,principal,cursor=None,limit=50):
         return self.observability_service.task_view(project_name,task_id,principal=principal,cursor=cursor,limit=limit)
@@ -2493,6 +2493,24 @@ class CoordinationService:
             dependency_snapshots, composition_order = self.plan_service.dependency_context(
                 project.project_name, claimed.state
             )
+            carry_options = {}
+            try:
+                continuation = self.delegation_service.continuation_for_execution(
+                    project, claimed.state
+                )
+                carried = (
+                    self.delegation_service.verified_carry(
+                        project, claimed.state, continuation
+                    )
+                    if continuation is not None
+                    else None
+                )
+            except (DelegationTransitionError, OSError) as error:
+                raise WorkspaceError(
+                    str(error), error_type="continuation_snapshot_invalid"
+                ) from error
+            if carried is not None:
+                carry_options["carried_snapshot"] = carried
             workspace = manager.create_workspace(
                 project,
                 record.state.id,
@@ -2500,6 +2518,7 @@ class CoordinationService:
                 owner_supervisor_id=supervisor_id,
                 dependency_snapshots=dependency_snapshots,
                 composition_order=composition_order,
+                **carry_options,
             )
         except (WorkspaceError, InvalidPlanTransition) as error:
             error_type = getattr(error, "error_type", "dependency_not_ready")
@@ -2785,7 +2804,9 @@ class CoordinationService:
                 )
             changed_files = tuple(sorted(completed_workspace.changed_files))
             mutation_required = requires_workspace_mutation(required_capabilities)
-            if mutation_required and not changed_files:
+            # A continuation workspace starts from the carried prior-attempt
+            # snapshot; only this attempt's own delta proves new work.
+            if mutation_required and not _own_changed_files(completed_workspace):
                 return CompletionEvidence(
                     1,
                     bool(result.process_success),
@@ -3055,7 +3076,7 @@ class CoordinationService:
         if workspace.status.value != "completed":
             raise ValueError("Only completed workspaces can be validated")
         task = TaskStore(project).get_task(workspace.task_id).state
-        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+        if self._task_requires_workspace_mutation(project, task) and not _own_changed_files(workspace):
             raise ValueError("no_required_changes")
         dispatcher = self._dispatcher(project)
         dispatcher.emit(
@@ -3149,7 +3170,7 @@ class CoordinationService:
         if workspace.status.value != "completed":
             raise ValueError("Only completed workspaces can be revalidated")
         task = TaskStore(project).get_task(workspace.task_id).state
-        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+        if self._task_requires_workspace_mutation(project, task) and not _own_changed_files(workspace):
             raise InvalidReviewTransition("no_required_changes")
         _, review = self._review_context(project, workspace)
         if review.status not in {ReviewStatus.PENDING, ReviewStatus.IN_REVIEW}:
@@ -3238,7 +3259,7 @@ class CoordinationService:
         if self.workspace_manager is None:
             raise ValueError("Workspace manager is unavailable")
         task = TaskStore(project).get_task(workspace.task_id).state
-        if self._task_requires_workspace_mutation(project, task) and not workspace.changed_files:
+        if self._task_requires_workspace_mutation(project, task) and not _own_changed_files(workspace):
             raise InvalidReviewTransition("no_required_changes")
         validation, review = self._review_context(project, workspace)
         if not validation.allows_progression:
@@ -4584,3 +4605,10 @@ class CoordinationService:
                 name="vcs:coordination-snapshot",
             )
         return dispatcher
+
+
+def _own_changed_files(workspace) -> list:
+    """Changes made by this attempt itself (excludes a carried continuation snapshot)."""
+    if getattr(workspace, "carried_snapshot", None) is not None:
+        return list(workspace.delta_changed_files or [])
+    return list(workspace.changed_files)
