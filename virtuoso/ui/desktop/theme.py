@@ -52,16 +52,24 @@ QFrame#HeaderBar {
     padding: 6px 12px;
 }
 
-/* Stat Cards */
-QFrame.StatCard {
-    background-color: #161e2e;
+/* Stat Cards - Compact Single Card (No inner boxes) */
+QFrame#StatCard, QFrame.StatCard {
+    background-color: #111827;
     border: 1px solid #243047;
     border-radius: 8px;
-    padding: 12px;
+    padding: 10px 14px;
 }
 
-QFrame.StatCard:hover {
+QFrame#StatCard:hover, QFrame.StatCard:hover {
     border-color: #38bdf8;
+    background-color: #162238;
+}
+
+QFrame#StatCard QLabel, QFrame.StatCard QLabel {
+    border: none;
+    background: transparent;
+    padding: 0px;
+    margin: 0px;
 }
 
 QLabel.StatValue {

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -246,11 +247,49 @@ class VirtuosoMainWindow(QMainWindow):
         proj_view_layout.setContentsMargins(8, 8, 8, 8)
         proj_view_layout.setSpacing(6)
 
+        # Projects Sub-Toolbar / Drawer Controls
+        proj_toolbar = QHBoxLayout()
+        proj_toolbar.setContentsMargins(2, 0, 2, 2)
+        proj_toolbar.setSpacing(8)
+
+        lbl_proj_title = QLabel("<b>PROJE & İŞLEM ÇALIŞMA ALANI</b>", self)
+        lbl_proj_title.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        proj_toolbar.addWidget(lbl_proj_title)
+        proj_toolbar.addStretch()
+
+        self.btn_toggle_drawer = QPushButton("📋 Görev Detay Panelini Gizle ⮞", self)
+        self.btn_toggle_drawer.setCheckable(True)
+        self.btn_toggle_drawer.setChecked(True)
+        self.btn_toggle_drawer.setToolTip("Sağdaki görev detay ve operasyon panelini açıp kapatır")
+        self.btn_toggle_drawer.setStyleSheet("""
+            QPushButton {
+                background-color: #1e293b;
+                color: #38bdf8;
+                border: 1px solid #334155;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #334155;
+            }
+            QPushButton:checked {
+                background-color: #0c4a6e;
+                color: #7dd3fc;
+                border-color: #0284c7;
+            }
+        """)
+        self.btn_toggle_drawer.clicked.connect(self._toggle_details_drawer)
+        proj_toolbar.addWidget(self.btn_toggle_drawer)
+
+        proj_view_layout.addLayout(proj_toolbar)
+
         vertical_splitter = QSplitter(Qt.Vertical, self)
         vertical_splitter.setChildrenCollapsible(False)
 
         top_splitter = QSplitter(Qt.Horizontal, self)
-        top_splitter.setChildrenCollapsible(False)
+        top_splitter.setChildrenCollapsible(True)
 
         # --- Left Panel: Projects & Tasks Tree ---
         left_widget = QWidget(self)
@@ -261,7 +300,14 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.tree_widget = QTreeWidget(self)
         self.tree_widget.setHeaderLabels(["İsim / Görev", "Durum", "Ajan"])
-        self.tree_widget.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        tree_header = self.tree_widget.header()
+        tree_header.setStretchLastSection(False)
+        tree_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        tree_header.setSectionResizeMode(1, QHeaderView.Interactive)
+        tree_header.setSectionResizeMode(2, QHeaderView.Interactive)
+        tree_header.resizeSection(1, 80)
+        tree_header.resizeSection(2, 65)
+        self.tree_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tree_widget.itemSelectionChanged.connect(self._on_tree_selection_changed)
         left_layout.addWidget(self.tree_widget)
         top_splitter.addWidget(left_widget)
@@ -295,27 +341,62 @@ class VirtuosoMainWindow(QMainWindow):
 
         top_splitter.addWidget(self.center_tabs)
 
-        # --- Right Panel: Task Details & Live Agent Sessions & Decisions (Scrollable) ---
+        # --- Right Panel: Task Details & Live Agent Sessions & Decisions (Scrollable Drawer) ---
         right_widget = QWidget(self)
         self.right_widget = right_widget
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(4, 4, 8, 4)
         right_layout.setSpacing(8)
 
+        # Drawer Header with Close Button
+        drawer_bar = QHBoxLayout()
+        drawer_bar.setContentsMargins(0, 0, 0, 0)
+        lbl_drawer_header = QLabel("<b>GÖREV DETAYI & OPERASYON</b>", right_widget)
+        lbl_drawer_header.setStyleSheet("font-size: 11px; font-weight: bold; color: #94a3b8;")
+        drawer_bar.addWidget(lbl_drawer_header)
+        drawer_bar.addStretch()
+
+        btn_close_drawer = QPushButton("✕", right_widget)
+        btn_close_drawer.setToolTip("Detay Panelini Kapat")
+        btn_close_drawer.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                color: #94a3b8;
+                font-size: 13px;
+                font-weight: bold;
+                padding: 2px 6px;
+            }
+            QPushButton:hover {
+                color: #ef4444;
+            }
+        """)
+        btn_close_drawer.clicked.connect(lambda: self._toggle_details_drawer(False))
+        drawer_bar.addWidget(btn_close_drawer)
+        right_layout.addLayout(drawer_bar)
+
         detail_group = QGroupBox("GÖREV VE CANLI AJAN DETAYI", self)
         self.form_layout = QFormLayout(detail_group)
         self.form_layout.setSpacing(6)
+        self.form_layout.setContentsMargins(8, 8, 8, 8)
+        self.form_layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.form_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self.form_layout.setLabelAlignment(Qt.AlignLeft)
 
         self.lbl_session_mode = QLabel("● Salt Okunur İzleme (Gerçek PTY kapsam dışıdır)", self)
+        self.lbl_session_mode.setWordWrap(True)
         self.lbl_session_mode.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: bold;")
         self.lbl_task_id = QLabel("-", self)
+        self.lbl_task_id.setWordWrap(True)
         self.lbl_task_id.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_project = QLabel("-", self)
+        self.lbl_project.setWordWrap(True)
         self.lbl_project.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_status = QLabel("-", self)
         self.lbl_agent = QLabel("-", self)
         self.lbl_attempt = QLabel("-", self)
         self.lbl_run_id = QLabel("-", self)
+        self.lbl_run_id.setWordWrap(True)
         self.lbl_run_id.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_timestamps = QLabel("-", self)
         self.lbl_timestamps.setWordWrap(True)
@@ -349,28 +430,30 @@ class VirtuosoMainWindow(QMainWindow):
 
         right_layout.addWidget(detail_group)
 
-        # Operator Quick Jump Navigation Bar
+        # Operator Quick Jump Navigation (2x2 Responsive Grid instead of rigid row)
         nav_group = QGroupBox("GÖREV BAĞLANTILARI VE GEÇİŞ", self)
-        nav_layout = QHBoxLayout(nav_group)
+        nav_layout = QGridLayout(nav_group)
+        nav_layout.setContentsMargins(6, 6, 6, 6)
+        nav_layout.setSpacing(6)
 
         self.btn_nav_dag = QPushButton("📊 DAG", self)
         self.btn_nav_dag.clicked.connect(lambda: self.center_tabs.setCurrentIndex(0))
-        nav_layout.addWidget(self.btn_nav_dag)
+        nav_layout.addWidget(self.btn_nav_dag, 0, 0)
 
         self.btn_nav_session = QPushButton("🤖 Oturum", self)
         self.btn_nav_session.setEnabled(False)
         self.btn_nav_session.clicked.connect(self._jump_to_current_session)
-        nav_layout.addWidget(self.btn_nav_session)
+        nav_layout.addWidget(self.btn_nav_session, 0, 1)
 
         self.btn_nav_worktree = QPushButton("📁 Worktree", self)
         self.btn_nav_worktree.setEnabled(False)
         self.btn_nav_worktree.clicked.connect(self._jump_to_current_worktree)
-        nav_layout.addWidget(self.btn_nav_worktree)
+        nav_layout.addWidget(self.btn_nav_worktree, 1, 0)
 
         self.btn_nav_pr = QPushButton("🔀 PR & Review", self)
         self.btn_nav_pr.setEnabled(False)
         self.btn_nav_pr.clicked.connect(self._jump_to_current_pr)
-        nav_layout.addWidget(self.btn_nav_pr)
+        nav_layout.addWidget(self.btn_nav_pr, 1, 1)
 
         right_layout.addWidget(nav_group)
 
@@ -382,6 +465,7 @@ class VirtuosoMainWindow(QMainWindow):
         plan_layout.addWidget(self.lbl_plan_info)
 
         plan_btn_layout = QHBoxLayout()
+        plan_btn_layout.setSpacing(4)
         self.btn_approve_plan = QPushButton("Planı Onayla", self)
         self.btn_approve_plan.setEnabled(False)
         self.btn_approve_plan.setStyleSheet("QPushButton:enabled { background-color: #059669; color: white; font-weight: bold; }")
@@ -406,20 +490,21 @@ class VirtuosoMainWindow(QMainWindow):
         review_layout.addWidget(self.lbl_review_status)
 
         action_btns_layout = QHBoxLayout()
+        action_btns_layout.setSpacing(4)
         self.btn_accept = QPushButton("✓ Kabul Et", self)
-        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #059669; color: white; font-weight: bold; padding: 5px; }")
+        self.btn_accept.setStyleSheet("QPushButton:enabled { background-color: #059669; color: white; font-weight: bold; padding: 5px 4px; font-size: 11px; }")
         self.btn_accept.setEnabled(False)
         self.btn_accept.clicked.connect(self._accept_task)
         action_btns_layout.addWidget(self.btn_accept)
 
         self.btn_rework = QPushButton("↺ Rework", self)
-        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #d97706; color: white; font-weight: bold; padding: 5px; }")
+        self.btn_rework.setStyleSheet("QPushButton:enabled { background-color: #d97706; color: white; font-weight: bold; padding: 5px 4px; font-size: 11px; }")
         self.btn_rework.setEnabled(False)
         self.btn_rework.clicked.connect(self._request_rework)
         action_btns_layout.addWidget(self.btn_rework)
 
         self.btn_reject = QPushButton("✕ Reddet", self)
-        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc2626; color: white; padding: 5px; }")
+        self.btn_reject.setStyleSheet("QPushButton:enabled { background-color: #dc2626; color: white; padding: 5px 4px; font-size: 11px; }")
         self.btn_reject.setEnabled(False)
         self.btn_reject.clicked.connect(self._reject_task)
         action_btns_layout.addWidget(self.btn_reject)
@@ -428,7 +513,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.btn_publish = QPushButton("🚀 Yayınla... (Publish Modal)", self)
         self.btn_publish.setEnabled(False)
-        self.btn_publish.setStyleSheet("QPushButton:enabled { background-color: #1d4ed8; color: white; font-weight: bold; padding: 5px; }")
+        self.btn_publish.setStyleSheet("QPushButton:enabled { background-color: #1d4ed8; color: white; font-weight: bold; padding: 6px; }")
         self.btn_publish.clicked.connect(self._open_publish_dialog)
         review_layout.addWidget(self.btn_publish)
 
@@ -437,14 +522,21 @@ class VirtuosoMainWindow(QMainWindow):
 
         right_scroll = QScrollArea(self)
         right_scroll.setWidgetResizable(True)
-        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         right_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         right_scroll.setWidget(right_widget)
         self.right_scroll = right_scroll
         top_splitter.addWidget(right_scroll)
 
         self.top_splitter = top_splitter
-        top_splitter.setSizes([260, 680, 400])
+        top_splitter.setCollapsible(0, False)
+        top_splitter.setCollapsible(1, False)
+        top_splitter.setCollapsible(2, True)
+        top_splitter.setStretchFactor(0, 1)
+        top_splitter.setStretchFactor(1, 3)
+        top_splitter.setStretchFactor(2, 1)
+        top_splitter.setSizes([240, 600, 320])
 
         self.vertical_splitter = vertical_splitter
         vertical_splitter.addWidget(top_splitter)
@@ -522,6 +614,50 @@ class VirtuosoMainWindow(QMainWindow):
 
         root_layout.addWidget(content_area, 1)
 
+    def _toggle_details_drawer(self, visible: Optional[bool] = None) -> None:
+        """Toggle right details panel as an expandable/collapsible responsive drawer."""
+        if visible is None:
+            visible = not self.right_scroll.isVisible()
+
+        self.right_scroll.setVisible(visible)
+        if hasattr(self, "btn_toggle_drawer"):
+            self.btn_toggle_drawer.setChecked(visible)
+            if visible:
+                self.btn_toggle_drawer.setText("📋 Görev Detay Panelini Gizle ⮞")
+            else:
+                self.btn_toggle_drawer.setText("📋 Görev Detay Panelini Aç ⮜")
+        self._apply_responsive_splitter_sizes()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_splitter_sizes()
+
+    def _apply_responsive_splitter_sizes(self) -> None:
+        """Calculate and apply fluid, responsive splitter proportions without rigid clipping."""
+        if not hasattr(self, "top_splitter") or not hasattr(self, "right_scroll"):
+            return
+        w = self.top_splitter.width()
+        if w <= 100:
+            w = max(600, self.width() - 200)
+        if w <= 100:
+            return
+
+        if self.right_scroll.isVisible() and self.left_widget.isVisible():
+            left = max(180, int(w * 0.22))
+            right = max(260, int(w * 0.28))
+            center = max(280, w - left - right)
+            self.top_splitter.setSizes([left, center, right])
+        elif self.left_widget.isVisible() and not self.right_scroll.isVisible():
+            left = max(200, int(w * 0.25))
+            center = max(400, w - left)
+            self.top_splitter.setSizes([left, center, 0])
+        elif not self.left_widget.isVisible() and self.right_scroll.isVisible():
+            right = max(280, int(w * 0.32))
+            center = max(400, w - right)
+            self.top_splitter.setSizes([0, center, right])
+        else:
+            self.top_splitter.setSizes([0, w, 0])
+
     def _set_active_view(self, view_name: str) -> None:
         """Switch views via sidebar navigation with spacious dedicated layouts."""
         if view_name == "dashboard":
@@ -531,9 +667,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.btn_side_projects.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.left_widget.setVisible(True)
-            self.right_scroll.setVisible(True)
             self.bottom_widget.setVisible(True)
-            self.top_splitter.setSizes([260, 680, 400])
+            self._toggle_details_drawer(True)
             self.vertical_splitter.setSizes([520, 260])
         elif view_name == "workflows":
             self.btn_side_workflows.setChecked(True)
@@ -559,7 +694,7 @@ class VirtuosoMainWindow(QMainWindow):
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(True)
             self.bottom_widget.setVisible(False)
-            self.top_splitter.setSizes([0, 900, 380])
+            self._apply_responsive_splitter_sizes()
         elif view_name == "settings":
             self.btn_side_settings.setChecked(True)
             self.main_stack.setCurrentIndex(2)
@@ -1030,6 +1165,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_pr.setEnabled(True)
 
         if self.selected_project:
+            if not self.right_scroll.isVisible():
+                self._toggle_details_drawer(True)
             self._async_load_task_detail(self.selected_project, task_id)
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
@@ -1048,6 +1185,9 @@ class VirtuosoMainWindow(QMainWindow):
         task_id = data["task_id"]
         self.selected_project = project
         self.selected_task_id = task_id
+
+        if not self.right_scroll.isVisible():
+            self._toggle_details_drawer(True)
 
         self.dag_panel.select_node(task_id)
         self.sessions_panel.filter_by_task(task_id)

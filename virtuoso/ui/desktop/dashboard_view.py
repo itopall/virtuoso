@@ -20,37 +20,44 @@ from PySide6.QtWidgets import (
 
 
 class StatCard(QFrame):
-    """Modern streamlined metric card with clean typography and subtle borders."""
+    """Single compact metric card: Title + Value + Short description. No inner boxes."""
 
     def __init__(self, title: str, initial_value: str = "0", subtitle: str = "", border_color: str = "#243047", parent=None):
         super().__init__(parent)
+        self.setObjectName("StatCard")
         self.setProperty("class", "StatCard")
         self.setStyleSheet(f"""
-            QFrame {{
-                background-color: #131b2a;
+            QFrame#StatCard {{
+                background-color: #111827;
                 border: 1px solid {border_color};
                 border-radius: 8px;
             }}
-            QFrame:hover {{
+            QFrame#StatCard:hover {{
                 border-color: #38bdf8;
-                background-color: #162032;
+                background-color: #162238;
+            }}
+            QFrame#StatCard QLabel, QLabel {{
+                border: none;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
             }}
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(3)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(2)
 
         self.lbl_title = QLabel(title.upper(), self)
-        self.lbl_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: 0.5px;")
+        self.lbl_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: 0.5px; border: none; background: transparent;")
         layout.addWidget(self.lbl_title)
 
         self.lbl_value = QLabel(initial_value, self)
-        self.lbl_value.setStyleSheet("font-size: 24px; font-weight: 800; color: #f8fafc;")
+        self.lbl_value.setStyleSheet("font-size: 22px; font-weight: 800; color: #f8fafc; border: none; background: transparent;")
         layout.addWidget(self.lbl_value)
 
         self.lbl_subtitle = QLabel(subtitle, self)
-        self.lbl_subtitle.setStyleSheet("font-size: 11px; color: #64748b;")
+        self.lbl_subtitle.setStyleSheet("font-size: 11px; color: #64748b; border: none; background: transparent;")
         layout.addWidget(self.lbl_subtitle)
 
     def set_value(self, value: str, subtitle: Optional[str] = None) -> None:
