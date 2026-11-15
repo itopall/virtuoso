@@ -107,8 +107,9 @@ class LegacyTcpModeTests(unittest.TestCase):
         app = create_app(settings=_settings(web_legacy_tcp_principal=True), service=service)
         self.assertEqual(app.state.control_api_mode, "legacy_tcp")
         baseline = len(service.mock_calls)
-        response = TestClient(app, raise_server_exceptions=False).post("/tasks/demo/task_1/accept")
-        self.assertNotIn(response.status_code, (401, 403))
+        client = TestClient(app, base_url="http://127.0.0.1:8000", raise_server_exceptions=False)
+        response = client.post("/tasks/demo/task_1/accept")
+        self.assertNotIn(response.status_code, (400, 401, 403))
         self.assertGreater(len(service.mock_calls), baseline)
 
 
