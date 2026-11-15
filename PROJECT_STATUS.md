@@ -21,4 +21,4 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [x] M4: Tarayıcı modunda okunur HTML hata sayfası (HTML route veya `response_mode=html`; API JSON kalır)
 - [x] V1: TCP Web API için Host + Origin koruması (CSRF / DNS rebinding; `virtuoso/gateways/browser_guard.py`)
 - [x] V1: Redaksiyon boşlukları (çıplak Telegram token, `Authorization: Basic`, PEM blokları, boşluklu tırnaklı değerler)
-- [ ] V1: Kullanıcı düzeyinde Ubuntu kurulum/yükseltme betiği (venv + systemd --user + .desktop, veriyi yerinde korur)
+- [x] V1: Kullanıcı düzeyinde Ubuntu kurulum/yükseltme betiği (venv + systemd --user + .desktop, veriyi yerinde korur)

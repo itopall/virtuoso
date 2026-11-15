@@ -18,6 +18,38 @@ Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kur
 
 ## 2. Kurulum Adımları
 
+### 2a. Kullanıcı düzeyinde kurulum (V1, önerilen)
+
+`scripts/install_desktop_user.py` root gerektirmez ve her şeyi kullanıcının ev dizinine kurar:
+
+| Yol | İçerik |
+|---|---|
+| `~/.local/share/virtuoso/releases/<commit>/` | `git archive` ile alınmış uygulama + sürüme özel venv |
+| `~/.local/share/virtuoso/current`, `previous` | Etkin ve bir önceki sürüm (atomik symlink) |
+| `~/.local/share/virtuoso/backups/` | Her kurulum/yükseltme/geri almadan önce projeler arşivi + SHA-256 manifesti |
+| `~/.config/virtuoso/virtuoso.env` | `0600`; ilk kurulumda bir kez yazılır, sonra asla üzerine yazılmaz |
+| `~/.config/systemd/user/virtuoso.service` | Supervisor + Web (`run_pilot_service.py`), `UMask=0077` |
+| `~/.local/share/applications/virtuoso-desktop.desktop` | Uygulama menüsü girdisi |
+
+```bash
+sudo apt-get install -y python3-venv git libxcb-cursor0 libegl1 bubblewrap
+python3 scripts/install_desktop_user.py check
+# İlk kurulum; mevcut veri kökü yerinde kullanılır (taşınmaz, kopyalanmaz):
+python3 scripts/install_desktop_user.py install --projects-root /path/to/projects --enable --start
+# Yükseltme (yeni commit'e geçtikten sonra), geri alma, kaldırma:
+python3 scripts/install_desktop_user.py install --start
+python3 scripts/install_desktop_user.py rollback --start
+python3 scripts/install_desktop_user.py uninstall --yes
+```
+
+- Veri güvenliği: kurulum projeler kökünü arşivler ve hash'ler, sürüm değişiminden sonra yeniden hash'ler; herhangi bir fark varsa servis başlatılmadan durur ve `current` eski sürüme döner. `uninstall` yalnızca kurulu kodu, unit'i ve başlatıcıyı siler; projeler, yedekler ve env dosyası kalır.
+- Ajan CLI'ları (`claude`, `codex`, `agy`) kurulum anındaki `PATH`'ten bulunur ve env dosyasına `PATH` / `VIRTUOSO_AGENT_PATH` olarak yazılır. CLI'ları sonradan başka yere kurarsanız env dosyasını elle güncelleyin.
+- Güvenlik notu: tarayıcı Unix socket kullanamadığı için servis `127.0.0.1` üzerinde kimlik doğrulamasız TCP modunda çalışır. Host/Origin koruması diğer web sitelerini engeller, ancak aynı makinedeki herhangi bir yerel süreç API'yi çağırabilir. Çok kullanıcılı makinelerde kullanmayın.
+- Aynı veri köküne karşı geliştirici sunucusunu (`./start_system.sh`) ve kurulu servisi aynı anda çalıştırmayın.
+- Sorun giderme: `systemctl --user status virtuoso`, `journalctl --user -u virtuoso`.
+
+### 2b. Geliştirici kurulumu
+
 Temiz bir ortamda:
 
 ```bash
