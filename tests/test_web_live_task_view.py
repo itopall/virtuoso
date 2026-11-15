@@ -147,11 +147,15 @@ class WebLiveTaskViewTests(unittest.TestCase):
             f"/tasks/demo/{submission.task_id}/live"
         )
         self.assertEqual(denied.status_code, 403)
-        self.assertEqual(denied.headers["content-type"], "application/json")
+        self.assertTrue(denied.headers["content-type"].startswith("text/html"))
+        self.assertIn("403 · Yetki yok", denied.text)
+        self.assertNotIn("=== Attempt", denied.text)
 
     def test_unknown_task_is_404(self):
         response = self.client().get("/tasks/demo/task_missing/live")
         self.assertEqual(response.status_code, 404)
+        self.assertTrue(response.headers["content-type"].startswith("text/html"))
+        self.assertIn('<a href="/#task-task_missing">', response.text)
 
 
 class RedactionCoverageTests(unittest.TestCase):

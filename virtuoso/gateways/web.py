@@ -6,6 +6,11 @@ import re
 from typing import Iterable, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.exception_handlers import (
+    http_exception_handler, request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import (
     HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse,
 )
@@ -15,6 +20,7 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
 from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace_mutation
 from virtuoso.core.models import TaskStatus
+from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
@@ -70,14 +76,33 @@ def create_app(
     application.state.control_api_mode = auth_mode
     application.state.control_api_operator_uids = tuple(operator_uids)
 
+    # Browser requests (an HTML route, or a form that sent response_mode=html)
+    # get a readable, escaped error page; every other caller keeps the JSON body.
+    @application.exception_handler(StarletteHTTPException)
+    async def http_error_handler(request, error):
+        if error.status_code < 500 and await _is_browser_request(request):
+            return _browser_error_page(
+                request, error.status_code, error.detail, headers=error.headers,
+            )
+        return await http_exception_handler(request, error)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error_handler(request, error):
+        if await _is_browser_request(request):
+            return _browser_error_page(request, 422, _validation_summary(error))
+        return await request_validation_exception_handler(request, error)
+
     @application.exception_handler(AuthorizationDenied)
-    async def authorization_denied_handler(_, __):
-        return JSONResponse(
-            status_code=403, content={"detail": "Bu işlem için yetkiniz yok."}
-        )
+    async def authorization_denied_handler(request, __):
+        detail = "Bu işlem için yetkiniz yok."
+        if await _is_browser_request(request):
+            return _browser_error_page(request, 403, detail)
+        return JSONResponse(status_code=403, content={"detail": detail})
 
     @application.exception_handler(PolicyDenied)
-    async def policy_denied_handler(_, error):
+    async def policy_denied_handler(request, error):
+        if await _is_browser_request(request):
+            return _browser_error_page(request, 409, error.decision.reason)
         return JSONResponse(status_code=409,content={"detail":error.decision.reason,"policy":error.decision.to_dict()})
 
     @application.get("/", response_class=HTMLResponse)
@@ -1832,6 +1857,68 @@ _BROWSER_FORM_FIELD = (
     f'<input type="hidden" name="response_mode" value="{_BROWSER_RESPONSE_MODE}">'
 )
 _TASK_ANCHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_FORM_CONTENT_TYPES = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
+_ERROR_DETAIL_LIMIT = 2000
+_ERROR_TITLES = {
+    400: "Geçersiz istek",
+    403: "Yetki yok",
+    404: "Bulunamadı",
+    405: "Bu işlem bu adreste desteklenmiyor",
+    409: "İşlem şu anda yapılamıyor",
+    413: "Dosya çok büyük",
+    422: "Eksik veya geçersiz form alanı",
+}
+_ERROR_REDACTOR = ConservativeContextRedactor()
+
+
+async def _is_browser_request(request) -> bool:
+    """True for an HTML page route, or a form that opted in with response_mode=html."""
+    route = request.scope.get("route")
+    if getattr(route, "response_class", None) is HTMLResponse:
+        return True
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in _FORM_CONTENT_TYPES:
+        return False
+    try:
+        # The route already parsed the body; Starlette returns the cached form.
+        form = await request.form()
+    except Exception:  # unreadable body: keep the unchanged JSON contract
+        return False
+    return form.get("response_mode") == _BROWSER_RESPONSE_MODE
+
+
+def _validation_summary(error) -> str:
+    fields = sorted({
+        str(item.get("loc", ())[-1]) for item in error.errors() if item.get("loc")
+    })
+    return "Kontrol edilecek alanlar: " + (", ".join(fields) or "bilinmiyor")
+
+
+def _browser_error_page(request, status_code, detail, *, headers=None) -> HTMLResponse:
+    """Escaped, redacted error page that leads back to the dashboard."""
+    if not isinstance(detail, str):
+        detail = json.dumps(detail, ensure_ascii=False, default=str)
+    message = _ERROR_REDACTOR.redact_text(detail or "", max_chars=_ERROR_DETAIL_LIMIT)
+    title = _ERROR_TITLES.get(status_code, "İstek tamamlanamadı")
+    links = ['<a href="/">Kontrol Merkezine dön</a>']
+    task_id = request.path_params.get("task_id")
+    if isinstance(task_id, str) and _TASK_ANCHOR_ID.fullmatch(task_id):
+        links.append(f'<a href="/#task-{task_id}">Görev satırına git</a>')
+    page = (
+        '<!doctype html><html lang="tr"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width">'
+        f"<title>{status_code} · {html.escape(title)}</title>"
+        "<style>body{font-family:system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;"
+        "background:#0b1020;color:#eef2ff}a{color:#7dd3fc;margin-right:1.2rem}"
+        ".detail{border-left:5px solid #f87171;background:#172033;padding:.8rem 1rem;"
+        "white-space:pre-wrap;word-break:break-word}</style></head><body>"
+        f"<h1>{status_code} · {html.escape(title)}</h1>"
+        f'<p class="detail">{html.escape(message)}</p>'
+        f'<p>{"".join(links)}</p></body></html>'
+    )
+    response_headers = dict(headers or {})
+    response_headers["Cache-Control"] = "no-store"
+    return HTMLResponse(page, status_code=status_code, headers=response_headers)
 
 
 def _browser_redirect(response_mode, task_id, payload, *, publish_id=None):

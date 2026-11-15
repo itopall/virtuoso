@@ -55,6 +55,14 @@ class WebPublishFlowTests(unittest.TestCase):
         self.assertNotIn("location", response.headers)
         self.assertEqual(response.headers["content-type"], "application/json")
 
+    def assertBrowserError(self, response, status):
+        """Browser-mode errors keep their status but render an escaped HTML page."""
+        self.assertEqual(response.status_code, status, response.text)
+        self.assertNotIn("location", response.headers)
+        self.assertTrue(response.headers["content-type"].startswith("text/html"))
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertIn('<a href="/">Kontrol Merkezine dön</a>', response.text)
+
     def propose(self, client, task_id):
         response = client.post(f"/tasks/demo/{task_id}/publishes", data=HTML, follow_redirects=False)
         publish_id = self.publish_record(task_id)["publish_id"]
@@ -134,24 +142,25 @@ class WebPublishFlowTests(unittest.TestCase):
         self.assertIn(">Run/Re-run Preflight</button>", page)
         for action in ("authorize", "publish"):
             with self.subTest(action=action):
-                self.assertJsonError(client.post(
+                self.assertBrowserError(client.post(
                     f"/publishes/demo/{submission.task_id}/{publish_id}/{action}",
                     data=HTML, follow_redirects=False,
                 ), 409)
         self.assertEqual(self.head(), target)
 
-    def test_invalid_transitions_stay_409_json(self):
+    def test_invalid_transitions_show_409_page_and_api_stays_json(self):
         submission, _, _, _ = self.accepted()
         client = self.client()
         publish_id = self.propose(client, submission.task_id)
         base = f"/publishes/demo/{submission.task_id}/{publish_id}"
         for action in ("authorize", "publish"):
             with self.subTest(action=action):
-                self.assertJsonError(client.post(f"{base}/{action}", data=HTML, follow_redirects=False), 409)
+                self.assertBrowserError(client.post(f"{base}/{action}", data=HTML, follow_redirects=False), 409)
+        self.assertJsonError(client.post(f"{base}/publish", follow_redirects=False), 409)
         self.assertEqual(self.publish_record(submission.task_id)["status"], "proposed")
         client.post(f"{base}/preflight", data=HTML, follow_redirects=False)
         client.post(f"{base}/authorize", data=HTML, follow_redirects=False)
-        self.assertJsonError(client.post(f"{base}/cancel", data=HTML, follow_redirects=False), 409)
+        self.assertBrowserError(client.post(f"{base}/cancel", data=HTML, follow_redirects=False), 409)
         self.assertEqual(self.publish_record(submission.task_id)["status"], "authorized")
         self.assertEqual(self.head(), self.initial)
 
@@ -173,7 +182,7 @@ class WebPublishFlowTests(unittest.TestCase):
         self.assertNotEqual(again, publish_id)
         self.assertEqual(self.publish_record(submission.task_id)["status"], "proposed")
 
-    def test_unauthorized_publish_actions_are_403_json(self):
+    def test_unauthorized_publish_actions_show_403_page_and_api_stays_json(self):
         submission, _, _, _ = self.accepted()
         task_id = submission.task_id
         publish_id = self.propose(self.client(), task_id)
@@ -197,12 +206,13 @@ class WebPublishFlowTests(unittest.TestCase):
         page = client.get("/").text
         self.assertNotIn(">Authorize</button>", page)
         self.assertNotIn(">Publish</button>", page)
-        self.assertJsonError(client.post(f"/tasks/demo/{task_id}/publishes", data=HTML, follow_redirects=False), 403)
+        self.assertBrowserError(client.post(f"/tasks/demo/{task_id}/publishes", data=HTML, follow_redirects=False), 403)
         for action in ("preflight", "authorize", "publish", "cancel"):
             with self.subTest(action=action):
-                self.assertJsonError(client.post(
+                self.assertBrowserError(client.post(
                     f"/publishes/demo/{task_id}/{publish_id}/{action}", data=HTML, follow_redirects=False
                 ), 403)
+        self.assertJsonError(client.post(f"/publishes/demo/{task_id}/{publish_id}/publish"), 403)
         self.assertEqual(self.publish_record(task_id)["status"], "ready")
         self.assertEqual(self.head(), self.initial)
 
