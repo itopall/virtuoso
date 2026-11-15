@@ -1,18 +1,19 @@
 """Codex CLI adapter."""
 
 import re
-import shutil
 from pathlib import Path
 from typing import List
 
 from virtuoso.core.models import WorkspaceAccessPolicy
 
 from .base import AgentCapability, BaseAgentAdapter
+from .environment import AgentEnvironmentError
 
 
 class CodexAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "codex:sandbox+approval-never"
+    credential_kind = "codex"
 
     _version_pattern = re.compile(r"^codex-cli (\d+)\.(\d+)\.(\d+)$")
     _root_help_contract = (
@@ -32,7 +33,11 @@ class CodexAdapter(BaseAgentAdapter):
 
     def detect(self) -> AgentCapability:
         """Verify the exact non-interactive sandbox contract before execution."""
-        executable = shutil.which(self.executable_name)
+        try:
+            environment, _ = self.agent_environment(include_credentials=False)
+        except AgentEnvironmentError as error:
+            return self._environment_unavailable(error)
+        executable = self._which(environment)
         if not executable:
             return AgentCapability(
                 False,
@@ -94,7 +99,7 @@ class CodexAdapter(BaseAgentAdapter):
         )
 
     def _probe(self, executable: str, *arguments: str):
-        return self.process_runner.run(
+        return self._run_agent_process(
             [executable, *arguments],
             actor=f"{self.key}:contract-probe",
             timeout_seconds=10,

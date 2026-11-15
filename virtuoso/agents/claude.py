@@ -15,6 +15,7 @@ class ClaudeAdapter(BaseAgentAdapter):
     )
     bounded_workspace_write_supported = True
     workspace_access_contract = "claude:sandbox+permission-mode"
+    credential_kind = "claude"
 
     def build_command(
         self,
