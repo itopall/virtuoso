@@ -15,4 +15,6 @@ from virtuoso.gateways.web import create_app as _create_app
 def legacy_create_app(*, settings=None, service=None):
     settings = settings or Settings.from_environment()
     legacy = dataclasses.replace(settings, web_legacy_tcp_principal=True)
-    return _create_app(settings=legacy, service=service)
+    # Starlette's TestClient sends ``Host: testserver``; trust it explicitly so
+    # route tests pass the browser guard (tested in test_web_browser_guard.py).
+    return _create_app(settings=legacy, service=service, trusted_hosts=("testserver",))

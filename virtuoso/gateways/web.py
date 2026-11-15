@@ -3,7 +3,7 @@
 import html
 import json
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import (
@@ -28,6 +28,7 @@ from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 from virtuoso.gateways.identity import ConfiguredWebPrincipalResolver
+from virtuoso.gateways.browser_guard import BrowserOriginGuardMiddleware
 from virtuoso.gateways.peer_gate import ControlAPIAuthMiddleware
 
 
@@ -35,7 +36,14 @@ def create_app(
     *,
     settings: Optional[Settings] = None,
     service: Optional[CoordinationService] = None,
+    trusted_hosts: Iterable[str] = (),
 ) -> FastAPI:
+    """Build the Web app.
+
+    ``trusted_hosts`` adds Host names the browser guard accepts besides the
+    loopback names and the configured bind host (tests use Starlette's
+    ``testserver``); production callers pass nothing.
+    """
     selected_settings = settings or Settings.from_environment()
     coordination = service or create_service(selected_settings)
     application = FastAPI(title="Virtuoso Control Center")
@@ -49,6 +57,13 @@ def create_app(
     # admitted: a kernel-proven operator UID, or the explicit legacy TCP mode.
     auth_mode = selected_settings.control_api_auth_mode
     operator_uids = selected_settings.web_allowed_peer_uids if auth_mode == "unix" else ()
+    # Inner layer (added first): requests the auth middleware admitted over TCP,
+    # the only way a browser reaches the API, must name a trusted Host and must
+    # not be cross-site writes. Unix peers pass through.
+    application.add_middleware(
+        BrowserOriginGuardMiddleware,
+        trusted_hosts=(selected_settings.web_host, *trusted_hosts),
+    )
     application.add_middleware(
         ControlAPIAuthMiddleware, mode=auth_mode, operator_uids=operator_uids
     )
