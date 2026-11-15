@@ -41,6 +41,7 @@ from .sessions_view import SessionsPanel
 from .settings_view import SettingsView
 from .theme import DARK_THEME_QSS
 from .worker import AsyncWorker
+from .workflows_view import WorkflowsView
 from .worktree_view import WorktreePanel
 
 
@@ -315,10 +316,14 @@ class VirtuosoMainWindow(QMainWindow):
         # --- Center Panel: Unified Multi-View Tabs (DAG, Sessions, Worktrees, PR Reviews) ---
         self.center_tabs = QTabWidget(self)
 
-        # Tab 0: Visual DAG (M1b)
+        # Tab 0: Visual DAG / Interactive Workflow Canvas (M1b / V2)
         self.dag_panel = DagPanel(self)
         self.dag_panel.task_selected.connect(self._on_jump_to_task)
-        self.center_tabs.addTab(self.dag_panel, "📊 Görsel DAG")
+        self.dag_panel.refresh_requested.connect(self.refresh_all)
+        self.workflows_view = WorkflowsView(self.dag_panel, self)
+        self.workflows_view.approve_plan_requested.connect(self._approve_plan)
+        self.workflows_view.replan_requested.connect(self._request_replan)
+        self.center_tabs.addTab(self.workflows_view, "⚡ İş Akışları (DAG)")
 
         # Tab 1: Agent Sessions (M2)
         self.sessions_panel = SessionsPanel(self)
@@ -848,6 +853,195 @@ class VirtuosoMainWindow(QMainWindow):
         worker.signals.error.connect(lambda msg, trace: self._handle_fetch_error(msg, silent))
         self.thread_pool.start(worker)
 
+    def _build_orchestration_graph(
+        self,
+        selected_project: Optional[str],
+        dag_data: Optional[Dict[str, Any]],
+        tasks_cache: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Construct a complete, real-time orchestration graph combining plans, canonical tasks, and delegations."""
+        if not selected_project:
+            return {"project": None, "nodes": [], "edges": [], "empty": True}
+
+        # Index tasks by id for fast lookup
+        task_lookup: Dict[str, Dict[str, Any]] = {}
+        project_tasks: List[Dict[str, Any]] = []
+        for t in tasks_cache:
+            st = t.get("state", t)
+            proj = st.get("project")
+            if proj == selected_project:
+                tid = st.get("id")
+                if tid:
+                    task_lookup[tid] = t
+                    project_tasks.append(t)
+
+        nodes: List[Dict[str, Any]] = []
+        edges: List[Dict[str, Any]] = []
+        node_ids: Set[str] = set()
+
+        raw_nodes = (dag_data.get("nodes") or []) if dag_data else []
+        raw_edges = (dag_data.get("edges") or []) if dag_data else []
+
+        if raw_nodes:
+            for n in raw_nodes:
+                nid = str(n.get("planned_task_id") or n.get("node_id") or n.get("task_id"))
+                linked_id = str(n.get("linked_task_id") or n.get("task_id") or nid)
+                node_ids.add(nid)
+                node_ids.add(linked_id)
+
+                # Match with live task
+                live_task = task_lookup.get(linked_id) or task_lookup.get(nid)
+                live_st = live_task.get("state", live_task) if live_task else {}
+
+                status = live_st.get("status") or n.get("derived_status") or n.get("status") or "queued"
+                agent = live_st.get("agent") or live_st.get("selected_agent") or live_st.get("requested_agent") or n.get("agent") or "-"
+                attempt = live_st.get("attempt") if live_st.get("attempt") is not None else n.get("current_attempt", n.get("attempt", 0))
+
+                val_data = (live_task.get("validation") if live_task else None) or n.get("validation")
+                val_status = "-"
+                if isinstance(val_data, dict):
+                    val_status = val_data.get("status") or "-"
+                elif isinstance(val_data, str):
+                    val_status = val_data
+                elif live_task and live_task.get("validation_status"):
+                    val_status = str(live_task.get("validation_status"))
+
+                delegations = (live_task.get("delegations") if live_task else None) or n.get("delegations") or []
+                category = live_st.get("task_category") or n.get("category") or "primary_task"
+
+                node_entry = {
+                    **n,
+                    "planned_task_id": nid,
+                    "node_id": nid,
+                    "task_id": linked_id,
+                    "linked_task_id": linked_id,
+                    "title": live_st.get("title") or n.get("title") or n.get("node_key") or nid,
+                    "status": status,
+                    "derived_status": status,
+                    "agent": agent,
+                    "attempt": attempt,
+                    "current_attempt": attempt,
+                    "validation": val_data,
+                    "validation_status": val_status,
+                    "delegations": delegations,
+                    "category": category,
+                }
+                nodes.append(node_entry)
+
+            for e in raw_edges:
+                edges.append({
+                    "prerequisite": str(e.get("prerequisite") or e.get("from_node")),
+                    "dependent": str(e.get("dependent") or e.get("to_node")),
+                    "type": str(e.get("type") or "completion"),
+                })
+        else:
+            # Build directly from canonical tasks in this project
+            for t in project_tasks:
+                st = t.get("state", t)
+                tid = str(st.get("id"))
+                node_ids.add(tid)
+
+                val_data = t.get("validation")
+                val_status = "-"
+                if isinstance(val_data, dict):
+                    val_status = val_data.get("status") or "-"
+                elif isinstance(val_data, str):
+                    val_status = val_data
+                elif t.get("validation_status"):
+                    val_status = str(t.get("validation_status"))
+
+                delegations = t.get("delegations") or []
+
+                task_status = t.get("status") or st.get("status") or "queued"
+                task_agent = t.get("agent") or st.get("agent") or st.get("requested_agent") or "-"
+                task_attempt = t.get("attempt") if t.get("attempt") is not None else st.get("attempt", 0)
+
+                nodes.append({
+                    "planned_task_id": tid,
+                    "node_id": tid,
+                    "task_id": tid,
+                    "linked_task_id": tid,
+                    "title": st.get("title") or tid,
+                    "status": task_status,
+                    "derived_status": task_status,
+                    "agent": task_agent,
+                    "attempt": task_attempt,
+                    "current_attempt": task_attempt,
+                    "validation": val_data,
+                    "validation_status": val_status,
+                    "delegations": delegations,
+                    "category": st.get("task_category", "primary_task"),
+                })
+
+                # Parent-child dependency edges
+                parent_id = st.get("parent_task_id")
+                if parent_id:
+                    edges.append({
+                        "prerequisite": str(parent_id),
+                        "dependent": tid,
+                        "type": "parent",
+                    })
+
+                # Explicit task dependencies if present
+                for dep in st.get("dependencies") or []:
+                    edges.append({
+                        "prerequisite": str(dep),
+                        "dependent": tid,
+                        "type": "completion",
+                    })
+
+                # Delegated tasks connections
+                for d in delegations:
+                    spec = d.get("specialist_task") or d.get("link") or {}
+                    dtid = spec.get("id") or spec.get("delegated_task_id") or d.get("delegated_task_id")
+                    if dtid:
+                        edges.append({
+                            "prerequisite": tid,
+                            "dependent": str(dtid),
+                            "type": "delegation",
+                        })
+
+        # Missing nodes detection
+        missing_nodes = []
+        for e in edges:
+            pre = e.get("prerequisite")
+            dep = e.get("dependent")
+            if pre and pre not in node_ids and pre not in missing_nodes:
+                missing_nodes.append(pre)
+            if dep and dep not in node_ids and dep not in missing_nodes:
+                missing_nodes.append(dep)
+
+        # Cycle detection using Kahn's algorithm
+        in_degree = {nid: 0 for nid in node_ids}
+        adj = {nid: [] for nid in node_ids}
+        for e in edges:
+            pre = e.get("prerequisite")
+            dep = e.get("dependent")
+            if pre in adj and dep in in_degree:
+                adj[pre].append(dep)
+                in_degree[dep] += 1
+
+        queue = [nid for nid, deg in in_degree.items() if deg == 0]
+        visited_count = 0
+        while queue:
+            curr = queue.pop(0)
+            visited_count += 1
+            for neighbor in adj.get(curr, []):
+                in_degree[neighbor] -= 1
+                if in_degree[neighbor] == 0:
+                    queue.append(neighbor)
+
+        has_cycle = visited_count < len(node_ids)
+
+        return {
+            "project": selected_project,
+            "nodes": nodes,
+            "edges": edges,
+            "has_cycle": has_cycle,
+            "missing_nodes": missing_nodes,
+            "empty": len(nodes) == 0,
+        }
+
     def _handle_fetch_success(self, result: tuple, silent: bool) -> None:
         self._fetch_in_progress = False
         health = result[0]
@@ -921,27 +1115,26 @@ class VirtuosoMainWindow(QMainWindow):
             self.project_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.project_combo.blockSignals(False)
 
-        # Update DAG view with new graph data
-        if dag_data:
+        # Update DAG view with rich orchestration graph
+        if dag_data and dag_data.get("error"):
             self.dag_panel.set_graph_data(dag_data)
-            if dag_data.get("error"):
-                self.status_bar.showMessage(f"DAG Hatası: {dag_data['error']}", 5000)
-        elif self.selected_project:
-            nodes = []
-            for t in self.tasks_cache:
-                st = t.get("state", t)
-                if st.get("project") == self.selected_project:
-                    nodes.append({
-                        "node_id": st.get("id"),
-                        "task_id": st.get("id"),
-                        "title": st.get("id"),
-                        "derived_status": st.get("status"),
-                        "agent": st.get("agent") or st.get("requested_agent"),
-                        "attempt": st.get("attempt", 0),
-                    })
-            self.dag_panel.set_graph_data({"nodes": nodes, "edges": []})
+            self.status_bar.showMessage(f"DAG Hatası: {dag_data['error']}", 5000)
         else:
-            self.dag_panel.set_graph_data({"nodes": [], "edges": []})
+            unified_graph = self._build_orchestration_graph(self.selected_project, dag_data, self.tasks_cache)
+            self.dag_panel.set_graph_data(unified_graph)
+
+        # Update WorkflowsView plan actions
+        can_approve = False
+        can_replan = False
+        goal_text = f"Proje: {self.selected_project or 'Seçilmedi'}"
+        if dag_data and not dag_data.get("error"):
+            gid = dag_data.get("goal_id")
+            if gid:
+                goal_text = f"Hedef: {gid}"
+                can_approve = bool(self.btn_approve_plan.isEnabled())
+                can_replan = bool(self.btn_replan.isEnabled())
+        if hasattr(self, "workflows_view"):
+            self.workflows_view.set_plan_actions_enabled(can_approve, can_replan, goal_text)
 
         self._populate_tree()
 
@@ -1137,7 +1330,10 @@ class VirtuosoMainWindow(QMainWindow):
     def _on_jump_to_task(self, task_id: str) -> None:
         """Universal synchronization across Tree, DAG, Sessions, Worktrees, PRs, and Details."""
         self.selected_task_id = task_id
-        self._set_active_view("projects")
+        in_workflows_view = bool(
+            (hasattr(self, "btn_side_workflows") and self.btn_side_workflows.isChecked())
+            or (hasattr(self, "center_tabs") and self.center_tabs.currentIndex() == 0 and not self.left_widget.isVisible())
+        )
 
         found_project = None
         for i in range(self.tree_widget.topLevelItemCount()):
@@ -1155,6 +1351,9 @@ class VirtuosoMainWindow(QMainWindow):
             if found_project:
                 break
 
+        if not in_workflows_view:
+            self._set_active_view("projects")
+
         self.dag_panel.select_node(task_id)
         self.sessions_panel.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
@@ -1165,8 +1364,13 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_pr.setEnabled(True)
 
         if self.selected_project:
-            if not self.right_scroll.isVisible():
-                self._toggle_details_drawer(True)
+            if in_workflows_view:
+                self.right_scroll.setVisible(True)
+                w = self.width()
+                self.top_splitter.setSizes([0, max(400, w - 380), 380])
+            else:
+                if not self.right_scroll.isVisible():
+                    self._toggle_details_drawer(True)
             self._async_load_task_detail(self.selected_project, task_id)
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
