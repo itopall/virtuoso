@@ -1213,7 +1213,7 @@ class AgentsView(QWidget):
     task_selected = Signal(str)
     refresh_requested = Signal()
 
-    def __init__(self, sessions_panel: QWidget, api_client=None, parent=None) -> None:
+    def __init__(self, sessions_panel: QWidget, api_client=None, parent=None, auto_probe: bool = True) -> None:
         super().__init__(parent)
         self.sessions_panel = sessions_panel
         self.api_client = api_client
@@ -1225,7 +1225,8 @@ class AgentsView(QWidget):
         self.routing_decisions: List[Dict[str, Any]] = []
 
         self._init_ui()
-        self.refresh_telemetry(silent=True)
+        if auto_probe:
+            self.refresh_telemetry(silent=True)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)

@@ -11,8 +11,14 @@ Verifies:
 8. Panels have clear toggle controls and state indicators.
 """
 
+import os
 import unittest
 from unittest.mock import MagicMock
+
+# Force offscreen Qt platform plugin in headless environments
+if not os.environ.get("QT_QPA_PLATFORM"):
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -55,6 +61,9 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
         self.mock_client.get_task.return_value = self.mock_client.list_tasks.return_value[0]
         self.mock_client.get_task_logs.return_value = {"content": "sample log output"}
         self.mock_client.get_workspace_diff.return_value = ""
+
+    def tearDown(self):
+        self.app.processEvents()
 
     def test_default_panel_visibility_states(self):
         """Right drawer and bottom logs must be closed by default; left panel visible."""
@@ -223,23 +232,27 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             "past_quota_event": "Geçmiş kayıt: 2026-11-15 20:17 quota hatası oluştu",
         })
 
-        for test_w in [260, 300, 340, 420]:
-            card.resize(test_w, 550)
+        try:
             card.show()
-            self.app.processEvents()
+            for test_w in [260, 300, 340, 420]:
+                card.resize(test_w, 550)
+                self.app.processEvents()
 
-            labels = [c for c in card.findChildren(QLabel) if c.text() and c.isVisible()]
-            overlaps = []
-            for i in range(len(labels)):
-                for j in range(i + 1, len(labels)):
-                    l1, l2 = labels[i], labels[j]
-                    r1 = l1.geometry()
-                    r2 = l2.geometry()
-                    if r1.intersects(r2):
-                        overlaps.append((l1.text(), l2.text(), r1, r2))
+                labels = [c for c in card.findChildren(QLabel) if c.text() and c.isVisible()]
+                overlaps = []
+                for i in range(len(labels)):
+                    for j in range(i + 1, len(labels)):
+                        l1, l2 = labels[i], labels[j]
+                        r1 = l1.geometry()
+                        r2 = l2.geometry()
+                        if r1.intersects(r2):
+                            overlaps.append((l1.text(), l2.text(), r1, r2))
 
-            self.assertEqual(len(overlaps), 0, f"Overlaps detected at width {test_w}: {overlaps}")
+                self.assertEqual(len(overlaps), 0, f"Overlaps detected at width {test_w}: {overlaps}")
+        finally:
             card.close()
+            card.deleteLater()
+            self.app.processEvents()
 
 
 if __name__ == "__main__":

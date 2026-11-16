@@ -63,6 +63,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.client = api_client or DesktopApiClient()
         self.thread_pool = QThreadPool.globalInstance()
         self.refresh_interval_ms = refresh_interval_ms
+        self.auto_fetch = auto_fetch
 
         self.projects: List[str] = []
         self.tasks_cache: List[Dict[str, Any]] = []
@@ -80,6 +81,7 @@ class VirtuosoMainWindow(QMainWindow):
         self._sessions_fetch_generation: int = 0
         self._task_request_id: int = 0
         self.raw_logs_content: str = ""
+        self._is_closing: bool = False
 
         # Apply Modern Dark Theme
         self.setStyleSheet(DARK_THEME_QSS)
@@ -91,9 +93,11 @@ class VirtuosoMainWindow(QMainWindow):
             self.refresh_all()
 
     def closeEvent(self, event) -> None:
+        self._is_closing = True
         if self.timer and self.timer.isActive():
             self.timer.stop()
         if hasattr(self, "thread_pool") and self.thread_pool:
+            self.thread_pool.clear()
             self.thread_pool.waitForDone(1000)
         super().closeEvent(event)
 
@@ -400,7 +404,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.sessions_panel.task_selected.connect(self._on_jump_to_task)
         self.sessions_panel.refresh_requested.connect(self.refresh_all)
         self.sessions_panel.page_requested.connect(self._on_sessions_page_requested)
-        self.agents_view = AgentsView(self.sessions_panel, self.client, self)
+        self.agents_view = AgentsView(self.sessions_panel, self.client, self, auto_probe=self.auto_fetch)
         self.agents_view.task_selected.connect(self._on_jump_to_task)
         self.agents_view.refresh_requested.connect(self.refresh_all)
         self.center_tabs.addTab(self.agents_view, "🤖 Ajan Oturumları & Kontrol Merkezi")
@@ -1229,6 +1233,8 @@ class VirtuosoMainWindow(QMainWindow):
         }
 
     def _handle_fetch_success(self, result: tuple, silent: bool) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         self._fetch_in_progress = False
         health = result[0]
         projects = result[1]
@@ -1372,6 +1378,8 @@ class VirtuosoMainWindow(QMainWindow):
             self._async_fetch_data(silent=True)
 
     def _handle_fetch_error(self, error_message: str, silent: bool) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         self._fetch_in_progress = False
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"○ Disconnected ({target_str})")
@@ -1889,5 +1897,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.refresh_all()
 
     def _on_action_success(self, message: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         QMessageBox.information(self, "İşlem Başarılı", message)
         self.refresh_all()
