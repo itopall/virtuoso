@@ -197,6 +197,17 @@ def capture_execution_studio():
     pixmap_2.save(out_path_2, "PNG")
     print(f"Execution Studio Events screenshot saved: {out_path_2} ({pixmap_2.width()}x{pixmap_2.height()})")
 
+    # 3. Switch back to Terminal stream and resize to 1200x750 to verify responsiveness & readability
+    window.execution_view.terminal_studio._set_stream_mode(0)
+    window.execution_view.terminal_studio.btn_tab_combined.setChecked(True)
+    window.resize(1200, 750)
+    app.processEvents()
+
+    out_path_3 = os.path.join(out_dir, "virtuoso_v2_execution_studio_1200x750.png")
+    pixmap_3 = window.grab()
+    pixmap_3.save(out_path_3, "PNG")
+    print(f"Execution Studio 1200x750 screenshot saved: {out_path_3} ({pixmap_3.width()}x{pixmap_3.height()})")
+
     window.close()
 
 

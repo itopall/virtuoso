@@ -733,6 +733,15 @@ class VirtuosoMainWindow(QMainWindow):
             self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
+            if hasattr(self, "execution_view"):
+                raw_sess = getattr(self.sessions_panel, "raw_sessions", [])
+                self.execution_view.update_data(
+                    tasks=self.tasks_cache,
+                    sessions=raw_sess,
+                    projects=self.projects,
+                )
+                if self.selected_task_id:
+                    self.execution_view.sessions_list.select_task(self.selected_task_id)
         elif view_name == "reviews":
             self.btn_side_reviews.setChecked(True)
             self.main_stack.setCurrentIndex(1)
@@ -1099,23 +1108,27 @@ class VirtuosoMainWindow(QMainWindow):
         supervisor_data = result[11] if len(result) > 11 else None
         outbox_data = result[12] if len(result) > 12 else None
 
-        # Stale response guard
-        if gen_id != self._refresh_generation or fetch_proj != self.selected_project:
-            if self._refresh_pending:
-                self._refresh_pending = False
-                self._async_fetch_data(silent=True)
-            return
-
-        self.projects = projects
-        self.tasks_cache = tasks
-        self.dag_data_cache = dag_data
-
+        # Update connection status immediately upon successful API response
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.status_indicator.setText(f"● Connected ({target_str})")
         self.status_indicator.setStyleSheet("font-weight: bold; color: #10b981;")
 
         if isinstance(health, dict) and "principal" in health:
             self.lbl_principal.setText(f"👤 {health['principal']}")
+
+        # Stale response guard
+        if gen_id != self._refresh_generation or (self.selected_project is not None and fetch_proj != self.selected_project):
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self._async_fetch_data(silent=True)
+            return
+
+        if self.selected_project is None and fetch_proj:
+            self.selected_project = fetch_proj
+
+        self.projects = projects
+        self.tasks_cache = tasks
+        self.dag_data_cache = dag_data
 
         # Update M2 operator views
         if sessions_error is not None:
@@ -1135,17 +1148,18 @@ class VirtuosoMainWindow(QMainWindow):
             if hasattr(self, "agents_view"):
                 self.agents_view.update_data(sessions=sessions_data, tasks=tasks)
 
-            if hasattr(self, "execution_view"):
-                raw_sess = (
-                    sessions_data.get("sessions", [])
-                    if isinstance(sessions_data, dict)
-                    else (sessions_data or [])
-                )
-                self.execution_view.update_data(
-                    tasks=tasks,
-                    sessions=raw_sess,
-                    projects=self.projects,
-                )
+        # Update Live Execution Studio unconditionally with tasks and available sessions
+        if hasattr(self, "execution_view"):
+            raw_sess = (
+                sessions_data.get("sessions", [])
+                if isinstance(sessions_data, dict)
+                else (sessions_data or [])
+            )
+            self.execution_view.update_data(
+                tasks=tasks,
+                sessions=raw_sess,
+                projects=self.projects,
+            )
 
         if workspaces_error is not None:
             self.worktree_panel.set_connection_status(False, message=workspaces_error)

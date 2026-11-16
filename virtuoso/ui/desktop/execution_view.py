@@ -56,6 +56,160 @@ AGENT_MODEL_MAP = {
 }
 
 
+def resolve_canonical_run(
+    detail: Dict[str, Any],
+    logs: Dict[str, Any],
+    target_attempt: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resolve telemetry fields strictly from the same canonical run record.
+
+    Ensures zero cross-attempt contamination between agent, model, PID, exit code,
+    and heartbeat metrics.
+    """
+    state = detail.get("state", detail)
+    runs = detail.get("runs", [])
+    attempts = logs.get("attempts", [])
+    active_pid = detail.get("active_pid")
+    last_hb = detail.get("last_heartbeat")
+
+    # 1. Determine target attempt number
+    chosen_att_num: Optional[int] = None
+    if target_attempt is not None:
+        chosen_att_num = target_attempt
+    else:
+        # Check if an active run exists
+        for r in runs:
+            r_status = str(r.get("status") or "").lower()
+            if r_status in ("running", "starting") or (active_pid and r.get("pid") == active_pid):
+                chosen_att_num = r.get("attempt")
+                break
+        if chosen_att_num is None:
+            # Check state attempt or latest attempt
+            chosen_att_num = state.get("attempt")
+            if chosen_att_num is None and attempts:
+                chosen_att_num = attempts[-1].get("attempt")
+            if chosen_att_num is None and runs:
+                chosen_att_num = runs[-1].get("attempt")
+            if chosen_att_num is None:
+                chosen_att_num = 1
+
+    # 2. Locate corresponding attempt and run dicts
+    target_att: Dict[str, Any] = {}
+    for att in attempts:
+        if att.get("attempt") == chosen_att_num:
+            target_att = att
+            break
+    if not target_att and attempts and chosen_att_num == len(attempts):
+        target_att = attempts[-1]
+
+    target_run: Dict[str, Any] = {}
+    for r in runs:
+        if r.get("attempt") == chosen_att_num:
+            target_run = r
+            break
+    if not target_run and runs and chosen_att_num == len(runs):
+        target_run = runs[-1]
+
+    # 3. Resolve agent
+    agent = (
+        target_att.get("agent")
+        or target_run.get("agent")
+        or (state.get("agent") if state.get("attempt") == chosen_att_num else None)
+        or state.get("requested_agent")
+        or "-"
+    )
+
+    # 4. Resolve model strictly from target_att and its own agent
+    model = target_att.get("model") or target_run.get("model") or ""
+    if not model:
+        # Inspect ONLY this specific attempt's stderr
+        target_stderr = target_att.get("stderr") or ""
+        if "model:" in target_stderr:
+            m = re.search(r"model:\s*([A-Za-z0-9_\-\.]+)", target_stderr)
+            if m:
+                model = m.group(1)
+
+    if not model or model == "-":
+        model = AGENT_MODEL_MAP.get(agent, "-")
+
+    # 5. Resolve provider
+    provider_map = {
+        "claude-code": "Anthropic (CLI Adapter)",
+        "claude": "Anthropic (CLI Adapter)",
+        "codex": "OpenAI (Codex CLI Adapter)",
+        "openai-codex": "OpenAI (Codex CLI Adapter)",
+        "antigravity": "Google DeepMind (AGY CLI)",
+        "agy": "Google DeepMind (AGY CLI)",
+    }
+    provider = provider_map.get(agent, "Yerel Runner")
+
+    # 6. Resolve PID & active status
+    is_active = False
+    pid_display = "-"
+    pid_color = "#64748b"
+    r_pid = target_run.get("pid")
+
+    state_status = str(state.get("status") or "").lower()
+    run_status = str(target_run.get("status") or target_att.get("status") or "").lower()
+    if not run_status and chosen_att_num == state.get("attempt"):
+        run_status = state_status
+
+    if active_pid and (chosen_att_num == state.get("attempt") or r_pid == active_pid):
+        is_active = True
+        pid_display = f"PID: {active_pid} (Aktif)"
+        pid_color = "#38bdf8"
+    elif r_pid:
+        pid_display = f"PID: {r_pid} (Sonlandı)"
+        pid_color = "#94a3b8"
+    else:
+        pid_display = "Aktif Değil (-)"
+        pid_color = "#64748b"
+
+    # 7. Heartbeat
+    heartbeat = "-"
+    if is_active and last_hb:
+        heartbeat = str(last_hb).replace("T", " ")[:19]
+    elif target_run.get("heartbeat_at"):
+        heartbeat = str(target_run.get("heartbeat_at")).replace("T", " ")[:19]
+
+    # 8. Uptime
+    started_at = target_run.get("started_at") or target_att.get("started_at")
+    finished_at = target_run.get("finished_at") or target_att.get("finished_at")
+    if not started_at and chosen_att_num == state.get("attempt"):
+        started_at = state.get("started_at")
+        finished_at = state.get("completed_at")
+
+    uptime_str, _ = calculate_uptime(started_at, finished_at)
+
+    # 9. Exit code and error
+    exit_code = "-"
+    if target_att.get("exit_code") is not None:
+        exit_code = str(target_att.get("exit_code"))
+    elif target_run.get("exit_code") is not None:
+        exit_code = str(target_run.get("exit_code"))
+
+    error_type = target_att.get("error_type") or target_run.get("error_type") or "-"
+    error_msg = target_att.get("error_message") or target_run.get("error_message") or ""
+    if not error_msg and chosen_att_num == state.get("attempt"):
+        error_msg = state.get("last_error_message") or state.get("error") or ""
+
+    return {
+        "attempt": chosen_att_num,
+        "agent": agent,
+        "model": model,
+        "provider": provider,
+        "pid_display": pid_display,
+        "pid_color": pid_color,
+        "is_active": is_active,
+        "heartbeat": heartbeat,
+        "uptime": uptime_str,
+        "status": run_status or state_status,
+        "exit_code": exit_code,
+        "error_type": error_type,
+        "error_message": error_msg,
+    }
+
+
 @dataclass
 class ExecutionEvent:
     """A synthesized or canonical execution event."""
@@ -225,6 +379,35 @@ class ExecutionSessionsList(QWidget):
         self.list_widget.itemSelectionChanged.connect(self._on_item_selected)
         layout.addWidget(self.list_widget, 1)
 
+    def ensure_task(self, detail: Dict[str, Any], project: str, task_id: str) -> None:
+        """Ensure the specified task exists in raw_tasks and projects list."""
+        if not task_id:
+            return
+        state = detail.get("state", detail)
+        # Check if already present in raw_tasks
+        found = False
+        for t in self.raw_tasks:
+            st = t.get("state", t)
+            if str(st.get("id") or "") == str(task_id):
+                found = True
+                break
+        proj_str = str(project or state.get("project") or "").strip()
+        if not found:
+            entry = {
+                "id": str(task_id),
+                "project": proj_str,
+                "state": state,
+            }
+            self.raw_tasks.append(entry)
+
+        # Ensure project exists in combo_project if known
+        if proj_str:
+            idx = self.combo_project.findData(proj_str)
+            if idx < 0:
+                self.combo_project.addItem(proj_str, proj_str)
+
+        self._apply_filters()
+
     def update_sessions(
         self,
         tasks: List[Dict[str, Any]],
@@ -232,8 +415,8 @@ class ExecutionSessionsList(QWidget):
         projects: Optional[List[str]] = None,
     ) -> None:
         """Update tasks and sessions data while preserving operator selection."""
-        self.raw_tasks = tasks or []
-        self.raw_sessions = sessions or []
+        self.raw_tasks = list(tasks or [])
+        self.raw_sessions = list(sessions or [])
 
         # Populate projects combo
         if projects:
@@ -242,7 +425,8 @@ class ExecutionSessionsList(QWidget):
             self.combo_project.clear()
             self.combo_project.addItem("Tüm Projeler", None)
             for p in projects:
-                self.combo_project.addItem(p, p)
+                p_str = str(p)
+                self.combo_project.addItem(p_str, p_str)
             if current:
                 idx = self.combo_project.findData(current)
                 if idx >= 0:
@@ -260,20 +444,53 @@ class ExecutionSessionsList(QWidget):
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
 
-        # Combine sessions and tasks
-        # If we have tasks, index them
-        item_to_reselect = None
-        count = 0
+        # Combine sessions and tasks into unique entries
+        combined_items: Dict[str, Dict[str, Any]] = {}
 
-        # Create entries from tasks (each task has a state)
+        # 1. From raw_tasks
         for t in self.raw_tasks:
             st = t.get("state", t)
             tid = str(st.get("id") or "")
-            proj = str(st.get("project") or "")
-            agent = str(st.get("agent") or st.get("selected_agent") or st.get("requested_agent") or "-")
-            status = str(st.get("status") or "queued").lower()
-            attempt = st.get("attempt", 1)
-            error = str(st.get("last_error_message") or st.get("error") or "")
+            if tid:
+                combined_items[tid] = {
+                    "id": tid,
+                    "project": str(st.get("project") or t.get("project") or ""),
+                    "agent": str(st.get("agent") or st.get("selected_agent") or st.get("requested_agent") or "-"),
+                    "status": str(st.get("status") or "queued").lower(),
+                    "attempt": st.get("attempt", 1),
+                    "error": str(st.get("last_error_message") or st.get("error") or ""),
+                }
+
+        # 2. From raw_sessions (merge or add)
+        for s in self.raw_sessions:
+            tid = str(s.get("task_id") or "")
+            if tid:
+                if tid not in combined_items:
+                    combined_items[tid] = {
+                        "id": tid,
+                        "project": str(s.get("project") or ""),
+                        "agent": str(s.get("agent") or "-"),
+                        "status": str(s.get("status") or ("running" if s.get("is_active") else "queued")).lower(),
+                        "attempt": s.get("attempt", 1),
+                        "error": str(s.get("error") or ""),
+                    }
+                else:
+                    # Update active / agent info if session has fresher state
+                    if s.get("is_active"):
+                        combined_items[tid]["status"] = "running"
+                    if s.get("agent"):
+                        combined_items[tid]["agent"] = str(s.get("agent"))
+
+        item_to_reselect = None
+        count = 0
+
+        for item_data in combined_items.values():
+            tid = item_data["id"]
+            proj = item_data["project"]
+            agent = item_data["agent"]
+            status = item_data["status"]
+            attempt = item_data["attempt"]
+            error = item_data["error"]
             is_active = status in ("running", "starting")
 
             # Project filter
@@ -1030,25 +1247,27 @@ class ExecutionRunDetailsPanel(QWidget):
         # Scroll Area for responsive sizing
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
         inner_widget = QWidget()
         layout = QVBoxLayout(inner_widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         # ---------------------------------------------------------
         # Group 1: Aktif Ajan & Model Bilgisi
         # ---------------------------------------------------------
         grp_agent = QGroupBox("AJAN VE MODEL", inner_widget)
         grid_agent = QGridLayout(grp_agent)
-        grid_agent.setContentsMargins(8, 8, 8, 8)
-        grid_agent.setSpacing(6)
+        grid_agent.setContentsMargins(6, 6, 6, 6)
+        grid_agent.setSpacing(4)
+        grid_agent.setColumnStretch(0, 0)
+        grid_agent.setColumnStretch(1, 1)
 
-        grid_agent.addWidget(QLabel("Aktif Ajan:", grp_agent), 0, 0)
+        grid_agent.addWidget(QLabel("Ajan:", grp_agent), 0, 0)
         self.lbl_agent = QLabel("-", grp_agent)
-        self.lbl_agent.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 12px;")
+        self.lbl_agent.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
         grid_agent.addWidget(self.lbl_agent, 0, 1)
 
         grid_agent.addWidget(QLabel("Model:", grp_agent), 1, 0)
@@ -1056,8 +1275,9 @@ class ExecutionRunDetailsPanel(QWidget):
         self.lbl_model.setStyleSheet("font-weight: 600; color: #a5b4fc; font-size: 11px;")
         grid_agent.addWidget(self.lbl_model, 1, 1)
 
-        grid_agent.addWidget(QLabel("Rol / Sağlayıcı:", grp_agent), 2, 0)
+        grid_agent.addWidget(QLabel("Sağlayıcı:", grp_agent), 2, 0)
         self.lbl_provider = QLabel("-", grp_agent)
+        self.lbl_provider.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         grid_agent.addWidget(self.lbl_provider, 2, 1)
 
         layout.addWidget(grp_agent)
@@ -1067,31 +1287,34 @@ class ExecutionRunDetailsPanel(QWidget):
         # ---------------------------------------------------------
         grp_telemetry = QGroupBox("YÜRÜTME METRİKLERİ", inner_widget)
         grid_telem = QGridLayout(grp_telemetry)
-        grid_telem.setContentsMargins(8, 8, 8, 8)
-        grid_telem.setSpacing(6)
+        grid_telem.setContentsMargins(6, 6, 6, 6)
+        grid_telem.setSpacing(4)
+        grid_telem.setColumnStretch(0, 0)
+        grid_telem.setColumnStretch(1, 1)
 
-        grid_telem.addWidget(QLabel("Deneme (Attempt):", grp_telemetry), 0, 0)
+        grid_telem.addWidget(QLabel("Deneme:", grp_telemetry), 0, 0)
         self.lbl_attempt = QLabel("-", grp_telemetry)
         self.lbl_attempt.setStyleSheet("font-weight: bold; color: #f8fafc;")
         grid_telem.addWidget(self.lbl_attempt, 0, 1)
 
-        grid_telem.addWidget(QLabel("Process PID:", grp_telemetry), 1, 0)
+        grid_telem.addWidget(QLabel("PID:", grp_telemetry), 1, 0)
         self.lbl_pid = QLabel("-", grp_telemetry)
-        self.lbl_pid.setStyleSheet("font-family: Monospace; font-weight: bold; color: #e2e8f0;")
+        self.lbl_pid.setStyleSheet("font-family: Monospace; font-weight: bold; color: #e2e8f0; font-size: 11px;")
         grid_telem.addWidget(self.lbl_pid, 1, 1)
 
         grid_telem.addWidget(QLabel("Heartbeat:", grp_telemetry), 2, 0)
         self.lbl_heartbeat = QLabel("-", grp_telemetry)
+        self.lbl_heartbeat.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         grid_telem.addWidget(self.lbl_heartbeat, 2, 1)
 
-        grid_telem.addWidget(QLabel("Çalışma Süresi:", grp_telemetry), 3, 0)
+        grid_telem.addWidget(QLabel("Süre:", grp_telemetry), 3, 0)
         self.lbl_uptime = QLabel("-", grp_telemetry)
-        self.lbl_uptime.setStyleSheet("font-weight: bold; color: #34d399;")
+        self.lbl_uptime.setStyleSheet("font-weight: bold; color: #34d399; font-size: 11px;")
         grid_telem.addWidget(self.lbl_uptime, 3, 1)
 
-        grid_telem.addWidget(QLabel("Run Durumu:", grp_telemetry), 4, 0)
+        grid_telem.addWidget(QLabel("Durum:", grp_telemetry), 4, 0)
         self.lbl_status = QLabel("-", grp_telemetry)
-        self.lbl_status.setStyleSheet("font-weight: bold;")
+        self.lbl_status.setStyleSheet("font-weight: bold; font-size: 11px;")
         grid_telem.addWidget(self.lbl_status, 4, 1)
 
         layout.addWidget(grp_telemetry)
@@ -1101,22 +1324,26 @@ class ExecutionRunDetailsPanel(QWidget):
         # ---------------------------------------------------------
         grp_error = QGroupBox("HATA VE ÇIKIŞ DURUMU", inner_widget)
         grid_err = QGridLayout(grp_error)
-        grid_err.setContentsMargins(8, 8, 8, 8)
-        grid_err.setSpacing(6)
+        grid_err.setContentsMargins(6, 6, 6, 6)
+        grid_err.setSpacing(4)
+        grid_err.setColumnStretch(0, 0)
+        grid_err.setColumnStretch(1, 1)
 
-        grid_err.addWidget(QLabel("Çıkış Kodu (Exit):", grp_error), 0, 0)
+        grid_err.addWidget(QLabel("Çıkış Kodu:", grp_error), 0, 0)
         self.lbl_exit_code = QLabel("-", grp_error)
+        self.lbl_exit_code.setStyleSheet("font-size: 11px; color: #cbd5e1;")
         grid_err.addWidget(self.lbl_exit_code, 0, 1)
 
         grid_err.addWidget(QLabel("Hata Türü:", grp_error), 1, 0)
         self.lbl_error_type = QLabel("-", grp_error)
+        self.lbl_error_type.setStyleSheet("font-size: 11px; color: #cbd5e1;")
         grid_err.addWidget(self.lbl_error_type, 1, 1)
 
-        grid_err.addWidget(QLabel("Son Hata Mesajı:", grp_error), 2, 0, 1, 2)
+        grid_err.addWidget(QLabel("Hata Mesajı:", grp_error), 2, 0, 1, 2)
         self.lbl_error_msg = QLabel("-", grp_error)
         self.lbl_error_msg.setWordWrap(True)
         self.lbl_error_msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_error_msg.setStyleSheet("color: #ef4444; font-size: 11px; background-color: #1e1b1b; padding: 4px; border-radius: 4px;")
+        self.lbl_error_msg.setStyleSheet("color: #ef4444; font-size: 10px; background-color: #1e1b1b; padding: 4px; border-radius: 4px;")
         grid_err.addWidget(self.lbl_error_msg, 3, 0, 1, 2)
 
         # Quota & Fallback Alert Banner (Requirement #6)
@@ -1141,7 +1368,7 @@ class ExecutionRunDetailsPanel(QWidget):
         # ---------------------------------------------------------
         grp_actions = QGroupBox("AKSİYONLAR VE GEÇİŞ", inner_widget)
         act_layout = QVBoxLayout(grp_actions)
-        act_layout.setContentsMargins(8, 8, 8, 8)
+        act_layout.setContentsMargins(6, 6, 6, 6)
         act_layout.setSpacing(6)
 
         # Big Direct Transition to Review Studio Button
@@ -1201,69 +1428,38 @@ class ExecutionRunDetailsPanel(QWidget):
         self.current_task_id = task_id
 
         state = detail.get("state", detail)
-        runs = detail.get("runs", [])
-        active_pid = detail.get("active_pid")
-        last_hb = detail.get("last_heartbeat")
+        attempts = logs.get("attempts", [])
 
-        agent = state.get("agent") or state.get("selected_agent") or "-"
-        attempt = state.get("attempt", 1)
-        status = str(state.get("status") or "").lower()
+        # Sourced strictly from the canonical run record
+        canon = resolve_canonical_run(detail, logs)
+        agent = canon["agent"]
+        model = canon["model"]
+        attempt = canon["attempt"]
+        provider = canon["provider"]
+        pid_display = canon["pid_display"]
+        pid_color = canon["pid_color"]
+        heartbeat = canon["heartbeat"]
+        uptime_str = canon["uptime"]
+        status = canon["status"]
+        exit_code = canon["exit_code"]
+        error_type = canon["error_type"]
+        error_msg = canon["error_message"]
 
         # 1. Agent and Model
         self.lbl_agent.setText(str(agent))
-
-        # Detect model from attempt stderr or config
-        model = "-"
-        attempts = logs.get("attempts", [])
-        for att in attempts:
-            se = att.get("stderr") or ""
-            if "model:" in se:
-                m = re.search(r"model:\s*(\S+)", se)
-                if m:
-                    model = m.group(1)
-                    break
-
-        if model == "-":
-            model = AGENT_MODEL_MAP.get(agent, "-")
+        self.lbl_agent.setToolTip(f"Ajan: {agent}")
 
         self.lbl_model.setText(str(model))
+        self.lbl_model.setToolTip(f"Model: {model}")
 
-        provider_map = {
-            "claude-code": "Anthropic (CLI Adapter)",
-            "claude": "Anthropic (CLI Adapter)",
-            "codex": "OpenAI (Codex CLI Adapter)",
-            "antigravity": "Google DeepMind (AGY CLI)",
-        }
-        self.lbl_provider.setText(provider_map.get(agent, "Yerel Runner"))
+        self.lbl_provider.setText(str(provider))
+        self.lbl_provider.setToolTip(f"Sağlayıcı: {provider}")
 
         # 2. Telemetry
         self.lbl_attempt.setText(f"Attempt {attempt}")
-
-        if active_pid:
-            self.lbl_pid.setText(f"PID: {active_pid}")
-            self.lbl_pid.setStyleSheet("font-family: Monospace; font-weight: bold; color: #38bdf8;")
-        else:
-            # Check latest run
-            latest_run = runs[-1] if runs else {}
-            pid = latest_run.get("pid")
-            if pid:
-                self.lbl_pid.setText(f"PID: {pid} (Sonlandı)")
-                self.lbl_pid.setStyleSheet("font-family: Monospace; color: #94a3b8;")
-            else:
-                self.lbl_pid.setText("Aktif Değil (-)")
-                self.lbl_pid.setStyleSheet("font-family: Monospace; color: #64748b;")
-
-        # Heartbeat
-        if last_hb:
-            clean_hb = last_hb.replace("T", " ")[:19]
-            self.lbl_heartbeat.setText(f"{clean_hb}")
-        else:
-            self.lbl_heartbeat.setText("-")
-
-        # Uptime
-        started_at = state.get("started_at")
-        completed_at = state.get("completed_at")
-        uptime_str, is_active = calculate_uptime(started_at, completed_at)
+        self.lbl_pid.setText(pid_display)
+        self.lbl_pid.setStyleSheet(f"font-family: Monospace; font-weight: bold; color: {pid_color}; font-size: 11px;")
+        self.lbl_heartbeat.setText(str(heartbeat))
         self.lbl_uptime.setText(uptime_str)
 
         # Status text & color
@@ -1280,24 +1476,11 @@ class ExecutionRunDetailsPanel(QWidget):
             self.lbl_status.setText(f"<font color='#94a3b8'>{status_text}</font>")
 
         # 3. Error analysis & Exit code
-        last_error = state.get("last_error_message") or state.get("error") or ""
-        error_type = state.get("last_failure_type") or "-"
-        exit_code = "-"
-
-        if attempts:
-            last_att = attempts[-1]
-            if last_att.get("exit_code") is not None:
-                exit_code = str(last_att.get("exit_code"))
-            if last_att.get("error_type"):
-                error_type = str(last_att.get("error_type"))
-            if not last_error and last_att.get("error_message"):
-                last_error = last_att.get("error_message")
-
         self.lbl_exit_code.setText(str(exit_code))
         self.lbl_error_type.setText(str(error_type))
 
-        if last_error:
-            redacted_err = self.redactor.redact_text(str(last_error)[:500], max_chars=500)
+        if error_msg:
+            redacted_err = self.redactor.redact_text(str(error_msg)[:500], max_chars=500)
             self.lbl_error_msg.setText(redacted_err)
             self.lbl_error_msg.setVisible(True)
         else:
@@ -1337,12 +1520,12 @@ class ExecutionRunDetailsPanel(QWidget):
             self.banner_quota_fallback.setVisible(False)
 
         # 4. Review Studio Transition Button (Requirement #7)
-        # Enable when task finished or in review_pending or has review record
         has_reviews = bool(detail.get("reviews") or detail.get("review"))
-        is_review_ready = status in ("review_pending", "succeeded", "completed", "accepted") or has_reviews
+        task_status = str(state.get("status") or "").lower()
+        is_review_ready = task_status in ("review_pending", "succeeded", "completed", "accepted") or has_reviews
 
         self.btn_jump_to_review.setEnabled(is_review_ready)
-        if status == "review_pending":
+        if task_status == "review_pending":
             self.btn_jump_to_review.setText("🔍 Review Studio'ya Git (Onay Bekliyor) ➔")
             self.btn_jump_to_review.setStyleSheet("""
                 QPushButton {
@@ -1358,7 +1541,7 @@ class ExecutionRunDetailsPanel(QWidget):
                     background-color: #10b981;
                 }
             """)
-        elif status in ("succeeded", "completed", "accepted"):
+        elif task_status in ("succeeded", "completed", "accepted"):
             self.btn_jump_to_review.setText("🔍 Review Studio'ya Git (Kabul Edildi) ➔")
             self.btn_jump_to_review.setStyleSheet("""
                 QPushButton {
@@ -1436,28 +1619,52 @@ class ExecutionStudioView(QWidget):
 
         # Left Column
         self.sessions_list = ExecutionSessionsList(self)
+        self.sessions_list.setMinimumWidth(180)
         self.sessions_list.session_selected.connect(self._on_session_selected)
         self.splitter.addWidget(self.sessions_list)
 
         # Center Column
         self.terminal_studio = ExecutionTerminalStudio(self)
+        self.terminal_studio.setMinimumWidth(360)
         self.terminal_studio.refresh_requested.connect(self.refresh_requested.emit)
         self.splitter.addWidget(self.terminal_studio)
 
         # Right Column
         self.details_panel = ExecutionRunDetailsPanel(self)
+        self.details_panel.setMinimumWidth(260)
         self.details_panel.navigate_to_review.connect(self.navigate_to_review.emit)
         self.details_panel.navigate_to_dag.connect(self.task_selected.emit)
         self.details_panel.refresh_requested.connect(self.refresh_requested.emit)
         self.splitter.addWidget(self.details_panel)
 
-        # Proportional Splitter Sizes: 240px (left), 680px (center), 340px (right)
+        # Proportional Splitter Sizes responsive default: 220px (left), 680px (center), 300px (right)
         self.splitter.setStretchFactor(0, 1)
-        self.splitter.setStretchFactor(1, 3)
-        self.splitter.setStretchFactor(2, 1)
-        self.splitter.setSizes([260, 680, 320])
+        self.splitter.setStretchFactor(1, 4)
+        self.splitter.setStretchFactor(2, 2)
+        self.splitter.setSizes([220, 680, 300])
 
         root_layout.addWidget(self.splitter, 1)
+
+    def resizeEvent(self, event) -> None:
+        """Dynamically allocate splitter proportions to guarantee complete readability at all resolutions."""
+        super().resizeEvent(event)
+        total_w = self.splitter.width()
+        if total_w > 0:
+            if total_w <= 1100:  # e.g. 1200x750 screen
+                left_w = 200
+                right_w = 270
+                center_w = max(360, total_w - left_w - right_w)
+                self.splitter.setSizes([left_w, center_w, right_w])
+            elif total_w <= 1350:  # e.g. 1440x900 screen
+                left_w = 220
+                right_w = 300
+                center_w = max(420, total_w - left_w - right_w)
+                self.splitter.setSizes([left_w, center_w, right_w])
+            else:  # >= 1920x1080 screen
+                left_w = 250
+                right_w = 340
+                center_w = max(500, total_w - left_w - right_w)
+                self.splitter.setSizes([left_w, center_w, right_w])
 
     def _on_session_selected(self, project: str, task_id: str) -> None:
         self.selected_project = project
@@ -1484,7 +1691,8 @@ class ExecutionStudioView(QWidget):
         self.selected_project = project
         self.selected_task_id = task_id
 
-        # Update left selection without re-triggering signal
+        # Ensure task exists in sessions list and select it
+        self.sessions_list.ensure_task(detail, project, task_id)
         self.sessions_list.select_task(task_id)
 
         # Update Center

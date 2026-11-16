@@ -18,6 +18,7 @@ from virtuoso.ui.desktop.execution_view import (
     ExecutionTerminalStudio,
     calculate_uptime,
     format_duration,
+    resolve_canonical_run,
 )
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 
@@ -123,12 +124,16 @@ class TestExecutionStudio(unittest.TestCase):
         self.studio.load_task(detail, logs, project, task_id)
 
         # 1. Verify Active Agent & Model in Details Panel
-        # In real task, attempt 2 was Codex with gpt-6.1-sol
+        # In real task, attempt 3 is active/latest with claude-code and claude-3-5-sonnet
         panel = self.studio.details_panel
         self.assertIn("Attempt 3", panel.lbl_attempt.text())
+        self.assertEqual(panel.lbl_agent.text(), "claude-code")
+        self.assertEqual(panel.lbl_model.text(), "claude-3-5-sonnet")
 
-        # Model detection from Codex stderr: 'gpt-6.1-sol'
-        self.assertEqual(panel.lbl_model.text(), "gpt-6.1-sol")
+        # In Attempt 2, Codex ran with gpt-6.1-sol (verified via canonical run isolation)
+        canon_2 = resolve_canonical_run(detail, logs, target_attempt=2)
+        self.assertEqual(canon_2["agent"], "codex")
+        self.assertEqual(canon_2["model"], "gpt-6.1-sol")
 
         # PID loaded from run records
         self.assertIn("PID:", panel.lbl_pid.text())
@@ -373,6 +378,125 @@ class TestExecutionStudio(unittest.TestCase):
         up, is_act = calculate_uptime("2026-11-04T10:00:00Z", "2026-11-04T10:02:30Z")
         self.assertEqual(up, "2m 30s")
         self.assertFalse(is_act)
+
+
+    def test_left_session_list_not_empty_on_direct_load_task(self) -> None:
+        """Verify left sessions list is automatically populated when load_task is called directly."""
+        detail, logs = load_real_task_fixture()
+        task_id = detail["state"]["id"]
+
+        # Ensure studio starts with empty list
+        self.assertEqual(self.studio.sessions_list.list_widget.count(), 0)
+
+        # Call load_task directly
+        self.studio.load_task(detail, logs, "e2e-desktop-test", task_id)
+
+        # Sessions list must NOT be empty
+        self.assertGreaterEqual(self.studio.sessions_list.list_widget.count(), 1)
+        selected_items = self.studio.sessions_list.list_widget.selectedItems()
+        self.assertEqual(len(selected_items), 1)
+        data = selected_items[0].data(Qt.UserRole)
+        self.assertEqual(data["task_id"], task_id)
+
+    def test_canonical_run_telemetry_isolation(self) -> None:
+        """Requirement #4: Verify model, agent, and attempt come strictly from the canonical run record.
+
+        Attempt 3 (claude-code) must NEVER inherit model: gpt-6.1-sol from Attempt 2's stderr.
+        """
+        detail, logs = load_real_task_fixture()
+
+        # Resolve for Attempt 3 (latest/succeeded run)
+        canon_3 = resolve_canonical_run(detail, logs, target_attempt=3)
+        self.assertEqual(canon_3["attempt"], 3)
+        self.assertEqual(canon_3["agent"], "claude-code")
+        self.assertEqual(canon_3["model"], "claude-3-5-sonnet")  # Sourced strictly for claude-code
+        self.assertNotEqual(canon_3["model"], "gpt-6.1-sol")
+        self.assertEqual(canon_3["exit_code"], "0")
+
+        # Resolve for Attempt 2 (codex run with error and stderr model)
+        canon_2 = resolve_canonical_run(detail, logs, target_attempt=2)
+        self.assertEqual(canon_2["attempt"], 2)
+        self.assertEqual(canon_2["agent"], "codex")
+        self.assertEqual(canon_2["model"], "gpt-6.1-sol")
+        self.assertEqual(canon_2["error_type"], "nonzero_exit")
+        self.assertEqual(canon_2["exit_code"], "1")
+
+        # Test panel display for Attempt 3
+        self.studio.details_panel.update_run_details(detail, logs, "e2e-desktop-test", detail["state"]["id"])
+        self.assertEqual(self.studio.details_panel.lbl_agent.text(), "claude-code")
+        self.assertEqual(self.studio.details_panel.lbl_model.text(), "claude-3-5-sonnet")
+        self.assertNotEqual(self.studio.details_panel.lbl_model.text(), "gpt-6.1-sol")
+        self.assertEqual(self.studio.details_panel.lbl_attempt.text(), "Attempt 3")
+
+    def test_responsive_readability_at_resolutions(self) -> None:
+        """Requirement #2: Verify Right Panel readability at 1200x750 and 1440x900 without squashing."""
+        self.studio.show()
+        detail, logs = load_real_task_fixture()
+        self.studio.load_task(detail, logs, "e2e-desktop-test", detail["state"]["id"])
+
+        # Test 1200x750 screen allocation (central studio splitter width ~1020px)
+        self.studio.resize(1020, 680)
+        app.processEvents()
+
+        sizes_1200 = self.studio.splitter.sizes()
+        # Right panel must have at least 260px allocated
+        self.assertGreaterEqual(sizes_1200[2], 260)
+        self.assertGreaterEqual(sizes_1200[0], 180)
+
+        # Verify compact labels are present and readable
+        panel = self.studio.details_panel
+        self.assertTrue(panel.lbl_agent.text())
+        self.assertTrue(panel.lbl_model.text())
+        self.assertTrue(panel.lbl_provider.text())
+        self.assertTrue(panel.lbl_pid.text())
+        self.assertTrue(panel.lbl_heartbeat.text())
+        self.assertTrue(panel.lbl_uptime.text())
+
+        # Test 1440x900 screen allocation (central studio splitter width ~1240px)
+        self.studio.resize(1240, 800)
+        app.processEvents()
+
+        sizes_1440 = self.studio.splitter.sizes()
+        self.assertGreaterEqual(sizes_1440[2], 290)
+
+    def test_connection_status_update_on_fetch_success(self) -> None:
+        """Requirement #3: Verify connection status does NOT get stuck on 'Başlatılıyor...'."""
+        from unittest.mock import MagicMock
+        client = MagicMock(spec=DesktopApiClient)
+        client.is_uds = True
+        client.socket_path = "/tmp/virtuoso_test.sock"
+        client.base_url = "http://127.0.0.1:8000"
+
+        win = VirtuosoMainWindow(api_client=client, auto_fetch=False)
+        try:
+            # Initially shows '● Başlatılıyor...'
+            self.assertIn("Başlatılıyor", win.status_indicator.text())
+
+            # Simulate successful fetch response even if selected_project was None initially
+            mock_result = (
+                {"status": "ok", "principal": "tester"},
+                ["proj1"],
+                [],
+                {},
+                None,
+                None,
+                {},
+                0,
+                "proj1",
+                None,
+                None,
+                None,
+                None,
+            )
+            win._handle_fetch_success(mock_result, silent=True)
+
+            # Must immediately switch to '● Connected'
+            self.assertIn("Connected", win.status_indicator.text())
+            self.assertNotIn("Başlatılıyor", win.status_indicator.text())
+            self.assertIn("tester", win.lbl_principal.text())
+        finally:
+            win.close()
+            win.deleteLater()
 
 
 if __name__ == "__main__":
