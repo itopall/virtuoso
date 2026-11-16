@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -100,7 +101,7 @@ class VirtuosoMainWindow(QMainWindow):
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
         self.setWindowTitle(f"Virtuoso AI Orchestration Studio V2 — [{target_str}]")
         self.resize(1340, 860)
-        self.setMinimumSize(980, 680)
+        self.setMinimumSize(960, 600)
 
         # Central Root Layout: Left Navigation Sidebar + Right Main Area (Header + Stack + Status)
         root_widget = QWidget(self)
@@ -265,14 +266,66 @@ class VirtuosoMainWindow(QMainWindow):
         proj_toolbar.setContentsMargins(2, 0, 2, 2)
         proj_toolbar.setSpacing(8)
 
+        self.btn_toggle_left = QPushButton("📁 Projeler ⮜", self)
+        self.btn_toggle_left.setCheckable(True)
+        self.btn_toggle_left.setChecked(True)
+        self.btn_toggle_left.setToolTip("Sol proje ve görev listesini aç/kapat")
+        self.btn_toggle_left.setStyleSheet("""
+            QPushButton {
+                background-color: #1e293b;
+                color: #38bdf8;
+                border: 1px solid #334155;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #334155;
+            }
+            QPushButton:checked {
+                background-color: #0c4a6e;
+                color: #7dd3fc;
+                border-color: #0284c7;
+            }
+        """)
+        self.btn_toggle_left.clicked.connect(self._toggle_left_panel)
+        proj_toolbar.addWidget(self.btn_toggle_left)
+
         lbl_proj_title = QLabel("<b>PROJE & İŞLEM ÇALIŞMA ALANI</b>", self)
         lbl_proj_title.setStyleSheet("font-size: 12px; color: #cbd5e1;")
         proj_toolbar.addWidget(lbl_proj_title)
         proj_toolbar.addStretch()
 
-        self.btn_toggle_drawer = QPushButton("📋 Görev Detay Panelini Gizle ⮞", self)
+        self.btn_toggle_logs = QPushButton("📜 Loglar ⮝", self)
+        self.btn_toggle_logs.setCheckable(True)
+        self.btn_toggle_logs.setChecked(False)
+        self.btn_toggle_logs.setToolTip("Alt görev log panelini aç/kapat")
+        self.btn_toggle_logs.setStyleSheet("""
+            QPushButton {
+                background-color: #1e293b;
+                color: #38bdf8;
+                border: 1px solid #334155;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #334155;
+            }
+            QPushButton:checked {
+                background-color: #0c4a6e;
+                color: #7dd3fc;
+                border-color: #0284c7;
+            }
+        """)
+        self.btn_toggle_logs.clicked.connect(self._toggle_logs_panel)
+        proj_toolbar.addWidget(self.btn_toggle_logs)
+
+        self.btn_toggle_drawer = QPushButton("📋 Görev Detayı Aç ⮜", self)
         self.btn_toggle_drawer.setCheckable(True)
-        self.btn_toggle_drawer.setChecked(True)
+        self.btn_toggle_drawer.setChecked(False)
         self.btn_toggle_drawer.setToolTip("Sağdaki görev detay ve operasyon panelini açıp kapatır")
         self.btn_toggle_drawer.setStyleSheet("""
             QPushButton {
@@ -299,7 +352,7 @@ class VirtuosoMainWindow(QMainWindow):
         proj_view_layout.addLayout(proj_toolbar)
 
         vertical_splitter = QSplitter(Qt.Vertical, self)
-        vertical_splitter.setChildrenCollapsible(False)
+        vertical_splitter.setChildrenCollapsible(True)
 
         top_splitter = QSplitter(Qt.Horizontal, self)
         top_splitter.setChildrenCollapsible(True)
@@ -307,6 +360,8 @@ class VirtuosoMainWindow(QMainWindow):
         # --- Left Panel: Projects & Tasks Tree ---
         left_widget = QWidget(self)
         self.left_widget = left_widget
+        self.left_widget.setMinimumWidth(160)
+        self.left_widget.setMaximumWidth(450)
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(QLabel("<b>PROJELER VE GÖREVLER</b>", self))
@@ -322,11 +377,14 @@ class VirtuosoMainWindow(QMainWindow):
         tree_header.resizeSection(2, 65)
         self.tree_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tree_widget.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        self.tree_widget.itemDoubleClicked.connect(lambda item, col: self._toggle_details_drawer(True))
         left_layout.addWidget(self.tree_widget)
         top_splitter.addWidget(left_widget)
 
         # --- Center Panel: Unified Multi-View Tabs (DAG, Sessions, Worktrees, PR Reviews) ---
         self.center_tabs = QTabWidget(self)
+        self.center_tabs.setMinimumWidth(200)
+        self.center_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         # Tab 0: Visual DAG / Interactive Workflow Canvas (M1b / V2)
         self.dag_panel = DagPanel(self)
@@ -562,21 +620,22 @@ class VirtuosoMainWindow(QMainWindow):
 
         right_scroll = QScrollArea(self)
         right_scroll.setWidgetResizable(True)
-        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         right_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         right_scroll.setWidget(right_widget)
         self.right_scroll = right_scroll
+        self.right_scroll.setVisible(False)
         top_splitter.addWidget(right_scroll)
 
         self.top_splitter = top_splitter
-        top_splitter.setCollapsible(0, False)
+        top_splitter.setCollapsible(0, True)
         top_splitter.setCollapsible(1, False)
         top_splitter.setCollapsible(2, True)
-        top_splitter.setStretchFactor(0, 1)
-        top_splitter.setStretchFactor(1, 3)
-        top_splitter.setStretchFactor(2, 1)
-        top_splitter.setSizes([240, 600, 320])
+        top_splitter.setStretchFactor(0, 0)
+        top_splitter.setStretchFactor(1, 1)
+        top_splitter.setStretchFactor(2, 0)
+        top_splitter.setSizes([220, 1000, 0])
 
         self.vertical_splitter = vertical_splitter
         vertical_splitter.addWidget(top_splitter)
@@ -623,6 +682,24 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_refresh_logs.clicked.connect(self._refresh_selected_task_logs)
         log_header.addWidget(self.btn_refresh_logs)
 
+        btn_close_logs = QPushButton("✕", self)
+        btn_close_logs.setToolTip("Log Panelini Kapat")
+        btn_close_logs.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                color: #94a3b8;
+                font-size: 13px;
+                font-weight: bold;
+                padding: 2px 6px;
+            }
+            QPushButton:hover {
+                color: #ef4444;
+            }
+        """)
+        btn_close_logs.clicked.connect(lambda: self._toggle_logs_panel(False))
+        log_header.addWidget(btn_close_logs)
+
         bottom_layout.addLayout(log_header)
 
         self.log_text_edit = QPlainTextEdit(self)
@@ -632,7 +709,11 @@ class VirtuosoMainWindow(QMainWindow):
         bottom_layout.addWidget(self.log_text_edit)
 
         vertical_splitter.addWidget(bottom_widget)
-        vertical_splitter.setSizes([490, 250])
+        vertical_splitter.setChildrenCollapsible(True)
+        vertical_splitter.setStretchFactor(0, 1)
+        vertical_splitter.setStretchFactor(1, 0)
+        self.bottom_widget.setVisible(False)
+        vertical_splitter.setSizes([10000, 0])
 
         proj_view_layout.addWidget(vertical_splitter)
         self.main_stack.addWidget(self.projects_view)
@@ -663,9 +744,52 @@ class VirtuosoMainWindow(QMainWindow):
         if hasattr(self, "btn_toggle_drawer"):
             self.btn_toggle_drawer.setChecked(visible)
             if visible:
-                self.btn_toggle_drawer.setText("📋 Görev Detay Panelini Gizle ⮞")
+                self.btn_toggle_drawer.setText("📋 Görev Detayı Kapat ⮞")
+                self.btn_toggle_drawer.setToolTip("Sağdaki görev detay panelini kapatır")
             else:
-                self.btn_toggle_drawer.setText("📋 Görev Detay Panelini Aç ⮜")
+                self.btn_toggle_drawer.setText("📋 Görev Detayı Aç ⮜")
+                self.btn_toggle_drawer.setToolTip("Sağdaki görev detay panelini açar")
+        self._apply_responsive_splitter_sizes()
+
+    def _toggle_left_panel(self, visible: Optional[bool] = None) -> None:
+        """Toggle left project/task list panel."""
+        if visible is None:
+            visible = not self.left_widget.isVisible()
+
+        self.left_widget.setVisible(visible)
+        if hasattr(self, "btn_toggle_left"):
+            self.btn_toggle_left.setChecked(visible)
+            if visible:
+                self.btn_toggle_left.setText("📁 Projeler ⮜")
+                self.btn_toggle_left.setToolTip("Sol proje ve görev listesini gizler")
+            else:
+                self.btn_toggle_left.setText("📁 Projeler ⮞")
+                self.btn_toggle_left.setToolTip("Sol proje ve görev listesini açar")
+        self._apply_responsive_splitter_sizes()
+
+    def _toggle_logs_panel(self, visible: Optional[bool] = None) -> None:
+        """Toggle bottom task log panel."""
+        if visible is None:
+            visible = not self.bottom_widget.isVisible()
+
+        self.bottom_widget.setVisible(visible)
+        if hasattr(self, "btn_toggle_logs"):
+            self.btn_toggle_logs.setChecked(visible)
+            if visible:
+                self.btn_toggle_logs.setText("📜 Loglar ⮟")
+                self.btn_toggle_logs.setToolTip("Alt görev log panelini kapatır")
+                h = self.vertical_splitter.height()
+                if h > 300:
+                    self.vertical_splitter.setSizes([max(200, h - 220), 220])
+                else:
+                    self.vertical_splitter.setSizes([450, 200])
+            else:
+                self.btn_toggle_logs.setText("📜 Loglar ⮝")
+                self.btn_toggle_logs.setToolTip("Alt görev log panelini açar")
+                self.vertical_splitter.setSizes([10000, 0])
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
         self._apply_responsive_splitter_sizes()
 
     def resizeEvent(self, event) -> None:
@@ -678,21 +802,24 @@ class VirtuosoMainWindow(QMainWindow):
             return
         w = self.top_splitter.width()
         if w <= 100:
-            w = max(600, self.width() - 200)
+            w = max(600, self.width() - 210)
         if w <= 100:
             return
 
-        if self.right_scroll.isVisible() and self.left_widget.isVisible():
-            left = max(180, int(w * 0.22))
-            right = max(260, int(w * 0.28))
+        left_vis = self.left_widget.isVisible()
+        right_vis = self.right_scroll.isVisible()
+
+        if left_vis and right_vis:
+            left = max(180, min(260, int(w * 0.20)))
+            right = max(260, min(320, int(w * 0.26)))
             center = max(280, w - left - right)
             self.top_splitter.setSizes([left, center, right])
-        elif self.left_widget.isVisible() and not self.right_scroll.isVisible():
-            left = max(200, int(w * 0.25))
+        elif left_vis and not right_vis:
+            left = max(180, min(280, int(w * 0.22)))
             center = max(400, w - left)
             self.top_splitter.setSizes([left, center, 0])
-        elif not self.left_widget.isVisible() and self.right_scroll.isVisible():
-            right = max(280, int(w * 0.32))
+        elif not left_vis and right_vis:
+            right = max(260, min(340, int(w * 0.28)))
             center = max(400, w - right)
             self.top_splitter.setSizes([0, center, right])
         else:
@@ -707,9 +834,12 @@ class VirtuosoMainWindow(QMainWindow):
             self.btn_side_projects.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.left_widget.setVisible(True)
-            self.bottom_widget.setVisible(True)
-            self._toggle_details_drawer(True)
-            self.vertical_splitter.setSizes([520, 260])
+            if hasattr(self, "btn_toggle_left"):
+                self.btn_toggle_left.setChecked(True)
+                self.btn_toggle_left.setText("📁 Projeler ⮜")
+            self._toggle_details_drawer(False)
+            self._toggle_logs_panel(False)
+            self._apply_responsive_splitter_sizes()
         elif view_name == "workflows":
             self.btn_side_workflows.setChecked(True)
             self.main_stack.setCurrentIndex(1)
@@ -718,6 +848,7 @@ class VirtuosoMainWindow(QMainWindow):
             self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
+            self.vertical_splitter.setSizes([10000, 0])
             self.dag_panel.fit_view()
         elif view_name == "agents":
             self.btn_side_agents.setChecked(True)
@@ -727,6 +858,7 @@ class VirtuosoMainWindow(QMainWindow):
             self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
+            self.vertical_splitter.setSizes([10000, 0])
         elif view_name == "execution":
             self.btn_side_execution.setChecked(True)
             self.main_stack.setCurrentIndex(1)
@@ -735,6 +867,7 @@ class VirtuosoMainWindow(QMainWindow):
             self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
+            self.vertical_splitter.setSizes([10000, 0])
             if hasattr(self, "execution_view"):
                 raw_sess = getattr(self.sessions_panel, "raw_sessions", [])
                 self.execution_view.update_data(
@@ -749,9 +882,10 @@ class VirtuosoMainWindow(QMainWindow):
             self.main_stack.setCurrentIndex(1)
             self.center_tabs.setCurrentIndex(3)
             self.left_widget.setVisible(False)
-            self.right_scroll.setVisible(True)
+            self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
-            self._apply_responsive_splitter_sizes()
+            self.top_splitter.setSizes([0, 10000, 0])
+            self.vertical_splitter.setSizes([10000, 0])
         elif view_name == "settings":
             self.btn_side_settings.setChecked(True)
             self.main_stack.setCurrentIndex(2)
@@ -1423,6 +1557,12 @@ class VirtuosoMainWindow(QMainWindow):
             (hasattr(self, "btn_side_workflows") and self.btn_side_workflows.isChecked())
             or (hasattr(self, "center_tabs") and self.center_tabs.currentIndex() == 0 and not self.left_widget.isVisible())
         )
+        in_dedicated_studio = bool(
+            in_workflows_view
+            or (hasattr(self, "btn_side_agents") and self.btn_side_agents.isChecked())
+            or (hasattr(self, "btn_side_execution") and self.btn_side_execution.isChecked())
+            or (hasattr(self, "btn_side_reviews") and self.btn_side_reviews.isChecked())
+        )
 
         found_project = None
         for i in range(self.tree_widget.topLevelItemCount()):
@@ -1440,7 +1580,7 @@ class VirtuosoMainWindow(QMainWindow):
             if found_project:
                 break
 
-        if not in_workflows_view:
+        if not in_dedicated_studio and self.main_stack.currentIndex() != 1:
             self._set_active_view("projects")
 
         self.dag_panel.select_node(task_id)
@@ -1462,9 +1602,6 @@ class VirtuosoMainWindow(QMainWindow):
                 self.right_scroll.setVisible(True)
                 w = self.width()
                 self.top_splitter.setSizes([0, max(400, w - 380), 380])
-            else:
-                if not self.right_scroll.isVisible():
-                    self._toggle_details_drawer(True)
             self._async_load_task_detail(self.selected_project, task_id)
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
 
@@ -1488,9 +1625,6 @@ class VirtuosoMainWindow(QMainWindow):
         task_id = data["task_id"]
         self.selected_project = project
         self.selected_task_id = task_id
-
-        if not self.right_scroll.isVisible():
-            self._toggle_details_drawer(True)
 
         self.dag_panel.select_node(task_id)
         self.sessions_panel.filter_by_task(task_id)
