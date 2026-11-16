@@ -215,12 +215,31 @@ class TestDesktopV2(unittest.TestCase):
             settings_view.deleteLater()
 
     def test_web_preview_widget_fallback(self):
+        """Verify fallback HTML renderer is safely selected in headless CI / offscreen mode."""
         preview = WebPreviewWidget()
+        try:
+            self.assertIsNotNone(preview.lbl_engine_badge)
+            self.assertIn("HTML Renderer", preview.lbl_engine_badge.text())
+            preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
+            self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
+        finally:
+            preview.close()
+            preview.deleteLater()
+
+    @unittest.skipIf(
+        os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")),
+        "Real X11/Wayland display required for native Qt WebEngine tests",
+    )
+    def test_web_preview_widget_x11_engine(self):
+        """Verify native Qt WebEngine is utilized when running in a real X11/Wayland environment."""
+        preview = WebPreviewWidget(enable_web_engine=True)
         try:
             self.assertIsNotNone(preview.lbl_engine_badge)
             preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
             self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
         finally:
+            preview.close()
             preview.deleteLater()
 
 
