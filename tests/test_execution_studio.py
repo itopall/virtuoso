@@ -30,31 +30,157 @@ app = QApplication.instance() or QApplication([])
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REAL_TASK_DIR = REPO_ROOT / "projects" / ".virtuoso" / "projects" / "e2e-desktop-test" / "tasks" / "task_ad83acb453da45b1bd7ebf1b27c2bff9"
 
+CANONICAL_FIXTURE_STATE = {
+    "id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+    "project": "e2e-desktop-test",
+    "status": "succeeded",
+    "agent": "claude-code",
+    "requested_agent": "claude-code",
+    "selected_agent": "claude-code",
+    "attempt": 3,
+    "started_at": "2026-11-04T19:33:52.136189+00:00",
+    "completed_at": "2026-11-05T07:16:31.384490+00:00",
+    "last_error_message": "OpenAI Codex v0.163.0\nmodel: gpt-6.1-sol\nERROR: You’ve hit your usage limit.",
+    "last_failure_type": "nonzero_exit",
+    "required_capabilities": ["code.generate", "code.modify"],
+}
+
+CANONICAL_FIXTURE_RUNS = [
+    {
+        "run_id": "run_c60674573fa944f8b496ddf13a1a8dac",
+        "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+        "attempt": 1,
+        "agent": "claude-code",
+        "status": "failed",
+        "pid": 827920,
+        "exit_code": 1,
+        "error_type": "quota",
+        "started_at": "2026-11-04T19:33:52.314384+00:00",
+        "finished_at": "2026-11-04T19:33:59.868657+00:00",
+        "heartbeat_at": "2026-11-04T19:33:59.868657+00:00",
+    },
+    {
+        "run_id": "run_a802931792414ae292f102c4c14409e0",
+        "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+        "attempt": 2,
+        "agent": "codex",
+        "status": "failed",
+        "pid": 828445,
+        "exit_code": 1,
+        "error_type": "nonzero_exit",
+        "started_at": "2026-11-04T19:34:00.102272+00:00",
+        "finished_at": "2026-11-04T19:34:04.202009+00:00",
+        "heartbeat_at": "2026-11-04T19:34:04.210186+00:00",
+    },
+    {
+        "run_id": "run_383f4b67545a42a79a0893350dba5474",
+        "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+        "attempt": 3,
+        "agent": "claude-code",
+        "status": "succeeded",
+        "pid": 164731,
+        "exit_code": 0,
+        "error_type": None,
+        "started_at": "2026-11-05T07:16:14.711759+00:00",
+        "finished_at": "2026-11-05T07:16:31.326773+00:00",
+        "heartbeat_at": "2026-11-05T07:16:31.384490+00:00",
+    },
+]
+
+CANONICAL_FIXTURE_ATTEMPTS = [
+    {
+        "attempt": 1,
+        "agent": "claude-code",
+        "stdout": "You've hit your session limit · resets 12:10am (Europe/Istanbul)\n",
+        "stderr": "",
+        "exit_code": 1,
+        "error_type": "quota",
+        "success": False,
+        "started_at": "2026-11-04T19:33:52.314384+00:00",
+        "finished_at": "2026-11-04T19:33:59.868657+00:00",
+        "duration_seconds": 7.55,
+    },
+    {
+        "attempt": 2,
+        "agent": "codex",
+        "stdout": "",
+        "stderr": (
+            "OpenAI Codex v0.163.0\n"
+            "--------\n"
+            "workdir: /home/vest/virtuoso/projects/.virtuoso/worktrees/e2e-desktop-test/task_ad83acb453da45b1bd7ebf1b27c2bff9/attempt-1-ddf67ab6\n"
+            "model: gpt-6.1-sol\n"
+            "provider: openai\n"
+            "--------\n"
+            "ERROR: You’ve hit your usage limit. Upgrade to Pro\n"
+        ),
+        "exit_code": 1,
+        "error_type": "nonzero_exit",
+        "success": False,
+        "started_at": "2026-11-04T19:34:00.383995+00:00",
+        "finished_at": "2026-11-04T19:34:04.202009+00:00",
+        "duration_seconds": 3.82,
+    },
+    {
+        "attempt": 3,
+        "agent": "claude-code",
+        "stdout": "I added `math_utils.py` with `factorial(n: int) -> int`. All 4 tests pass.\n",
+        "stderr": "",
+        "exit_code": 0,
+        "error_type": None,
+        "success": True,
+        "started_at": "2026-11-05T07:16:14.711759+00:00",
+        "finished_at": "2026-11-05T07:16:31.326773+00:00",
+        "duration_seconds": 16.6,
+    },
+]
+
+CANONICAL_FIXTURE_VALIDATIONS = [
+    {
+        "validation_id": "validation_ed3ce53fde934ad7871810a598b21544",
+        "attempt": 3,
+        "status": "passed",
+        "checks": [{"name": "unittest", "status": "passed", "exit_code": 0}],
+        "summary": "4/4 tests passed",
+    }
+]
+
+CANONICAL_FIXTURE_REVIEWS = [
+    {
+        "review_id": "review_88c0728d00eb40f8a2908d62103fc9f3",
+        "status": "accepted",
+        "reviewer": "operator",
+        "decision": "accept",
+    }
+]
+
+CANONICAL_FIXTURE_ROUTINGS = [
+    {"routing_id": "routing_4b150a63e1494a0e9ec227e7551e1b99", "attempt": 1, "selected_agent": "claude-code"},
+    {"routing_id": "routing_codex_fb", "attempt": 2, "selected_agent": "codex"},
+    {"routing_id": "routing_c5a09d484b0b47be854faef8705ddd31", "attempt": 3, "selected_agent": "claude-code"},
+]
+
 
 def load_real_task_fixture() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Load real Codex task records from repository."""
+    """Load real Codex task records from repository or deterministic canonical fixture."""
     state_file = REAL_TASK_DIR / "state.json"
-    state_data = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    if state_file.exists():
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        attempts_data = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((REAL_TASK_DIR / "attempts").glob("attempt_*.json"))]
+        runs_data = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((REAL_TASK_DIR / "runs").glob("run_*.json"))]
+        validations_data = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((REAL_TASK_DIR / "validations").glob("validation_*.json"))]
+        reviews_data = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((REAL_TASK_DIR / "reviews").glob("review_*.json"))]
+        routings_data = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((REAL_TASK_DIR / "routing").glob("routing_*.json"))]
+    else:
+        state_data = json.loads(json.dumps(CANONICAL_FIXTURE_STATE))
+        attempts_data = json.loads(json.dumps(CANONICAL_FIXTURE_ATTEMPTS))
+        runs_data = json.loads(json.dumps(CANONICAL_FIXTURE_RUNS))
+        validations_data = json.loads(json.dumps(CANONICAL_FIXTURE_VALIDATIONS))
+        reviews_data = json.loads(json.dumps(CANONICAL_FIXTURE_REVIEWS))
+        routings_data = json.loads(json.dumps(CANONICAL_FIXTURE_ROUTINGS))
 
-    attempts_data = []
-    for att_file in sorted((REAL_TASK_DIR / "attempts").glob("attempt_*.json")):
-        attempts_data.append(json.loads(att_file.read_text(encoding="utf-8")))
-
-    runs_data = []
-    for run_file in sorted((REAL_TASK_DIR / "runs").glob("run_*.json")):
-        runs_data.append(json.loads(run_file.read_text(encoding="utf-8")))
-
-    validations_data = []
-    for val_file in sorted((REAL_TASK_DIR / "validations").glob("validation_*.json")):
-        validations_data.append(json.loads(val_file.read_text(encoding="utf-8")))
-
-    reviews_data = []
-    for rev_file in sorted((REAL_TASK_DIR / "reviews").glob("review_*.json")):
-        reviews_data.append(json.loads(rev_file.read_text(encoding="utf-8")))
-
-    routings_data = []
-    for rout_file in sorted((REAL_TASK_DIR / "routing").glob("routing_*.json")):
-        routings_data.append(json.loads(rout_file.read_text(encoding="utf-8")))
+    # Guarantee canonical state.id is always present
+    if not state_data.get("id"):
+        state_data["id"] = "task_ad83acb453da45b1bd7ebf1b27c2bff9"
 
     detail = {
         "state": state_data,
@@ -114,9 +240,6 @@ class TestExecutionStudio(unittest.TestCase):
 
     def test_real_codex_records_loading_and_telemetry(self) -> None:
         """Verify loading real Codex records from e2e-desktop-test repository data."""
-        if not REAL_TASK_DIR.exists():
-            self.skipTest("Real task directory not found")
-
         detail, logs = load_real_task_fixture()
         task_id = detail["state"]["id"]
         project = "e2e-desktop-test"
@@ -346,7 +469,7 @@ class TestExecutionStudio(unittest.TestCase):
     def test_main_window_integration_and_navigation(self) -> None:
         """Verify Execution Studio integration in MainWindow sidebar, tabs, and jump-to-review."""
         client = DesktopApiClient()
-        win = VirtuosoMainWindow(api_client=client, auto_fetch=False)
+        win = VirtuosoMainWindow(api_client=client, refresh_interval_ms=0, auto_fetch=False)
 
         try:
             # Check presence of execution view and sidebar button
@@ -467,7 +590,7 @@ class TestExecutionStudio(unittest.TestCase):
         client.socket_path = "/tmp/virtuoso_test.sock"
         client.base_url = "http://127.0.0.1:8000"
 
-        win = VirtuosoMainWindow(api_client=client, auto_fetch=False)
+        win = VirtuosoMainWindow(api_client=client, refresh_interval_ms=0, auto_fetch=False)
         try:
             # Initially shows '● Başlatılıyor...'
             self.assertIn("Başlatılıyor", win.status_indicator.text())

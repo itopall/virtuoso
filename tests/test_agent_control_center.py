@@ -9,12 +9,16 @@ Verifies:
 - Secret redaction, timeout handling, and worktree isolation.
 """
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel
+
+from virtuoso.agents.base import AgentCapability
 
 from virtuoso.ui.desktop.agents_view import (
     AgentFleetCard,
@@ -75,49 +79,136 @@ class TestAgentControlCenter(unittest.TestCase):
         self.assertEqual(result["status_badge"], "TANIMSIZ")
 
     def test_scan_agent_telemetry_from_repo_records(self):
-        stats, quotas, fallbacks, routings = scan_agent_telemetry(Path("projects"))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            task_dir = tmp_root / ".virtuoso" / "projects" / "e2e-desktop-test" / "tasks" / "task_ad83acb453da45b1bd7ebf1b27c2bff9"
+            runs_dir = task_dir / "runs"
+            attempts_dir = task_dir / "attempts"
+            routing_dir = task_dir / "routing"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            attempts_dir.mkdir(parents=True, exist_ok=True)
+            routing_dir.mkdir(parents=True, exist_ok=True)
 
-        # Verify 3 core agents are tracked
-        self.assertIn("claude-code", stats)
-        self.assertIn("codex", stats)
-        self.assertIn("antigravity", stats)
+            (task_dir / "state.json").write_text(json.dumps({
+                "id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+                "project": "e2e-desktop-test",
+                "status": "succeeded",
+                "agent": "claude-code",
+                "attempt": 3,
+            }), encoding="utf-8")
 
-        # In e2e-desktop-test, claude-code ran twice (attempt 1 & 3), codex ran once (attempt 2)
-        claude_st = stats["claude-code"]
-        self.assertGreaterEqual(claude_st["runs"], 2)
-        self.assertGreaterEqual(claude_st["success"], 1)
-        self.assertGreaterEqual(claude_st["failed"], 1)
-        self.assertIn("quota", (claude_st["last_error"] or "").lower())
-        self.assertFalse(claude_st["has_token_data"])
-        self.assertIn("Veri yok", claude_st["token_source"])
-        self.assertIn("Geçmiş kayıt", claude_st["past_quota_event"])
+            # Runs: attempt 1 (failed quota), attempt 2 (failed nonzero_exit), attempt 3 (succeeded)
+            (runs_dir / "run_1.json").write_text(json.dumps({
+                "run_id": "run_1",
+                "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+                "attempt": 1,
+                "agent": "claude-code",
+                "status": "failed",
+                "error_type": "quota",
+                "finished_at": "2026-11-04T19:33:59Z",
+            }), encoding="utf-8")
+            (runs_dir / "run_2.json").write_text(json.dumps({
+                "run_id": "run_2",
+                "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+                "attempt": 2,
+                "agent": "codex",
+                "status": "failed",
+                "error_type": "nonzero_exit",
+                "finished_at": "2026-11-04T19:34:04Z",
+            }), encoding="utf-8")
+            (runs_dir / "run_3.json").write_text(json.dumps({
+                "run_id": "run_3",
+                "task_id": "task_ad83acb453da45b1bd7ebf1b27c2bff9",
+                "attempt": 3,
+                "agent": "claude-code",
+                "status": "succeeded",
+                "finished_at": "2026-11-05T07:16:31Z",
+            }), encoding="utf-8")
 
-        codex_st = stats["codex"]
-        self.assertGreaterEqual(codex_st["runs"], 1)
-        self.assertGreaterEqual(codex_st["failed"], 1)
-        self.assertEqual(codex_st["model"], "gpt-6.1-sol")
-        self.assertFalse(codex_st["has_token_data"])
+            # Attempts: attempt 1 (session limit quota), attempt 2 (model: gpt-6.1-sol & usage limit), attempt 3 (succeeded)
+            (attempts_dir / "attempt_001.json").write_text(json.dumps({
+                "attempt": 1,
+                "agent": "claude-code",
+                "error_type": "quota",
+                "stdout": "You've hit your session limit · resets 12:10am (Europe/Istanbul)\n",
+                "stderr": "",
+                "finished_at": "2026-11-04T19:33:59Z",
+            }), encoding="utf-8")
+            (attempts_dir / "attempt_002.json").write_text(json.dumps({
+                "attempt": 2,
+                "agent": "codex",
+                "error_type": "nonzero_exit",
+                "stdout": "",
+                "stderr": "OpenAI Codex v0.163.0\nmodel: gpt-6.1-sol\nERROR: You’ve hit your usage limit. Upgrade to Pro\n",
+                "finished_at": "2026-11-04T19:34:04Z",
+            }), encoding="utf-8")
+            (attempts_dir / "attempt_003.json").write_text(json.dumps({
+                "attempt": 3,
+                "agent": "claude-code",
+                "stdout": "Success",
+                "stderr": "",
+                "finished_at": "2026-11-05T07:16:31Z",
+            }), encoding="utf-8")
 
-        # Quota events
-        self.assertGreaterEqual(len(quotas), 2)
-        q1 = next((q for q in quotas if q["agent"] == "claude-code"), None)
-        self.assertIsNotNone(q1)
-        self.assertEqual(q1["error_type"], "quota")
-        self.assertIn("session limit", q1["message"].lower())
-        self.assertTrue(q1.get("is_historical"))
+            # Routings
+            (routing_dir / "routing_1.json").write_text(json.dumps({
+                "routing_id": "routing_1",
+                "attempt": 1,
+                "selected_agent": "claude-code",
+                "candidate_scores": [],
+                "created_at": "2026-11-04T19:33:52Z",
+            }), encoding="utf-8")
+            (routing_dir / "routing_2.json").write_text(json.dumps({
+                "routing_id": "routing_2",
+                "attempt": 2,
+                "selected_agent": "codex",
+                "candidate_scores": [],
+                "created_at": "2026-11-04T19:34:00Z",
+            }), encoding="utf-8")
 
-        # Fallback events
-        self.assertGreaterEqual(len(fallbacks), 1)
-        fb1 = next((f for f in fallbacks if f["from_agent"] == "claude-code" and f["to_agent"] == "codex"), None)
-        self.assertIsNotNone(fb1)
-        self.assertEqual(fb1["reason"], "quota")
+            stats, quotas, fallbacks, routings = scan_agent_telemetry(tmp_root)
 
-        # Routing decisions
-        self.assertGreaterEqual(len(routings), 2)
-        for r in routings:
-            self.assertIn("routing_id", r)
-            self.assertIn("selected_agent", r)
-            self.assertIn("candidate_scores", r)
+            # Verify 3 core agents are tracked
+            self.assertIn("claude-code", stats)
+            self.assertIn("codex", stats)
+            self.assertIn("antigravity", stats)
+
+            # In e2e-desktop-test fixture, claude-code ran twice (attempt 1 & 3), codex ran once (attempt 2)
+            claude_st = stats["claude-code"]
+            self.assertGreaterEqual(claude_st["runs"], 2)
+            self.assertGreaterEqual(claude_st["success"], 1)
+            self.assertGreaterEqual(claude_st["failed"], 1)
+            self.assertIn("quota", (claude_st["last_error"] or "").lower())
+            self.assertFalse(claude_st["has_token_data"])
+            self.assertIn("Veri yok", claude_st["token_source"])
+            self.assertIn("Geçmiş kayıt", claude_st["past_quota_event"])
+
+            codex_st = stats["codex"]
+            self.assertGreaterEqual(codex_st["runs"], 1)
+            self.assertGreaterEqual(codex_st["failed"], 1)
+            self.assertEqual(codex_st["model"], "gpt-6.1-sol")
+            self.assertFalse(codex_st["has_token_data"])
+
+            # Quota events
+            self.assertGreaterEqual(len(quotas), 2)
+            q1 = next((q for q in quotas if q["agent"] == "claude-code"), None)
+            self.assertIsNotNone(q1)
+            self.assertEqual(q1["error_type"], "quota")
+            self.assertIn("session limit", q1["message"].lower())
+            self.assertTrue(q1.get("is_historical"))
+
+            # Fallback events
+            self.assertGreaterEqual(len(fallbacks), 1)
+            fb1 = next((f for f in fallbacks if f["from_agent"] == "claude-code" and f["to_agent"] == "codex"), None)
+            self.assertIsNotNone(fb1)
+            self.assertEqual(fb1["reason"], "quota")
+
+            # Routing decisions
+            self.assertGreaterEqual(len(routings), 2)
+            for r in routings:
+                self.assertIn("routing_id", r)
+                self.assertIn("selected_agent", r)
+                self.assertIn("candidate_scores", r)
 
     def test_agent_fleet_card_lifecycle(self):
         card = AgentFleetCard(
@@ -311,7 +402,7 @@ class TestAgentControlCenter(unittest.TestCase):
         # Codex is terminal in fallback chain
         self.assertEqual(codex_def.fallback, [])
 
-        # Verify fallback candidate detection
+        # Verify fallback candidate detection under deterministic CLI presence & capability conditions
         router = AgentRouter(registry)
         req = RoutingRequest(
             task_id="task_isolated_sim_1",
@@ -319,8 +410,16 @@ class TestAgentControlCenter(unittest.TestCase):
             requested_agent="claude-code",
             required_capabilities=parse_agent_capabilities(["code.generate", "code.modify"]),
         )
-        decision = router.route(req, attempt=1)
-        self.assertEqual(decision.selected_agent, "claude-code")
+        simulated_claude_cap = AgentCapability(
+            available=True,
+            executable="/mock/bin/claude",
+            version="1.0.0",
+            supported=True,
+            reason="simulated claude cli",
+        )
+        with patch.object(registry, "detect", return_value=simulated_claude_cap):
+            decision = router.route(req, attempt=1)
+            self.assertEqual(decision.selected_agent, "claude-code")
 
         # When claude-code encounters 'quota', orchestrator evaluates fallback target
         target = claude_def.fallback[0]

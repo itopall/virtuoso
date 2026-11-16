@@ -92,6 +92,8 @@ class VirtuosoMainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self.timer and self.timer.isActive():
             self.timer.stop()
+        if hasattr(self, "thread_pool") and self.thread_pool:
+            self.thread_pool.waitForDone(1000)
         super().closeEvent(event)
 
     def _init_ui(self) -> None:
@@ -1636,6 +1638,9 @@ class VirtuosoMainWindow(QMainWindow):
             content = "\n".join(stream_lines)
         else:
             content = getattr(self, "raw_logs_content", "")
+
+        if not isinstance(content, str):
+            content = str(content or "")
 
         if not query:
             self.log_text_edit.setPlainText(content)
