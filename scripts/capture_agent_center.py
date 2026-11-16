@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient
@@ -153,6 +154,7 @@ def capture_agent_center():
 
     # Also capture Routing & Fallback tab
     window.agents_view.tabs.setCurrentIndex(1)
+    QTest.qWait(150)
     app.processEvents()
     out_path_routing = os.path.join(out_dir, "virtuoso_v2_agent_center_routing.png")
     pixmap_routing = window.grab()
@@ -161,6 +163,7 @@ def capture_agent_center():
 
     # Also capture Token & Quota tab
     window.agents_view.tabs.setCurrentIndex(2)
+    QTest.qWait(150)
     app.processEvents()
     out_path_telemetry = os.path.join(out_dir, "virtuoso_v2_agent_center_telemetry.png")
     pixmap_telemetry = window.grab()
@@ -169,6 +172,7 @@ def capture_agent_center():
 
     # Return to sessions tab
     window.agents_view.tabs.setCurrentIndex(0)
+    QTest.qWait(100)
     app.processEvents()
 
     window.close()

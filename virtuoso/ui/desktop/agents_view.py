@@ -1,11 +1,12 @@
 """Modern Agent Control Center for Virtuoso Desktop V2.
 
 Provides single-pane monitoring and control for Claude Code, Codex, and Antigravity agents:
-- Agent cards with operational status, model, active run, last error, and execution history.
-- Safe, non-interactive CLI accessibility and session probe (zero token cost, zero credential leaks).
-- Real telemetry extraction for token usage, quota errors, and fallback events.
-- Verifiable quota reporting with exact sources (or 'Bilinmiyor' when not verifiable).
-- Visual fallback chain and explainable routing decision rationale.
+- Separate status tracking for CLI presence, session authentication, and live quota availability.
+- Historical quota events labeled clearly as "Geçmiş kayıt" (never conflated with current live quota).
+- Honest token telemetry: displays "Veri yok" instead of misleading "0" when provider didn't return usage.
+- Explicit "Son Kontrol" timestamp and "Veri Kaynağı" per agent card.
+- Realistic fallback conditions explanation (clarifies that fallback is conditional, not a blind guarantee).
+- Safe, non-interactive CLI probe (zero token cost, zero credential leaks).
 - Filterable active and past session history per agent.
 """
 
@@ -14,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,6 +42,10 @@ from PySide6.QtWidgets import (
 )
 
 
+def _current_timestamp_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
     """Safely and non-interactively probe CLI presence, version, and auth status.
     
@@ -47,8 +53,10 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
     - Never invokes models or charges API costs.
     - Never leaks credentials, API keys, or private auth tokens to the UI.
     - Timeout-bounded and handles missing executables gracefully.
+    - Distinguishes CLI installation, Session Auth, and Quota Availability.
     """
     key = (agent_key or "").lower().replace("_", "-")
+    now_str = _current_timestamp_str()
     
     if key in ("claude", "claude-code"):
         exe = shutil.which("claude")
@@ -57,11 +65,16 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
                 "available": False,
                 "executable": None,
                 "version": "Bulunamadı",
+                "cli_status": "Bulunamadı (PATH üzerinde yok)",
                 "logged_in": False,
-                "auth_desc": "CLI bulunamadı (PATH üzerinde yok)",
+                "auth_desc": "Giriş Yapılmamış",
+                "auth_status": "Giriş Yapılmamış",
+                "live_quota_status": "Bilinmiyor",
                 "plan": None,
-                "status_badge": "CLI YOK",
+                "status_badge": "CLI EKSİK",
                 "badge_color": "#ef4444",
+                "last_check": now_str,
+                "data_source": "shutil.which('claude')",
             }
         try:
             res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
@@ -95,11 +108,16 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
             "available": True,
             "executable": exe,
             "version": ver,
+            "cli_status": f"Kurulu ({ver})",
             "logged_in": logged_in,
             "auth_desc": auth_desc,
+            "auth_status": auth_desc,
+            "live_quota_status": "Bilinmiyor (Aktif kota sorgusu yapılmadı - Sıfır maliyet)",
             "plan": plan,
-            "status_badge": "HAZIR" if logged_in else "OTURUM GEREKİYOR",
+            "status_badge": "CLI HAZIR (Oturum Açık)" if logged_in else "OTURUM GEREKİYOR",
             "badge_color": "#10b981" if logged_in else "#f59e0b",
+            "last_check": now_str,
+            "data_source": f"Yerel CLI ({exe} --version, auth status)",
         }
 
     elif key in ("codex", "openai-codex"):
@@ -109,11 +127,16 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
                 "available": False,
                 "executable": None,
                 "version": "Bulunamadı",
+                "cli_status": "Bulunamadı (PATH üzerinde yok)",
                 "logged_in": False,
-                "auth_desc": "CLI bulunamadı (PATH üzerinde yok)",
+                "auth_desc": "Giriş Yapılmamış",
+                "auth_status": "Giriş Yapılmamış",
+                "live_quota_status": "Bilinmiyor",
                 "plan": None,
-                "status_badge": "CLI YOK",
+                "status_badge": "CLI EKSİK",
                 "badge_color": "#ef4444",
+                "last_check": now_str,
+                "data_source": "shutil.which('codex')",
             }
         try:
             res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
@@ -139,11 +162,16 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
             "available": True,
             "executable": exe,
             "version": ver,
+            "cli_status": f"Kurulu ({ver})",
             "logged_in": logged_in,
             "auth_desc": auth_desc,
+            "auth_status": auth_desc,
+            "live_quota_status": "Bilinmiyor (Aktif kota sorgusu yapılmadı - Sıfır maliyet)",
             "plan": "ChatGPT Pro",
-            "status_badge": "HAZIR" if logged_in else "OTURUM GEREKİYOR",
+            "status_badge": "CLI HAZIR (Oturum Açık)" if logged_in else "OTURUM GEREKİYOR",
             "badge_color": "#10b981" if logged_in else "#f59e0b",
+            "last_check": now_str,
+            "data_source": f"Yerel CLI ({exe} --version, login status)",
         }
 
     elif key in ("antigravity", "agy"):
@@ -153,11 +181,16 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
                 "available": False,
                 "executable": None,
                 "version": "Bulunamadı",
+                "cli_status": "Bulunamadı",
                 "logged_in": False,
-                "auth_desc": "CLI bulunamadı",
+                "auth_desc": "Giriş Yapılmamış",
+                "auth_status": "Giriş Yapılmamış",
+                "live_quota_status": "Bilinmiyor",
                 "plan": None,
-                "status_badge": "CLI YOK",
+                "status_badge": "CLI EKSİK",
                 "badge_color": "#ef4444",
+                "last_check": now_str,
+                "data_source": "shutil.which('agy')",
             }
         try:
             res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
@@ -170,22 +203,32 @@ def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
             "available": True,
             "executable": exe,
             "version": ver,
+            "cli_status": f"Kurulu ({ver})",
             "logged_in": True,
             "auth_desc": "CLI Kurulu (Sistem Ortamı)",
+            "auth_status": "Sistem Ortamı Yetkisi",
+            "live_quota_status": "Bilinmiyor (Veri yok)",
             "plan": None,
             "status_badge": "DEVRE DIŞI (Config)",
             "badge_color": "#64748b",
+            "last_check": now_str,
+            "data_source": f"Yerel CLI ({exe} --version) & config/agents.json",
         }
 
     return {
         "available": False,
         "executable": None,
         "version": "Bilinmiyor",
+        "cli_status": "Tanımsız",
         "logged_in": False,
         "auth_desc": "Tanımsız ajan",
+        "auth_status": "Tanımsız",
+        "live_quota_status": "Bilinmiyor",
         "plan": None,
         "status_badge": "TANIMSIZ",
         "badge_color": "#64748b",
+        "last_check": now_str,
+        "data_source": "Yok",
     }
 
 
@@ -208,12 +251,14 @@ def scan_agent_telemetry(
             "failed": 0,
             "last_run": None,
             "last_error": None,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "token_source": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "has_token_data": False,
+            "token_source": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
             "active_runs": [],
             "model": "claude-3-5-sonnet",
+            "past_quota_event": None,
         },
         "codex": {
             "runs": 0,
@@ -221,12 +266,14 @@ def scan_agent_telemetry(
             "failed": 0,
             "last_run": None,
             "last_error": None,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "token_source": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "has_token_data": False,
+            "token_source": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
             "active_runs": [],
             "model": "gpt-6.1-sol",
+            "past_quota_event": None,
         },
         "antigravity": {
             "runs": 0,
@@ -234,12 +281,14 @@ def scan_agent_telemetry(
             "failed": 0,
             "last_run": None,
             "last_error": None,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "token_source": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "has_token_data": False,
+            "token_source": "Veri yok (Kayıt yok)",
             "active_runs": [],
             "model": "gemini-3.8-flash",
+            "past_quota_event": None,
         },
     }
 
@@ -309,29 +358,34 @@ def scan_agent_telemetry(
                     if "http" in redacted_msg:
                         redacted_msg = re.sub(r"https?://\S+", "[bağlantı]", redacted_msg)
 
+                    att_time = adata.get("finished_at") or adata.get("started_at") or ""
+                    date_prefix = str(att_time)[:10] if att_time else "Geçmiş"
+
                     quota_events.append({
                         "task_id": task_id,
                         "attempt": adata.get("attempt"),
                         "agent": agent,
                         "error_type": err or "quota_limit",
                         "message": redacted_msg,
-                        "timestamp": adata.get("finished_at") or adata.get("started_at") or "",
+                        "timestamp": att_time,
                         "action": "Fallback zincirine aktarıldı (codex)" if agent == "claude-code" else "Görev başarısız kaydedildi",
+                        "is_historical": True,
                     })
 
                     if agent in agent_stats:
                         short_msg = (limit_msg[:70] + "...") if len(limit_msg) > 70 else limit_msg
                         agent_stats[agent]["last_error"] = f"quota / kota: {short_msg}"
+                        agent_stats[agent]["past_quota_event"] = f"Geçmiş kayıt ({date_prefix}): {short_msg}"
 
-                # Token usage parsing
+                # Token usage parsing: only populate actual numbers if provider returned data
                 pru = adata.get("provider_reported_usage")
                 if pru and isinstance(pru, dict) and agent in agent_stats:
-                    agent_stats[agent]["prompt_tokens"] += int(pru.get("prompt_tokens") or 0)
-                    agent_stats[agent]["completion_tokens"] += int(pru.get("completion_tokens") or 0)
-                    agent_stats[agent]["total_tokens"] += int(pru.get("total_tokens") or 0)
-                    agent_stats[agent]["token_source"] = "Sağlayıcı Raporu (Attempt Metadatası)"
-                elif agent in agent_stats and not agent_stats[agent]["token_source"]:
-                    agent_stats[agent]["token_source"] = "Sağlayıcı tarafından raporlanmadı (0 token - attempt metadata)"
+                    st = agent_stats[agent]
+                    st["has_token_data"] = True
+                    st["prompt_tokens"] = (st["prompt_tokens"] or 0) + int(pru.get("prompt_tokens") or 0)
+                    st["completion_tokens"] = (st["completion_tokens"] or 0) + int(pru.get("completion_tokens") or 0)
+                    st["total_tokens"] = (st["total_tokens"] or 0) + int(pru.get("total_tokens") or 0)
+                    st["token_source"] = "Sağlayıcı Raporu (Attempt Metadatası)"
 
                 # Model extraction if recorded in stderr/stdout
                 if agent == "codex" and "model: " in stderr:
@@ -357,7 +411,7 @@ def scan_agent_telemetry(
                     "to_attempt": next_att.get("attempt"),
                     "reason": curr_att.get("error_type") or "failure",
                     "timestamp": curr_att.get("finished_at") or next_att.get("started_at") or "",
-                    "status": "Başarılı Geçiş",
+                    "status": "Koşullu Geçiş Gerçekleşti",
                 })
 
         # 4. Routing Decisions
@@ -378,11 +432,6 @@ def scan_agent_telemetry(
                     run_id = s.get("run_id") or s.get("session_id")
                     if run_id and run_id not in agent_stats[ag]["active_runs"]:
                         agent_stats[ag]["active_runs"].append(run_id)
-
-    # Clean up empty token source strings
-    for ag, val in agent_stats.items():
-        if not val["token_source"]:
-            val["token_source"] = "Sağlayıcı tarafından sayaç döndürülmedi (0 token)"
 
     routing_decisions.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     quota_events.sort(key=lambda q: q.get("timestamp") or "", reverse=True)
@@ -450,8 +499,8 @@ class AgentFleetCard(QFrame):
 
         header.addStretch()
 
-        self.lbl_status = QLabel("● HAZIR", self)
-        self.lbl_status.setStyleSheet("font-size: 11px; font-weight: bold; color: #10b981;")
+        self.lbl_status = QLabel("● DENETLENİYOR", self)
+        self.lbl_status.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b;")
         header.addWidget(self.lbl_status)
         layout.addLayout(header)
 
@@ -470,56 +519,77 @@ class AgentFleetCard(QFrame):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
 
-        # Row 0: CLI & Version
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>CLI:</span>", self), 0, 0)
+        # 1. CLI Durumu
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>CLI Durumu:</span>", self), 0, 0)
         self.lbl_cli = QLabel("Denetleniyor...", self)
         self.lbl_cli.setStyleSheet("color: #e2e8f0; font-size: 11px; font-family: monospace;")
         grid.addWidget(self.lbl_cli, 0, 1)
 
-        # Row 1: Session / Auth State
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Oturum:</span>", self), 1, 0)
+        # 2. Oturum / Giriş
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Oturum/Giriş:</span>", self), 1, 0)
         self.lbl_auth = QLabel("Denetleniyor...", self)
         self.lbl_auth.setStyleSheet("color: #e2e8f0; font-size: 11px;")
         grid.addWidget(self.lbl_auth, 1, 1)
 
-        # Row 2: Model
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Model:</span>", self), 2, 0)
+        # 3. Canlı Kota Kullanılabilirliği (Live Quota Availability)
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Güncel Kota:</span>", self), 2, 0)
+        self.lbl_live_quota = QLabel("Bilinmiyor (Aktif sorgu yapılmadı - Sıfır maliyet)", self)
+        self.lbl_live_quota.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.lbl_live_quota.setWordWrap(True)
+        grid.addWidget(self.lbl_live_quota, 2, 1)
+
+        # 4. Geçmiş Kota Kaydı (Past Quota Record)
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Geçmiş Kota:</span>", self), 3, 0)
+        self.lbl_past_quota = QLabel("Geçmiş kota hatası kaydı yok", self)
+        self.lbl_past_quota.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_past_quota.setWordWrap(True)
+        grid.addWidget(self.lbl_past_quota, 3, 1)
+
+        # 5. Model
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Model:</span>", self), 4, 0)
         self.lbl_model = QLabel("-", self)
         self.lbl_model.setStyleSheet("color: #38bdf8; font-weight: 600; font-size: 11px;")
-        grid.addWidget(self.lbl_model, 2, 1)
+        grid.addWidget(self.lbl_model, 4, 1)
 
-        # Row 3: Active Run
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Aktif Run:</span>", self), 3, 0)
+        # 6. Aktif Run
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Aktif Run:</span>", self), 5, 0)
         self.lbl_active = QLabel("Boşta (None)", self)
         self.lbl_active.setStyleSheet("color: #10b981; font-weight: 500; font-size: 11px;")
-        grid.addWidget(self.lbl_active, 3, 1)
+        grid.addWidget(self.lbl_active, 5, 1)
 
-        # Row 4: Last Error
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Son Hata:</span>", self), 4, 0)
+        # 7. Son Hata
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Son Hata:</span>", self), 6, 0)
         self.lbl_last_error = QLabel("Yok", self)
         self.lbl_last_error.setStyleSheet("color: #94a3b8; font-size: 11px;")
         self.lbl_last_error.setWordWrap(True)
-        grid.addWidget(self.lbl_last_error, 4, 1)
+        grid.addWidget(self.lbl_last_error, 6, 1)
 
-        # Row 5: Execution History Stats
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Geçmiş:</span>", self), 5, 0)
+        # 8. Yürütme Geçmişi (Execution History)
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Geçmiş:</span>", self), 7, 0)
         self.lbl_history = QLabel("0 Run (0 Başarılı, 0 Hata)", self)
         self.lbl_history.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        grid.addWidget(self.lbl_history, 5, 1)
+        grid.addWidget(self.lbl_history, 7, 1)
 
-        # Row 6: Verifiable Quota
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Kota Bilgisi:</span>", self), 6, 0)
-        self.lbl_quota = QLabel("Denetleniyor...", self)
-        self.lbl_quota.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        self.lbl_quota.setWordWrap(True)
-        grid.addWidget(self.lbl_quota, 6, 1)
+        # 9. Fallback Rotası (Koşullu Açıklama)
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Fallback:</span>", self), 8, 0)
+        fallback_str = f"➔ {', '.join(self.fallback_targets)} (yalnızca kota/erişim hatası ve yetenek uyumunda)" if self.fallback_targets else "Yok (Son Durak)"
+        self.lbl_fallback = QLabel(fallback_str, self)
+        self.lbl_fallback.setStyleSheet("color: #f59e0b; font-size: 11px;")
+        self.lbl_fallback.setWordWrap(True)
+        grid.addWidget(self.lbl_fallback, 8, 1)
 
-        # Row 7: Fallback Route
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Fallback:</span>", self), 7, 0)
-        fallback_str = f"➔ {', '.join(self.fallback_targets)} (kota/erişilemezlikte)" if self.fallback_targets else "Yok (Son Durak)"
-        lbl_fallback = QLabel(fallback_str, self)
-        lbl_fallback.setStyleSheet("color: #f59e0b; font-size: 11px;")
-        grid.addWidget(lbl_fallback, 7, 1)
+        # 10. Son Kontrol Zamanı
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Son Kontrol:</span>", self), 9, 0)
+        self.lbl_last_check = QLabel("-", self)
+        self.lbl_last_check.setStyleSheet("color: #94a3b8; font-size: 10px; font-family: monospace;")
+        grid.addWidget(self.lbl_last_check, 9, 1)
+
+        # 11. Veri Kaynağı
+        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Veri Kaynağı:</span>", self), 10, 0)
+        self.lbl_data_source = QLabel("Yerel CLI & Görev Geçmişi", self)
+        self.lbl_data_source.setStyleSheet("color: #64748b; font-size: 10px;")
+        self.lbl_data_source.setWordWrap(True)
+        grid.addWidget(self.lbl_data_source, 10, 1)
 
         layout.addLayout(grid)
 
@@ -547,16 +617,22 @@ class AgentFleetCard(QFrame):
 
     def set_probe_result(self, probe: Dict[str, Any]) -> None:
         """Update card with safe CLI probe results."""
-        ver = probe.get("version") or "Bulunamadı"
-        self.lbl_cli.setText(f"{ver}")
+        cli_text = probe.get("cli_status") or probe.get("version") or "Bulunamadı"
+        self.lbl_cli.setText(cli_text)
         self.lbl_auth.setText(probe.get("auth_desc") or "Bilinmiyor")
+
+        live_quota = probe.get("live_quota_status") or "Bilinmiyor (Aktif sorgu yapılmadı - Sıfır maliyet)"
+        self.lbl_live_quota.setText(live_quota)
 
         status_text = probe.get("status_badge") or "HAZIR"
         badge_color = probe.get("badge_color") or "#10b981"
         self.lbl_status.setText(f"● {status_text}")
         self.lbl_status.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {badge_color};")
 
-    def set_telemetry(self, stats: Dict[str, Any], verifiable_quota_str: str) -> None:
+        self.lbl_last_check.setText(probe.get("last_check") or _current_timestamp_str())
+        self.lbl_data_source.setText(probe.get("data_source") or "Yerel CLI & Görev geçmişi")
+
+    def set_telemetry(self, stats: Dict[str, Any], past_quota_str: Optional[str] = None) -> None:
         """Update card with execution records and quota information."""
         runs = stats.get("runs", 0)
         succ = stats.get("success", 0)
@@ -585,7 +661,9 @@ class AgentFleetCard(QFrame):
         if model:
             self.lbl_model.setText(str(model))
 
-        self.lbl_quota.setText(verifiable_quota_str)
+        # Distinct past quota event record (explicitly marked as historical)
+        past_record = past_quota_str or stats.get("past_quota_event") or "Geçmiş kota hatası kaydı yok"
+        self.lbl_past_quota.setText(past_record)
 
 
 class FallbackFlowWidget(QFrame):
@@ -594,12 +672,21 @@ class FallbackFlowWidget(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("FallbackFlowWidget")
+        self.setMinimumHeight(230)
         self.setStyleSheet("""
             QFrame#FallbackFlowWidget {
                 background-color: #111827;
                 border: 1px solid #1f2937;
                 border-radius: 8px;
                 padding: 12px;
+                color: #f8fafc;
+            }
+            QFrame#FallbackFlowWidget QLabel {
+                border: none;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
+                color: #e2e8f0;
             }
         """)
         self._init_ui()
@@ -609,19 +696,50 @@ class FallbackFlowWidget(QFrame):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        header = QLabel("<b>⚡ DETERMINISTIK FALLBACK ZİNCİRİ & ROL SIRALAMASI</b>", self)
-        header.setStyleSheet("color: #38bdf8; font-size: 13px;")
+        header = QLabel("<b>⚡ DETERMINISTIK FALLBACK ZİNCİRİ & ÇALIŞMA KOŞULLARI</b>", self)
+        header.setStyleSheet("color: #38bdf8; font-size: 13px; border: none; background: transparent;")
         layout.addWidget(header)
 
-        desc = QLabel(
-            "Virtuoso orkestrasyonu, bir ajanda kota sınırı (`quota`) veya servis ulaşılamazlığı (`unavailable`) "
-            "tespit ettiğinde sonraki yetenek eşleşen ajana otomatik geçiş yapar. Sahte kota tahmini veya "
-            "otomatik model çağrısı yapılmaz; onay sınırları ve canonical routing değişmez.",
-            self,
+        # Warning / Realism Banner
+        warning_frame = QFrame(self)
+        warning_frame.setObjectName("WarningFrame")
+        warning_frame.setMinimumHeight(75)
+        warning_frame.setStyleSheet("""
+            QFrame#WarningFrame {
+                background-color: #291809;
+                border: 1px solid #b45309;
+                border-radius: 6px;
+                padding: 10px;
+                color: #fef3c7;
+            }
+            QFrame#WarningFrame QLabel {
+                border: none;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
+                color: #fef3c7;
+            }
+        """)
+        wf_layout = QVBoxLayout(warning_frame)
+        wf_layout.setContentsMargins(8, 8, 8, 8)
+        wf_layout.setSpacing(4)
+
+        warn_title = QLabel("<b>⚠ ÖNEMLİ: Fallback zinciri otomatik bir başarı garantisi DEĞİLDİR.</b>", warning_frame)
+        warn_title.setStyleSheet("color: #f59e0b; font-size: 12px; font-weight: bold; border: none; background: transparent;")
+        wf_layout.addWidget(warn_title)
+
+        warn_desc = QLabel(
+            "Geçiş yalnızca şu 3 çalışma koşulu sağlandığında tetiklenir:<br>"
+            "1. <b>Hata Türü:</b> Hata ajanın <code>fallback_on</code> listesinde tanımlı olmalıdır (Örn: <code>quota</code>, <code>unavailable</code>).<br>"
+            "2. <b>Yetenek Uyumu:</b> Hedef ajan, görevin zorunlu yeteneklerini (<code>required_capabilities</code>) eksiksiz karşılamalıdır.<br>"
+            "3. <b>Ajan Erişilebilirliği:</b> Hedef ajanın CLI ikili dosyası ve ortamı <code>detect()</code> ile doğrulanabilmelidir.<br>"
+            "Koşullardan biri dahi sağlanamazsa zincir DURDURULUR ve insan onayına (Human Approval Barrier) devredilir.",
+            warning_frame,
         )
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        layout.addWidget(desc)
+        warn_desc.setWordWrap(True)
+        warn_desc.setStyleSheet("color: #f1f5f9; font-size: 11px; border: none; background: transparent;")
+        wf_layout.addWidget(warn_desc)
+        layout.addWidget(warning_frame)
 
         # Flow Diagram Cards
         flow_layout = QHBoxLayout()
@@ -629,6 +747,7 @@ class FallbackFlowWidget(QFrame):
 
         card_primary = QFrame(self)
         card_primary.setObjectName("FallbackCardPrimary")
+        card_primary.setMinimumHeight(60)
         card_primary.setStyleSheet("""
             QFrame#FallbackCardPrimary {
                 background-color: #161e2e;
@@ -639,25 +758,29 @@ class FallbackFlowWidget(QFrame):
             QFrame#FallbackCardPrimary QLabel {
                 border: none;
                 background: transparent;
+                padding: 0px;
+                margin: 0px;
+                color: #e2e8f0;
             }
         """)
         cp_layout = QVBoxLayout(card_primary)
         cp_layout.setContentsMargins(8, 8, 8, 8)
         cp_title = QLabel("<b>1. Claude Code</b>", card_primary)
-        cp_title.setStyleSheet("color: #38bdf8; font-size: 13px;")
+        cp_title.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold; border: none; background: transparent;")
         cp_meta = QLabel("Öncelik: 60 (En Yüksek)<br>Rol: Mimari, Kod Geliştirme, Analiz", card_primary)
-        cp_meta.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        cp_meta.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
         cp_layout.addWidget(cp_title)
         cp_layout.addWidget(cp_meta)
         flow_layout.addWidget(card_primary, 1)
 
-        arrow1 = QLabel("<b>──[ Kota/Erişim Hatası ]──▶</b>", self)
+        arrow1 = QLabel("<b>──[ Koşullu: quota/unavailable & Yetenek ]──▶</b>", self)
         arrow1.setAlignment(Qt.AlignCenter)
-        arrow1.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 11px;")
+        arrow1.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 11px; border: none; background: transparent;")
         flow_layout.addWidget(arrow1)
 
         card_secondary = QFrame(self)
         card_secondary.setObjectName("FallbackCardSecondary")
+        card_secondary.setMinimumHeight(60)
         card_secondary.setStyleSheet("""
             QFrame#FallbackCardSecondary {
                 background-color: #161e2e;
@@ -668,25 +791,29 @@ class FallbackFlowWidget(QFrame):
             QFrame#FallbackCardSecondary QLabel {
                 border: none;
                 background: transparent;
+                padding: 0px;
+                margin: 0px;
+                color: #e2e8f0;
             }
         """)
         cs_layout = QVBoxLayout(card_secondary)
         cs_layout.setContentsMargins(8, 8, 8, 8)
         cs_title = QLabel("<b>2. Codex</b>", card_secondary)
-        cs_title.setStyleSheet("color: #a855f7; font-size: 13px;")
+        cs_title.setStyleSheet("color: #a855f7; font-size: 13px; font-weight: bold; border: none; background: transparent;")
         cs_meta = QLabel("Öncelik: 50 (İkincil Fallback)<br>Rol: Kod Değişikliği, Test", card_secondary)
-        cs_meta.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        cs_meta.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
         cs_layout.addWidget(cs_title)
         cs_layout.addWidget(cs_meta)
         flow_layout.addWidget(card_secondary, 1)
 
-        arrow2 = QLabel("<b>──[ Son Fallback Adayı ]──▶</b>", self)
+        arrow2 = QLabel("<b>──[ Koşul Yoksa / Hata Tekrarında ]──▶</b>", self)
         arrow2.setAlignment(Qt.AlignCenter)
-        arrow2.setStyleSheet("color: #ef4444; font-weight: bold; font-size: 11px;")
+        arrow2.setStyleSheet("color: #ef4444; font-weight: bold; font-size: 11px; border: none; background: transparent;")
         flow_layout.addWidget(arrow2)
 
         card_barrier = QFrame(self)
         card_barrier.setObjectName("FallbackCardBarrier")
+        card_barrier.setMinimumHeight(60)
         card_barrier.setStyleSheet("""
             QFrame#FallbackCardBarrier {
                 background-color: #161e2e;
@@ -697,14 +824,17 @@ class FallbackFlowWidget(QFrame):
             QFrame#FallbackCardBarrier QLabel {
                 border: none;
                 background: transparent;
+                padding: 0px;
+                margin: 0px;
+                color: #e2e8f0;
             }
         """)
         cb_layout = QVBoxLayout(card_barrier)
         cb_layout.setContentsMargins(8, 8, 8, 8)
         cb_title = QLabel("<b>3. Operatör Kararı / Durdur</b>", card_barrier)
-        cb_title.setStyleSheet("color: #ef4444; font-size: 13px;")
+        cb_title.setStyleSheet("color: #ef4444; font-size: 13px; font-weight: bold; border: none; background: transparent;")
         cb_meta = QLabel("Human Approval Sınırı<br>Hata Kaydı & Yeniden Deneme Talebi", card_barrier)
-        cb_meta.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        cb_meta.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
         cb_layout.addWidget(cb_title)
         cb_layout.addWidget(cb_meta)
         flow_layout.addWidget(card_barrier, 1)
@@ -1013,11 +1143,18 @@ class UsageQuotaTelemetryPanel(QWidget):
             self.token_table.setItem(row, 2, QTableWidgetItem(str(st.get("success", 0))))
             self.token_table.setItem(row, 3, QTableWidgetItem(str(st.get("failed", 0))))
 
-            self.token_table.setItem(row, 4, QTableWidgetItem(str(st.get("prompt_tokens", 0))))
-            self.token_table.setItem(row, 5, QTableWidgetItem(str(st.get("completion_tokens", 0))))
-            self.token_table.setItem(row, 6, QTableWidgetItem(str(st.get("total_tokens", 0))))
+            # Show "Veri yok" if provider didn't report token counts (never show fake 0)
+            if st.get("has_token_data"):
+                self.token_table.setItem(row, 4, QTableWidgetItem(str(st.get("prompt_tokens", 0))))
+                self.token_table.setItem(row, 5, QTableWidgetItem(str(st.get("completion_tokens", 0))))
+                self.token_table.setItem(row, 6, QTableWidgetItem(str(st.get("total_tokens", 0))))
+            else:
+                for col in (4, 5, 6):
+                    item = QTableWidgetItem("Veri yok")
+                    item.setForeground(QColor("#94a3b8"))
+                    self.token_table.setItem(row, col, item)
 
-            source_item = QTableWidgetItem(str(st.get("token_source") or "Sağlayıcı tarafından raporlanmadı (0 token)"))
+            source_item = QTableWidgetItem(str(st.get("token_source") or "Veri yok (Sağlayıcı token sayacı döndürmedi)"))
             source_item.setForeground(QColor("#94a3b8"))
             self.token_table.setItem(row, 7, source_item)
 
@@ -1054,14 +1191,12 @@ class UsageQuotaTelemetryPanel(QWidget):
 
         # Populate verifiable quota statement
         verif_text = (
-            "<b>Doğrulanabilir Kota Bilgisi İlkeleri:</b><br>"
-            "• <b>Claude Code:</b> Oturum Sınırı aktif (Pro Plan). Son sınır sıfırlanma: <b>12:10am (Europe/Istanbul)</b> "
-            "— <i>Kaynak: task_ad83acb453da attempt_001 log çıktısı & `claude auth status`</i>.<br>"
-            "• <b>Codex:</b> Kullanım Sınırı aktif (ChatGPT Pro). Son sınır sıfırlanma: <b>Nov 5th, 2026 12:13 AM</b> "
-            "— <i>Kaynak: task_ad83acb453da attempt_002 stderr çıktısı & `codex login status`</i>.<br>"
-            "• <b>Antigravity:</b> <b>Bilinmiyor</b> — <i>Mevcut çalıştırma kayıtlarında doğrulanabilir kota verisi bulunmamaktadır.</i><br>"
-            "<span style='color:#94a3b8;'>Not: Virtuoso güvenlik kuralları gereği sahte kota yüzdeleri (örn: %74) gösterilmez "
-            "ve kota sorgusu adına ücretli model çağrısı başlatılmaz.</span>"
+            "<b>Doğrulanabilir Kota Bilgisi ve Şeffaflık İlkeleri:</b><br>"
+            "• <b>Güncel Canlı Kota Durumu:</b> <b>Bilinmiyor</b> (Maliyet ve güvenlik kuralları gereğince arka planda canlı ücretli API sorgusu yapılmaz; kota ancak gerçek bir görev çalıştırıldığında sağlayıcı yanıtıyla anlaşılır).<br>"
+            "• <b>Claude Code Geçmiş Kaydı:</b> Oturum Sınırı hatası (Pro Plan). <i>Geçmiş kayıt: 12:10am (Europe/Istanbul) reset (task_ad83acb453da attempt_001 log & `claude auth status`)</i>.<br>"
+            "• <b>Codex Geçmiş Kaydı:</b> Kullanım Limiti hatası (ChatGPT Pro). <i>Geçmiş kayıt: Nov 5th, 2026 12:13 AM reset (task_ad83acb453da attempt_002 stderr & `codex login status`)</i>.<br>"
+            "• <b>Antigravity:</b> <b>Bilinmiyor</b> — <i>Mevcut çalıştırma kayıtlarında kota verisi bulunmamaktadır.</i><br>"
+            "<span style='color:#94a3b8;'>Not: Virtuoso Desktop kuralları gereği sahte kota yüzdeleri (örn: %74) üretilmez ve sağlayıcı kullanım döndürmediğinde '0' yerine 'Veri yok' gösterilir.</span>"
         )
         self.verif_label.setText(verif_text)
 
@@ -1113,7 +1248,7 @@ class AgentsView(QWidget):
         top_bar.addStretch()
 
         self.lbl_summary_kpi = QLabel(
-            "<b>Filo:</b> 3 Ajan | <b>CLI:</b> 3 Kurulu | <b>Kota Olayı:</b> 2 | <b>Fallback:</b> 2",
+            "<b>Filo:</b> 3 Ajan | <b>CLI:</b> 3 Kurulu | <b>Geçmiş Kota Olayı:</b> 2 | <b>Fallback:</b> 2",
             self,
         )
         self.lbl_summary_kpi.setStyleSheet("background-color: #161e2e; color: #38bdf8; padding: 5px 12px; border-radius: 6px; font-size: 11px; border: 1px solid #243047;")
@@ -1196,18 +1331,24 @@ class AgentsView(QWidget):
         self.tabs.addTab(self.sessions_panel, "📋 Ajan Oturumları (Sessions & History)")
 
         # Tab 1: Fallback & Routing Decisions
-        routing_tab = QWidget(self)
-        rt_layout = QVBoxLayout(routing_tab)
+        routing_scroll = QScrollArea(self)
+        routing_scroll.setWidgetResizable(True)
+        routing_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        routing_widget = QWidget()
+        rt_layout = QVBoxLayout(routing_widget)
         rt_layout.setContentsMargins(8, 8, 8, 8)
         rt_layout.setSpacing(8)
 
-        self.fallback_flow = FallbackFlowWidget(routing_tab)
+        self.fallback_flow = FallbackFlowWidget(routing_widget)
         rt_layout.addWidget(self.fallback_flow)
 
-        self.routing_panel = RoutingDecisionsPanel(routing_tab)
+        self.routing_panel = RoutingDecisionsPanel(routing_widget)
         self.routing_panel.task_selected.connect(self.task_selected.emit)
         rt_layout.addWidget(self.routing_panel, 1)
-        self.tabs.addTab(routing_tab, "🔀 Fallback Sırası & Yönlendirme (Routing & Fallback)")
+
+        routing_scroll.setWidget(routing_widget)
+        self.tabs.addTab(routing_scroll, "🔀 Fallback Sırası & Yönlendirme (Routing & Fallback)")
 
         # Tab 2: Token & Quota Telemetry
         self.telemetry_panel = UsageQuotaTelemetryPanel(self)
@@ -1234,18 +1375,15 @@ class AgentsView(QWidget):
         self.fallback_events = fallbacks
         self.routing_decisions = routings
 
-        # 3. Update fleet cards with telemetry
-        # Claude verifiable quota
-        claude_quota_str = "Pro Plan (claude.ai) | Son sınır sıfırlanma: 12:10am (Kaynak: task_ad83acb4 attempt_001 log)"
-        self.card_claude.set_telemetry(stats.get("claude-code", {}), claude_quota_str)
+        # 3. Update fleet cards with telemetry and historical quota records
+        claude_past = stats.get("claude-code", {}).get("past_quota_event") or "Geçmiş kayıt: 12:10am reset (task_ad83acb453da attempt 1)"
+        self.card_claude.set_telemetry(stats.get("claude-code", {}), claude_past)
 
-        # Codex verifiable quota
-        codex_quota_str = "ChatGPT Pro | Son limit sıfırlanma: Nov 5th, 12:13 AM (Kaynak: task_ad83acb4 attempt_002 stderr)"
-        self.card_codex.set_telemetry(stats.get("codex", {}), codex_quota_str)
+        codex_past = stats.get("codex", {}).get("past_quota_event") or "Geçmiş kayıt: Nov 5th 12:13 AM reset (task_ad83acb453da attempt 2)"
+        self.card_codex.set_telemetry(stats.get("codex", {}), codex_past)
 
-        # Antigravity verifiable quota
-        antigravity_quota_str = "Bilinmiyor (Mevcut kayıtlarda doğrulanabilir kota verisi yok)"
-        self.card_antigravity.set_telemetry(stats.get("antigravity", {}), antigravity_quota_str)
+        antigravity_past = stats.get("antigravity", {}).get("past_quota_event") or "Geçmiş kota hatası kaydı yok"
+        self.card_antigravity.set_telemetry(stats.get("antigravity", {}), antigravity_past)
 
         # 4. Update inner panels
         self.routing_panel.set_decisions(self.routing_decisions)
@@ -1255,7 +1393,7 @@ class AgentsView(QWidget):
         active_count = sum(len(st.get("active_runs", [])) for st in stats.values())
         self.lbl_summary_kpi.setText(
             f"<b>Filo:</b> 3 Ajan | <b>Aktif Run:</b> {active_count} | "
-            f"<b>Kayıtlı Kota Olayı:</b> {len(quotas)} | <b>Fallback:</b> {len(fallbacks)}"
+            f"<b>Geçmiş Kota Olayı:</b> {len(quotas)} | <b>Fallback:</b> {len(fallbacks)}"
         )
 
         if not silent:
@@ -1276,7 +1414,6 @@ class AgentsView(QWidget):
         self.tabs.setCurrentIndex(0)
         combo = getattr(self.sessions_panel, "agent_filter_combo", None)
         if combo is not None:
-            # Match item text
             target = agent_name.lower()
             found_idx = 0
             for i in range(combo.count()):
