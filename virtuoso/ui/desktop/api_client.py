@@ -153,6 +153,10 @@ class DesktopApiClient:
         """Fetch formatted and redacted logs for a task."""
         return self.request("GET", f"/tasks/{project}/{task_id}/logs", params={"tail": tail})
 
+    def get_task_replay(self, project: str, task_id: str, attempt: int) -> Dict[str, Any]:
+        """Fetch execution replay JSON for a specific task attempt."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/attempts/{attempt}/replay.json")
+
     def get_project_dag(self, project: str, goal_id: Optional[str] = None) -> Dict[str, Any]:
         """Fetch project dependency graph (DAG) from backend."""
         params = {"goal_id": goal_id} if goal_id else None

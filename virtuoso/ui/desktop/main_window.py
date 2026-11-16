@@ -37,6 +37,7 @@ from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
 from .dag_view import DagPanel
 from .dashboard_view import DashboardView
 from .dialogs import CreateTaskDialog, PublishDialog, ReworkDialog
+from .execution_view import ExecutionStudioView
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
 from .sessions_view import SessionsPanel
@@ -161,6 +162,13 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_side_agents.clicked.connect(lambda: self._set_active_view("agents"))
         self.nav_button_group.addButton(self.btn_side_agents)
         sidebar_layout.addWidget(self.btn_side_agents)
+
+        self.btn_side_execution = QPushButton("  📺  Canlı Yürütme", sidebar)
+        self.btn_side_execution.setProperty("class", "NavBtn")
+        self.btn_side_execution.setCheckable(True)
+        self.btn_side_execution.clicked.connect(lambda: self._set_active_view("execution"))
+        self.nav_button_group.addButton(self.btn_side_execution)
+        sidebar_layout.addWidget(self.btn_side_execution)
 
         self.btn_side_reviews = QPushButton("  🔍  İnceleme & Onay", sidebar)
         self.btn_side_reviews.setProperty("class", "NavBtn")
@@ -356,6 +364,13 @@ class VirtuosoMainWindow(QMainWindow):
         self.reviews_view.task_selected.connect(self._on_jump_to_task)
         self.center_tabs.addTab(self.reviews_view, "🔀 PR & İnceleme")
 
+        # Tab 4: Live Execution Studio (V2)
+        self.execution_view = ExecutionStudioView(self)
+        self.execution_view.task_selected.connect(self._on_jump_to_task)
+        self.execution_view.navigate_to_review.connect(self._jump_to_review_studio)
+        self.execution_view.refresh_requested.connect(self.refresh_all)
+        self.center_tabs.addTab(self.execution_view, "📺 Canlı Yürütme Studio")
+
         top_splitter.addWidget(self.center_tabs)
 
         # --- Right Panel: Task Details & Live Agent Sessions & Decisions (Scrollable Drawer) ---
@@ -471,6 +486,12 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_pr.setEnabled(False)
         self.btn_nav_pr.clicked.connect(self._jump_to_current_pr)
         nav_layout.addWidget(self.btn_nav_pr, 1, 1)
+
+        self.btn_nav_execution = QPushButton("📺 Canlı Yürütme Stüdyosu", self)
+        self.btn_nav_execution.setEnabled(False)
+        self.btn_nav_execution.setStyleSheet("QPushButton:enabled { background-color: #0c4a6e; color: #38bdf8; font-weight: bold; padding: 4px; }")
+        self.btn_nav_execution.clicked.connect(lambda: self._set_active_view("execution"))
+        nav_layout.addWidget(self.btn_nav_execution, 2, 0, 1, 2)
 
         right_layout.addWidget(nav_group)
 
@@ -700,6 +721,14 @@ class VirtuosoMainWindow(QMainWindow):
             self.btn_side_agents.setChecked(True)
             self.main_stack.setCurrentIndex(1)
             self.center_tabs.setCurrentIndex(1)
+            self.left_widget.setVisible(False)
+            self.right_scroll.setVisible(False)
+            self.bottom_widget.setVisible(False)
+            self.top_splitter.setSizes([0, 10000, 0])
+        elif view_name == "execution":
+            self.btn_side_execution.setChecked(True)
+            self.main_stack.setCurrentIndex(1)
+            self.center_tabs.setCurrentIndex(4)
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(False)
             self.bottom_widget.setVisible(False)
@@ -1106,6 +1135,18 @@ class VirtuosoMainWindow(QMainWindow):
             if hasattr(self, "agents_view"):
                 self.agents_view.update_data(sessions=sessions_data, tasks=tasks)
 
+            if hasattr(self, "execution_view"):
+                raw_sess = (
+                    sessions_data.get("sessions", [])
+                    if isinstance(sessions_data, dict)
+                    else (sessions_data or [])
+                )
+                self.execution_view.update_data(
+                    tasks=tasks,
+                    sessions=raw_sess,
+                    projects=self.projects,
+                )
+
         if workspaces_error is not None:
             self.worktree_panel.set_connection_status(False, message=workspaces_error)
             self.status_bar.showMessage(workspaces_error, 5000)
@@ -1254,7 +1295,19 @@ class VirtuosoMainWindow(QMainWindow):
                 self.sessions_panel.set_sessions(data, offset=offset, limit=limit)
             self.sessions_panel.set_connection_status(True)
             if hasattr(self, "agents_view"):
-                self.agents_view.update_data(sessions=sessions_data, tasks=tasks)
+                self.agents_view.update_data(sessions=data, tasks=self.tasks_cache)
+
+            if hasattr(self, "execution_view"):
+                raw_sess = (
+                    data.get("sessions", [])
+                    if isinstance(data, dict)
+                    else (data or [])
+                )
+                self.execution_view.update_data(
+                    tasks=self.tasks_cache,
+                    sessions=raw_sess,
+                    projects=self.projects,
+                )
 
         def on_error(err_msg, trace):
             if sess_gen != self._sessions_fetch_generation:
@@ -1385,6 +1438,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
         self.btn_nav_pr.setEnabled(True)
+        if hasattr(self, "btn_nav_execution"):
+            self.btn_nav_execution.setEnabled(True)
 
         if self.selected_project:
             if in_workflows_view:
@@ -1396,6 +1451,11 @@ class VirtuosoMainWindow(QMainWindow):
                     self._toggle_details_drawer(True)
             self._async_load_task_detail(self.selected_project, task_id)
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
+
+    def _jump_to_review_studio(self, task_id: str) -> None:
+        """Direct transition to Review Studio for the given task."""
+        self._on_jump_to_task(task_id)
+        self._set_active_view("reviews")
 
     def _on_dag_node_selected(self, task_id: str) -> None:
         self._on_jump_to_task(task_id)
@@ -1427,6 +1487,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
         self.btn_nav_pr.setEnabled(True)
+        if hasattr(self, "btn_nav_execution"):
+            self.btn_nav_execution.setEnabled(True)
 
         self._async_load_task_detail(project, task_id)
 
@@ -1510,6 +1572,10 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_reject.setEnabled(is_review_pending)
         self.btn_publish.setEnabled(True)
         self.reviews_view.load_task_review(detail, diff_text)
+        if hasattr(self, "execution_view"):
+            self.execution_view.load_task(detail, logs, project, task_id)
+        if hasattr(self, "btn_nav_execution"):
+            self.btn_nav_execution.setEnabled(True)
 
         goal_id = state.get("goal_id")
         plan_id = state.get("plan_id")
