@@ -27,3 +27,4 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [x] V2: Final Layout Fix (Responsive Projects yerleşimi, açılır/kapanır detay çekmecesi, tek kompakt KPI kartları, sıfır yatay kırpılma)
 - [x] V2: Interactive Workflow Canvas (Gerçek görevlerden interaktif DAG kanvası, ajan/durum/attempt/validation rozetleri, tıklama ile detay drawer açılışı, zoom/pan/fit/otomatik yerleşim, boş grafikte onboarding görünümü)
 - [x] V2: Review Studio (Yan yana ve birleşik Git diff inceleme, satır numaraları ve renklendirme, değişen dosyalar listesi, validation ve snapshot gösterimi, canonical ACCEPT/REWORK/REJECT kararları ve ayrık publish koruması)
+- [x] V2: Modern Agent Control Center (Claude Code, Codex ve Antigravity filo kartları, güvenli CLI/oturum denetimi, token kullanımı, kayıtlı kota hataları ve fallback zinciri görselleştirmesi, doğrulanabilir kota şeffaflığı ve ajan bazlı oturum filtreleme)

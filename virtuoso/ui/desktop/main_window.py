@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .agents_view import AgentsView
 from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
 from .dag_view import DagPanel
 from .dashboard_view import DashboardView
@@ -326,12 +327,15 @@ class VirtuosoMainWindow(QMainWindow):
         self.workflows_view.replan_requested.connect(self._request_replan)
         self.center_tabs.addTab(self.workflows_view, "⚡ İş Akışları (DAG)")
 
-        # Tab 1: Agent Sessions (M2)
+        # Tab 1: Agent Sessions & Control Center (M2 & V2)
         self.sessions_panel = SessionsPanel(self)
         self.sessions_panel.task_selected.connect(self._on_jump_to_task)
         self.sessions_panel.refresh_requested.connect(self.refresh_all)
         self.sessions_panel.page_requested.connect(self._on_sessions_page_requested)
-        self.center_tabs.addTab(self.sessions_panel, "🤖 Ajan Oturumları")
+        self.agents_view = AgentsView(self.sessions_panel, self.client, self)
+        self.agents_view.task_selected.connect(self._on_jump_to_task)
+        self.agents_view.refresh_requested.connect(self.refresh_all)
+        self.center_tabs.addTab(self.agents_view, "🤖 Ajan Oturumları & Kontrol Merkezi")
 
         # Tab 2: Worktree Management (M2)
         self.worktree_panel = WorktreePanel(self)
@@ -1099,6 +1103,8 @@ class VirtuosoMainWindow(QMainWindow):
             elif isinstance(sessions_data, list):
                 self.sessions_panel.set_sessions(sessions_data)
             self.sessions_panel.set_connection_status(True)
+            if hasattr(self, "agents_view"):
+                self.agents_view.update_data(sessions=sessions_data, tasks=tasks)
 
         if workspaces_error is not None:
             self.worktree_panel.set_connection_status(False, message=workspaces_error)
@@ -1247,6 +1253,8 @@ class VirtuosoMainWindow(QMainWindow):
             elif isinstance(data, list):
                 self.sessions_panel.set_sessions(data, offset=offset, limit=limit)
             self.sessions_panel.set_connection_status(True)
+            if hasattr(self, "agents_view"):
+                self.agents_view.update_data(sessions=sessions_data, tasks=tasks)
 
         def on_error(err_msg, trace):
             if sess_gen != self._sessions_fetch_generation:
@@ -1368,6 +1376,8 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.dag_panel.select_node(task_id)
         self.sessions_panel.filter_by_task(task_id)
+        if hasattr(self, "agents_view"):
+            self.agents_view.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
         self.reviews_view.filter_by_task(task_id)
@@ -1408,6 +1418,8 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.dag_panel.select_node(task_id)
         self.sessions_panel.filter_by_task(task_id)
+        if hasattr(self, "agents_view"):
+            self.agents_view.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
         self.reviews_view.filter_by_task(task_id)
