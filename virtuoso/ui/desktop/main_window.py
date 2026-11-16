@@ -37,6 +37,7 @@ from .dag_view import DagPanel
 from .dashboard_view import DashboardView
 from .dialogs import CreateTaskDialog, PublishDialog, ReworkDialog
 from .pr_review_view import PRReviewPanel
+from .reviews_view import ReviewsView
 from .sessions_view import SessionsPanel
 from .settings_view import SettingsView
 from .theme import DARK_THEME_QSS
@@ -338,11 +339,18 @@ class VirtuosoMainWindow(QMainWindow):
         self.worktree_panel.refresh_requested.connect(self.refresh_all)
         self.center_tabs.addTab(self.worktree_panel, "📁 Worktree Yönetimi")
 
-        # Tab 3: PR Review Panel (M2)
+        # Tab 3: PR Review Panel (M2) & Review Studio (M3)
         self.pr_panel = PRReviewPanel(self)
         self.pr_panel.task_selected.connect(self._on_jump_to_task)
         self.pr_panel.refresh_requested.connect(self.refresh_all)
-        self.center_tabs.addTab(self.pr_panel, "🔀 PR & İnceleme")
+        self.reviews_view = ReviewsView(pr_panel=self.pr_panel, parent=self)
+        self.reviews_view.accept_requested.connect(self._accept_task)
+        self.reviews_view.rework_requested.connect(self._request_rework)
+        self.reviews_view.reject_requested.connect(self._reject_task)
+        self.reviews_view.publish_requested.connect(self._open_publish_dialog)
+        self.reviews_view.refresh_requested.connect(self.refresh_all)
+        self.reviews_view.task_selected.connect(self._on_jump_to_task)
+        self.center_tabs.addTab(self.reviews_view, "🔀 PR & İnceleme")
 
         top_splitter.addWidget(self.center_tabs)
 
@@ -1101,7 +1109,9 @@ class VirtuosoMainWindow(QMainWindow):
 
         if isinstance(pr_data, dict):
             self.pr_panel.set_pr_data(pr_data)
+            self.reviews_view.set_pr_data(pr_data)
         self.pr_panel.set_connection_status(True)
+        self.reviews_view.set_connection_status(True)
 
         # Update project combo without clobbering selection
         current_data = self.project_combo.currentData()
@@ -1174,6 +1184,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.sessions_panel.set_connection_status(False, error_message)
         self.worktree_panel.set_connection_status(False, error_message)
         self.pr_panel.set_connection_status(False, error_message)
+        self.reviews_view.set_connection_status(False, error_message)
 
         if self._refresh_pending:
             self._refresh_pending = False
@@ -1326,6 +1337,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.center_tabs.setCurrentIndex(3)
         if self.selected_task_id:
             self.pr_panel.filter_by_task(self.selected_task_id)
+            self.reviews_view.filter_by_task(self.selected_task_id)
 
     def _on_jump_to_task(self, task_id: str) -> None:
         """Universal synchronization across Tree, DAG, Sessions, Worktrees, PRs, and Details."""
@@ -1358,6 +1370,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.sessions_panel.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
+        self.reviews_view.filter_by_task(task_id)
 
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
@@ -1397,6 +1410,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.sessions_panel.filter_by_task(task_id)
         self.worktree_panel.filter_by_task(task_id)
         self.pr_panel.filter_by_task(task_id)
+        self.reviews_view.filter_by_task(task_id)
 
         self.btn_nav_session.setEnabled(True)
         self.btn_nav_worktree.setEnabled(True)
@@ -1412,7 +1426,15 @@ class VirtuosoMainWindow(QMainWindow):
         def fetch():
             detail = self.client.get_task(project, task_id)
             logs = self.client.get_task_logs(project, task_id, tail=tail_count)
-            return detail, logs, project, task_id, req_token
+            workspace = detail.get("workspace") or {}
+            workspace_id = workspace.get("workspace_id")
+            diff_text = ""
+            if workspace_id:
+                try:
+                    diff_text = self.client.get_workspace_diff(project, workspace_id)
+                except Exception:
+                    diff_text = ""
+            return detail, logs, project, task_id, req_token, diff_text
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(self._handle_task_detail_loaded)
@@ -1422,6 +1444,7 @@ class VirtuosoMainWindow(QMainWindow):
     def _handle_task_detail_loaded(self, result: tuple) -> None:
         detail, logs = result[0], result[1]
         req_token = result[4] if len(result) > 4 else self._task_request_id
+        diff_text = result[5] if len(result) > 5 else ""
 
         if req_token != self._task_request_id:
             return
@@ -1474,6 +1497,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
         self.btn_publish.setEnabled(True)
+        self.reviews_view.load_task_review(detail, diff_text)
 
         goal_id = state.get("goal_id")
         plan_id = state.get("plan_id")

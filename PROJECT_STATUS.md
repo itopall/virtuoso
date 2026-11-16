@@ -26,3 +26,4 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [x] V2: UI/UX Rework (Koyu DAG arka planı, bağımsız geniş çalışma alanı, kaydırılabilir görev detayı, okunabilir ajan tabloları ve 1200x750 / 1440x900 / 1920x1080 desteği)
 - [x] V2: Final Layout Fix (Responsive Projects yerleşimi, açılır/kapanır detay çekmecesi, tek kompakt KPI kartları, sıfır yatay kırpılma)
 - [x] V2: Interactive Workflow Canvas (Gerçek görevlerden interaktif DAG kanvası, ajan/durum/attempt/validation rozetleri, tıklama ile detay drawer açılışı, zoom/pan/fit/otomatik yerleşim, boş grafikte onboarding görünümü)
+- [x] V2: Review Studio (Yan yana ve birleşik Git diff inceleme, satır numaraları ve renklendirme, değişen dosyalar listesi, validation ve snapshot gösterimi, canonical ACCEPT/REWORK/REJECT kararları ve ayrık publish koruması)
