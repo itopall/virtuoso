@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient
@@ -553,13 +554,13 @@ class TestExecutionStudio(unittest.TestCase):
 
     def test_responsive_readability_at_resolutions(self) -> None:
         """Requirement #2: Verify Right Panel readability at 1200x750 and 1440x900 without squashing."""
-        self.studio.show()
         detail, logs = load_real_task_fixture()
         self.studio.load_task(detail, logs, "e2e-desktop-test", detail["state"]["id"])
 
         # Test 1200x750 screen allocation (central studio splitter width ~1020px)
         self.studio.resize(1020, 680)
-        app.processEvents()
+        self.studio.splitter.resize(1020, 680)
+        self.studio.resizeEvent(QResizeEvent(QSize(1020, 680), QSize(0, 0)))
 
         sizes_1200 = self.studio.splitter.sizes()
         # Right panel must have at least 260px allocated
@@ -577,7 +578,8 @@ class TestExecutionStudio(unittest.TestCase):
 
         # Test 1440x900 screen allocation (central studio splitter width ~1240px)
         self.studio.resize(1240, 800)
-        app.processEvents()
+        self.studio.splitter.resize(1240, 800)
+        self.studio.resizeEvent(QResizeEvent(QSize(1240, 800), QSize(1020, 680)))
 
         sizes_1440 = self.studio.splitter.sizes()
         self.assertGreaterEqual(sizes_1440[2], 290)
