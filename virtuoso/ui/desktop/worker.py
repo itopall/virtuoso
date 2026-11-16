@@ -34,12 +34,20 @@ class AsyncWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         """Run the provided function in worker thread."""
-        self.signals.started.emit()
         try:
+            self.signals.started.emit()
             res = self.fn(*self.args, **self.kwargs)
             self.signals.result.emit(res)
         except Exception as exc:
             trace = traceback.format_exc()
-            self.signals.error.emit(str(exc), trace)
+            try:
+                self.signals.error.emit(str(exc), trace)
+            except RuntimeError:
+                pass
+        except RuntimeError:
+            pass
         finally:
-            self.signals.finished.emit()
+            try:
+                self.signals.finished.emit()
+            except RuntimeError:
+                pass

@@ -86,6 +86,12 @@ class ParallelWritingAdapter:
             if self.active >= self.expected:
                 self.all_started.set()
         if self.delay:
+            deadline = time.monotonic() + self.delay
+            while time.monotonic() < deadline:
+                with self.lock:
+                    if self.active >= self.expected:
+                        break
+                time.sleep(0.01)
             time.sleep(self.delay)
         else:
             self.release.wait(timeout=5)
@@ -474,7 +480,7 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertEqual(len(audit_ids), len(set(audit_ids)))
 
     def test_max_parallel_tasks_is_bounded_across_five_tasks(self):
-        adapter = ParallelWritingAdapter(expected=2, delay=0.08)
+        adapter = ParallelWritingAdapter(expected=2, delay=0.25)
         service = self.service(adapter)
         submissions = [
             service.submit_task(str(index), project_name="demo") for index in range(5)

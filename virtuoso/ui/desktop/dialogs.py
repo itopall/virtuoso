@@ -4,6 +4,7 @@ from typing import Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -241,3 +242,134 @@ class PublishDialog(QDialog):
             self.accept()
         except (ApiError, DaemonConnectionError, Exception) as err:
             QMessageBox.critical(self, "Yayınlama Hatası", f"Yayınlama işlemi başarısız:\n{err}")
+
+
+class CreateTaskDialog(QDialog):
+    """Modern Task Creation Dialog for Virtuoso Desktop V2."""
+
+    def __init__(
+        self,
+        api_client: DesktopApiClient,
+        projects: Optional[list] = None,
+        default_project: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.client = api_client
+        self.created_task: Optional[dict] = None
+        self.projects = list(projects or [])
+        self.default_project = default_project
+
+        self.setWindowTitle("Yeni Görev Oluştur — Virtuoso Studio")
+        self.setMinimumWidth(540)
+        self.setMinimumHeight(440)
+
+        self._init_ui()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        header_lbl = QLabel(
+            "<h3 style='margin:0; color:#38bdf8;'>🎼 Yeni Görev Orkestrasyonu</h3>"
+            "<p style='margin:4px 0 0; color:#94a3b8; font-size:12px;'>"
+            "Ajanlara atanacak yeni bir görev oluşturun ve parametreleri belirleyin."
+            "</p>"
+        )
+        layout.addWidget(header_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        # 1. Project selection / entry
+        self.project_combo = QComboBox(self)
+        self.project_combo.setEditable(True)
+        self.project_combo.addItem("Yeni Proje (otomatik)", "")
+        for p in self.projects:
+            self.project_combo.addItem(f"📁 {p}", p)
+
+        if self.default_project and self.default_project in self.projects:
+            idx = self.project_combo.findData(self.default_project)
+            if idx >= 0:
+                self.project_combo.setCurrentIndex(idx)
+
+        form.addRow("Proje:", self.project_combo)
+
+        # 2. Agent selection
+        self.agent_combo = QComboBox(self)
+        self.agent_combo.addItem("Auto (Deterministik Yönlendirme)", "auto")
+        self.agent_combo.addItem("Codex (Kod Değişikliği)", "codex")
+        self.agent_combo.addItem("Claude Code (Kod & Mimari Analiz)", "claude")
+        self.agent_combo.addItem("Antigravity (Orkestrasyon)", "antigravity")
+        form.addRow("Hedef Ajan:", self.agent_combo)
+
+        # 3. Description (Prompt)
+        self.desc_input = QPlainTextEdit(self)
+        self.desc_input.setPlaceholderText(
+            "Görev talimatını ve kabul kriterlerini detaylı olarak açıklayın...\n"
+            "Örn: calc.py içine multiply ve divide fonksiyonlarını ekle, sıfıra bölme testlerini yaz."
+        )
+        self.desc_input.setMinimumHeight(140)
+        form.addRow("Görev Açıklaması *:", self.desc_input)
+
+        # 4. Advanced capabilities (Optional)
+        self.req_caps_input = QLineEdit(self)
+        self.req_caps_input.setPlaceholderText("Örn: code.modify, test.write")
+        form.addRow("Gerekli Yetenekler:", self.req_caps_input)
+
+        self.pref_caps_input = QLineEdit(self)
+        self.pref_caps_input.setPlaceholderText("Örn: fast.execution")
+        form.addRow("Tercih Edilen Yetenekler:", self.pref_caps_input)
+
+        layout.addLayout(form)
+
+        # Buttons
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        self.submit_btn = button_box.button(QDialogButtonBox.Ok)
+        self.submit_btn.setText("Görevi Başlat (Submit)")
+        self.submit_btn.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 6px 16px;")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_submit)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _validate_and_submit(self) -> None:
+        desc = self.desc_input.toPlainText().strip()
+        if not desc:
+            QMessageBox.warning(self, "Eksik Açıklama", "Lütfen görev açıklamasını giriniz.")
+            return
+
+        # Selected project
+        selected_data = self.project_combo.currentData()
+        current_text = self.project_combo.currentText().replace("📁 ", "").strip()
+        proj = selected_data if selected_data else (current_text if current_text and current_text != "Yeni Proje (otomatik)" else None)
+
+        agent = self.agent_combo.currentData() or "auto"
+        req_caps = self.req_caps_input.text().strip()
+        pref_caps = self.pref_caps_input.text().strip()
+
+        self.submit_btn.setEnabled(False)
+        self.submit_btn.setText("Gönderiliyor...")
+
+        try:
+            res = self.client.submit_task(
+                description=desc,
+                project=proj,
+                agent=agent,
+                required_capabilities=req_caps,
+                preferred_capabilities=pref_caps,
+            )
+            self.created_task = res
+            task_id = res.get("task_id", "yeni görev")
+            target_proj = res.get("project", proj or "otomatik")
+            QMessageBox.information(
+                self,
+                "Görev Oluşturuldu",
+                f"Görev başarıyla orkestrasyona iletildi!\n\nGörev ID: {task_id}\nProje: {target_proj}"
+            )
+            self.accept()
+        except (ApiError, DaemonConnectionError, Exception) as err:
+            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{err}")
+            self.submit_btn.setEnabled(True)
+            self.submit_btn.setText("Görevi Başlat (Submit)")
+

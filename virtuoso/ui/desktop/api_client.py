@@ -1,8 +1,10 @@
 """HTTP and Unix Domain Socket (UDS) API Client for Virtuoso Desktop."""
 
+import html
 import http.client
 import json
 import os
+import re
 import socket
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -151,6 +153,10 @@ class DesktopApiClient:
         """Fetch formatted and redacted logs for a task."""
         return self.request("GET", f"/tasks/{project}/{task_id}/logs", params={"tail": tail})
 
+    def get_task_replay(self, project: str, task_id: str, attempt: int) -> Dict[str, Any]:
+        """Fetch execution replay JSON for a specific task attempt."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/attempts/{attempt}/replay.json")
+
     def get_project_dag(self, project: str, goal_id: Optional[str] = None) -> Dict[str, Any]:
         """Fetch project dependency graph (DAG) from backend."""
         params = {"goal_id": goal_id} if goal_id else None
@@ -189,6 +195,18 @@ class DesktopApiClient:
         if isinstance(res, dict) and "workspaces" in res:
             return res["workspaces"]
         return []
+
+    def get_workspace_diff(self, project: str, workspace_id: str) -> str:
+        """Fetch unified git diff for a workspace."""
+        res = self.request("GET", f"/workspaces/{project}/{workspace_id}/diff")
+        if isinstance(res, str):
+            match = re.search(r"<pre>(.*?)</pre>", res, re.DOTALL)
+            if match:
+                return html.unescape(match.group(1))
+            return res
+        elif isinstance(res, dict):
+            return str(res.get("patch") or res.get("diff") or "")
+        return str(res)
 
     def get_project_prs_and_reviews(
         self,
@@ -282,3 +300,37 @@ class DesktopApiClient:
     ) -> Dict[str, Any]:
         """Execute publish with explicit approval."""
         return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/publish", data={})
+
+    def get_supervisor(self) -> Dict[str, Any]:
+        """Fetch supervisor health and active runtime state."""
+        return self.request("GET", "/supervisor")
+
+    def get_outbox(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch outbox health and event queue status."""
+        params = {"project": project} if project else None
+        return self.request("GET", "/outbox", params=params)
+
+    def submit_task(
+        self,
+        description: str,
+        project: Optional[str] = None,
+        agent: str = "auto",
+        required_capabilities: str = "",
+        preferred_capabilities: str = "",
+        excluded_agents: str = "",
+    ) -> Dict[str, Any]:
+        """Submit a new task to Virtuoso orchestration."""
+        data: Dict[str, Any] = {
+            "description": description.strip(),
+            "agent": agent.strip() or "auto",
+        }
+        if project and project.strip():
+            data["selected_project"] = project.strip()
+        if required_capabilities:
+            data["required_capabilities"] = required_capabilities.strip()
+        if preferred_capabilities:
+            data["preferred_capabilities"] = preferred_capabilities.strip()
+        if excluded_agents:
+            data["excluded_agents"] = excluded_agents.strip()
+        return self.request("POST", "/upload", data=data)
+

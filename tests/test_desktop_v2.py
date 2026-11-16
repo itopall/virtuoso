@@ -1,0 +1,213 @@
+"""Unit tests for Virtuoso Desktop V2 Modern Studio Shell components."""
+
+import os
+import sys
+import unittest
+from unittest.mock import MagicMock, patch
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QDialog
+
+from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.dashboard_view import DashboardView
+from virtuoso.ui.desktop.dialogs import CreateTaskDialog
+from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
+from virtuoso.ui.desktop.settings_view import SettingsView
+from virtuoso.ui.desktop.web_preview import WebPreviewWidget
+
+
+class TestDesktopV2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance()
+        if cls.app is None:
+            cls.app = QApplication(sys.argv[:1])
+
+    def setUp(self):
+        self.mock_client = MagicMock(spec=DesktopApiClient)
+        self.mock_client.is_uds = False
+        self.mock_client.base_url = "http://127.0.0.1:8000"
+        self.mock_client.socket_path = None
+        self.mock_client.health.return_value = {
+            "status": "ok",
+            "service": "virtuoso-daemon",
+            "principal": "operator:local",
+        }
+        self.mock_client.list_projects.return_value = ["inventory-proj", "billing-service"]
+        self.mock_client.list_tasks.return_value = [
+            {
+                "state": {
+                    "id": "task_1",
+                    "project": "inventory-proj",
+                    "status": "review_pending",
+                    "agent": "codex",
+                    "attempt": 1,
+                    "created_at": "2026-11-15T12:00:00Z",
+                }
+            },
+            {
+                "state": {
+                    "id": "task_2",
+                    "project": "inventory-proj",
+                    "status": "succeeded",
+                    "agent": "claude",
+                    "attempt": 1,
+                    "created_at": "2026-11-15T12:05:00Z",
+                }
+            },
+            {
+                "state": {
+                    "id": "task_3",
+                    "project": "billing-service",
+                    "status": "running",
+                    "agent": "antigravity",
+                    "attempt": 2,
+                    "created_at": "2026-11-15T12:10:00Z",
+                }
+            },
+        ]
+        self.mock_client.get_supervisor.return_value = {
+            "state": "active",
+            "pid": 42000,
+            "active_task_id": "task_3",
+            "lease_expires_at": "2026-11-15T13:00:00Z",
+        }
+        self.mock_client.get_outbox.return_value = {
+            "health": {"pending_events": 0, "failed_deliveries": 0},
+            "events": [],
+        }
+
+    def test_sidebar_navigation_switches_views(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.assertIsNotNone(window.dashboard_view)
+        self.assertIsNotNone(window.projects_view)
+        self.assertIsNotNone(window.settings_view)
+
+        # Switch to Dashboard
+        window.btn_side_dashboard.click()
+        self.assertEqual(window.main_stack.currentIndex(), 0)
+
+        # Switch to Projects
+        window.btn_side_projects.click()
+        self.assertEqual(window.main_stack.currentIndex(), 1)
+
+        # Switch to Workflows (DAG tab in projects)
+        window.btn_side_workflows.click()
+        self.assertEqual(window.main_stack.currentIndex(), 1)
+        self.assertEqual(window.center_tabs.currentIndex(), 0)
+
+        # Switch to Agents (Sessions tab in projects)
+        window.btn_side_agents.click()
+        self.assertEqual(window.main_stack.currentIndex(), 1)
+        self.assertEqual(window.center_tabs.currentIndex(), 1)
+
+        # Switch to Reviews (PR review tab in projects)
+        window.btn_side_reviews.click()
+        self.assertEqual(window.main_stack.currentIndex(), 1)
+        self.assertEqual(window.center_tabs.currentIndex(), 3)
+
+        # Switch to Settings
+        window.btn_side_settings.click()
+        self.assertEqual(window.main_stack.currentIndex(), 2)
+
+    def test_dashboard_metrics_and_recent_tasks(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        window._handle_fetch_success(
+            (
+                self.mock_client.health.return_value,
+                ["inventory-proj", "billing-service"],
+                self.mock_client.list_tasks.return_value,
+                {},
+                None,
+                None,
+                {},
+                window._refresh_generation,
+                None,
+                None,
+                None,
+                self.mock_client.get_supervisor.return_value,
+                self.mock_client.get_outbox.return_value,
+            ),
+            silent=True,
+        )
+
+        # Verify Dashboard Stat Cards
+        self.assertEqual(window.dashboard_view.card_projects.lbl_value.text(), "2")
+        self.assertEqual(window.dashboard_view.card_tasks.lbl_value.text(), "3")
+        self.assertEqual(window.dashboard_view.card_pending_reviews.lbl_value.text(), "1")
+        self.assertEqual(window.dashboard_view.card_running.lbl_value.text(), "1")
+        self.assertEqual(window.dashboard_view.card_succeeded.lbl_value.text(), "1")
+        self.assertEqual(window.dashboard_view.card_supervisor.lbl_value.text(), "ACTIVE")
+
+        # Verify Recent tasks table
+        self.assertEqual(window.dashboard_view.tasks_table.rowCount(), 3)
+        self.assertEqual(window.dashboard_view.tasks_table.item(0, 1).text(), "task_1")
+        self.assertEqual(window.dashboard_view.tasks_table.item(1, 1).text(), "task_2")
+        self.assertEqual(window.dashboard_view.tasks_table.item(2, 1).text(), "task_3")
+
+    def test_create_task_dialog_validation_and_submission(self):
+        self.mock_client.submit_task.return_value = {
+            "status": "queued",
+            "project": "inventory-proj",
+            "task_id": "task_new_99",
+        }
+
+        dialog = CreateTaskDialog(
+            api_client=self.mock_client,
+            projects=["inventory-proj", "billing-service"],
+            default_project="inventory-proj",
+        )
+
+        # Empty description should show warning and not submit
+        dialog.desc_input.setPlainText("   ")
+        with patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning") as mock_warn:
+            dialog._validate_and_submit()
+            mock_warn.assert_called_once()
+            self.assertIsNone(dialog.created_task)
+
+        # Valid description
+        dialog.desc_input.setPlainText("Implement new stock audit algorithm")
+        dialog.agent_combo.setCurrentIndex(1)  # codex
+        dialog.req_caps_input.setText("code.modify")
+
+        with patch("virtuoso.ui.desktop.dialogs.QMessageBox.information") as mock_info:
+            dialog._validate_and_submit()
+            mock_info.assert_called_once()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(dialog.created_task["task_id"], "task_new_99")
+            self.mock_client.submit_task.assert_called_once_with(
+                description="Implement new stock audit algorithm",
+                project="inventory-proj",
+                agent="codex",
+                required_capabilities="code.modify",
+                preferred_capabilities="",
+            )
+
+    def test_settings_view_ping_and_interval(self):
+        settings_view = SettingsView(self.mock_client, refresh_interval_ms=5000)
+        settings_view.update_diagnostics(
+            health=self.mock_client.health.return_value,
+            supervisor=self.mock_client.get_supervisor.return_value,
+            outbox=self.mock_client.get_outbox.return_value,
+        )
+
+        diag_text = settings_view.lbl_diagnostics.text()
+        self.assertIn("VIRTUOSO STUDIO V2", diag_text)
+        self.assertIn("operator:local", diag_text)
+        self.assertIn("Supervisor PID: 42000", diag_text)
+
+        # Test ping
+        settings_view._test_connection()
+        self.assertIn("Başarılı", settings_view.lbl_ping_result.text())
+
+    def test_web_preview_widget_fallback(self):
+        preview = WebPreviewWidget()
+        self.assertIsNotNone(preview.lbl_engine_badge)
+        preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
+        self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
+
+
+if __name__ == "__main__":
+    unittest.main()
