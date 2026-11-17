@@ -4059,8 +4059,10 @@ class CoordinationService:
                 or suggestion.project != project_name
                 or suggestion.source_task_fingerprint != fingerprint
                 or suggestion.status != SuggestionStatus.GENERATED
+                or not suggestion.event_id
             ):
                 raise AnalyzerResultError("Analyzer returned mismatched suggestion identity")
+            event_id = suggestion.event_id
             event_name = REQUIREMENT_SUGGESTION_GENERATED
         except (
             AnalyzerConfigError,
@@ -4069,11 +4071,15 @@ class CoordinationService:
             OSError,
             ValueError,
         ) as error:
-            suggestion = RequirementSuggestion.failed(
-                context,
-                analyzer=analyzer_label,
-                analyzer_version=analyzer_version,
-                reason=str(error),
+            event_id = f"event_{uuid.uuid4().hex}"
+            suggestion = replace(
+                RequirementSuggestion.failed(
+                    context,
+                    analyzer=analyzer_label,
+                    analyzer_version=analyzer_version,
+                    reason=str(error),
+                ),
+                event_id=event_id,
             )
             event_name = REQUIREMENT_SUGGESTION_FAILED
         SuggestionStore(project).create(suggestion)
@@ -4083,7 +4089,7 @@ class CoordinationService:
                 suggestion.created_at,
                 project_name,
                 task_id=task_id,
-                event_id=suggestion.event_id,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                event_id=event_id,
                 payload={
                     "suggestion_id": suggestion.suggestion_id,
                     "analyzer": suggestion.analyzer,
