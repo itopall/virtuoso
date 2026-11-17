@@ -24,6 +24,7 @@ on:
       - '*.py'
       - 'requirements*.txt'
       - 'ruff.toml'
+      - 'pyrightconfig.json'
       - '.github/workflows/production-tests.yml'
   push:
     branches:
@@ -36,6 +37,7 @@ on:
       - '*.py'
       - 'requirements*.txt'
       - 'ruff.toml'
+      - 'pyrightconfig.json'
       - '.github/workflows/production-tests.yml'
   workflow_dispatch:
 
@@ -139,3 +141,31 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  typecheck:
+    name: pyright basic (virtuoso/core, gateways, vcs, agents)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10.12'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install pinned dependencies
+        run: python -m pip install --no-input -r requirements-ci.txt
+
+      # Config (scope, basic mode) is pyrightconfig.json. Remaining known
+      # findings are line-level "# pyright: ignore[rule]  # baseline" comments;
+      # any new finding fails this job.
+      - name: pyright
+        run: python -m pyright --pythonpath "$(command -v python)"
