@@ -32,7 +32,7 @@ import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import FrozenSet, Iterable, Optional, Tuple
+from typing import Any, FrozenSet, Iterable, Optional, Tuple
 
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -90,9 +90,9 @@ def peer_credential_protocol() -> type:
             # socket, or the read failed) is still recorded, so the request is
             # treated as unauthenticated rather than as "no transport info".
             peer = _read_peer(transport)
-            inner = self.app
+            inner: Any = self.app
 
-            async def app_with_peer(scope, receive, send):
+            async def app_with_peer(scope, receive, send) -> None:
                 if scope["type"] in ("http", "websocket"):
                     scope = dict(scope)
                     scope[PEER_SCOPE_KEY] = peer

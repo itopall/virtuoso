@@ -2,9 +2,9 @@
 
 import platform
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
-from telegram import Update
+from telegram import Document, Message, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -43,11 +43,20 @@ def _dependencies(context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def _message(update: Update) -> Message:
+    """The message of a command update.
+
+    Command and message handlers are only registered for updates that carry
+    a message, so this is a typing cast, not a check.
+    """
+    return cast(Message, update.message)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, _ = _dependencies(context)
     if not _authorized(update, settings):
         return
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"🤖 Virtuoso AI Orchestrator Online [{platform.system()}]\n\n"
         "• /tasks - Son task durumları\n"
         "• /status <task_id> - Task detayı\n"
@@ -87,13 +96,13 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _deny(update)
             return
         except TaskNotFoundError:
-            await update.message.reply_text("❌ Task bulunamadı.")
+            await _message(update).reply_text("❌ Task bulunamadı.")
             return
-        await update.message.reply_text(_format_task(detail))
+        await _message(update).reply_text(_format_task(detail))
         return
     project = context.application.bot_data.get("current_project")
     if not project:
-        await update.message.reply_text("⚠️ Aktif proje seçili değil; otomatik mod açık.")
+        await _message(update).reply_text("⚠️ Aktif proje seçili değil; otomatik mod açık.")
         return
     try:
         principal = _principal(update, service)
@@ -102,7 +111,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     text = service.read_context(project)
-    await update.message.reply_text(f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}")
+    await _message(update).reply_text(f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}")
 
 
 async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -123,13 +132,13 @@ async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if service.can(principal, Capability.TASK_READ, item.state.project)
     ][:10]
     if not items:
-        await update.message.reply_text("Henüz task yok.")
+        await _message(update).reply_text("Henüz task yok.")
         return
     lines = [
         f"{item.state.status.value} | {item.state.project} | {item.state.id}"
         for item in items
     ]
-    await update.message.reply_text("📋 Son task'lar:\n" + "\n".join(lines))
+    await _message(update).reply_text("📋 Son task'lar:\n" + "\n".join(lines))
 
 
 async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -137,7 +146,7 @@ async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /observe <task_id>")
+        await _message(update).reply_text("Kullanım: /observe <task_id>")
         return
     task_id = context.args[0]
     try:
@@ -150,7 +159,7 @@ async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except (TaskNotFoundError, ValueError):
-        await update.message.reply_text("❌ Task observability kaydı bulunamadı.")
+        await _message(update).reply_text("❌ Task observability kaydı bulunamadı.")
         return
     usage = view.get("usage_summary") or {}
     lines = [
@@ -159,7 +168,7 @@ async def observe_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for item in (view.get("timeline") or {}).get("items") or []
     ]
     blocker = view.get("blocker") or {}
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Task trace: {view.get('trace', {}).get('trace_id') or '-'}\n"
         f"Usage operations: {usage.get('count', 0)}\n"
         f"Duration ms: {usage.get('duration_ms') if usage.get('duration_ms') is not None else 'unknown'}\n"
@@ -175,7 +184,7 @@ async def remote_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /remote <task_id>")
+        await _message(update).reply_text("Kullanım: /remote <task_id>")
         return
     task_id = context.args[0]
     try:
@@ -187,7 +196,7 @@ async def remote_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except (TaskNotFoundError, ValueError):
-        await update.message.reply_text("❌ Remote delivery kaydı bulunamadı.")
+        await _message(update).reply_text("❌ Remote delivery kaydı bulunamadı.")
         return
     deliveries = [item for item in details.get("deliveries") or []
                   if (item.get("source_provenance") or {}).get("task_id") == task_id]
@@ -202,7 +211,7 @@ async def remote_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"PR {item.get('remote_pr_number') or '-'} | {item.get('status')} | remote {item.get('remote_state')}"
         for item in prs
     )
-    await update.message.reply_text(
+    await _message(update).reply_text(
         "Remote status (read-only):\n" + ("\n".join(lines) or "No remote records")
     )
 
@@ -220,7 +229,7 @@ async def supervisor_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     health = service.get_supervisor_health()
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Supervisor: {str(health.get('state', 'offline')).upper()}\n"
         f"PID: {health.get('pid') or '-'}\n"
         f"Heartbeat: {health.get('heartbeat_at') or '-'}\n"
@@ -246,7 +255,7 @@ async def pilot_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
         item["name"] for item in report.get("checks", [])
         if item.get("status") == "attention"
     ]
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Pilot health: {str(report.get('status') or 'unknown').upper()}\n"
         f"Maintenance: {'ON' if maintenance.get('enabled') else 'OFF'}\n"
         f"Warnings: {report.get('warning_count', 0)}\n"
@@ -269,14 +278,14 @@ async def issues(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     records = service.list_issues()[:10]
     if not records:
-        await update.message.reply_text("Data/event delivery issue yok.")
+        await _message(update).reply_text("Data/event delivery issue yok.")
         return
     lines = [
         f"{item['project']} | {item['record_type']} | {item['path']} | "
         f"{item['error'][:120]}"
         for item in records
     ]
-    await update.message.reply_text("⚠️ Data/event delivery issues:\n" + "\n".join(lines))
+    await _message(update).reply_text("⚠️ Data/event delivery issues:\n" + "\n".join(lines))
 
 
 async def cancel_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -296,7 +305,7 @@ async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /review <task_id>")
+        await _message(update).reply_text("Kullanım: /review <task_id>")
         return
     try:
         detail = service.find_task(context.args[0]).to_dict()
@@ -313,9 +322,9 @@ async def review_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except TaskNotFoundError:
-        await update.message.reply_text("❌ Task bulunamadı.")
+        await _message(update).reply_text("❌ Task bulunamadı.")
         return
-    await update.message.reply_text(_format_task(detail))
+    await _message(update).reply_text(_format_task(detail))
 
 
 async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -323,7 +332,7 @@ async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /publishstatus <task_id>")
+        await _message(update).reply_text("Kullanım: /publishstatus <task_id>")
         return
     try:
         detail = service.find_task(context.args[0]).to_dict()
@@ -335,12 +344,12 @@ async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except TaskNotFoundError:
-        await update.message.reply_text("❌ Task bulunamadı.")
+        await _message(update).reply_text("❌ Task bulunamadı.")
         return
     publish = detail.get("publish") or {}
     preflight = publish.get("preflight_result") or {}
     conflicts = preflight.get("conflicted_files") or []
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Publish: {publish.get('status') or 'not proposed'}\n"
         f"ID: {publish.get('publish_id') or '-'}\n"
         f"Target: {publish.get('target_branch') or '-'}\n"
@@ -364,7 +373,7 @@ async def cleanup_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else context.application.bot_data.get("current_project")
     )
     if not project:
-        await update.message.reply_text("Kullanım: /cleanupstatus <project>")
+        await _message(update).reply_text("Kullanım: /cleanupstatus <project>")
         return
     try:
         candidates = service.discover_cleanup_candidates(
@@ -377,12 +386,12 @@ async def cleanup_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except ValueError as error:
-        await update.message.reply_text(f"⚠️ Cleanup durumu okunamadı: {error}")
+        await _message(update).reply_text(f"⚠️ Cleanup durumu okunamadı: {error}")
         return
     eligible = sum(item.eligible for item in candidates)
     preserved = len(candidates) - eligible
     latest = plans[-1].status.value if plans else "none"
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Cleanup {project}: eligible={eligible}, preserved={preserved}, "
         f"latest plan={latest}. Mutation yalnız Web/operator boundary üzerinden."
     )
@@ -393,7 +402,7 @@ async def plan_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /planstatus <goal-id>")
+        await _message(update).reply_text("Kullanım: /planstatus <goal-id>")
         return
     goal_id = context.args[0]
     principal = _principal(update, service)
@@ -414,7 +423,7 @@ async def plan_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not visible_projects:
             await _deny(update)
         else:
-            await update.message.reply_text("❌ Goal bulunamadı.")
+            await _message(update).reply_text("❌ Goal bulunamadı.")
         return
     goal = detail["goal"]
     versions = detail.get("versions") or []
@@ -435,25 +444,25 @@ async def plan_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"- {node['node_key']}: {node.get('derived_status') or '-'} "
             f"(depends: {dependencies}; task: {node.get('task_id') or '-'})"
         )
-    await update.message.reply_text("\n".join(lines)[:3500])
+    await _message(update).reply_text("\n".join(lines)[:3500])
 
 
 async def plan_publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings, service = _dependencies(context)
     if not _authorized(update, settings): return
     if not context.args:
-        await update.message.reply_text("Kullanım: /planpublishstatus <goal-id>"); return
+        await _message(update).reply_text("Kullanım: /planpublishstatus <goal-id>"); return
     goal_id=context.args[0]; principal=_principal(update,service); detail=None
     for project in service.list_projects():
         if not service.can(principal,Capability.PLAN_READ,project): continue
         try: detail=service.get_plan_details(project,goal_id,principal=principal); break
         except (FileNotFoundError,ValueError): continue
     if detail is None:
-        await update.message.reply_text("❌ Goal bulunamadı."); return
+        await _message(update).reply_text("❌ Goal bulunamadı."); return
     integrations=detail.get("integrations") or []; publishes=detail.get("plan_publishes") or []
     latest_integration=integrations[-1] if integrations else {}; latest_publish=publishes[-1] if publishes else {}
     workspace=latest_integration.get("integration_workspace") or {}
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"Goal: {goal_id}\n"
         f"Integration: {latest_integration.get('status') or 'none'}\n"
         f"Integration ID: {latest_integration.get('integration_id') or '-'}\n"
@@ -473,7 +482,7 @@ async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text("Kullanım: /snapshot <task_id>")
+        await _message(update).reply_text("Kullanım: /snapshot <task_id>")
         return
     try:
         detail = service.find_task(context.args[0])
@@ -488,12 +497,12 @@ async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     except TaskNotFoundError:
-        await update.message.reply_text("❌ Task bulunamadı.")
+        await _message(update).reply_text("❌ Task bulunamadı.")
         return
     except (ValueError, WorkspaceError, InvalidReviewTransition) as error:
-        await update.message.reply_text(f"⚠️ Snapshot uygulanamadı: {error}")
+        await _message(update).reply_text(f"⚠️ Snapshot uygulanamadı: {error}")
         return
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"✅ Snapshot: {result.commit[:12]} ({'created' if result.created else 'unchanged'})"
     )
 
@@ -516,7 +525,7 @@ async def _review_action(update, context, decision: str, *, reason_required: boo
         return
     minimum = 2 if reason_required else 1
     if len(context.args) < minimum:
-        await update.message.reply_text(
+        await _message(update).reply_text(
             f"Kullanım: /{decision.split('_')[0]} <task_id>"
             + (" <reason>" if reason_required else "")
         )
@@ -535,12 +544,12 @@ async def _review_action(update, context, decision: str, *, reason_required: boo
         await _deny(update)
         return
     except TaskNotFoundError:
-        await update.message.reply_text("❌ Task bulunamadı.")
+        await _message(update).reply_text("❌ Task bulunamadı.")
         return
     except (ValueError, InvalidReviewTransition) as error:
-        await update.message.reply_text(f"⚠️ Review uygulanamadı: {error}")
+        await _message(update).reply_text(f"⚠️ Review uygulanamadı: {error}")
         return
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"✅ Review: {review.review_id} → {review.status.value}"
     )
 
@@ -550,7 +559,7 @@ async def _task_action(update, context, action: str):
     if not _authorized(update, settings):
         return
     if not context.args:
-        await update.message.reply_text(f"Kullanım: /{action} <task_id>")
+        await _message(update).reply_text(f"Kullanım: /{action} <task_id>")
         return
     try:
         detail = service.find_task(context.args[0])
@@ -568,12 +577,12 @@ async def _task_action(update, context, action: str):
         await _deny(update)
         return
     except TaskNotFoundError:
-        await update.message.reply_text("❌ Task bulunamadı.")
+        await _message(update).reply_text("❌ Task bulunamadı.")
         return
     except InvalidTaskTransition as error:
-        await update.message.reply_text(f"⚠️ İşlem uygulanamadı: {error}")
+        await _message(update).reply_text(f"⚠️ İşlem uygulanamadı: {error}")
         return
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"✅ {record.state.id}: {record.state.status.value}"
     )
 
@@ -584,12 +593,12 @@ async def set_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not context.args:
         current = context.application.bot_data.get("current_project") or "otomatik"
-        await update.message.reply_text(f"📌 Mevcut proje modu: {current}")
+        await _message(update).reply_text(f"📌 Mevcut proje modu: {current}")
         return
     requested = " ".join(context.args)
     if requested.lower() in {"auto", "reset", "0"}:
         context.application.bot_data["current_project"] = None
-        await update.message.reply_text("✨ Proje modu otomatik olarak ayarlandı.")
+        await _message(update).reply_text("✨ Proje modu otomatik olarak ayarlandı.")
         return
     project = generate_project_slug(requested)
     try:
@@ -602,7 +611,7 @@ async def set_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     context.application.bot_data["current_project"] = project
-    await update.message.reply_text(f"🎯 Aktif proje: `{project}`")
+    await _message(update).reply_text(f"🎯 Aktif proje: `{project}`")
 
 
 async def handle_media_and_task(
@@ -612,19 +621,21 @@ async def handle_media_and_task(
     if not _authorized(update, settings):
         return
     caption = (
-        update.message.caption
-        or update.message.text
+        _message(update).caption
+        or _message(update).text
         or "Görsel/Dosya içeriğini incele ve gerekli kodu yaz."
     )
     asset_name: Optional[str] = None
     asset_content: Optional[bytes] = None
     telegram_file = None
-    if update.message.photo:
-        telegram_file = await update.message.photo[-1].get_file()
+    if _message(update).photo:
+        telegram_file = await _message(update).photo[-1].get_file()
         asset_name = "photo.jpg"
-    elif update.message.document:
-        telegram_file = await update.message.document.get_file()
-        asset_name = Path(update.message.document.file_name or "upload.bin").name
+    elif _message(update).document:
+        # Non-None: the elif above just tested this attribute.
+        document = cast(Document, _message(update).document)
+        telegram_file = await document.get_file()
+        asset_name = Path(document.file_name or "upload.bin").name
     if telegram_file:
         downloaded = await telegram_file.download_as_bytearray()
         asset_content = bytes(downloaded)
@@ -643,9 +654,9 @@ async def handle_media_and_task(
         await _deny(update)
         return
     except (KeyError, ValueError) as error:
-        await update.message.reply_text(f"❌ Görev reddedildi: {error}")
+        await _message(update).reply_text(f"❌ Görev reddedildi: {error}")
         return
-    await update.message.reply_text(
+    await _message(update).reply_text(
         f"🎯 Proje: `{submission.project}`\n"
         f"📥 Görev alındı: `{submission.task_id}`\n"
         f"⏳ {submission.agent} için queued."
@@ -680,7 +691,7 @@ def _require(
 
 async def _deny(update: Update) -> None:
     if update.message is not None:
-        await update.message.reply_text("Bu işlem için yetkiniz yok.")
+        await _message(update).reply_text("Bu işlem için yetkiniz yok.")
 
 
 def build_application(
