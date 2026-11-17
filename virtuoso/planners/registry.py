@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
 from virtuoso.core.planning import AdvisoryPlanner
+from virtuoso.process import construct_with_runner
 
 KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 class PlannerConfigError(ValueError): pass
@@ -16,6 +17,10 @@ class PlannerDefinition:
     max_node_description_chars: int = 4000; max_plan_bytes: int = 256 * 1024
 
 class PlannerRegistry:
+    def use_process_runner(self, runner) -> None:
+        """Run CLI adapters created from now on through ``runner``."""
+        self._process_runner = runner
+
     def __init__(self, definitions=(), *, default_planner=None):
         self.default_planner=default_planner; self._definitions={}; self._instances={}
         for item in definitions:
@@ -53,7 +58,7 @@ class PlannerRegistry:
             try: module, cls_name=definition.adapter_path.split(":",1); adapter=getattr(importlib.import_module(module),cls_name)
             except (ValueError,ImportError,AttributeError) as error: raise PlannerConfigError(f"Cannot load planner adapter: {error}") from error
             if not isinstance(adapter,type) or not issubclass(adapter,AdvisoryPlanner): raise PlannerConfigError("Planner adapter does not implement AdvisoryPlanner")
-            self._instances[definition.name]=adapter(definition)
+            self._instances[definition.name]=construct_with_runner(adapter, definition, getattr(self, "_process_runner", None))
         return self._instances[definition.name]
     def register_instance(self,definition,instance): self._validate(definition); self._definitions[definition.name]=definition; self._instances[definition.name]=instance
     @staticmethod

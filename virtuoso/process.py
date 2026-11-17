@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
-from typing import Callable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .core.models import ExecutionResult
 
@@ -69,7 +69,7 @@ class ProcessRunner:
             env.update(environment)
         process = None
         cleanup: Optional[Callable[[], None]] = None
-        popen_options = dict(
+        popen_options: Dict[str, Any] = dict(
             cwd=Path(cwd).resolve() if cwd else None,
             env=env,
             shell=False,
@@ -368,3 +368,18 @@ class _BoundedCapture:
             bytes(self.buffers[name]).decode("utf-8", errors=self.decode_errors)
             for name in ("stdout", "stderr")
         )
+
+
+def construct_with_runner(adapter, definition, runner):
+    """``adapter(definition)``, with ``process_runner=runner`` when one is set
+    and the adapter takes it (the boxed runner, virtuoso/boxed_runner.py)."""
+    if runner is not None:
+        import inspect
+
+        try:
+            parameters = inspect.signature(adapter).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "process_runner" in parameters:
+            return adapter(definition, process_runner=runner)
+    return adapter(definition)

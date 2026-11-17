@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from virtuoso.core.plan_critic import PlanCritic
+from virtuoso.process import construct_with_runner
 
 
 KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -34,6 +35,10 @@ class CriticDefinition:
 
 
 class CriticRegistry:
+    def use_process_runner(self, runner) -> None:
+        """Run CLI adapters created from now on through ``runner``."""
+        self._process_runner = runner
+
     def __init__(self, definitions=(), *, default_critic: Optional[str] = None):
         self.default_critic = default_critic
         self._definitions = {}
@@ -106,7 +111,7 @@ class CriticRegistry:
                 raise CriticConfigError(f"Cannot load critic adapter: {error}") from error
             if not isinstance(adapter, type) or not issubclass(adapter, PlanCritic):
                 raise CriticConfigError("Critic adapter does not implement PlanCritic")
-            self._instances[definition.name] = adapter(definition)
+            self._instances[definition.name] = construct_with_runner(adapter, definition, getattr(self, "_process_runner", None))
         return self._instances[definition.name]
 
     def register_instance(self, definition, instance):

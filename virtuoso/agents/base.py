@@ -279,6 +279,7 @@ class BaseAgentAdapter(ABC):
                     capability.executable, execution,
                     read_only=not access_policy.mutation_required,
                     home=run_home.path if run_home is not None else None,
+                    git_writable=True,
                 )
                 if box is not None:
                     if environment is None:

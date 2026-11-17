@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple, Type
 
 from virtuoso.core.advisory_review import AdvisoryReviewer
+from virtuoso.process import construct_with_runner
 
 
 KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -36,6 +37,10 @@ class ReviewerDefinition:
 
 
 class ReviewerRegistry:
+    def use_process_runner(self, runner) -> None:
+        """Run CLI adapters created from now on through ``runner``."""
+        self._process_runner = runner
+
     def __init__(
         self,
         definitions: Iterable[ReviewerDefinition] = (),
@@ -126,7 +131,7 @@ class ReviewerRegistry:
         definition = self.definition(name)
         if definition.name not in self._instances:
             adapter = _load(definition.adapter_path)
-            self._instances[definition.name] = adapter(definition)
+            self._instances[definition.name] = construct_with_runner(adapter, definition, getattr(self, "_process_runner", None))
         return self._instances[definition.name]
 
     def register_instance(self, definition: ReviewerDefinition, reviewer: AdvisoryReviewer) -> None:

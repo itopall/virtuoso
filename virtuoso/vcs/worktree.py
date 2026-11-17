@@ -697,6 +697,22 @@ class GitWorktreeManager(TaskWorkspaceManager):
                         unstaged.stderr or "Cannot exclude generated artifacts",
                         error_type="snapshot_failed",
                     )
+            # An agent in the box stages with an object directory that dies
+            # with the box, so an index entry it staged can name a blob the
+            # common store lacks while git trusts it as up to date. Every
+            # tracked file that enters the snapshot is hashed again here
+            # from the worktree, its blob written by Virtuoso's git
+            # (sparse-checkout bits are kept).
+            present = tuple(item for item in product_dirty if os.path.lexists(path / item))
+            for offset in range(0, len(present), 100):
+                rehashed = self._git(
+                    path, ["add", "--renormalize", "--", *present[offset : offset + 100]],
+                )
+                if not rehashed.success:
+                    raise WorkspaceError(
+                        rehashed.stderr or "Cannot stage snapshot",
+                        error_type="snapshot_failed",
+                    )
             for offset in range(0, len(product_dirty), 100):
                 staged = self._git(
                     path,
