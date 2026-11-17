@@ -23,6 +23,7 @@ on:
       - 'config/**'
       - '*.py'
       - 'requirements*.txt'
+      - 'ruff.toml'
       - '.github/workflows/production-tests.yml'
   push:
     branches:
@@ -34,6 +35,7 @@ on:
       - 'config/**'
       - '*.py'
       - 'requirements*.txt'
+      - 'ruff.toml'
       - '.github/workflows/production-tests.yml'
   workflow_dispatch:
 
@@ -104,24 +106,8 @@ jobs:
           print(f"parsed {len(sys.argv) - 1} files")
           '
 
-      - name: Pyflakes (P0 security modules and tests)
-        run: |
-          python -B -m pyflakes \
-            virtuoso/gateways/peer_gate.py \
-            virtuoso/agents/environment.py \
-            virtuoso/agents/base.py \
-            virtuoso/agents/codex.py \
-            virtuoso/agents/claude.py \
-            virtuoso/agents/antigravity.py \
-            tests/test_control_api_auth.py \
-            tests/test_web_peer_gate.py \
-            tests/test_agent_environment.py \
-            tests/test_agent_spawn_environment.py \
-            tests/test_antigravity_offline_integration.py \
-            tests/test_agent_channel_file.py \
-            tests/test_parent_continuation.py \
-            virtuoso/vcs/worktree.py \
-            tests/web_legacy_fixture.py
+      - name: Ruff (pyflakes F + syntax E9, whole repository; config in ruff.toml)
+        run: python -B -m ruff check --no-cache --output-format=github .
 
       - name: P0 security tests (control API auth, peer gate, agent env, delegation manifest, parent continuation)
         env:
