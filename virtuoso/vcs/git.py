@@ -1,9 +1,9 @@
 """Git implementation that protects unrelated pre-staged changes."""
 
-import shutil
 from pathlib import Path
 from typing import List, Optional, Sequence
 
+from virtuoso.git_command import git_executable, run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 
@@ -21,20 +21,22 @@ class GitAdapter(VCSAdapter):
         self.repository_root = Path(repository_root).resolve()
         self.git_directory = Path(git_directory).resolve()
         self.process_runner = process_runner or ProcessRunner()
-        self.executable = shutil.which("git") or "git"
+        self.executable = git_executable()
 
     @classmethod
     def discover(cls, path: Path) -> "GitAdapter":
         runner = ProcessRunner()
         cwd = Path(path).resolve()
-        root = runner.run(
-            ["git", "rev-parse", "--show-toplevel"],
+        root = run_git(
+            runner,
+            ["rev-parse", "--show-toplevel"],
             actor="git",
             cwd=cwd,
             timeout_seconds=10,
         )
-        git_dir = runner.run(
-            ["git", "rev-parse", "--absolute-git-dir"],
+        git_dir = run_git(
+            runner,
+            ["rev-parse", "--absolute-git-dir"],
             actor="git",
             cwd=cwd,
             timeout_seconds=10,
@@ -44,8 +46,10 @@ class GitAdapter(VCSAdapter):
         return cls(Path(root.stdout.strip()), Path(git_dir.stdout.strip()), process_runner=runner)
 
     def _run(self, arguments: Sequence[str]):
-        return self.process_runner.run(
-            [self.executable, *arguments],
+        return run_git(
+            self.process_runner,
+            arguments,
+            executable=self.executable,
             actor="git",
             cwd=self.repository_root,
             timeout_seconds=30,

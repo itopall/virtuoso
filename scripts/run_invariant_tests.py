@@ -22,6 +22,8 @@ PATTERNS = (
     "test_worktree_execution.py",
     "test_pilot_deployment.py",
     "test_pilot_deploy_orchestrator.py",
+    "test_git_hardening.py",
+    "test_git_command_usage.py",
 )
 
 

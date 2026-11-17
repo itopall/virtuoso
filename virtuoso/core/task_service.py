@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
@@ -23,6 +22,7 @@ from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
 from virtuoso.critics.registry import CriticRegistry
+from virtuoso.git_command import run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.scripts.registry import ScriptRegistry
 from virtuoso.scripts.runner import ScriptRunner
@@ -1168,39 +1168,38 @@ class CoordinationService:
 
     def ensure_project_repository(self, project: ProjectStore) -> None:
         git_dir = project.project_path / ".git"
-        git_executable = shutil.which("git") or "git"
         runner = ProcessRunner()
         if not git_dir.exists():
-            init_res = runner.run(
-                [git_executable, "init", "-b", "main", str(project.project_path)],
+            init_res = run_git(
+                runner, ["init", "-b", "main", str(project.project_path)],
                 actor="git:init",
                 timeout_seconds=30,
             )
             if not init_res.success:
-                runner.run(
-                    [git_executable, "init", str(project.project_path)],
+                run_git(
+                    runner, ["init", str(project.project_path)],
                     actor="git:init",
                     timeout_seconds=30,
                 )
-        check_name = runner.run(
-            [git_executable, "-C", str(project.project_path), "config", "user.name"],
+        check_name = run_git(
+            runner, ["-C", str(project.project_path), "config", "user.name"],
             actor="git:config",
             timeout_seconds=10,
         )
         if not check_name.success or not check_name.stdout.strip():
-            runner.run(
-                [git_executable, "-C", str(project.project_path), "config", "user.name", "Virtuoso"],
+            run_git(
+                runner, ["-C", str(project.project_path), "config", "user.name", "Virtuoso"],
                 actor="git:config",
                 timeout_seconds=10,
             )
-        check_email = runner.run(
-            [git_executable, "-C", str(project.project_path), "config", "user.email"],
+        check_email = run_git(
+            runner, ["-C", str(project.project_path), "config", "user.email"],
             actor="git:config",
             timeout_seconds=10,
         )
         if not check_email.success or not check_email.stdout.strip():
-            runner.run(
-                [git_executable, "-C", str(project.project_path), "config", "user.email", "virtuoso@local"],
+            run_git(
+                runner, ["-C", str(project.project_path), "config", "user.email", "virtuoso@local"],
                 actor="git:config",
                 timeout_seconds=10,
             )
@@ -1214,8 +1213,8 @@ class CoordinationService:
                     gitignore_path.write_text(content.rstrip() + "\n.ai/\n", encoding="utf-8")
             except OSError:
                 pass
-        head_res = runner.run(
-            [git_executable, "-C", str(project.project_path), "rev-parse", "HEAD"],
+        head_res = run_git(
+            runner, ["-C", str(project.project_path), "rev-parse", "HEAD"],
             actor="git:head",
             timeout_seconds=10,
         )
@@ -1223,13 +1222,13 @@ class CoordinationService:
             readme_path = project.project_path / "README.md"
             if not readme_path.exists():
                 readme_path.write_text(f"# {project.project_name}\n", encoding="utf-8")
-            runner.run(
-                [git_executable, "-C", str(project.project_path), "add", ".gitignore", "README.md"],
+            run_git(
+                runner, ["-C", str(project.project_path), "add", ".gitignore", "README.md"],
                 actor="git:add",
                 timeout_seconds=10,
             )
-            runner.run(
-                [git_executable, "-C", str(project.project_path), "commit", "-m", "chore: initialize project repository"],
+            run_git(
+                runner, ["-C", str(project.project_path), "commit", "-m", "chore: initialize project repository"],
                 actor="git:commit",
                 timeout_seconds=30,
             )

@@ -407,7 +407,8 @@ class RemoteDeliveryTests(unittest.TestCase):
                                  for item in super().discover_remotes(repository))
             service = RemoteDeliveryService(
                 projects_root=projects, authorization=development_authorization(),
-                git_provider=GitWithIdentity(), pr_provider=FakePullRequestProvider(),
+                git_provider=GitWithIdentity(protocols=("file",)),
+                pr_provider=FakePullRequestProvider(),
                 dispatcher_factory=self.dispatcher, runtime=RuntimeStore(projects),
                 enabled=True, github_pr_enabled=True, allowed_remotes=("origin",),
                 default_remote="origin",

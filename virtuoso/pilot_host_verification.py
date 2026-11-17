@@ -25,6 +25,7 @@ from virtuoso.core.pilot import (
     PilotCheckStatus,
 )
 from virtuoso.core.validation import ValidationProfile
+from virtuoso.git_command import run_git_subprocess
 from virtuoso.pilot_operations import utc_now, validate_pilot_configuration
 from virtuoso.storage.locking import process_is_alive
 from virtuoso.storage.pilot_release_store import PilotReleaseStore
@@ -179,17 +180,10 @@ def canonical_repository_runtime_hygiene(projects_root: Path) -> PilotCheck:
         if repository.name.startswith(".") or not (repository / ".git").exists():
             continue
         try:
-            result = subprocess.run(
-                (
-                    "git", "-C", str(repository), "status", "--porcelain=v1",
-                    "-z", "--untracked-files=all",
-                ),
+            result = run_git_subprocess(
+                ("-C", str(repository), "status", "--porcelain=v1", "-z", "--untracked-files=all"),
                 check=False,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
                 timeout=10,
-                shell=False,
             )
         except (OSError, subprocess.SubprocessError) as error:
             failures.append({"project": repository.name, "error": str(error)[:200]})
