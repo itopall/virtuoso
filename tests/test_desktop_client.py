@@ -3,6 +3,10 @@
 import unittest
 from unittest.mock import patch
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from virtuoso.ui.desktop.api_client import DesktopApiClient, DaemonConnectionError
 
 

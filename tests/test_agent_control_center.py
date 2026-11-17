@@ -15,6 +15,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication, QLabel
 
 from virtuoso.agents.base import AgentCapability

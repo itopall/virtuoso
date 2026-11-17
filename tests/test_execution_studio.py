@@ -5,6 +5,10 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import QApplication

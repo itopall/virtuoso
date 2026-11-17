@@ -9,6 +9,10 @@ from unittest.mock import MagicMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path

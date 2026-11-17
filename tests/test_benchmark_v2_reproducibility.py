@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+import env_guards
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARK_ROOT = REPO_ROOT / "benchmarks" / "virtuoso-vs-ordewell"
@@ -574,7 +576,7 @@ class BenchmarkV2ReproducibilityTests(unittest.TestCase):
     def test_sandboxed_process_runner_with_real_codex_and_claude_adapters(self) -> None:
         """HIGH-2 regression: SandboxedProcessRunner supports real CodexAdapter/ClaudeCodeAdapter detect() + execute()."""
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for SandboxedProcessRunner adapter test")
+            env_guards.bwrap_missing("bwrap required for SandboxedProcessRunner adapter test")
 
         with tempfile.TemporaryDirectory(prefix="virtuoso-real-adapter-") as tmp:
             root = Path(tmp).resolve()
@@ -687,7 +689,7 @@ else:
     def test_ordewell_mock_daemon_negative_stage_transition_and_scope_violation(self) -> None:
         """HIGH-3 regression: mock daemon inside bwrap blocked on Task 2 transition & scope leak."""
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for Ordewell mock daemon test")
+            env_guards.bwrap_missing("bwrap required for Ordewell mock daemon test")
 
         with tempfile.TemporaryDirectory(prefix="ordewell-mock-daemon-") as tmp:
             root = Path(tmp).resolve()

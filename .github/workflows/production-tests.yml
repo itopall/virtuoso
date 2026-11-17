@@ -68,6 +68,10 @@ jobs:
       PYTHONUNBUFFERED: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
+      # bubblewrap and PySide6 are installed below: a test that would skip
+      # for lack of either must fail here instead (tests/env_guards.py).
+      VIRTUOSO_REQUIRE_BWRAP: '1'
+      VIRTUOSO_REQUIRE_PYSIDE6: '1'
       # Fail closed if anything tries to reach a model provider.
       ANTHROPIC_API_KEY: ''
       OPENAI_API_KEY: ''

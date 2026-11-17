@@ -7,6 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.pr_review_view import PRReviewPanel

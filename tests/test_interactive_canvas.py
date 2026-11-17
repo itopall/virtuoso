@@ -14,6 +14,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.core.models import (
