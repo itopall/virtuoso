@@ -8,10 +8,8 @@ Provides real-time, read-only observation of agent executions:
                  Uptime/Runtime, Last error, Quota & Fallback indicators, and Review Studio transition)
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-import html
-import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,7 +20,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -1469,7 +1466,7 @@ class ExecutionRunDetailsPanel(QWidget):
         elif status in ("succeeded", "completed", "accepted"):
             self.lbl_status.setText(f"<font color='#10b981'>✓ {status_text}</font>")
         elif status == "review_pending":
-            self.lbl_status.setText(f"<font color='#f59e0b'>★ İNCELEME BEKLİYOR</font>")
+            self.lbl_status.setText("<font color='#f59e0b'>★ İNCELEME BEKLİYOR</font>")
         elif status in ("failed", "blocked"):
             self.lbl_status.setText(f"<font color='#ef4444'>✕ {status_text}</font>")
         else:

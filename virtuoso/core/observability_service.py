@@ -5,7 +5,6 @@ import os
 import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Optional
 
 from virtuoso.core.authorization import Capability, PrincipalType
 from virtuoso.core.events import Event

@@ -1,9 +1,8 @@
 """Main window of Virtuoso Desktop V2 — Modern AI Orchestration Studio Shell."""
 
-import os
 from typing import Any, Dict, List, Optional, Set
 from PySide6.QtCore import Qt, QTimer, QThreadPool
-from PySide6.QtGui import QAction, QColor, QFont
+from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -12,7 +11,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -34,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from .agents_view import AgentsView
-from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
+from .api_client import DesktopApiClient, ApiError
 from .dag_view import DagPanel
 from .dashboard_view import DashboardView
 from .detail_widgets import (

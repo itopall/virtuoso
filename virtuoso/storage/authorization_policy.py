@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable
 
 from virtuoso.core.authorization import (
     AGENT_FORBIDDEN_CAPABILITIES,

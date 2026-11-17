@@ -4,7 +4,7 @@ import hashlib
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.core.authorization import AuthorizationService, Capability, PrincipalType
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
@@ -16,10 +16,8 @@ from virtuoso.core.plan_evolution import (
     align_proposal_to_source,
     build_node_actions,
     compare_plans,
-    lineage,
     version_fingerprint,
 )
-from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.plan_critic import (
     PlanCriticContext,
     PlanCriticError,
@@ -34,7 +32,6 @@ from virtuoso.core.planning import (
     PlanDecision,
     PlanDecisionStatus,
     PlanExecutionStatus,
-    PlanImpact,
     PlanEdge,
     PlanNodeActionType,
     PlanNodeTaskLink,
@@ -470,7 +467,7 @@ class PlanService:
             raise InvalidPlanTransition("plan_cancel_operator_required")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
-            version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
+            store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
             if execution.status==PlanExecutionStatus.CANCELLED:return execution
             if execution.status in {PlanExecutionStatus.COMPLETED,PlanExecutionStatus.SUPERSEDED}:raise InvalidPlanTransition("settled_plan_cannot_be_cancelled")
             tasks=TaskStore(project); links,_=store.links(goal_id,version_id)
@@ -1155,7 +1152,7 @@ class PlanService:
             if state=="review_pending": return "source_plan_has_review_pending_nodes"
         return None
     def _supersede_source(self,project,store,goal_id,source_version_id):
-        source=store.get_version(goal_id,source_version_id)
+        store.get_version(goal_id,source_version_id)
         tasks=TaskStore(project); links,_=store.links(goal_id,source_version_id)
         for link in links:
             task=tasks.get_task(link.task_id).state

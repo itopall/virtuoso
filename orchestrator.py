@@ -5,10 +5,6 @@ import argparse
 import platform
 from pathlib import Path
 
-from virtuoso.agents.antigravity import AntigravityAdapter
-from virtuoso.agents.base import BaseAgentAdapter
-from virtuoso.agents.claude import ClaudeAdapter, ClaudeCodeAdapter
-from virtuoso.agents.codex import CodexAdapter
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.agents.capabilities import DEFAULT_TASK_CAPABILITIES, parse_agent_capabilities
 from virtuoso.core.orchestrator import Orchestrator

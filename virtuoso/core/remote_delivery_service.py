@@ -16,7 +16,7 @@ from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.remote_delivery_store import RemoteDeliveryStore
 from virtuoso.storage.task_store import TaskStore
 
-from .authorization import AuthorizationService, Capability, Principal, PrincipalType
+from .authorization import AuthorizationService, Capability, PrincipalType
 from .models import PublishStatus
 from .outbox import EventOutboxReconciler
 from .planning import PlanPublishStatus
@@ -26,7 +26,6 @@ from .remote_delivery import (
     PullRequestStatus,
     RemoteDeliveryRecord,
     RemoteDeliveryStatus,
-    RemotePullRequestState,
     RemoteSubjectType,
     safe_pr_url,
     stable_remote_id,

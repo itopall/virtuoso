@@ -1,7 +1,6 @@
 """Immutable project policy definitions, activations, and current pointer."""
 
 import json
-from pathlib import Path
 
 from virtuoso.core.project_policy import PolicyActivation, ProjectPolicy, PolicyValidationError
 from virtuoso.storage.filesystem import atomic_create_json, atomic_write_json

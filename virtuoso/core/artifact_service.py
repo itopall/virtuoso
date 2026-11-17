@@ -11,7 +11,7 @@ from virtuoso.core.artifacts import (
     ArtifactValidator, ExecutionContextDelivery, ExecutionContextManifest,
     canonical_fingerprint, utc_now,
 )
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.core.authorization import AuthorizationService, Capability, PrincipalType
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, RunStatus, TaskStatus
 from virtuoso.core.planning import PlanExecutionStatus

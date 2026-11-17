@@ -1,9 +1,8 @@
 """Human-controlled delegation and fresh parent continuation service."""
 import hashlib,re,uuid
-from dataclasses import replace
 from virtuoso.agents.capabilities import parse_agent_capabilities
 from virtuoso.agents.roles import parse_agent_roles
-from virtuoso.core.artifacts import ArtifactDecisionType,ArtifactType
+from virtuoso.core.artifacts import ArtifactType
 from virtuoso.core.authorization import Capability,PrincipalType
 from virtuoso.core.delegation import continuation_instruction_fingerprint,normalize_continuation_instruction,ApprovedDelegationSpec,ContinuationStatus,DelegatedTaskLink,DelegationDecision,DelegationDecisionType,DelegationLimits,DelegationProposal,DelegationTransitionError,DelegationValidator,TaskContinuationRequest,fingerprint,utc_now
 from virtuoso.core.events import Event

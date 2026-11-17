@@ -16,7 +16,6 @@ from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import psutil
-from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 # Ensure repository root is in sys.path

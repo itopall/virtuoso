@@ -2,10 +2,9 @@
 
 import time
 from typing import Any, Dict, Optional
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QFormLayout,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -17,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
+from .api_client import DesktopApiClient
 
 
 class SettingsView(QWidget):
@@ -126,7 +125,7 @@ class SettingsView(QWidget):
     ) -> None:
         lines = [
             "=== VIRTUOSO STUDIO V2 SİSTEM DURUMU ===",
-            f"İstemci: Virtuoso Desktop Shell V2 (PySide6 M1b/M2)",
+            "İstemci: Virtuoso Desktop Shell V2 (PySide6 M1b/M2)",
             f"Bağlantı Türü: {'Unix Domain Socket' if self.client.is_uds else 'TCP HTTP'}",
             f"Hedef: {self.client.socket_path if self.client.is_uds else self.client.base_url}",
         ]

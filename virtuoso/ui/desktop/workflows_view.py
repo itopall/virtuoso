@@ -1,7 +1,7 @@
 """Workflows & Interactive DAG view for Virtuoso Desktop V2."""
 
 from typing import Any, Dict, Optional
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QFrame,

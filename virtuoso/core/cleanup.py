@@ -40,7 +40,6 @@ from .models import (
     ReviewStatus,
     RunStatus,
     TaskStatus,
-    WorkspaceState,
     WorkspaceStatus,
 )
 from .outbox import EventOutboxReconciler

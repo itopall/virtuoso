@@ -1,6 +1,5 @@
 """Pull Request and Canonical Review panel for Virtuoso Desktop M2."""
 
-import sys
 from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont

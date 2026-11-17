@@ -5,10 +5,9 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal
-from virtuoso.core.events import EventDispatcher
+from virtuoso.core.authorization import AuthorizationService, Capability
 from virtuoso.core.plan_evolution import accepted_snapshot
-from virtuoso.core.models import IntegrationWorkspaceState, ReviewStatus, TaskStatus, ValidationStatus
+from virtuoso.core.models import IntegrationWorkspaceState, ReviewStatus, TaskStatus
 from virtuoso.core.outbox import EventOutboxReconciler
 from virtuoso.core.planning import (
     PlanExecutionStatus,

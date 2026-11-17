@@ -1,6 +1,5 @@
 """Append-only delegation provenance records."""
 import json
-from pathlib import Path
 from virtuoso.core.delegation import ApprovedDelegationSpec,DelegatedTaskLink,DelegationDecision,DelegationProposal,TaskContinuationRequest,SAFE
 from .filesystem import atomic_create_json
 from .project_store import ProjectBoundaryError

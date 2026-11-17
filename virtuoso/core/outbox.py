@@ -424,7 +424,7 @@ class EventOutboxReconciler:
     def deliver(self, event_id: str) -> bool:
         try:
             record = self.outbox.begin_delivery(event_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             LOGGER.exception("Could not begin outbox delivery %s", event_id)
             return False
         if record is None:

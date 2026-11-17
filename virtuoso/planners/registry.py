@@ -2,7 +2,7 @@
 import importlib, json, re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 from virtuoso.core.planning import AdvisoryPlanner
 
 KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
