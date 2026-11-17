@@ -198,7 +198,7 @@ class DashboardView(QWidget):
         btn_nav_agents.clicked.connect(lambda: self.navigate_requested.emit("agents"))
         right_layout.addWidget(btn_nav_agents)
 
-        btn_nav_reviews = QPushButton("🔍 İnceleme & Onay Merkezi", self)
+        btn_nav_reviews = QPushButton("🔍 İnceleme && Onay Merkezi", self)
         btn_nav_reviews.clicked.connect(lambda: self.navigate_requested.emit("reviews"))
         right_layout.addWidget(btn_nav_reviews)
 

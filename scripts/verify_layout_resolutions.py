@@ -207,7 +207,7 @@ def run_visual_verification():
 """
     client.get_workspace_diff.return_value = sample_diff
 
-    out_dir = Path("docs/v2_layout_fix_evidence")
+    out_dir = Path(os.environ.get("VIRTUOSO_EVIDENCE_DIR", "docs/v2_layout_fix_evidence"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     window = VirtuosoMainWindow(api_client=client, refresh_interval_ms=0, auto_fetch=False)
@@ -245,8 +245,14 @@ def run_visual_verification():
 
     for w, h in resolutions:
         res_tag = f"{w}x{h}"
-        window.resize(w, h)
-        window.show()
+        screen_geo = app.primaryScreen().geometry()
+        if (screen_geo.width(), screen_geo.height()) == (w, h):
+            # A framed window cannot reach the full screen size; use fullscreen for an exact capture.
+            window.showFullScreen()
+        else:
+            window.showNormal()
+            window.resize(w, h)
+            window.show()
         QTest.qWait(100)
         app.processEvents()
 
@@ -267,6 +273,27 @@ def run_visual_verification():
         p2 = str(out_dir / f"{res_tag}_02_projects_drawer_open.png")
         window.grab().save(p2)
         print(f"[{res_tag}] Saved: {p2} | center width: {window.center_tabs.width()} | right drawer: {window.right_scroll.width()}")
+
+        # 2b. Drawer with "Teknik Ayrıntılar" expanded (scrolled into view)
+        window.tech_section.set_expanded(True)
+        QTest.qWait(100)
+        app.processEvents()
+        window.right_scroll.ensureWidgetVisible(window.tech_section, 0, 0)
+        app.processEvents()
+        p2b = str(out_dir / f"{res_tag}_02b_projects_drawer_tech_details.png")
+        window.grab().save(p2b)
+        print(f"[{res_tag}] Saved: {p2b}")
+        window.tech_section.set_expanded(False)
+        window.right_scroll.verticalScrollBar().setValue(0)
+
+        # 2c. Left task list collapsed (drawer still open)
+        window._toggle_left_panel(False)
+        QTest.qWait(100)
+        app.processEvents()
+        p2c = str(out_dir / f"{res_tag}_02c_projects_left_collapsed.png")
+        window.grab().save(p2c)
+        print(f"[{res_tag}] Saved: {p2c}")
+        window._toggle_left_panel(True)
 
         # 3. Projects View — Logs Open on Demand
         window._toggle_details_drawer(False)

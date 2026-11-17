@@ -24,7 +24,7 @@ QFrame#SidebarFrame {
 
 QPushButton.NavBtn {
     text-align: left;
-    padding: 10px 14px;
+    padding: 10px 10px;
     border: none;
     border-radius: 6px;
     background-color: transparent;
