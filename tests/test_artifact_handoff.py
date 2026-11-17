@@ -207,6 +207,20 @@ class ArtifactHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactTransitionError, "not_successful"):
             service.create_from_manifest("demo", source.state.id, artifact_manifest(), source_agent="worker", internal=True)
 
+    def test_external_create_without_principal_fails_closed(self):
+        self._install_adapter()
+        goal, _, version = self._architecture_plan()
+        source = self.node_tasks(goal, version)["a"]
+        self.assertTrue(self.service.execute_task("demo", source.state.id).success)
+        before, _ = ArtifactStore(self.project).artifacts(source.state.id)
+        with self.assertRaisesRegex(ArtifactTransitionError, "artifact_principal_required"):
+            self.service.artifact_service.create_from_manifest(
+                "demo", source.state.id, artifact_manifest("research_summary"),
+                source_agent="worker",
+            )
+        after, _ = ArtifactStore(self.project).artifacts(source.state.id)
+        self.assertEqual(len(after), len(before))
+
     def test_agent_self_accept_running_target_cross_project_and_dependency_separation(self):
         self._install_adapter()
         goal, _, version = self._architecture_plan(); tasks = self.node_tasks(goal, version)

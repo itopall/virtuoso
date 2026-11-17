@@ -540,7 +540,7 @@ class CleanupService:
         if action.action_type == CleanupActionType.REMOVE_INTEGRATION_WORKTREE:
             publish = self._integration_resource(project, action.resource_id)
             return self.publish_vcs.remove_integration_worktree(
-                project.project_path, publish, fingerprint, plan_id  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                project.project_path, publish, fingerprint, plan_id
             )
         raise InvalidCleanupTransition("Branch deletion is not implemented")
 
@@ -569,7 +569,7 @@ class CleanupService:
             )
         publish = self._integration_resource(project, action.resource_id)
         return self.publish_vcs.inspect_integration_for_cleanup(
-            project.project_path, publish  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            project.project_path, publish
         )
 
     def _mark_resource_removed(self, project, action, plan_id):
@@ -597,9 +597,9 @@ class CleanupService:
             if action.resource_id.startswith("integration_"):store.update_integration(replace(record,integration_workspace=updated.to_dict()))
             else:store.update_publish(replace(record,integration_workspace=updated.to_dict()))
             return
-        publish = self._publish(project, action.resource_id)
+        publish, workspace = self._publish(project, action.resource_id)
         integration = replace(
-            publish.integration_workspace,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            workspace,
             cleanup_status="removed",
             removed_at=removed_at,
             cleanup_plan_id=plan_id,
@@ -620,11 +620,12 @@ class CleanupService:
         if issues:
             raise InvalidCleanupTransition("cleanup_metadata_corrupt")
         selected = [item for item in records if item.publish_id == publish_id]
-        if len(selected) != 1 or selected[0].integration_workspace is None:
+        workspace = selected[0].integration_workspace if len(selected) == 1 else None
+        if workspace is None:
             raise InvalidCleanupTransition("cleanup_workspace_missing")
-        return selected[0]
+        return selected[0], workspace
 
-    def _integration_resource(self,project,resource_id):
+    def _integration_resource(self,project,resource_id) -> IntegrationWorkspaceState:
         if resource_id.startswith(("integration_","plan_publish_")):
             store=PlanStore(project); goals,_=store.scan_goals(); selected=[]
             for goal in goals:
@@ -632,7 +633,7 @@ class CleanupService:
                 except FileNotFoundError:pass
             if len(selected)!=1 or not selected[0].integration_workspace:raise InvalidCleanupTransition("cleanup_workspace_missing")
             return IntegrationWorkspaceState.from_dict(selected[0].integration_workspace)
-        record=self._publish(project,resource_id); return record.integration_workspace
+        _,workspace=self._publish(project,resource_id); return workspace
 
     def _complete(self, project, store, plan, principal):
         if plan.status == CleanupPlanStatus.EXECUTED:
