@@ -299,9 +299,9 @@ class Orchestrator:
                         ),
                     },
                 )
-                if task_store and tracked:
+                if task_store and tracked and self.run_tracker is not None:
                     try:
-                        resolved = self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                        resolved = self.run_tracker.finish_attempt(
                             task_store,
                             task_id,
                             tracked,
@@ -414,8 +414,8 @@ class Orchestrator:
                         continue
                     if availability.available and availability.supported:
                         pending.append(fallback_key)
-            if pending and task_store and tracked:
-                self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            if pending and task_store and tracked and self.run_tracker is not None:
+                self.run_tracker.finish_attempt(
                     task_store,
                     task_id,
                     tracked,
@@ -454,8 +454,8 @@ class Orchestrator:
         task_store: Optional[TaskStore],
         tracked=None,
     ) -> OrchestrationOutcome:
-        if task_store and tracked:
-            self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+        if task_store and tracked and self.run_tracker is not None:
+            self.run_tracker.finish_attempt(
                 task_store,
                 task_id,
                 tracked,
@@ -518,8 +518,8 @@ class Orchestrator:
             completion_evidence=result.completion_evidence,
         )
         attempts[-1] = cancelled
-        if tracked:
-            self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+        if tracked and self.run_tracker is not None:
+            self.run_tracker.finish_attempt(
                 task_store,
                 task_id,
                 tracked,
@@ -574,9 +574,9 @@ class Orchestrator:
         tracked,
         critical_already_emitted: bool = False,
     ) -> None:
-        if task_store is not None and tracked is not None:
+        if task_store is not None and tracked is not None and event.task_id is not None:
             terminal = task_store.ensure_terminal_outbox(
-                event.task_id, tracked.run_id  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                event.task_id, tracked.run_id
             )
             if terminal is not None:
                 EventOutboxReconciler(
