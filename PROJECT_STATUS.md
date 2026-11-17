@@ -5,10 +5,13 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Yapılacak
 
 <!-- Açık, etiketlenmemiş işler gerekiyorsa: - [ ] Kısa görev -->
+- [ ] Operatör: master dal korumasında `unittest` (iki matris ayağı), `typecheck` ve `invariants` zorunlu kontrol olsun
+- [ ] Operatör: Dependabot haftalık güncelleme (`github-actions` ve `pip` / `requirements-ci.txt`)
 
 ## Eksik
 
 <!-- Doğrulanmış hata, engel veya eksikler gerekiyorsa: - [ ] Kısa açıklama -->
+- [ ] `virtuoso/core/reviews.py` hiçbir yerden kullanılmıyor ve kapsamı %0; kaldırılmalı ya da test edilmeli
 
 ## Yol haritası
 
