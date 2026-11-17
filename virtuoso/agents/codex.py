@@ -14,6 +14,7 @@ class CodexAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "codex:sandbox+approval-never"
     credential_kind = "codex"
+    home_profile = "codex"
 
     _version_pattern = re.compile(r"^codex-cli (\d+)\.(\d+)\.(\d+)$")
     _root_help_contract = (
