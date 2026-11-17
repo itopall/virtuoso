@@ -94,7 +94,8 @@ def compare_plans(source_version, proposal, accepted_lineages=()) -> PlanCompari
     for key in sorted(old.keys() | new.keys()):
         before, after = old.get(key), new.get(key)
         if before is None:
-            added.append(PlanNodeChange(key, after.node_key))  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            if after is not None:  # key comes from old | new, so after is set
+                added.append(PlanNodeChange(key, after.node_key))
             continue
         if after is None:
             protected = key in accepted
@@ -192,7 +193,7 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
             continue
         link = source_links.get(source.node_id)
         snapshot = accepted_snapshot(project, link.task_id) if link else None
-        if snapshot is None:
+        if link is None or snapshot is None:
             actions[key] = PlanNodeAction(key, node.node_id, PlanNodeActionType.RERUN, "accepted_snapshot_unavailable")
             continue
         unsafe_dependency = next(
@@ -211,7 +212,7 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
         snapshot["dependency_snapshot_identities"] = list(dependency_identities)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
         actions[key] = PlanNodeAction(
             key, node.node_id, PlanNodeActionType.REUSE, "accepted_snapshot_dependency_compatible",
-            source_version.version_id, link.task_id, snapshot,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            source_version.version_id, link.task_id, snapshot,
         )
     for key, node in sorted(old.items()):
         if key not in new:
