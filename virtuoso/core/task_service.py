@@ -3606,10 +3606,15 @@ class CoordinationService:
         )
         return suggestion
 
+    def _require_workspace_manager(self) -> TaskWorkspaceManager:
+        if self.workspace_manager is None:
+            raise InvalidReviewTransition("Review requires worktree mode")
+        return self.workspace_manager
+
     def _advisory_review_context(
         self, project, details, workspace, validation, max_patch_bytes
     ) -> AdvisoryReviewContext:
-        diff = self.workspace_manager.inspect_snapshot_diff(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+        diff = self._require_workspace_manager().inspect_snapshot_diff(
             project, workspace, max_patch_bytes
         )
         conventions = project.read_conventions()[:16000]
@@ -3722,6 +3727,7 @@ class CoordinationService:
         if status in {ReviewStatus.REWORK_REQUESTED, ReviewStatus.REJECTED} and not clean_reason:
             raise ValueError("Review reason is required")
         if status == ReviewStatus.ACCEPTED:
+            manager = self._require_workspace_manager()
             governance=self.policy_service.resolve(project_name)
             if governance.rules.review.advisory_review_required and not advisory_suggestion_id:
                 raise InvalidReviewTransition("advisory_review_required_by_project_policy")
@@ -3735,14 +3741,14 @@ class CoordinationService:
                 raise InvalidReviewTransition("changed_file_limit_exceeded_by_project_policy")
             if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
                 raise InvalidReviewTransition("Snapshot commit is required before acceptance")
-            bounded_diff = self.workspace_manager.inspect_snapshot_diff(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            bounded_diff = manager.inspect_snapshot_diff(
                 project, workspace, governance.rules.validation.max_diff_bytes
             )
             if bounded_diff.truncated:
                 raise InvalidReviewTransition("diff_byte_limit_exceeded_by_project_policy")
-            if governance.rules.validation.require_clean_diff and not self.workspace_manager.workspace_is_clean(project, workspace):  # pyright: ignore[reportAttributeAccessIssue,reportOptionalMemberAccess]  # baseline: see quality report
+            if governance.rules.validation.require_clean_diff and not manager.workspace_is_clean(project, workspace):  # pyright: ignore[reportAttributeAccessIssue]  # baseline: see quality report
                 raise InvalidReviewTransition("clean_diff_required_by_project_policy")
-            current = self.workspace_manager.fingerprint_workspace(project, workspace)  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            current = manager.fingerprint_workspace(project, workspace)
             if current != validation.workspace_fingerprint:
                 raise InvalidReviewTransition("validation_stale")
         event_id = review.event_id or f"event_{uuid.uuid4().hex}"

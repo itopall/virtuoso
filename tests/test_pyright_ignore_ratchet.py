@@ -10,7 +10,7 @@ from pathlib import Path
 import unittest
 
 
-MAX_PYRIGHT_IGNORES = 67
+MAX_PYRIGHT_IGNORES = 64
 MARKER = "# pyright: ignore"
 SOURCE_ROOT = Path(__file__).resolve().parent.parent / "virtuoso"
 
