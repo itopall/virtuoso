@@ -598,7 +598,7 @@ class CoordinationService:
             planner_registry=self.planner_registry,
             authorization=self.authorization,
             dispatcher_factory=self._dispatcher,
-            event_retry_seconds=self.event_outbox_retry_seconds,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            event_retry_seconds=self.event_outbox_retry_seconds,
             policy_service=self.policy_service,
             validation_profile=(validation_pipeline.profile if validation_pipeline else None),
             critic_registry=self.critic_registry,

@@ -91,7 +91,7 @@ def _rebind_schema_v2_ids(proposal,plan_id,context):
 
 class PlanService:
     def __init__(self,*,projects_root:Path,agent_registry,planner_registry:PlannerRegistry,
-                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds=30,policy_service=None,
+                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds:float=30,policy_service=None,
                  validation_profile=None,critic_registry=None):
         self.projects_root=Path(projects_root); self.agent_registry=agent_registry
         self.planner_registry=planner_registry; self.authorization=authorization
@@ -246,14 +246,16 @@ class PlanService:
                 approved_planner,approved_planner_version=proposal.planner,proposal.planner_version
                 confidence,quality_warnings=proposal.confidence,proposal.quality_warnings
                 if selected==PlanDecisionStatus.MODIFIED:
+                    if definition is None or proposal_context is None:  # set above whenever approval; defensive boundary
+                        raise RuntimeError("Planner context is unavailable")
                     if not modified_output: raise ValueError("Modified approval requires plan JSON")
                     schema_v2=proposal.schema_version==2
                     parsed=parse_plan_output(
                         modified_output,proposal_context,planner="operator",planner_version="human",
-                        max_nodes=proposal_context.max_nodes if schema_v2 else 100,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
-                        max_edges=proposal_context.max_edges if schema_v2 else 1000,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
-                        max_node_description_chars=definition.max_node_description_chars if schema_v2 else 20000,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
-                        max_plan_bytes=definition.max_plan_bytes if schema_v2 else 2*1024*1024,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                        max_nodes=proposal_context.max_nodes if schema_v2 else 100,
+                        max_edges=proposal_context.max_edges if schema_v2 else 1000,
+                        max_node_description_chars=definition.max_node_description_chars if schema_v2 else 20000,
+                        max_plan_bytes=definition.max_plan_bytes if schema_v2 else 2*1024*1024,
                     )
                     if parsed.schema_version!=proposal.schema_version: raise InvalidPlanTransition("modified_plan_schema_mismatch")
                     if schema_v2:
@@ -263,9 +265,9 @@ class PlanService:
                     if schema_v2:
                         parsed=validate_plan_proposal(
                             parsed,proposal_context,planner="operator",planner_version="human",
-                            max_nodes=proposal_context.max_nodes,max_edges=proposal_context.max_edges,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
-                            max_node_description_chars=definition.max_node_description_chars,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
-                            max_plan_bytes=definition.max_plan_bytes,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                            max_nodes=proposal_context.max_nodes,max_edges=proposal_context.max_edges,
+                            max_node_description_chars=definition.max_node_description_chars,
+                            max_plan_bytes=definition.max_plan_bytes,
                         )
                     nodes,edges,epics,summary=parsed.nodes,parsed.edges,parsed.epics,parsed.summary
                     approved_planner,approved_planner_version=parsed.planner,parsed.planner_version
