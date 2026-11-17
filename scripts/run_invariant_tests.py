@@ -24,6 +24,7 @@ PATTERNS = (
     "test_pilot_deploy_orchestrator.py",
     "test_git_hardening.py",
     "test_git_command_usage.py",
+    "test_agent_box.py",
 )
 
 

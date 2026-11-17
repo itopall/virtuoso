@@ -17,12 +17,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.agents.policy import inspect_agent_policy_compatibility
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.analyzers.registry import AnalyzerRegistry
+from virtuoso.agent_box import AGENT_BOX_REQUIRED, AgentBoxPolicy, BoxAvailability, box_available
 from virtuoso.configuration import Settings
 from virtuoso.git_command import DEFAULT_PROTOCOLS, GitConfigRefused, run_git_subprocess
 from virtuoso.core.models import PublishStatus, TaskStatus
@@ -123,6 +124,27 @@ def application_identity(repository_root: Path, projects_root: Path) -> Deployme
     )
 
 
+def _agent_box_check(settings: Settings, probe: Callable[[str], BoxAvailability]) -> PilotCheck:
+    """VIRTUOSO_AGENT_BOX: required must be buildable here (a FAIL, since no
+    agent would start). off is the default and only reported (details.mode),
+    so a host that has not opted in keeps its PASS."""
+    if settings.agent_box != AGENT_BOX_REQUIRED:
+        return PilotCheck(
+            "agent_box",
+            PilotCheckStatus.PASS,
+            "Agents run without the agent box (VIRTUOSO_AGENT_BOX=off).",
+            {"mode": settings.agent_box},
+        )
+    availability = probe(AgentBoxPolicy.from_settings(settings).network)
+    return PilotCheck(
+        "agent_box",
+        PilotCheckStatus.PASS if availability.available else PilotCheckStatus.FAIL,
+        "Agents run in the agent box." if availability.available
+        else "The agent box is required but cannot be built; no agent will start.",
+        {"mode": settings.agent_box, "reason": availability.reason[:200]},
+    )
+
+
 def run_host_preflight(
     settings: Settings,
     *,
@@ -132,6 +154,7 @@ def run_host_preflight(
     git_executable: Optional[str] = None,
     probe_web_port: bool = False,
     web_service_running: bool = False,
+    box_probe: Callable[[str], BoxAvailability] = box_available,
 ) -> HostPreflightReport:
     checks = []
     system = platform.system()
@@ -283,6 +306,7 @@ def run_host_preflight(
         "Dedicated non-root service user detected." if user_ok and current_user != "root" else "Verify the dedicated non-root service user before pilot start.",
         {"current_user": current_user, "expected_user": expected_user},
     ))
+    checks.append(_agent_box_check(settings, box_probe))
     remote_safe = not settings.remote_delivery_enabled and not settings.github_pr_enabled
     checks.append(PilotCheck(
         "remote_disabled_first",
