@@ -72,6 +72,8 @@ jobs:
       # for lack of either must fail here instead (tests/env_guards.py).
       VIRTUOSO_REQUIRE_BWRAP: '1'
       VIRTUOSO_REQUIRE_PYSIDE6: '1'
+      # slirp4netns (the agent box's network) is installed below too.
+      VIRTUOSO_REQUIRE_SLIRP: '1'
       # Fail closed if anything tries to reach a model provider.
       ANTHROPIC_API_KEY: ''
       OPENAI_API_KEY: ''
@@ -90,11 +92,12 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-ci.txt
 
-      - name: Install runner system packages (libEGL for Qt, bubblewrap)
+      - name: Install runner system packages (libEGL for Qt, bubblewrap, slirp4netns)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 bubblewrap
+          sudo apt-get install -y --no-install-recommends libegl1 bubblewrap slirp4netns iproute2 util-linux
           bwrap --version
+          slirp4netns --version
 
       - name: Install pinned dependencies
         run: python -m pip install --no-input -r requirements-ci.txt

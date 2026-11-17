@@ -92,6 +92,10 @@ class BoxSpec:
     host_home: Path = field(default_factory=Path.home)
     system: Tuple[SystemEntry, ...] = ()
     bwrap: str = "bwrap"
+    # (host file, path in the box): the box's resolver configuration, bound
+    # read-only where the box's /etc/resolv.conf leads (the slirp network's
+    # DNS; virtuoso/agent_network.py writes it).
+    resolv_conf: Optional[Tuple[Path, Path]] = None
 
 
 def host_system_layout(paths: Sequence[str] = SYSTEM_PATHS) -> Tuple[SystemEntry, ...]:
@@ -150,8 +154,18 @@ def _mounts(spec: BoxSpec) -> list:
                   key=lambda item: (len(item[1].parts), str(item[1])))
 
 
-def bwrap_argv(spec: BoxSpec, argv: Sequence[str], *, bwrap: Optional[str] = None) -> list:
-    """The bwrap command line that runs ``argv`` in the box ``spec``."""
+def bwrap_argv(
+    spec: BoxSpec,
+    argv: Sequence[str],
+    *,
+    bwrap: Optional[str] = None,
+    info_fd: Optional[int] = None,
+    block_fd: Optional[int] = None,
+) -> list:
+    """The bwrap command line that runs ``argv`` in the box ``spec``.
+    ``info_fd`` gets bwrap's report (the box's pid); with ``block_fd`` the
+    command waits until a byte is written to it (virtuoso/agent_network.py
+    attaches the network first)."""
     if spec.network not in NETWORKS:
         raise BoxSpecError(f"unknown box network: {spec.network!r}")
     if not argv:
@@ -165,6 +179,10 @@ def bwrap_argv(spec: BoxSpec, argv: Sequence[str], *, bwrap: Optional[str] = Non
     ]
     if spec.new_session:
         command.append("--new-session")
+    if info_fd is not None:
+        command += ["--info-fd", str(info_fd)]
+    if block_fd is not None:
+        command += ["--block-fd", str(block_fd)]
     system_paths = []
     for entry in spec.system:
         path = str(_absolute(entry.path))
@@ -178,6 +196,11 @@ def bwrap_argv(spec: BoxSpec, argv: Sequence[str], *, bwrap: Optional[str] = Non
         if any(_within(path, system) for system in system_paths) and os.path.isdir(path):
             command += ["--tmpfs", str(path)]
     command += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    if spec.resolv_conf is not None:
+        source, target = (_absolute(item) for item in spec.resolv_conf)
+        if not any(_within(target, system) for system in system_paths):
+            command += ["--dir", str(target.parent)]
+        command += ["--ro-bind", str(source), str(target)]
     if spec.home is None:
         command += ["--dir", EPHEMERAL_HOME]
     for kind, path in _mounts(spec):
@@ -224,8 +247,10 @@ def box_available(network: str = NETWORK_NONE, *, bwrap: str = "bwrap") -> BoxAv
     if probe.returncode != 0:
         detail = probe.stderr.decode("utf-8", "replace").strip().splitlines()[:1]
         return BoxAvailability(False, "bwrap cannot build a box: " + (detail[0] if detail else f"exit {probe.returncode}"))
-    if network == NETWORK_SLIRP and shutil.which("slirp4netns") is None:
-        return BoxAvailability(False, "slirp4netns is not installed")
+    if network == NETWORK_SLIRP:
+        for tool in ("slirp4netns", "nsenter", "ip"):
+            if shutil.which(tool) is None:
+                return BoxAvailability(False, f"{tool} is not installed")
     return BoxAvailability(True)
 
 
