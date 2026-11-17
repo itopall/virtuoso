@@ -86,7 +86,7 @@ class ControlledDelegationTests(unittest.TestCase):
         parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);out=self.service.execute_task("demo",link.delegated_task_id);self.assertFalse(out.success);self.assertEqual(out.result.error_type,"no_eligible_agent")
 
     def test_depth_budget_and_recursion_are_inert(self):
-        self._install("research",recursive=True);parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);specialist=self._run_specialist(link)
+        self._install("research",recursive=True);parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link)
         self.assertEqual(self.service.get_delegations("demo",link.delegated_task_id,principal=self.operator)["delegations"],[]);issues=[x for x in self.service.list_issues() if x["record_type"]=="delegation_manifest"];self.assertTrue(any("depth" in x["error"] for x in issues))
         self.service.delegation_service.limits=replace(self.service.delegation_service.limits,max_delegations_per_task=1)
         # A second valid proposal is preserved as proposal but cannot materialize over budget.
@@ -94,7 +94,7 @@ class ControlledDelegationTests(unittest.TestCase):
         with self.assertRaisesRegex(DelegationTransitionError,"budget"):self.service.decide_delegation("demo",parent.task_id,extra.delegation_id,"approved",principal=self.operator)
 
     def test_research_delegation_continuation_smoke(self):
-        parent_adapter=self._install("research");parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);specialist=self._run_specialist(link);artifacts=self.service.get_task_artifacts("demo",link.delegated_task_id,principal=self.operator)["artifacts"]
+        parent_adapter=self._install("research");parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link);artifacts=self.service.get_task_artifacts("demo",link.delegated_task_id,principal=self.operator)["artifacts"]
         self.assertIsNone(artifacts[0]["decision"]);self.assertEqual(self.service.get_task("demo",parent.task_id).incoming_artifact_handoffs,[])
         self._accept_task(link.delegated_task_id);self.service.decide_artifact("demo",link.delegated_task_id,artifacts[0]["artifact_id"],"accepted",principal=self.operator)
         self.assertEqual(self.service.get_task("demo",parent.task_id).incoming_artifact_handoffs,[])

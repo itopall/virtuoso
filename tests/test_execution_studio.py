@@ -1,10 +1,9 @@
 """Comprehensive unit and integration test suite for Virtuoso Desktop V2 Live Execution Studio."""
 
 import json
-import os
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QResizeEvent
@@ -12,11 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient
 from virtuoso.ui.desktop.execution_view import (
-    ExecutionEvent,
-    ExecutionRunDetailsPanel,
-    ExecutionSessionsList,
     ExecutionStudioView,
-    ExecutionTerminalStudio,
     calculate_uptime,
     format_duration,
     resolve_canonical_run,

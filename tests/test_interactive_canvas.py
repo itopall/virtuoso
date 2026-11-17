@@ -10,16 +10,13 @@ Verifies:
 7. End-to-end verification in an isolated test project with at least 3 dependent tasks.
 """
 
-import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import Qt, QPointF
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.core.models import (
-    TaskStatus,
     ValidationResult,
     ValidationStatus,
 )
@@ -27,9 +24,8 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.validation_store import ValidationStore
 from virtuoso.ui.desktop.api_client import DesktopApiClient
-from virtuoso.ui.desktop.dag_view import DagEdgeItem, DagNodeItem, DagPanel
+from virtuoso.ui.desktop.dag_view import DagNodeItem, DagPanel
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
-from virtuoso.ui.desktop.workflows_view import WorkflowsView
 
 
 class TestInteractiveWorkflowCanvas(unittest.TestCase):
@@ -198,7 +194,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
 
     def test_node_displays_agent_status_attempt_and_validation(self):
         """Verify node shows agent, status, attempt count, and validation status."""
-        panel = DagPanel()
+        _panel = DagPanel()  # keep the widget alive for the rest of the test
         node = DagNodeItem(
             node_id="task_transform",
             title="Transform Telemetry Data",

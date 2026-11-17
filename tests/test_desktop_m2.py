@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
@@ -17,16 +16,11 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import (
     AuthorizationDenied,
     AuthorizationService,
-    Capability,
     Principal,
     PrincipalSource,
     PrincipalType,
 )
 from virtuoso.core.models import (
-    RunState,
-    RunStatus,
-    TaskState,
-    TaskStatus,
     WorkspaceState,
     WorkspaceStatus,
     ReviewRecord,
@@ -39,7 +33,7 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
-from virtuoso.ui.desktop.api_client import DesktopApiClient, ApiError
+from virtuoso.ui.desktop.api_client import DesktopApiClient
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 from virtuoso.ui.desktop.pr_review_view import PRReviewPanel
 from virtuoso.ui.desktop.sessions_view import SessionsPanel
@@ -718,7 +712,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
         window.selected_project = "proj1"
 
         # Verify that _async_fetch_data passes page_size and offset
-        with patch.object(window.thread_pool, "start") as mock_start:
+        with patch.object(window.thread_pool, "start"):
             window._async_fetch_data()
             self.assertTrue(window._fetch_in_progress)
 
@@ -922,7 +916,7 @@ class TestBackendM2Endpoints(unittest.TestCase):
 
     def test_list_agent_sessions_authorization_and_data(self):
         # Create a task with a run and an attempt
-        task_rec = self.task_store.create_task("# Alpha Task", agent="codex", task_id="task_alpha")
+        self.task_store.create_task("# Alpha Task", agent="codex", task_id="task_alpha")
         self.task_store.begin_attempt("task_alpha", "codex")
 
         # Add a run via canonical begin_run
@@ -996,7 +990,7 @@ class TestBackendM2Endpoints(unittest.TestCase):
 
     def test_get_project_pr_and_reviews_honest_offline_state(self):
         # Create a task and a review record
-        task_rec = self.task_store.create_task("# Review Task", agent="claude", task_id="task_rev_1")
+        self.task_store.create_task("# Review Task", agent="claude", task_id="task_rev_1")
         rev = ReviewRecord(
             schema_version=1,
             review_id="review_1",

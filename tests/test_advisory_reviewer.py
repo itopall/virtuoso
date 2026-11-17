@@ -27,7 +27,6 @@ from virtuoso.core.analyzer import (
 )
 from virtuoso.core.authorization import (
     AuthorizationDenied,
-    Capability,
     Principal,
     PrincipalSource,
     PrincipalType,
@@ -50,7 +49,7 @@ from virtuoso.reviewers.registry import (
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
 from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore
 from virtuoso.storage.project_store import ProjectStore
-from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
+from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.suggestion_store import SuggestionStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.vcs.worktree import GitWorktreeManager
@@ -803,7 +802,7 @@ class AdvisoryReviewerTests(unittest.TestCase):
 
     def test_orphan_decision_and_missing_review_link_are_visible_issues(self):
         submission = self.service.submit_task("queued", project_name="demo", agent="codex")
-        task = TaskStore(self.project).get_task(submission.task_id)
+        TaskStore(self.project).get_task(submission.task_id)
         context = AnalyzerContext(
             submission.task_id,
             "demo",

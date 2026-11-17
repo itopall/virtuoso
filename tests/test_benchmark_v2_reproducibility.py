@@ -8,12 +8,9 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 
 
@@ -32,10 +29,8 @@ if str(REPO_ROOT) not in sys.path:
 sys.path.insert(0, str(DRIVERS_DIR))
 sys.path.insert(0, str(VERIFIER_DIR))
 
-import allowlist_proxy  # noqa: E402
 import metrics_collector  # noqa: E402
 import ordewell_driver  # noqa: E402
-import preflight_security_check  # noqa: E402
 import self_test_reference  # noqa: E402
 import verify_benchmark  # noqa: E402
 import virtuoso_driver  # noqa: E402

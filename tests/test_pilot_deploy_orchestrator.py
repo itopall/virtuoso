@@ -23,7 +23,6 @@ from virtuoso.core.pilot_release import (
     ReleaseCompatibilityStatus,
 )
 from virtuoso.pilot_deployment import (
-    AgentConfigMigrator,
     DeploymentMaintenanceController,
     PilotDeploymentError,
     PilotDeploymentOrchestrator,

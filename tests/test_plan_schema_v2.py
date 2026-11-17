@@ -21,8 +21,6 @@ from virtuoso.core.authorization import (
 from virtuoso.core.models import ReviewRecord, ReviewStatus, TaskStatus
 from virtuoso.core.planning import (
     AdvisoryPlanner,
-    Epic,
-    Goal,
     PlanProposalStatus,
     parse_plan_output,
 )

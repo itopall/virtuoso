@@ -14,13 +14,12 @@ from virtuoso.core.authorization import (
     PrincipalSource,
     PrincipalType,
 )
-from virtuoso.core.models import ExecutionResult, TaskStatus
+from virtuoso.core.models import TaskStatus
 from virtuoso.gateways.telegram import _format_task
 from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.configuration import Settings
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.plan_store import PlanStore
-from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 
 
@@ -285,7 +284,7 @@ class ArtifactHandoffTests(unittest.TestCase):
         self.assertTrue(self.service.execute_task("demo", tasks["b"].state.id).success)
         context = self.service.get_task("demo", tasks["b"].state.id).execution_contexts[-1]
         self.assertEqual(context["artifact_handoffs"], [])
-        store = ArtifactStore(self.project); rendered_path = self.project.tasks_dir / tasks["b"].state.id / "execution-context" / f"{context['context_id']}.md"
+        ArtifactStore(self.project); rendered_path = self.project.tasks_dir / tasks["b"].state.id / "execution-context" / f"{context['context_id']}.md"
         rendered_path.unlink()
         workspace = self.service.get_task("demo", tasks["b"].state.id).workspaces[-1]
         replay = self.service.artifact_service.create_execution_context(
@@ -320,7 +319,7 @@ class ArtifactHandoffTests(unittest.TestCase):
         self.assertTrue(self.service.execute_task("demo", target.state.id).success)
         contexts = self.service.get_task("demo", target.state.id).execution_contexts
         self.assertEqual(len(contexts), 1)
-        store = ArtifactStore(self.project); context = contexts[0]
+        ArtifactStore(self.project); context = contexts[0]
         attempt_path = self.project.tasks_dir / target.state.id / "execution-context" / f"attempt_{context['attempt']:03d}.md"
         attempt_path.unlink()
         workspace = self.service.get_task("demo", target.state.id).workspaces[-1]

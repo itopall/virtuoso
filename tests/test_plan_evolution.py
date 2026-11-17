@@ -284,7 +284,7 @@ class PlanEvolutionTests(unittest.TestCase):
         payload["nodes"][0]["preferred_capabilities"] = ["architecture.analyze"]
         payload["nodes"][0]["requested_agent"] = "worker"
         self.fake.outputs.append(json.dumps(payload))
-        replanned = self.service.generate_replan("demo", goal.goal_id, request.request_id, principal=self.operator)
+        self.service.generate_replan("demo", goal.goal_id, request.request_id, principal=self.operator)
         comparison = PlanStore(self.project).comparisons(goal.goal_id)[0][-1]
         change = comparison.capability_changes[0]
         self.assertEqual(change.required_added, ("test.write",))

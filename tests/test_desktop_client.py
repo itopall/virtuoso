@@ -1,9 +1,9 @@
 """Unit tests for Virtuoso Desktop API Client."""
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-from virtuoso.ui.desktop.api_client import DesktopApiClient, DaemonConnectionError, ApiError
+from virtuoso.ui.desktop.api_client import DesktopApiClient, DaemonConnectionError
 
 
 class TestDesktopApiClient(unittest.TestCase):

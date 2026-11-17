@@ -155,7 +155,7 @@ class CoordinationServiceTests(unittest.TestCase):
 
     def test_new_project_initializes_git_repository_with_clean_baseline(self):
         service = self.service()
-        submission = service.submit_task("Build feature", project_name="brand-new")
+        service.submit_task("Build feature", project_name="brand-new")
         project_dir = service.projects_root / "brand-new"
 
         self.assertTrue((project_dir / ".git").exists())
