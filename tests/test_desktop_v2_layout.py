@@ -120,6 +120,56 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
         finally:
             win.close()
 
+    def test_narrow_screen_overlay_drawer_preserves_canvas_size_and_zoom(self):
+        """On narrow screens (< 1600px), right drawer is an overlay and preserves canvas size, zoom, and pan."""
+        win = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        win.resize(1366, 768)
+        win.show()
+        self.app.processEvents()
+
+        try:
+            self.assertTrue(win.is_narrow_screen())
+            initial_center_w = win.center_tabs.width()
+            initial_center_h = win.center_tabs.height()
+            initial_dag_w = win.dag_panel.width()
+            initial_matrix = win.dag_panel.view.transform()
+
+            # Open drawer
+            win.btn_toggle_drawer.click()
+            self.app.processEvents()
+
+            # 1. Right drawer is parented to center_container (overlay mode)
+            self.assertEqual(win.right_scroll.parent(), win.center_container)
+            self.assertTrue(win.right_scroll.isVisible())
+
+            # 2. Canvas size does NOT shrink or deform when drawer is opened
+            self.assertEqual(win.center_tabs.width(), initial_center_w)
+            self.assertEqual(win.center_tabs.height(), initial_center_h)
+            self.assertEqual(win.dag_panel.width(), initial_dag_w)
+
+            # 3. Canvas zoom/transform is strictly preserved
+            open_matrix = win.dag_panel.view.transform()
+            self.assertEqual(open_matrix.m11(), initial_matrix.m11())
+            self.assertEqual(open_matrix.m22(), initial_matrix.m22())
+            self.assertEqual(open_matrix.dx(), initial_matrix.dx())
+            self.assertEqual(open_matrix.dy(), initial_matrix.dy())
+
+            # 4. Vertical scrolling is enabled on right drawer
+            self.assertEqual(win.right_scroll.verticalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
+            self.assertIsNotNone(win.right_scroll.widget())
+
+            # 5. Close drawer restores/maintains state
+            win.btn_toggle_drawer.click()
+            self.app.processEvents()
+            self.assertFalse(win.right_scroll.isVisible())
+            self.assertEqual(win.center_tabs.width(), initial_center_w)
+            self.assertEqual(win.dag_panel.width(), initial_dag_w)
+            close_matrix = win.dag_panel.view.transform()
+            self.assertEqual(close_matrix.m11(), initial_matrix.m11())
+            self.assertEqual(close_matrix.dx(), initial_matrix.dx())
+        finally:
+            win.close()
+
     def test_left_panel_collapsible_and_adjustable(self):
         """Left project list can be collapsed and uncollapsed with clear button."""
         win = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)

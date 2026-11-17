@@ -49,6 +49,19 @@ from .workflows_view import WorkflowsView
 from .worktree_view import WorktreePanel
 
 
+class CenterOverlayContainer(QWidget):
+    """Container hosting center tabs and managing responsive overlay drawer."""
+
+    def __init__(self, main_window: "VirtuosoMainWindow", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.main_window = main_window
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self.main_window, "_update_overlay_drawer_geometry"):
+            self.main_window._update_overlay_drawer_geometry()
+
+
 class VirtuosoMainWindow(QMainWindow):
     """Virtuoso Desktop Shell V2 — Modern PySide6 AI Orchestration Studio."""
 
@@ -435,7 +448,20 @@ class VirtuosoMainWindow(QMainWindow):
         self.execution_view.refresh_requested.connect(self.refresh_all)
         self.center_tabs.addTab(self.execution_view, "📺 Canlı Yürütme Studio")
 
-        top_splitter.addWidget(self.center_tabs)
+        # Center Container (hosts center_tabs + overlay drawer on narrow screens)
+        self.center_container = CenterOverlayContainer(self, self)
+        center_container_layout = QVBoxLayout(self.center_container)
+        center_container_layout.setContentsMargins(0, 0, 0, 0)
+        center_container_layout.setSpacing(0)
+        center_container_layout.addWidget(self.center_tabs)
+
+        top_splitter.addWidget(self.center_container)
+
+        # Right Dock Container in Splitter (used on wide screens >= 1600px)
+        self.splitter_right_dock = QWidget(self)
+        splitter_right_layout = QVBoxLayout(self.splitter_right_dock)
+        splitter_right_layout.setContentsMargins(0, 0, 0, 0)
+        splitter_right_layout.setSpacing(0)
 
         # --- Right Panel: Task Details & Live Agent Sessions & Decisions (Scrollable Drawer) ---
         right_widget = QWidget(self)
@@ -623,14 +649,32 @@ class VirtuosoMainWindow(QMainWindow):
         right_layout.addStretch()
 
         right_scroll = QScrollArea(self)
+        right_scroll.setObjectName("drawer_scroll")
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        right_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        right_scroll.setStyleSheet("""
+            QScrollArea#drawer_scroll {
+                background-color: #0f172a;
+                border-left: 1px solid #334155;
+                border-top: none;
+                border-bottom: none;
+                border-right: none;
+            }
+            QScrollArea#drawer_scroll > QWidget > QWidget {
+                background-color: #0f172a;
+            }
+        """)
         right_scroll.setWidget(right_widget)
         self.right_scroll = right_scroll
         self.right_scroll.setVisible(False)
-        top_splitter.addWidget(right_scroll)
+
+        if self.is_narrow_screen():
+            self.right_scroll.setParent(self.center_container)
+        else:
+            self.splitter_right_dock.layout().addWidget(self.right_scroll)
+
+        top_splitter.addWidget(self.splitter_right_dock)
 
         self.top_splitter = top_splitter
         top_splitter.setCollapsible(0, True)
@@ -739,12 +783,59 @@ class VirtuosoMainWindow(QMainWindow):
 
         root_layout.addWidget(content_area, 1)
 
+    def is_narrow_screen(self) -> bool:
+        """Check if current window width represents a narrow screen (< 1600px)."""
+        return self.width() < 1600
+
+    def _update_overlay_drawer_geometry(self) -> None:
+        """Position overlay drawer on the right side of center_container without altering canvas size."""
+        if not hasattr(self, "center_container") or not hasattr(self, "right_scroll"):
+            return
+        if not self.is_narrow_screen():
+            return
+        if self.right_scroll.parent() != self.center_container:
+            return
+
+        cw = self.center_container.width()
+        ch = self.center_container.height()
+        if cw <= 10 or ch <= 10:
+            return
+
+        drawer_w = min(360, max(280, int(cw * 0.35))) if cw > 700 else min(330, max(260, int(cw * 0.45)))
+        drawer_x = max(0, cw - drawer_w)
+        self.right_scroll.setGeometry(drawer_x, 0, drawer_w, ch)
+        self.right_scroll.raise_()
+
     def _toggle_details_drawer(self, visible: Optional[bool] = None) -> None:
         """Toggle right details panel as an expandable/collapsible responsive drawer."""
         if visible is None:
             visible = not self.right_scroll.isVisible()
 
-        self.right_scroll.setVisible(visible)
+        is_narrow = self.is_narrow_screen()
+
+        if is_narrow:
+            # Narrow screen: overlay drawer floating over center_container
+            if self.right_scroll.parent() != self.center_container:
+                if hasattr(self, "splitter_right_dock") and self.splitter_right_dock.layout():
+                    self.splitter_right_dock.layout().removeWidget(self.right_scroll)
+                self.right_scroll.setParent(self.center_container)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
+            self._update_overlay_drawer_geometry()
+            self.right_scroll.setVisible(visible)
+            if visible:
+                self.right_scroll.raise_()
+            self._apply_responsive_splitter_sizes()
+        else:
+            # Wide screen: docked inside splitter_right_dock
+            if hasattr(self, "splitter_right_dock"):
+                if self.right_scroll.parent() != self.splitter_right_dock:
+                    self.right_scroll.setParent(self.splitter_right_dock)
+                    self.splitter_right_dock.layout().addWidget(self.right_scroll)
+                self.splitter_right_dock.setVisible(visible)
+            self.right_scroll.setVisible(visible)
+            self._apply_responsive_splitter_sizes()
+
         if hasattr(self, "btn_toggle_drawer"):
             self.btn_toggle_drawer.setChecked(visible)
             if visible:
@@ -753,7 +844,6 @@ class VirtuosoMainWindow(QMainWindow):
             else:
                 self.btn_toggle_drawer.setText("📋 Görev Detayı Aç ⮜")
                 self.btn_toggle_drawer.setToolTip("Sağdaki görev detay panelini açar")
-        self._apply_responsive_splitter_sizes()
 
     def _toggle_left_panel(self, visible: Optional[bool] = None) -> None:
         """Toggle left project/task list panel."""
@@ -810,24 +900,47 @@ class VirtuosoMainWindow(QMainWindow):
         if w <= 100:
             return
 
+        is_narrow = self.is_narrow_screen()
         left_vis = self.left_widget.isVisible()
         right_vis = self.right_scroll.isVisible()
 
-        if left_vis and right_vis:
-            left = max(180, min(260, int(w * 0.20)))
-            right = max(260, min(320, int(w * 0.26)))
-            center = max(280, w - left - right)
-            self.top_splitter.setSizes([left, center, right])
-        elif left_vis and not right_vis:
-            left = max(180, min(280, int(w * 0.22)))
+        if is_narrow:
+            # Narrow screen: right_scroll overlays center_container, dock is hidden (size 0)
+            if self.right_scroll.parent() != self.center_container:
+                if hasattr(self, "splitter_right_dock") and self.splitter_right_dock.layout():
+                    self.splitter_right_dock.layout().removeWidget(self.right_scroll)
+                self.right_scroll.setParent(self.center_container)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
+
+            left = max(180, min(260, int(w * 0.20))) if left_vis else 0
             center = max(400, w - left)
             self.top_splitter.setSizes([left, center, 0])
-        elif not left_vis and right_vis:
-            right = max(260, min(340, int(w * 0.28)))
-            center = max(400, w - right)
-            self.top_splitter.setSizes([0, center, right])
+            if right_vis:
+                self._update_overlay_drawer_geometry()
         else:
-            self.top_splitter.setSizes([0, w, 0])
+            # Wide screen: right_scroll docked in splitter_right_dock
+            if hasattr(self, "splitter_right_dock"):
+                if self.right_scroll.parent() != self.splitter_right_dock:
+                    self.right_scroll.setParent(self.splitter_right_dock)
+                    self.splitter_right_dock.layout().addWidget(self.right_scroll)
+                self.splitter_right_dock.setVisible(right_vis)
+
+            if left_vis and right_vis:
+                left = max(200, min(280, int(w * 0.18)))
+                right = max(280, min(360, int(w * 0.22)))
+                center = max(500, w - left - right)
+                self.top_splitter.setSizes([left, center, right])
+            elif left_vis and not right_vis:
+                left = max(200, min(300, int(w * 0.20)))
+                center = max(500, w - left)
+                self.top_splitter.setSizes([left, center, 0])
+            elif not left_vis and right_vis:
+                right = max(280, min(360, int(w * 0.22)))
+                center = max(500, w - right)
+                self.top_splitter.setSizes([0, center, right])
+            else:
+                self.top_splitter.setSizes([0, w, 0])
 
     def _set_active_view(self, view_name: str) -> None:
         """Switch views via sidebar navigation with spacious dedicated layouts."""
@@ -850,6 +963,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.center_tabs.setCurrentIndex(0)
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(False)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
             self.vertical_splitter.setSizes([10000, 0])
@@ -860,6 +975,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.center_tabs.setCurrentIndex(1)
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(False)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
             self.vertical_splitter.setSizes([10000, 0])
@@ -869,6 +986,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.center_tabs.setCurrentIndex(4)
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(False)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
             self.vertical_splitter.setSizes([10000, 0])
@@ -887,6 +1006,8 @@ class VirtuosoMainWindow(QMainWindow):
             self.center_tabs.setCurrentIndex(3)
             self.left_widget.setVisible(False)
             self.right_scroll.setVisible(False)
+            if hasattr(self, "splitter_right_dock"):
+                self.splitter_right_dock.setVisible(False)
             self.bottom_widget.setVisible(False)
             self.top_splitter.setSizes([0, 10000, 0])
             self.vertical_splitter.setSizes([10000, 0])
@@ -1607,9 +1728,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         if self.selected_project:
             if in_workflows_view:
-                self.right_scroll.setVisible(True)
-                w = self.width()
-                self.top_splitter.setSizes([0, max(400, w - 380), 380])
+                self._toggle_details_drawer(True)
             self._async_load_task_detail(self.selected_project, task_id)
             self._async_fetch_sessions(0, self.sessions_panel.page_size)
 

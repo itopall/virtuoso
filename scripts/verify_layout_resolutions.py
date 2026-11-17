@@ -234,6 +234,7 @@ def run_visual_verification():
 
     window.selected_project = "e2e-desktop-test"
     window.selected_task_id = task_id
+    window._handle_task_detail_loaded((detail, logs, "e2e-desktop-test", task_id, window._task_request_id, sample_diff))
     window.execution_view.load_task(detail, logs, "e2e-desktop-test", task_id)
 
     resolutions = [
