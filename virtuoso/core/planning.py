@@ -1080,11 +1080,12 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
                 ],
             }
         if proposal.schema_version==2:
-            epic_keys_by_id={epic.epic_id:epic.epic_key for epic in proposal.epics}
+            # Optional key: schema-2 nodes were checked against epic_ids above.
+            epic_keys_by_id: dict[Optional[str], str]={epic.epic_id:epic.epic_key for epic in proposal.epics}
             contract["epics"]=[{"epic_key":epic.epic_key,"title":epic.title,"description":epic.description,
                                 "display_order":epic.display_order,"metadata":dict(epic.metadata)} for epic in proposal.epics]
             for raw,node in zip(contract["nodes"],proposal.nodes):
-                raw.update({"epic_key":epic_keys_by_id[node.epic_id],"execution_kind":node.execution_kind,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                raw.update({"epic_key":epic_keys_by_id[node.epic_id],"execution_kind":node.execution_kind,
                             "validation_expectations":list(node.validation_expectations),"priority":node.priority,
                             "metadata":dict(node.metadata)})
         contract_payload = json.dumps(
