@@ -1,7 +1,7 @@
 """Main window of Virtuoso Desktop V2 — Modern AI Orchestration Studio Shell."""
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (
