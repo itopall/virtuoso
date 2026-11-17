@@ -12,7 +12,9 @@ from virtuoso.core.models import (
     WorkspaceAccessPolicy,
 )
 from virtuoso.core.artifacts import ExecutionContextDelivery
+from virtuoso.agent_box import AgentBoxPolicy, AgentBoxUnavailable, box_environment, unboxed
 from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
+from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
 
 from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
@@ -49,6 +51,7 @@ class BaseAgentAdapter(ABC):
         timeout_seconds: float,
         process_runner: Optional[ProcessRunner] = None,
         environment_policy: Optional[AgentEnvironmentPolicy] = None,
+        box_policy: Optional[AgentBoxPolicy] = None,
     ) -> None:
         self.key = key
         self.display_name = display_name
@@ -62,6 +65,8 @@ class BaseAgentAdapter(ABC):
         # Secure by default: an adapter built without a policy still spawns
         # its agent with the allowlisted environment, never the daemon's.
         self.environment_policy = environment_policy or AgentEnvironmentPolicy()
+        # VIRTUOSO_AGENT_BOX: required runs the agent only in the box.
+        self.box_policy = box_policy or unboxed()
 
     def agent_environment(self, *, include_credentials: bool) -> Tuple[Optional[dict], bool]:
         """``(environment, inherit_environment)`` for one agent spawn.
@@ -268,15 +273,39 @@ class BaseAgentAdapter(ABC):
         try:
             if run_home is not None and environment is not None:
                 environment = {**environment, **run_home.environment_overrides()}
-            result = self.process_runner.run(
-                argv,
-                actor=self.key,
-                cwd=execution,
-                timeout_seconds=self.timeout_seconds,
-                control=control,
-                environment=environment,
-                inherit_environment=inherit,
-            )
+            options = {}
+            try:
+                box = self.box_policy.box_for(
+                    capability.executable, execution,
+                    read_only=not access_policy.mutation_required,
+                    home=run_home.path if run_home is not None else None,
+                )
+                if box is not None:
+                    if environment is None:
+                        raise AgentBoxUnavailable("the agent box needs the allowlist environment")
+                    environment = box_environment(box, environment)
+                    options["launcher"] = box_launcher(box)
+                result = self.process_runner.run(
+                    argv,
+                    actor=self.key,
+                    cwd=execution,
+                    timeout_seconds=self.timeout_seconds,
+                    control=control,
+                    environment=environment,
+                    inherit_environment=inherit,
+                    **options,
+                )
+            except AgentBoxUnavailable as error:
+                # Required and not buildable: the agent does not run, and
+                # never runs unboxed instead.
+                return ExecutionResult(
+                    success=False,
+                    agent=self.key,
+                    exit_code=None,
+                    stderr=f"Agent box unavailable: {error}",
+                    error_type="agent_box_unavailable",
+                    workspace_access=access_evidence,
+                )
         finally:
             if run_home is not None:
                 run_home.finish()

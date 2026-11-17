@@ -284,4 +284,15 @@ def start_boxed(spec: BoxSpec, argv: Sequence[str], **popen_options) -> BoxedPro
     return BoxedProcess(process, network, dns_directory)
 
 
-__all__ = ["LAN_RANGES", "BoxedProcess", "SlirpNetwork", "start_boxed"]
+def box_launcher(spec: BoxSpec):
+    """A ProcessRunner launcher (virtuoso/process.py) that starts the command
+    in the box ``spec`` and closes its network when the command is done."""
+
+    def launch(argv: Sequence[str], **popen_options):
+        boxed = start_boxed(spec, argv, **popen_options)
+        return boxed.process, boxed.close
+
+    return launch
+
+
+__all__ = ["LAN_RANGES", "BoxedProcess", "SlirpNetwork", "box_launcher", "start_boxed"]

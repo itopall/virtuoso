@@ -73,6 +73,7 @@ class AgentRegistry:
         self._adapters: Dict[str, BaseAgentAdapter] = {}
         self._process_runner: Optional[ProcessRunner] = None
         self._environment_policy: Optional[AgentEnvironmentPolicy] = None
+        self._box_policy = None
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
@@ -202,6 +203,17 @@ class AgentRegistry:
             raise AgentConfigError("Agent environment policy must be set before adapters are created")
         self._environment_policy = policy
 
+    def use_box_policy(self, policy) -> None:
+        """Run every configured agent under ``policy`` (VIRTUOSO_AGENT_BOX);
+        must be called before any adapter is created."""
+        from virtuoso.agent_box import AgentBoxPolicy
+
+        if not isinstance(policy, AgentBoxPolicy):
+            raise AgentConfigError("Agent box policy is invalid")
+        if self._adapters:
+            raise AgentConfigError("Agent box policy must be set before adapters are created")
+        self._box_policy = policy
+
     @property
     def environment_policy(self) -> AgentEnvironmentPolicy:
         return self._environment_policy or AgentEnvironmentPolicy()
@@ -215,6 +227,8 @@ class AgentRegistry:
                 options["process_runner"] = self._process_runner
             if self._environment_policy is not None:
                 options["environment_policy"] = self._environment_policy
+            if self._box_policy is not None:
+                options["box_policy"] = self._box_policy
             self._adapters[key] = adapter_class(
                 key=definition.key,
                 display_name=definition.display_name,
