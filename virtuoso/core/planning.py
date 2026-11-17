@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple, cast
 
 from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
 
@@ -27,7 +27,8 @@ class FrozenMetadata(dict):
     """Recursively immutable JSON object used inside frozen plan value objects."""
     def _immutable(self, *args, **kwargs):
         raise TypeError("Plan metadata is immutable")
-    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable  # pyright: ignore[reportAssignmentType]  # baseline: see quality report
+    # cast: one raising function stands in for every mutating dict method.
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = cast(Any, _immutable)
     def __deepcopy__(self, memo):
         return self
 
@@ -824,7 +825,7 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
             if type(order) is not int or not 0<=order<=10000: raise PlannerResultError("Planner epic display_order is invalid")
             epic=Epic(epic_id_for(plan_id,key),key,_text(raw["title"],"epic title",300),
                       _text(raw["description"],"epic description",4000),order,
-                      _bounded_metadata(raw["metadata"],"epic metadata"))  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                      _bounded_metadata(raw["metadata"],"epic metadata"))
             epic_mapping[key]=epic.epic_id; epics.append(epic)
     keys, node_ids, nodes, mapping = set(), set(), [], {}
     replan_node_ids=dict(context.replan_node_ids)
@@ -860,7 +861,7 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
             epic_id=None; expectations=(); priority=50; execution_kind="task"; metadata={}
         nodes.append(PlanNode(node_id, key, _text(raw["title"], "node title", 300),
                               _text(raw["description"], "node description", max_node_description_chars),
-                              required, preferred, agent, metadata=metadata,epic_id=epic_id,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                              required, preferred, agent, metadata=metadata,epic_id=epic_id,
                               execution_kind=execution_kind,validation_expectations=expectations,priority=priority))
     edges, seen = [], set()
     for raw in raw_edges:
@@ -1209,7 +1210,7 @@ def _validation_expectations(value,context):
     return tuple(value)
 
 
-def _bounded_metadata(value,label):
+def _bounded_metadata(value,label) -> FrozenMetadata:
     def visit(item,depth):
         if depth>4: raise PlannerResultError(f"Plan {label} is too deeply nested")
         if item is None or isinstance(item,(str,bool,int,float)):
@@ -1229,7 +1230,8 @@ def _bounded_metadata(value,label):
     try: raw=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode("utf-8")
     except (TypeError,ValueError) as error: raise PlannerResultError(f"Plan {label} is invalid") from error
     if len(raw)>MAX_METADATA_BYTES: raise PlannerResultError(f"Plan {label} exceeds configured limit")
-    return _freeze_metadata(json.loads(raw.decode("utf-8")))
+    # value is a dict (checked above), so freeze it the way _freeze_metadata freezes a dict.
+    return FrozenMetadata({key: _freeze_metadata(item) for key, item in json.loads(raw.decode("utf-8")).items()})
 
 
 def _text(value, label, limit):

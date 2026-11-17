@@ -4,6 +4,7 @@ import json
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import Iterable, cast
 
 from virtuoso.core.authorization import AuthorizationService, Capability
 from virtuoso.core.plan_evolution import accepted_snapshot
@@ -537,9 +538,10 @@ class PlanPublishService:
             snapshots.append(PlanNodeSnapshot(
                 node_id, task.id, workspace.workspace_id, review.review_id,
                 review.snapshot_commit, workspace.base_revision,
-                tuple(summary.get("changed_files") or ()),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
-                int(summary.get("insertions") or 0),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
-                int(summary.get("deletions") or 0),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                # The VCS contract types summary values as object.
+                tuple(cast(Iterable[str], summary.get("changed_files") or ())),
+                int(cast(int, summary.get("insertions") or 0)),
+                int(cast(int, summary.get("deletions") or 0)),
             ))
         return tuple(snapshots), order
 

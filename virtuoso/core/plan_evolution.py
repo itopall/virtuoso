@@ -208,11 +208,11 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
             f"{dep}:{actions[dep].accepted_snapshot['snapshot_commit']}"
             for dep in sorted(target_dependencies)
         )
-        snapshot = dict(snapshot)
-        snapshot["dependency_snapshot_identities"] = list(dependency_identities)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+        reused_snapshot: dict[str, object] = dict(snapshot)
+        reused_snapshot["dependency_snapshot_identities"] = list(dependency_identities)
         actions[key] = PlanNodeAction(
             key, node.node_id, PlanNodeActionType.REUSE, "accepted_snapshot_dependency_compatible",
-            source_version.version_id, link.task_id, snapshot,
+            source_version.version_id, link.task_id, reused_snapshot,
         )
     for key, node in sorted(old.items()):
         if key not in new:
