@@ -465,7 +465,7 @@ class ObservabilityService:
         items = [TimelineItem(task.created_at,"task","Task created",task_id,None,"created",None,"state.json")]
         def add(values, kind, title, subject, actor, status, reason, reference, timestamp="created_at"):
             for item in values:
-                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(item,status,"unknown").value if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),getattr(item,reason,None) if reason else None,reference(item)))  # pyright: ignore[reportAttributeAccessIssue]  (.value is read only when hasattr says it exists)
+                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(getattr(item,status,"unknown"),"value") if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),getattr(item,reason,None) if reason else None,reference(item)))
         for resolution in data["requirements"]:
             items.append(TimelineItem(
                 resolution.created_at, "requirement_resolution",

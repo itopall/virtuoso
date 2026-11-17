@@ -51,7 +51,7 @@ class EventOutboxReconciler:
         reconstruction_issues.extend(review_issues)
         publish_rebuilt, publish_issues = self._reconcile_publish_outboxes()
         rebuilt += publish_rebuilt
-        reconstruction_issues.extend(publish_issues)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+        reconstruction_issues.extend(publish_issues)
         cleanup_rebuilt, cleanup_issues = self._reconcile_cleanup_outboxes()
         rebuilt += cleanup_rebuilt
         reconstruction_issues.extend(cleanup_issues)
@@ -146,7 +146,11 @@ class EventOutboxReconciler:
 
     def _reconcile_publish_outboxes(self):
         rebuilt = 0
-        records, issues = PublishStore(self.task_store.project).scan_all()
+        records, raw_issues = PublishStore(self.task_store.project).scan_all()
+        issues = [
+            OutboxIssue(item.project, item.path, item.record_type, item.error)
+            for item in raw_issues
+        ]
         event_names = {
             "published": "publish.completed",
             "failed": "publish.failed",
@@ -162,7 +166,7 @@ class EventOutboxReconciler:
                 pass
             except (OSError, ValueError) as error:
                 issues.append(
-                    OutboxIssue(  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                    OutboxIssue(
                         self.task_store.project.project_name,
                         self.outbox.root / f"{publish.event_id}.json",
                         "outbox_event",

@@ -4669,7 +4669,7 @@ class CoordinationService:
         audit.subscribe(dispatcher, ALL_EVENTS)
         self.script_registry.subscribe_all(
             dispatcher,
-            self.script_runner,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            self.script_runner,
             project_path=project.project_path,
             repository_path=self.repository_root,
         )
