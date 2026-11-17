@@ -1,0 +1,11 @@
+# Coverage gate for CI (.github/workflows/production-tests.yml).
+# The PySide6 desktop client is measured by its own UI tests, not here.
+[run]
+source = virtuoso
+omit =
+    virtuoso/ui/desktop/*
+
+[report]
+skip_empty = true
+# Measured on ci/quality-gates; raise it when coverage rises, never lower it.
+fail_under = 86

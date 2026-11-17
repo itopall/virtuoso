@@ -25,6 +25,7 @@ on:
       - 'requirements*.txt'
       - 'ruff.toml'
       - 'pyrightconfig.json'
+      - '.coveragerc'
       - '.github/workflows/production-tests.yml'
   push:
     branches:
@@ -38,6 +39,7 @@ on:
       - 'requirements*.txt'
       - 'ruff.toml'
       - 'pyrightconfig.json'
+      - '.coveragerc'
       - '.github/workflows/production-tests.yml'
   workflow_dispatch:
 
@@ -74,6 +76,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history so diff-cover can compare with the PR base branch.
+          fetch-depth: 0
 
       - name: Set up Python 3.10
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -126,8 +130,32 @@ jobs:
             test_authorization
 
       - name: Full unittest suite
+        if: matrix.dont_write_bytecode != ''
         run: python -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest-full.log"; exit "${PIPESTATUS[0]}"
         shell: bash
+
+      # The same suite, once, under coverage (config: .coveragerc).
+      - name: Full unittest suite (with coverage)
+        if: matrix.dont_write_bytecode == ''
+        run: python -B -m coverage run -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest-full.log"; exit "${PIPESTATUS[0]}"
+        shell: bash
+
+      - name: Coverage gate (total, fail_under in .coveragerc)
+        if: matrix.dont_write_bytecode == ''
+        run: |
+          python -B -m coverage report --precision=2 | tail -n 1
+          python -B -m coverage xml -o "$RUNNER_TEMP/coverage.xml"
+          python -B -m coverage report --precision=2 --format=markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diff coverage gate (changed lines >= 90%)
+        if: matrix.dont_write_bytecode == '' && github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python -B -m diff_cover.diff_cover_tool "$RUNNER_TEMP/coverage.xml" \
+            --compare-branch="origin/${BASE_REF}" --fail-under=90 \
+            --markdown-report "$RUNNER_TEMP/diff-cover.md"
+          cat "$RUNNER_TEMP/diff-cover.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Failure summary
         if: failure()
