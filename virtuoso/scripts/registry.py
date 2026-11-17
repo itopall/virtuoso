@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Protocol
 
 from virtuoso.core.events import EventDispatcher
 from virtuoso.core.models import Event
@@ -160,7 +160,7 @@ class ScriptRegistry:
                 )
 
 
-class ScriptRunnerProtocol:
+class ScriptRunnerProtocol(Protocol):
     def run(
         self,
         manifest: ScriptManifest,

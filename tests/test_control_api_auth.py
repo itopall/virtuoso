@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import env_guards
 from fastapi.testclient import TestClient
 
 from test_web_peer_gate import RunningGate
@@ -148,9 +149,8 @@ class RealUnixSocketTests(unittest.TestCase):
                         self.assertTrue(gate.raw(self._post(path, spoof)).startswith(b"HTTP/1.1 403"))
             self.assertEqual(self.service.mock_calls, baseline)
 
+    @env_guards.skip_if_root
     def test_operator_uid_reaches_the_route(self):
-        if self.uid == 0:
-            self.skipTest("root is never an operator")
         with self._gate(self.uid) as gate:
             baseline = len(self.service.mock_calls)
             response = gate.raw(self._post("/tasks/demo/task_1/accept"))
@@ -255,9 +255,8 @@ class RealStoreNoMutationTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 401)
         self.assertEqual(_store_digest(self.root), before)
 
+    @env_guards.skip_if_root
     def test_operator_uid_submission_does_change_the_store(self):
-        if self.uid == 0:
-            self.skipTest("root is never an operator")
         app = self._app(web_bind="unix", web_allowed_peer_uids=(self.uid,))
         before = _store_digest(self.root)
         with RunningGate(self.dir, (), app=app) as gate:

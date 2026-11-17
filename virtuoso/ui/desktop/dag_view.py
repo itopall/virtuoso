@@ -1,6 +1,6 @@
 """Qt Graphics View interactive DAG panel for Virtuoso Desktop V2 Orchestration Canvas."""
 
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF
 from PySide6.QtGui import (
     QBrush,

@@ -35,7 +35,7 @@ from .authorization import (
     Principal,
 )
 from .models import Event
-from .models import PublishRecord, PublishStatus, ReviewStatus, ValidationStatus
+from .models import PublishRecord, PublishStatus, ReviewStatus
 from .outbox import EventOutboxReconciler
 from .validation import ValidationPipeline
 from .workspaces import TaskWorkspaceManager
@@ -259,6 +259,7 @@ class PublishService:
                 return conflicted
             if preparation.workspace is None or not preparation.fingerprint:
                 raise InvalidPublishTransition("Integration preparation is incomplete")
+            workspace = preparation.workspace
             summary["integration_fingerprint"] = preparation.fingerprint
             record = store.update(replace(
                 record,
@@ -274,7 +275,7 @@ class PublishService:
                 publish_id=publish_id,
                 workspace_id=f"integration_{publish_id}",
                 path=self.vcs.integration_path(preparation.workspace),
-                fingerprint=lambda: self.vcs.integration_fingerprint(preparation.workspace),
+                fingerprint=lambda: self.vcs.integration_fingerprint(workspace),
             )
             unchanged = validation.workspace_fingerprint == preparation.fingerprint
             if not validation.allows_progression or not unchanged:

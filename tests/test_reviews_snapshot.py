@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from fakes import FakeAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.authorization import AuthorizationService, Principal
@@ -28,8 +27,6 @@ from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.task_store import TaskStore
-from virtuoso.storage.validation_store import ValidationStore
-from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.vcs.worktree import GitWorktreeManager
 

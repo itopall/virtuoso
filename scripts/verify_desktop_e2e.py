@@ -7,7 +7,6 @@ servisi başlatır, gerçek bir proje ve görev/attempt verisi oluşturur, Deskt
 verilerle render ederek ekran görüntüsünü kaydeder.
 """
 
-import json
 import os
 import socket
 import sys
@@ -19,7 +18,6 @@ from pathlib import Path
 # Force headless offscreen rendering for Qt
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-import psutil
 from PySide6.QtWidgets import QApplication
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,7 +26,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import uvicorn
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
-from virtuoso.core.authorization import AuthorizationService, Principal
+from virtuoso.core.authorization import AuthorizationService
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways.web import create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
@@ -168,7 +166,7 @@ def run_e2e_verification():
     screenshot_saved = e2e_screenshot_path.exists() and e2e_screenshot_path.stat().st_size > 0
 
     print(f"4. E2E UI Render:       VERIFIED ({e2e_screenshot_path.name}, {e2e_screenshot_path.stat().st_size} bytes)")
-    print(f"5. End-to-End Status:   PASSED (Real daemon + real HTTP + real offscreen UI)")
+    print("5. End-to-End Status:   PASSED (Real daemon + real HTTP + real offscreen UI)")
     print("==================================================================")
 
     # Clean up

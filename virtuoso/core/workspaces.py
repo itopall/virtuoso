@@ -1,6 +1,7 @@
 """Vendor-neutral task workspace boundary."""
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import List, Optional
 
 from virtuoso.storage.project_store import ProjectStore
@@ -62,6 +63,16 @@ class TaskWorkspaceManager(ABC):
     def fingerprint_workspace(
         self, project: ProjectStore, workspace: WorkspaceState
     ) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def workspace_path(self, workspace: WorkspaceState) -> Path:
+        raise NotImplementedError
+
+    @abstractmethod
+    def workspace_is_clean(
+        self, project: ProjectStore, workspace: WorkspaceState
+    ) -> bool:
         raise NotImplementedError
 
     @abstractmethod

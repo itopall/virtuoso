@@ -4,11 +4,11 @@ import json
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import Iterable, cast
 
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal
-from virtuoso.core.events import EventDispatcher
+from virtuoso.core.authorization import AuthorizationService, Capability
 from virtuoso.core.plan_evolution import accepted_snapshot
-from virtuoso.core.models import IntegrationWorkspaceState, ReviewStatus, TaskStatus, ValidationStatus
+from virtuoso.core.models import IntegrationWorkspaceState, ReviewStatus, TaskStatus
 from virtuoso.core.outbox import EventOutboxReconciler
 from virtuoso.core.planning import (
     PlanExecutionStatus,
@@ -538,9 +538,10 @@ class PlanPublishService:
             snapshots.append(PlanNodeSnapshot(
                 node_id, task.id, workspace.workspace_id, review.review_id,
                 review.snapshot_commit, workspace.base_revision,
-                tuple(summary.get("changed_files") or ()),
-                int(summary.get("insertions") or 0),
-                int(summary.get("deletions") or 0),
+                # The VCS contract types summary values as object.
+                tuple(cast(Iterable[str], summary.get("changed_files") or ())),
+                int(cast(int, summary.get("insertions") or 0)),
+                int(cast(int, summary.get("deletions") or 0)),
             ))
         return tuple(snapshots), order
 

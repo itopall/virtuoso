@@ -5,20 +5,17 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-from PySide6.QtCore import Qt
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.pr_review_view import PRReviewPanel
 from virtuoso.ui.desktop.reviews_view import (
-    DiffFile,
-    DiffHunk,
-    DiffLine,
     DiffParser,
-    DiffSideBySideTable,
-    DiffUnifiedTable,
-    ReviewStudioPanel,
     ReviewsView,
 )
 

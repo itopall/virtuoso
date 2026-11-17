@@ -7,7 +7,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple, cast
 
 from virtuoso.core.models import IntegrationWorkspaceState
 from virtuoso.process import ProcessRunner
@@ -507,8 +507,9 @@ class GitPublishManager(PublishVCS):
                         workspace.source_commit,
                     )
                 ):
+                    # before == workspace.target_head was checked above.
                     if not self._advance_target(
-                        repository, workspace.target_branch, before, existing
+                        repository, workspace.target_branch, cast(str, before), existing
                     ):
                         return PublishMergeResult(
                             False,
@@ -552,7 +553,7 @@ class GitPublishManager(PublishVCS):
                         False, "publish_merge_provenance_invalid", target_head_before=before
                     )
                 advanced = self._advance_target(
-                    repository, workspace.target_branch, before, merge_commit
+                    repository, workspace.target_branch, cast(str, before), merge_commit
                 )
                 if not advanced:
                     return PublishMergeResult(

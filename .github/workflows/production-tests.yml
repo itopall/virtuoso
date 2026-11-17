@@ -23,6 +23,9 @@ on:
       - 'config/**'
       - '*.py'
       - 'requirements*.txt'
+      - 'ruff.toml'
+      - 'pyrightconfig.json'
+      - '.coveragerc'
       - '.github/workflows/production-tests.yml'
   push:
     branches:
@@ -34,6 +37,9 @@ on:
       - 'config/**'
       - '*.py'
       - 'requirements*.txt'
+      - 'ruff.toml'
+      - 'pyrightconfig.json'
+      - '.coveragerc'
       - '.github/workflows/production-tests.yml'
   workflow_dispatch:
 
@@ -62,6 +68,10 @@ jobs:
       PYTHONUNBUFFERED: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
+      # bubblewrap and PySide6 are installed below: a test that would skip
+      # for lack of either must fail here instead (tests/env_guards.py).
+      VIRTUOSO_REQUIRE_BWRAP: '1'
+      VIRTUOSO_REQUIRE_PYSIDE6: '1'
       # Fail closed if anything tries to reach a model provider.
       ANTHROPIC_API_KEY: ''
       OPENAI_API_KEY: ''
@@ -70,6 +80,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history so diff-cover can compare with the PR base branch.
+          fetch-depth: 0
 
       - name: Set up Python 3.10
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -104,24 +116,8 @@ jobs:
           print(f"parsed {len(sys.argv) - 1} files")
           '
 
-      - name: Pyflakes (P0 security modules and tests)
-        run: |
-          python -B -m pyflakes \
-            virtuoso/gateways/peer_gate.py \
-            virtuoso/agents/environment.py \
-            virtuoso/agents/base.py \
-            virtuoso/agents/codex.py \
-            virtuoso/agents/claude.py \
-            virtuoso/agents/antigravity.py \
-            tests/test_control_api_auth.py \
-            tests/test_web_peer_gate.py \
-            tests/test_agent_environment.py \
-            tests/test_agent_spawn_environment.py \
-            tests/test_antigravity_offline_integration.py \
-            tests/test_agent_channel_file.py \
-            tests/test_parent_continuation.py \
-            virtuoso/vcs/worktree.py \
-            tests/web_legacy_fixture.py
+      - name: Ruff (pyflakes F + syntax E9, whole repository; config in ruff.toml)
+        run: python -B -m ruff check --no-cache --output-format=github .
 
       - name: P0 security tests (control API auth, peer gate, agent env, delegation manifest, parent continuation)
         env:
@@ -138,8 +134,35 @@ jobs:
             test_authorization
 
       - name: Full unittest suite
+        if: matrix.dont_write_bytecode != ''
         run: python -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest-full.log"; exit "${PIPESTATUS[0]}"
         shell: bash
+
+      # The same suite, once, under coverage (config: .coveragerc).
+      - name: Full unittest suite (with coverage)
+        if: matrix.dont_write_bytecode == ''
+        run: python -B -m coverage run -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest-full.log"; exit "${PIPESTATUS[0]}"
+        shell: bash
+
+      - name: Coverage gate (total, fail_under in .coveragerc)
+        if: matrix.dont_write_bytecode == ''
+        shell: bash
+        run: |
+          # pipefail: the gate is coverage's exit status (fail_under), not grep's.
+          set -o pipefail
+          python -B -m coverage report --precision=2 | grep -E '^TOTAL'
+          python -B -m coverage xml -o "$RUNNER_TEMP/coverage.xml"
+          python -B -m coverage report --precision=2 --format=markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diff coverage gate (changed lines >= 90%)
+        if: matrix.dont_write_bytecode == '' && github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python -B -m diff_cover.diff_cover_tool "$RUNNER_TEMP/coverage.xml" \
+            --compare-branch="origin/${BASE_REF}" --fail-under=90 \
+            --markdown-report "$RUNNER_TEMP/diff-cover.md"
+          cat "$RUNNER_TEMP/diff-cover.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Failure summary
         if: failure()
@@ -153,3 +176,63 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  invariants:
+    name: invariant suite (scripts/run_invariant_tests.py)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONUNBUFFERED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      QT_QPA_PLATFORM: offscreen
+      ANTHROPIC_API_KEY: ''
+      OPENAI_API_KEY: ''
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10.12'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install pinned dependencies
+        run: python -m pip install --no-input -r requirements-ci.txt
+
+      # Curated cross-cutting safety suite. The full suite in the unittest job
+      # stays authoritative; this job is a separate, named required signal.
+      - name: Invariant runner
+        run: python -B scripts/run_invariant_tests.py
+
+  typecheck:
+    name: pyright basic (virtuoso/core, gateways, vcs, agents)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10.12'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install pinned dependencies
+        run: python -m pip install --no-input -r requirements-ci.txt
+
+      # Config (scope, basic mode) is pyrightconfig.json. Remaining known
+      # findings are line-level "# pyright: ignore[rule]  # baseline" comments;
+      # any new finding fails this job.
+      - name: pyright
+        run: python -m pyright --pythonpath "$(command -v python)"

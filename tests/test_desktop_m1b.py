@@ -9,7 +9,10 @@ from unittest.mock import MagicMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import Qt, QPointF
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
@@ -17,9 +20,6 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import (
     AuthorizationDenied,
     AuthorizationService,
-    Capability,
-    Principal,
-    PrincipalType,
 )
 from virtuoso.core.task_service import CoordinationService
 from web_legacy_fixture import legacy_create_app as create_app
@@ -27,7 +27,7 @@ from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.ui.desktop.api_client import DesktopApiClient, ApiError
-from virtuoso.ui.desktop.dag_view import DagEdgeItem, DagNodeItem, DagPanel
+from virtuoso.ui.desktop.dag_view import DagPanel
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 
 
@@ -339,8 +339,8 @@ class TestDesktopGatewayM1b(unittest.TestCase):
         task_store = TaskStore(project)
 
         # Create parent and child tasks
-        t1 = task_store.create_task("# Parent Task", agent="codex", task_id="task_parent")
-        t2 = task_store.create_task("# Child Task", agent="claude", task_id="task_child")
+        task_store.create_task("# Parent Task", agent="codex", task_id="task_parent")
+        task_store.create_task("# Child Task", agent="claude", task_id="task_child")
         # Link child to parent
         with task_store._task_lock("task_child", "link"):
             rec = task_store.get_task("task_child")

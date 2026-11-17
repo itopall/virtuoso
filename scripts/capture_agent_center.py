@@ -1,11 +1,8 @@
 """Script to capture real screenshot of the Virtuoso Desktop V2 Modern Agent Control Center."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
-from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 

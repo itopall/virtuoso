@@ -146,7 +146,11 @@ class EventOutboxReconciler:
 
     def _reconcile_publish_outboxes(self):
         rebuilt = 0
-        records, issues = PublishStore(self.task_store.project).scan_all()
+        records, raw_issues = PublishStore(self.task_store.project).scan_all()
+        issues = [
+            OutboxIssue(item.project, item.path, item.record_type, item.error)
+            for item in raw_issues
+        ]
         event_names = {
             "published": "publish.completed",
             "failed": "publish.failed",
@@ -424,7 +428,7 @@ class EventOutboxReconciler:
     def deliver(self, event_id: str) -> bool:
         try:
             record = self.outbox.begin_delivery(event_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             LOGGER.exception("Could not begin outbox delivery %s", event_id)
             return False
         if record is None:

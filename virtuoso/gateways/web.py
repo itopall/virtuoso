@@ -28,7 +28,7 @@ from virtuoso.core.delegation import DelegationTransitionError
 from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
-from virtuoso.core.task_service import CoordinationService, generate_project_slug
+from virtuoso.core.task_service import CoordinationService
 from virtuoso.pilot_operations import run_host_preflight, validate_pilot_configuration
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition

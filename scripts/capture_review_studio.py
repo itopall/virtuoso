@@ -1,9 +1,7 @@
 """Script to capture real screenshot of the Virtuoso Desktop V2 Review Studio."""
 
 import os
-import sys
 from unittest.mock import MagicMock
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient

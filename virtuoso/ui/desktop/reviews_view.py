@@ -1,6 +1,5 @@
 """Reviews, Approvals, Code Review Studio and Protected Publish view for Virtuoso Desktop V2."""
 
-import html
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,7 +18,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QScrollArea,
     QSplitter,
     QStackedWidget,
     QTableWidget,

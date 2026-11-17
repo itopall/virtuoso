@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple, cast
 
 from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
 
@@ -27,7 +27,8 @@ class FrozenMetadata(dict):
     """Recursively immutable JSON object used inside frozen plan value objects."""
     def _immutable(self, *args, **kwargs):
         raise TypeError("Plan metadata is immutable")
-    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable
+    # cast: one raising function stands in for every mutating dict method.
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = cast(Any, _immutable)
     def __deepcopy__(self, memo):
         return self
 
@@ -1080,7 +1081,8 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
                 ],
             }
         if proposal.schema_version==2:
-            epic_keys_by_id={epic.epic_id:epic.epic_key for epic in proposal.epics}
+            # Optional key: schema-2 nodes were checked against epic_ids above.
+            epic_keys_by_id: dict[Optional[str], str]={epic.epic_id:epic.epic_key for epic in proposal.epics}
             contract["epics"]=[{"epic_key":epic.epic_key,"title":epic.title,"description":epic.description,
                                 "display_order":epic.display_order,"metadata":dict(epic.metadata)} for epic in proposal.epics]
             for raw,node in zip(contract["nodes"],proposal.nodes):
@@ -1208,7 +1210,7 @@ def _validation_expectations(value,context):
     return tuple(value)
 
 
-def _bounded_metadata(value,label):
+def _bounded_metadata(value,label) -> FrozenMetadata:
     def visit(item,depth):
         if depth>4: raise PlannerResultError(f"Plan {label} is too deeply nested")
         if item is None or isinstance(item,(str,bool,int,float)):
@@ -1228,7 +1230,8 @@ def _bounded_metadata(value,label):
     try: raw=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode("utf-8")
     except (TypeError,ValueError) as error: raise PlannerResultError(f"Plan {label} is invalid") from error
     if len(raw)>MAX_METADATA_BYTES: raise PlannerResultError(f"Plan {label} exceeds configured limit")
-    return _freeze_metadata(json.loads(raw.decode("utf-8")))
+    # value is a dict (checked above), so freeze it the way _freeze_metadata freezes a dict.
+    return FrozenMetadata({key: _freeze_metadata(item) for key, item in json.loads(raw.decode("utf-8")).items()})
 
 
 def _text(value, label, limit):

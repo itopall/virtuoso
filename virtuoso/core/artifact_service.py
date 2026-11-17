@@ -11,7 +11,7 @@ from virtuoso.core.artifacts import (
     ArtifactValidator, ExecutionContextDelivery, ExecutionContextManifest,
     canonical_fingerprint, utc_now,
 )
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.core.authorization import AuthorizationService, Capability, PrincipalType
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, RunStatus, TaskStatus
 from virtuoso.core.planning import PlanExecutionStatus
@@ -43,6 +43,7 @@ class ArtifactService:
         agent=source_agent or task.completed_by or task.agent
         if not agent: raise ArtifactTransitionError("artifact_source_agent_missing")
         if not internal:
+            if principal is None: raise ArtifactTransitionError("artifact_principal_required")
             self.authorization.require(principal,Capability.ARTIFACT_CREATE,project_name)
             if principal.principal_type!=PrincipalType.AGENT or principal.principal_id!=f"agent:{agent}": raise ArtifactTransitionError("agent_can_create_only_own_artifact")
         if task.status!=TaskStatus.SUCCEEDED or task.completed_by!=agent: raise ArtifactTransitionError("artifact_source_execution_not_successful")
@@ -218,9 +219,9 @@ class ArtifactService:
             if current is None or validation.validated_at>current.validated_at: validation_by[validation.artifact_id]=validation
         decision_by={item.artifact_id:item for item in decisions}; output=[]
         for artifact in artifacts:
-            item=artifact.to_dict(); validation=validation_by.get(artifact.artifact_id); fresh=self.is_fresh(project,artifact); current_validation=self._validate_source(project,artifact)
+            item=artifact.to_dict(); validation=validation_by.get(artifact.artifact_id); decision=decision_by.get(artifact.artifact_id); fresh=self.is_fresh(project,artifact); current_validation=self._validate_source(project,artifact)
             status="stale" if not fresh else decision_by[artifact.artifact_id].decision.value if artifact.artifact_id in decision_by else "validated" if current_validation.valid else "draft"
-            item.update({"validation":validation.to_dict() if validation else None,"current_validation":{"valid":current_validation.valid,"reason":current_validation.reason},"finalized_source_snapshot_commit":validation.finalized_source_snapshot_commit if validation else None,"decision":decision_by.get(artifact.artifact_id).to_dict() if decision_by.get(artifact.artifact_id) else None,"fresh":fresh,"derived_status":status}); output.append(item)
+            item.update({"validation":validation.to_dict() if validation else None,"current_validation":{"valid":current_validation.valid,"reason":current_validation.reason},"finalized_source_snapshot_commit":validation.finalized_source_snapshot_commit if validation else None,"decision":decision.to_dict() if decision else None,"fresh":fresh,"derived_status":status}); output.append(item)
         def handoff_view(value):
             item=value.to_dict();derived="active"
             try:
@@ -316,7 +317,7 @@ class ArtifactService:
             "created_by":record.created_by,
             "instruction":self.redactor.redact_text(record.instruction,max_chars=8000) if record.instruction is not None else None,
             "instruction_fingerprint":record.instruction_fingerprint,
-            "carried_snapshot":({key:carried.get(key) for key in ("workspace_id","attempt","snapshot_commit","base_revision","carry_commit","carried_files")} if record.source_snapshot is not None else None),
+            "carried_snapshot":({key:carried.get(key) for key in ("workspace_id","attempt","snapshot_commit","base_revision","carry_commit","carried_files")} if record.source_snapshot is not None and carried is not None else None),
         }
 
     def _rework_comparison_evidence(self,project,state):

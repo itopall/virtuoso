@@ -14,7 +14,7 @@ import stat
 import subprocess
 import urllib.request
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.agents.policy import inspect_agent_policy_compatibility

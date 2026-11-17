@@ -6,7 +6,7 @@ from pathlib import Path
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.core.authorization import AuthorizationService
 from virtuoso.core.task_service import CoordinationService
 from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
@@ -68,7 +68,7 @@ class DesktopGatewayTests(unittest.TestCase):
         project = ProjectStore.from_name(self.root / "projects", "proj-alpha")
         project.initialize()
         task_store = TaskStore(project)
-        record = task_store.create_task("# Task 1", agent="codex", task_id="task_1")
+        task_store.create_task("# Task 1", agent="codex", task_id="task_1")
 
         # Record an attempt with stdout and sensitive token
         task_store.record_attempt(

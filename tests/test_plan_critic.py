@@ -543,7 +543,7 @@ class PlanCriticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "critic"):
             self.service.decide_plan("demo", goal.goal_id, proposal.plan_id, "approved", principal=self.operator)
         self.critic.outputs.append(PlanCriticError("process_failure"))
-        result = self.service.review_plan(
+        self.service.review_plan(
             "demo", goal.goal_id, proposal.plan_id,
             principal=self.operator, critic_name="fake-critic",
         )

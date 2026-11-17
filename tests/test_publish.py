@@ -160,7 +160,7 @@ class PublishBoundaryTests(unittest.TestCase):
                 "demo", submission.task_id, principal=self.principal
             )
 
-        workspace = self.service.get_task("demo", submission.task_id).workspaces[-1]
+        self.service.get_task("demo", submission.task_id).workspaces[-1]
         self.service.review_task(
             "demo", submission.task_id, "rejected",
             principal=self.principal, reason="not ready"
@@ -282,7 +282,7 @@ class PublishBoundaryTests(unittest.TestCase):
         self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")
         detail = self.service.get_task("demo", submission.task_id)
         workspace = detail.workspaces[-1]
-        snapshot = self.service.snapshot_workspace(
+        self.service.snapshot_workspace(
             "demo", workspace.workspace_id, principal=self.principal
         )
         self.assertEqual(git(self.project.project_path, "status", "--porcelain"), "")

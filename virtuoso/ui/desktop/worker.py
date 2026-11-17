@@ -1,8 +1,7 @@
 """Background asynchronous worker for Virtuoso Desktop using PySide6 QRunnable."""
 
-import sys
 import traceback
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 

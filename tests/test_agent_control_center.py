@@ -13,9 +13,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication, QLabel
 
 from virtuoso.agents.base import AgentCapability

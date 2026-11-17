@@ -13,11 +13,15 @@ from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import uvicorn
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
-from virtuoso.core.authorization import AuthorizationService, Principal
+from virtuoso.core.authorization import AuthorizationService
 from virtuoso.core.task_service import CoordinationService
 from web_legacy_fixture import legacy_create_app as create_app
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy

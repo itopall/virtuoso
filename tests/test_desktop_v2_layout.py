@@ -19,13 +19,16 @@ from unittest.mock import MagicMock
 if not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient
-from virtuoso.ui.desktop.agents_view import AgentFleetCard, AgentsView
+from virtuoso.ui.desktop.agents_view import AgentFleetCard
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
-from virtuoso.ui.desktop.sessions_view import SessionsPanel
 
 
 class TestDesktopV2LayoutCriticalFix(unittest.TestCase):

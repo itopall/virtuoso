@@ -3,11 +3,10 @@
 import html
 import http.client
 import json
-import os
 import re
 import socket
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional
 
 
 class DaemonConnectionError(Exception):

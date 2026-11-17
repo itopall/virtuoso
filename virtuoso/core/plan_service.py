@@ -4,7 +4,7 @@ import hashlib
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from virtuoso.core.authorization import AuthorizationService, Capability, Principal, PrincipalType
+from virtuoso.core.authorization import AuthorizationService, Capability, PrincipalType
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.core.events import Event
 from virtuoso.core.models import ReviewStatus, TaskStatus
@@ -16,10 +16,8 @@ from virtuoso.core.plan_evolution import (
     align_proposal_to_source,
     build_node_actions,
     compare_plans,
-    lineage,
     version_fingerprint,
 )
-from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.plan_critic import (
     PlanCriticContext,
     PlanCriticError,
@@ -34,7 +32,6 @@ from virtuoso.core.planning import (
     PlanDecision,
     PlanDecisionStatus,
     PlanExecutionStatus,
-    PlanImpact,
     PlanEdge,
     PlanNodeActionType,
     PlanNodeTaskLink,
@@ -94,7 +91,7 @@ def _rebind_schema_v2_ids(proposal,plan_id,context):
 
 class PlanService:
     def __init__(self,*,projects_root:Path,agent_registry,planner_registry:PlannerRegistry,
-                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds=30,policy_service=None,
+                 authorization:AuthorizationService,dispatcher_factory,event_retry_seconds:float=30,policy_service=None,
                  validation_profile=None,critic_registry=None):
         self.projects_root=Path(projects_root); self.agent_registry=agent_registry
         self.planner_registry=planner_registry; self.authorization=authorization
@@ -249,6 +246,8 @@ class PlanService:
                 approved_planner,approved_planner_version=proposal.planner,proposal.planner_version
                 confidence,quality_warnings=proposal.confidence,proposal.quality_warnings
                 if selected==PlanDecisionStatus.MODIFIED:
+                    if definition is None or proposal_context is None:  # set above whenever approval; defensive boundary
+                        raise RuntimeError("Planner context is unavailable")
                     if not modified_output: raise ValueError("Modified approval requires plan JSON")
                     schema_v2=proposal.schema_version==2
                     parsed=parse_plan_output(
@@ -324,7 +323,7 @@ class PlanService:
                 version=replace(version,nodes=copy.deepcopy(nodes),edges=copy.deepcopy(edges))
                 store.create_version(version)
                 if current is None: store.update_goal(replace(goal,status=GoalStatus.OPEN,updated_at=utc_now() if goal.schema_version==2 else goal.updated_at))
-                if current:
+                if current and comparison is not None:
                     actions=build_node_actions(project,store,current,nodes,edges)
                     transition=PlanTransition(1,f"transition_{uuid.uuid4().hex}",goal_id,current.version_id,version.version_id,comparison.comparison_id,actions,principal.principal_id,utc_now(),PlanTransitionStatus.APPROVED,bool(high_impact_acknowledged),event_id=f"event_{uuid.uuid4().hex}")
                     store.create_transition(transition)
@@ -333,8 +332,8 @@ class PlanService:
         event={PlanDecisionStatus.APPROVED:PLAN_APPROVED,PlanDecisionStatus.MODIFIED:PLAN_MODIFIED,PlanDecisionStatus.REJECTED:PLAN_REJECTED}[selected]
         if version: self._durable(project,event,version.event_id,goal_id,version.version_id,principal.principal_id,{"goal_id":goal_id,"plan_id":plan_id,"version_id":version.version_id,"version":version.version,"principal_id":principal.principal_id})
         else: self._audit(project,event,record.event_id,goal_id,{"goal_id":goal_id,"plan_id":plan_id,"principal_id":principal.principal_id})
-        if comparison: self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,version.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value,"final_approval":True})
-        if transition: self._durable(project,PLAN_TRANSITION_APPROVED,transition.event_id,goal_id,version.version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version,"comparison_id":transition.comparison_id})
+        if comparison and version: self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,version.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value,"final_approval":True})
+        if transition and version: self._durable(project,PLAN_TRANSITION_APPROVED,transition.event_id,goal_id,version.version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version,"comparison_id":transition.comparison_id})
         return record,version
     def activate(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
@@ -470,7 +469,7 @@ class PlanService:
             raise InvalidPlanTransition("plan_cancel_operator_required")
         project=ProjectStore.from_name(self.projects_root,project_name); store=PlanStore(project)
         with store.operation_lock(goal_id):
-            version=store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
+            store.get_version(goal_id,version_id); execution=store.get_execution(goal_id,version_id)
             if execution.status==PlanExecutionStatus.CANCELLED:return execution
             if execution.status in {PlanExecutionStatus.COMPLETED,PlanExecutionStatus.SUPERSEDED}:raise InvalidPlanTransition("settled_plan_cannot_be_cancelled")
             tasks=TaskStore(project); links,_=store.links(goal_id,version_id)
@@ -508,7 +507,7 @@ class PlanService:
                 for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
                 policy=self.policy_service.resolve(project_name) if self.policy_service else None
                 allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
-                parallel_limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+                parallel_limit=policy.rules.execution.max_parallel_tasks if policy and allow_parallel else 1
                 active_states={"ready","running","retry_wait","cancel_requested","review_pending"}
                 release_capacity=max(0,parallel_limit-sum(value in active_states for value in states.values()))
                 permanent={"rejected","failed","blocked","cancelled"}
@@ -626,7 +625,7 @@ class PlanService:
         if enforce_capacity:
             policy=self.policy_service.resolve(project_name) if self.policy_service else None
             allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
-            limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+            limit=policy.rules.execution.max_parallel_tasks if policy and allow_parallel else 1
             running=0
             for link in links.values():
                 if link.task_id==current.id:
@@ -1155,7 +1154,7 @@ class PlanService:
             if state=="review_pending": return "source_plan_has_review_pending_nodes"
         return None
     def _supersede_source(self,project,store,goal_id,source_version_id):
-        source=store.get_version(goal_id,source_version_id)
+        store.get_version(goal_id,source_version_id)
         tasks=TaskStore(project); links,_=store.links(goal_id,source_version_id)
         for link in links:
             task=tasks.get_task(link.task_id).state

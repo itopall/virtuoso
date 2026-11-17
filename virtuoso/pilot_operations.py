@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Optional, Sequence, Tuple
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.agents.policy import inspect_agent_policy_compatibility

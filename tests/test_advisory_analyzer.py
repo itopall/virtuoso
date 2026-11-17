@@ -2,8 +2,8 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from fastapi import HTTPException
 
@@ -192,6 +192,10 @@ class AdvisoryAnalyzerTests(unittest.TestCase):
             output(kind="invented"),
             output(confidence=1.1),
             output(reason=""),
+            # Missing capability fields reach parse_agent_capabilities as
+            # None; the resulting TypeError must surface as AnalyzerResultError.
+            json.dumps({key: value for key, value in json.loads(output()).items() if key != "required_capabilities"}),
+            json.dumps({key: value for key, value in json.loads(output()).items() if key != "preferred_capabilities"}),
         )
         for raw in invalid:
             with self.subTest(raw=raw[:50]):
@@ -393,6 +397,34 @@ class AdvisoryAnalyzerTests(unittest.TestCase):
                 "accepted",
                 principal=self.operator,
             )
+
+    def test_adapter_suggestion_without_event_id_is_rejected_as_failed(self):
+        # Analyzer adapters are loaded from config, so a third-party adapter
+        # can return a suggestion whose event_id is None.
+        class MissingEventIdAnalyzer(FakeAnalyzer):
+            def analyze(self, context):
+                return replace(super().analyze(context), event_id=None)
+
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=agent_registry(),
+            analyzer_registry=analyzer_registry(MissingEventIdAnalyzer([output()])),
+        )
+        task = service.submit_task("work", project_name="demo", agent="auto")
+        suggestion = service.analyze_task_requirements(
+            "demo", task.task_id, principal=self.operator
+        )
+        self.assertEqual(suggestion.status.value, "failed")
+        self.assertIn("identity", suggestion.failure_reason)
+        self.assertTrue(suggestion.event_id)
+        project = ProjectStore.from_name(self.projects, "demo")
+        events = [
+            item for item in read_audit_log(project.log_path)
+            if str(item.get("event", item.get("name", ""))).startswith("requirement")
+        ]
+        self.assertTrue(events)
+        self.assertTrue(all(item.get("event_id") for item in events))
 
     def test_analyzer_failure_is_durable_and_does_not_block_execution(self):
         for failure in (

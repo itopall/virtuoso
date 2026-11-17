@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from virtuoso.agents.capabilities import (
     AgentTaskCapability,
@@ -139,7 +139,6 @@ from .models import (
     WorkspaceEffect,
     ValidationResult,
     ValidationRequirement,
-    ValidationStatus,
     PublishRecord,
     PublishStatus,
 )
@@ -2222,8 +2221,7 @@ class CoordinationService:
             timeout_seconds=1,
         )
         lease = observer.inspect()
-        healthy = bool(lease and SupervisorLease.is_healthy(lease))
-        if healthy:
+        if lease is not None and SupervisorLease.is_healthy(lease):
             state = health.get("state", "active")
             if health.get("owner_id") != lease.owner_id:
                 state = "active"
@@ -2417,7 +2415,10 @@ class CoordinationService:
             return OrchestrationOutcome(False,record.state.agent or "auto",None,result,[result])
         if record.state.task_category == "support_task":
             try:
-                parent = tasks.get_task(record.state.parent_task_id).state
+                parent_task_id = record.state.parent_task_id
+                if not parent_task_id:  # TaskStore._validate_routing_state rejects this on load
+                    raise ValueError("Support task linkage is incomplete")
+                parent = tasks.get_task(parent_task_id).state
                 self.delegation_service._require_plan_active(project, parent)
             except (OSError, ValueError):
                 if record.state.status == TaskStatus.QUEUED:
@@ -2496,17 +2497,18 @@ class CoordinationService:
                 )
                 if isinstance(routed, OrchestrationOutcome):
                     return routed
+                decision, selected_agent = routed
                 return self._run_claimed_task(
                     project,
                     tasks,
                     record,
-                    routed.selected_agent,
+                    selected_agent,
                     dispatcher,
                     supervisor_id=supervisor_id,
                     on_run_started=on_run_started,
                     on_process_started=on_process_started,
                     is_shutdown_requested=is_shutdown_requested,
-                    required_capabilities=routed.required_capabilities,
+                    required_capabilities=decision.required_capabilities,
                 )
         except LockTimeoutError as error:
             current = tasks.get_task(task_id)
@@ -2559,7 +2561,7 @@ class CoordinationService:
         )
         if isinstance(routed, OrchestrationOutcome):
             return routed
-        agent_key = routed.selected_agent
+        decision, agent_key = routed
         manager = self.workspace_manager
         if manager is None:  # validated at construction; defensive boundary
             raise RuntimeError("Workspace manager is unavailable")
@@ -2633,7 +2635,7 @@ class CoordinationService:
             on_process_started=on_process_started,
             is_shutdown_requested=is_shutdown_requested,
             workspace=workspace,
-            required_capabilities=routed.required_capabilities,
+            required_capabilities=decision.required_capabilities,
         )
 
     def _route_claimed_task(
@@ -2643,7 +2645,7 @@ class CoordinationService:
         claimed,
         requested_agent: str,
         dispatcher: EventDispatcher,
-    ):
+    ) -> Union[OrchestrationOutcome, Tuple[RoutingDecision, str]]:
         outer_attempt = claimed.state.attempt + 1
         governance = self.policy_service.resolve(project.project_name).rules.execution
         known_agents = set(self.agent_registry.keys(enabled_only=False))
@@ -2774,7 +2776,7 @@ class CoordinationService:
             selected_agent=decision.selected_agent,
             routing_mode=decision.mode,
         )
-        return decision
+        return decision, decision.selected_agent
 
     def _run_claimed_task(
         self,
@@ -2963,7 +2965,7 @@ class CoordinationService:
                         record_type="workspace_state",
                         error=str(error),
                     )
-        if artifact_manifest is not None:
+        if artifact_manifest is not None and execution_path is not None:
             try:
                 if not outcome.success or not outcome.completed_by:
                     raise ArtifactValidationError(
@@ -2984,7 +2986,7 @@ class CoordinationService:
                     record_type="artifact_manifest",
                     error=str(error) or error.__class__.__name__,
                 )
-        if delegation_manifest is not None:
+        if delegation_manifest is not None and execution_path is not None:
             try:
                 if not outcome.success or not outcome.completed_by:
                     raise DelegationValidationError("delegation_source_execution_not_successful")
@@ -3607,10 +3609,15 @@ class CoordinationService:
         )
         return suggestion
 
+    def _require_workspace_manager(self) -> TaskWorkspaceManager:
+        if self.workspace_manager is None:
+            raise InvalidReviewTransition("Review requires worktree mode")
+        return self.workspace_manager
+
     def _advisory_review_context(
         self, project, details, workspace, validation, max_patch_bytes
     ) -> AdvisoryReviewContext:
-        diff = self.workspace_manager.inspect_snapshot_diff(
+        diff = self._require_workspace_manager().inspect_snapshot_diff(
             project, workspace, max_patch_bytes
         )
         conventions = project.read_conventions()[:16000]
@@ -3723,6 +3730,7 @@ class CoordinationService:
         if status in {ReviewStatus.REWORK_REQUESTED, ReviewStatus.REJECTED} and not clean_reason:
             raise ValueError("Review reason is required")
         if status == ReviewStatus.ACCEPTED:
+            manager = self._require_workspace_manager()
             governance=self.policy_service.resolve(project_name)
             if governance.rules.review.advisory_review_required and not advisory_suggestion_id:
                 raise InvalidReviewTransition("advisory_review_required_by_project_policy")
@@ -3736,14 +3744,14 @@ class CoordinationService:
                 raise InvalidReviewTransition("changed_file_limit_exceeded_by_project_policy")
             if not workspace.snapshot_commit or review.snapshot_commit != workspace.snapshot_commit:
                 raise InvalidReviewTransition("Snapshot commit is required before acceptance")
-            bounded_diff = self.workspace_manager.inspect_snapshot_diff(
+            bounded_diff = manager.inspect_snapshot_diff(
                 project, workspace, governance.rules.validation.max_diff_bytes
             )
             if bounded_diff.truncated:
                 raise InvalidReviewTransition("diff_byte_limit_exceeded_by_project_policy")
-            if governance.rules.validation.require_clean_diff and not self.workspace_manager.workspace_is_clean(project, workspace):
+            if governance.rules.validation.require_clean_diff and not manager.workspace_is_clean(project, workspace):
                 raise InvalidReviewTransition("clean_diff_required_by_project_policy")
-            current = self.workspace_manager.fingerprint_workspace(project, workspace)
+            current = manager.fingerprint_workspace(project, workspace)
             if current != validation.workspace_fingerprint:
                 raise InvalidReviewTransition("validation_stale")
         event_id = review.event_id or f"event_{uuid.uuid4().hex}"
@@ -4054,8 +4062,10 @@ class CoordinationService:
                 or suggestion.project != project_name
                 or suggestion.source_task_fingerprint != fingerprint
                 or suggestion.status != SuggestionStatus.GENERATED
+                or not suggestion.event_id
             ):
                 raise AnalyzerResultError("Analyzer returned mismatched suggestion identity")
+            event_id = suggestion.event_id
             event_name = REQUIREMENT_SUGGESTION_GENERATED
         except (
             AnalyzerConfigError,
@@ -4064,11 +4074,15 @@ class CoordinationService:
             OSError,
             ValueError,
         ) as error:
-            suggestion = RequirementSuggestion.failed(
-                context,
-                analyzer=analyzer_label,
-                analyzer_version=analyzer_version,
-                reason=str(error),
+            event_id = f"event_{uuid.uuid4().hex}"
+            suggestion = replace(
+                RequirementSuggestion.failed(
+                    context,
+                    analyzer=analyzer_label,
+                    analyzer_version=analyzer_version,
+                    reason=str(error),
+                ),
+                event_id=event_id,
             )
             event_name = REQUIREMENT_SUGGESTION_FAILED
         SuggestionStore(project).create(suggestion)
@@ -4078,7 +4092,7 @@ class CoordinationService:
                 suggestion.created_at,
                 project_name,
                 task_id=task_id,
-                event_id=suggestion.event_id,
+                event_id=event_id,
                 payload={
                     "suggestion_id": suggestion.suggestion_id,
                     "analyzer": suggestion.analyzer,
@@ -4157,6 +4171,7 @@ class CoordinationService:
             raise ValueError("A capability cannot be both required and preferred")
         if len(reason) > 2000:
             raise ValueError("Suggestion decision reason exceeds 2000 characters")
+        event_id = f"event_{uuid.uuid4().hex}"
         record = RequirementSuggestionDecision(
             schema_version=1,
             decision_id=f"decision_{uuid.uuid4().hex}",
@@ -4169,7 +4184,7 @@ class CoordinationService:
             decided_by=principal.principal_id,
             decided_at=_utc_now(),
             reason=reason.strip(),
-            event_id=f"event_{uuid.uuid4().hex}",
+            event_id=event_id,
         )
         TaskStore(project).commit_suggestion_decision(
             task_id,
@@ -4188,7 +4203,7 @@ class CoordinationService:
                 record.decided_at,
                 project_name,
                 task_id=task_id,
-                event_id=record.event_id,
+                event_id=event_id,
                 payload={
                     "suggestion_id": suggestion_id,
                     "decision_id": record.decision_id,
@@ -4604,11 +4619,11 @@ class CoordinationService:
             "capability": capability.value,
         }
 
-    def _coordination_snapshot_ignored(self, state_dir: Path) -> bool:
+    def _coordination_snapshot_ignored(self, vcs: VCSAdapter, state_dir: Path) -> bool:
         """Whether the VCS ignores the state directory; cached, warned once."""
         key = Path(state_dir).resolve()
         if key not in self._snapshot_ignored:
-            self._snapshot_ignored[key] = bool(self.vcs.ignores_paths((key,)))
+            self._snapshot_ignored[key] = bool(vcs.ignores_paths((key,)))
         ignored = self._snapshot_ignored[key]
         if ignored and not self._snapshot_ignored_warned:
             self._snapshot_ignored_warned = True
@@ -4617,7 +4632,7 @@ class CoordinationService:
                 "so its state could never be committed. Keep projects_root outside the "
                 "Virtuoso repository (see ANALYSIS.md N-5).",
                 key,
-                getattr(self.vcs, "repository_root", "?"),
+                getattr(vcs, "repository_root", "?"),
             )
         return ignored
 
@@ -4625,7 +4640,7 @@ class CoordinationService:
         """Startup check: warn once when coordination state cannot be snapshotted."""
         state_root = Path(self.projects_root) / ".virtuoso" / "projects"
         if self.vcs is not None and self.vcs.contains_paths((state_root,)):
-            self._coordination_snapshot_ignored(state_root)
+            self._coordination_snapshot_ignored(self.vcs, state_root)
 
     def _dispatcher(self, project: ProjectStore) -> EventDispatcher:
         audit = AuditLogger(project.log_path, project.project_name)
@@ -4658,13 +4673,14 @@ class CoordinationService:
             project_path=project.project_path,
             repository_path=self.repository_root,
         )
+        vcs = self.vcs
         if (
-            self.vcs is not None
-            and self.vcs.contains_paths((project.state_dir,))
-            and not self._coordination_snapshot_ignored(project.state_dir)
+            vcs is not None
+            and vcs.contains_paths((project.state_dir,))
+            and not self._coordination_snapshot_ignored(vcs, project.state_dir)
         ):
             def snapshot(event: Event):
-                result = self.vcs.commit(
+                result = vcs.commit(
                     f"ai({event.agent}): {event.task_id} coordination snapshot",
                     project.coordination_snapshot_paths(),
                 )

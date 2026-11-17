@@ -22,10 +22,9 @@ from virtuoso.core.pilot_service import PilotOperationsService
 from virtuoso.core.pilot_release import PilotReleaseStatus
 from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.pilot_operations import application_identity
-from virtuoso.release_operations import PilotReleaseError, PilotReleaseManager, run_command
+from virtuoso.release_operations import PilotReleaseManager, run_command
 from virtuoso.storage.filesystem import atomic_copy_file, sync_directory
 from virtuoso.storage.pilot_deployment_store import PilotDeploymentStore
-from virtuoso.storage.pilot_store import PilotStateStore
 from virtuoso.storage.runtime import RuntimeStore
 
 
@@ -610,7 +609,7 @@ class PilotDeploymentOrchestrator:
             if pointer is None:
                 raise PilotDeploymentError("recovery_release_pointer_missing")
             if pointer.active_release_id == target_id:
-                previous = self.manager.store.get_release(previous_id)
+                self.manager.store.get_release(previous_id)
                 self.manager.validate(previous_id, previous_revision, principal=self.principal)
                 rollback = self.manager.rollback_plan(
                     previous_id, previous_revision, principal=self.principal

@@ -27,7 +27,6 @@ from virtuoso.core.analyzer import (
 )
 from virtuoso.core.authorization import (
     AuthorizationDenied,
-    Capability,
     Principal,
     PrincipalSource,
     PrincipalType,
@@ -50,7 +49,7 @@ from virtuoso.reviewers.registry import (
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
 from virtuoso.storage.reviewer_routing_store import ReviewerRoutingStore
 from virtuoso.storage.project_store import ProjectStore
-from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
+from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.suggestion_store import SuggestionStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.vcs.worktree import GitWorktreeManager
@@ -705,6 +704,60 @@ class AdvisoryReviewerTests(unittest.TestCase):
                 advisory_suggestion_id=looks_good.suggestion_id,
             )
 
+    def shared_mode_service(self):
+        # Same projects root, restarted without a workspace manager (the
+        # default VIRTUOSO_WORKSPACE_MODE=shared). Workspaces created by the
+        # earlier worktree run stay on disk.
+        return CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=self.agents,
+            reviewer_registry=self.reviewers,
+            event_outbox_retry_seconds=0,
+        )
+
+    def test_shared_mode_accept_fails_closed_without_workspace_manager(self):
+        submission, _ = self.snapshotted()
+        shared = self.shared_mode_service()
+        with self.assertRaisesRegex(
+            InvalidReviewTransition, "Review requires worktree mode"
+        ):
+            shared.review_task(
+                "demo", submission.task_id, "accepted", principal=self.operator
+            )
+        review = shared.get_task("demo", submission.task_id).reviews[-1]
+        self.assertEqual(review.status, ReviewStatus.PENDING)
+
+    def test_shared_mode_advisory_decision_fails_closed_without_workspace_manager(self):
+        submission, _ = self.snapshotted()
+        self.cross.outputs.append(reviewer_output("looks_good"))
+        advisory = self.service.run_advisory_review(
+            "demo", submission.task_id, principal=self.operator
+        )
+        shared = self.shared_mode_service()
+        with self.assertRaisesRegex(
+            InvalidReviewTransition, "Review requires worktree mode"
+        ):
+            shared.review_task(
+                "demo",
+                submission.task_id,
+                "rework_requested",
+                principal=self.operator,
+                reason="Needs another approach",
+                advisory_suggestion_id=advisory.suggestion_id,
+            )
+
+    def test_shared_mode_reject_without_advisory_is_unchanged(self):
+        submission, _ = self.snapshotted()
+        rejected = self.shared_mode_service().review_task(
+            "demo",
+            submission.task_id,
+            "rejected",
+            principal=self.operator,
+            reason="Not needed",
+        )
+        self.assertEqual(rejected.status, ReviewStatus.REJECTED)
+
     def test_context_redaction_and_reviewer_output_limit(self):
         definition = review_definition("cli", "claude")
         definition = ReviewerDefinition(
@@ -803,7 +856,7 @@ class AdvisoryReviewerTests(unittest.TestCase):
 
     def test_orphan_decision_and_missing_review_link_are_visible_issues(self):
         submission = self.service.submit_task("queued", project_name="demo", agent="codex")
-        task = TaskStore(self.project).get_task(submission.task_id)
+        TaskStore(self.project).get_task(submission.task_id)
         context = AnalyzerContext(
             submission.task_id,
             "demo",

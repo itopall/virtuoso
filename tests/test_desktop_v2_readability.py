@@ -12,6 +12,10 @@ from unittest.mock import MagicMock
 if not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication, QLabel, QStyleOptionViewItem
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient

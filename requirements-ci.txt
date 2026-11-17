@@ -1,28 +1,37 @@
 # Exact, fully-resolved pins for the production-code CI workflow
 # (.github/workflows/production-tests.yml). Python 3.10.
-# Generated from a clean venv (pip install -r requirements-dev.txt httpx pyflakes; pip freeze),
+# Generated from a clean venv (pip install -r requirements-dev.txt httpx ruff pyright coverage diff-cover; pip freeze),
 # plus the desktop stack from requirements-desktop.txt at the locally verified versions.
 # Keep within the ranges in requirements.txt; bump deliberately.
 annotated-doc==0.0.6
 annotated-types==0.8.0
 anyio==4.16.0
 certifi==2026.10.23
+chardet==7.7.0
 click==8.5.1
+coverage==7.16.2
+diff_cover==10.6.0
 exceptiongroup==1.3.1
 fastapi==0.141.1
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.28.1
 idna==3.20
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+nodeenv==1.12.0
+pluggy==1.7.0
 psutil==7.2.2
 pydantic==2.14.3
 pydantic_core==2.50.4
-pyflakes==4.0.3
+Pygments==2.21.0
+pyright==1.1.414
 PySide6==6.11.3
 PySide6_Addons==6.11.3
 PySide6_Essentials==6.11.3
 python-multipart==0.0.32
 python-telegram-bot==22.8
+ruff==0.17.5
 shiboken6==6.11.3
 starlette==1.6.0
 typing-inspection==0.4.5

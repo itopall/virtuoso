@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from virtuoso.core.authorization import (
-    AuthorizationDenied, AuthorizationService, Capability, Principal,
+    AuthorizationService, Capability, Principal,
     PrincipalGrant, PrincipalSource, PrincipalType, StaticAuthorizationPolicy,
     development_authorization,
 )

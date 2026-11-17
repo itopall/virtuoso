@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional, Tuple
+from typing import Iterable, Optional, Tuple, cast
 
 from virtuoso.agents.capabilities import AgentTaskCapability, parse_agent_capabilities
 
@@ -210,14 +210,16 @@ def parse_structured_suggestion(
         )
     if payload.get("schema_version") != 1:
         raise AnalyzerResultError("Analyzer output schema_version must be 1")
+    # A missing or non-iterable field raises TypeError inside
+    # parse_agent_capabilities, which is turned into AnalyzerResultError below.
     try:
         required = parse_agent_capabilities(
-            payload.get("required_capabilities"),
+            cast(Iterable[str], payload.get("required_capabilities")),
             field_name="analyzer required_capabilities",
             allow_empty=True,
         )
         preferred = parse_agent_capabilities(
-            payload.get("preferred_capabilities"),
+            cast(Iterable[str], payload.get("preferred_capabilities")),
             field_name="analyzer preferred_capabilities",
             allow_empty=True,
         )

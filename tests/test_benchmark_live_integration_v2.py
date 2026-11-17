@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import http.server
 import json
 import os
@@ -16,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+import env_guards
 import urllib.parse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -215,7 +216,7 @@ class BenchmarkV2LiveIntegrationTests(unittest.TestCase):
 
     def test_virtuoso_canonical_orchestrator_3_stage_model_free_integration(self) -> None:
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for Virtuoso canonical live-integration test")
+            env_guards.bwrap_missing("bwrap required for Virtuoso canonical live-integration test")
 
         with tempfile.TemporaryDirectory(prefix="virtuoso-live-wire-v2-") as tmp:
             root = Path(tmp).resolve()
@@ -433,7 +434,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
 
     def test_ordewell_mock_daemon_autoprogress_stop_and_gated_3_stage_flow(self) -> None:
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for Ordewell mock daemon integration test")
+            env_guards.bwrap_missing("bwrap required for Ordewell mock daemon integration test")
 
         with tempfile.TemporaryDirectory(prefix="ordewell-daemon-wire-v2-") as tmp:
             root = Path(tmp).resolve()
@@ -698,7 +699,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
         self.assertIn("/home/[REDACTED_USER]/virtuoso/secrets.json", serialized)
 
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for timeout process-group cleanup test")
+            env_guards.bwrap_missing("bwrap required for timeout process-group cleanup test")
 
         with tempfile.TemporaryDirectory(prefix="v2-timeout-pg-") as tmp:
             import fcntl
@@ -1000,7 +1001,7 @@ print(json.dumps({{"mock_claude_stage": "task2"}}))
     def test_sandbox_runtime_mounts_workdir_auth_and_metric_schema_alignment(self) -> None:
         """HIGH-1/MEDIUM-2/LOW-1 regressions: non-/usr Python/shebang prefix, dot-dot/symlink rejection, auth preflight alignment, schema."""
         if not _bwrap_supported():
-            self.fail("BLOCKED: bwrap required for sandbox runtime & traversal regression tests")
+            env_guards.bwrap_missing("bwrap required for sandbox runtime & traversal regression tests")
 
         with tempfile.TemporaryDirectory(prefix="v2-sandbox-reg-") as tmp:
             root = Path(tmp).resolve()

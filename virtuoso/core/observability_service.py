@@ -5,7 +5,7 @@ import os
 import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, cast
 
 from virtuoso.core.authorization import Capability, PrincipalType
 from virtuoso.core.events import Event
@@ -411,7 +411,7 @@ class ObservabilityService:
         accepted=[{"node_id":item.node_id,"task_id":item.task_id,"reused_from_plan_version":item.reused_from_plan_version,"reused_task_id":item.reused_task_id,"accepted_snapshot":item.accepted_snapshot} for item in links if item.accepted_snapshot]
         policy={"policy_id":version.policy_id,"policy_version":version.policy_version,"policy_fingerprint":version.policy_fingerprint}
         body={"schema_version":1,"goal":goal.to_dict(),"plan_version":version.to_dict(),"policy":policy,"node_task_links":[item.to_dict() for item in links],"accepted_snapshots":accepted,"integrations":[item.to_dict() for item in integrations],"local_publishes":[item.to_dict() for item in publishes],"remote_delivery_ids":sorted(delivery_ids),"pull_request_record_ids":sorted(item.pr_record_id for item in prs),"issues":[str(item.error) for item in (*li,*ii,*pi)]}
-        body=self._redact(body);fingerprint=canonical_fingerprint(body)
+        body=cast(Dict[str,Any],self._redact(body));fingerprint=canonical_fingerprint(body)
         return PlanReplayBundle(1,body["goal"],body["plan_version"],body["policy"],tuple(body["node_task_links"]),tuple(body["accepted_snapshots"]),tuple(body["integrations"]),tuple(body["local_publishes"]),tuple(body["remote_delivery_ids"]),tuple(body["pull_request_record_ids"]),tuple(body["issues"]),fingerprint).to_dict()
 
     def journal_view(self, project_name, *, principal):
@@ -465,7 +465,7 @@ class ObservabilityService:
         items = [TimelineItem(task.created_at,"task","Task created",task_id,None,"created",None,"state.json")]
         def add(values, kind, title, subject, actor, status, reason, reference, timestamp="created_at"):
             for item in values:
-                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(item,status,"unknown").value if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),getattr(item,reason,None) if reason else None,reference(item)))
+                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(getattr(item,status,"unknown"),"value") if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),getattr(item,reason,None) if reason else None,reference(item)))
         for resolution in data["requirements"]:
             items.append(TimelineItem(
                 resolution.created_at, "requirement_resolution",
@@ -518,7 +518,7 @@ class ObservabilityService:
         for values,kind,title,subject,actor,status,reason,folder in sources:
             for value in values:
                 timestamp=getattr(value,"created_at",None) or getattr(value,"decided_at",None) or getattr(value,"approved_at",None)
-                state=getattr(value,status,None) if status else "recorded";state=state.value if hasattr(state,"value") else str(state)
+                state=getattr(value,status,None) if status else "recorded";state=getattr(state,"value") if hasattr(state,"value") else str(state)
                 items.append(TimelineItem(timestamp,kind,title,getattr(value,subject),getattr(value,actor,None) if actor else None,state,getattr(value,reason,None) if reason else None,f"{folder}/{getattr(value,subject)}.json"))
         for task_id in self._goal_task_ids(store,goal_id):
             task=TaskStore(project).get_task(task_id).state
@@ -567,7 +567,8 @@ class ObservabilityService:
             provider=validate_provider_usage((attempt or {}).get("provider_reported_usage"));stdout=(attempt or {}).get("stdout");stderr=(attempt or {}).get("stderr")
             context_path=project.tasks_dir/task_id/"execution-context"/f"attempt_{run.attempt:03d}.md";context_bytes=context_path.stat().st_size if context_path.is_file() else None
             measured_duration=duration_ms(run.started_at,run.finished_at)
-            if measured_duration is None and isinstance((attempt or {}).get("duration_seconds"),(int,float)) and (attempt or {}).get("duration_seconds")>=0:measured_duration=int((attempt or {})["duration_seconds"]*1000)
+            attempt_duration=(attempt or {}).get("duration_seconds")
+            if measured_duration is None and isinstance(attempt_duration,(int,float)) and attempt_duration>=0:measured_duration=int(attempt_duration*1000)
             trace=self._trace(tasks.get_task(task_id).state,run)
             source=(attempt or {}).get("usage_source") if provider is not None else None
             if not isinstance(source,str) or not source.strip() or len(source)>200:source="durable_run+attempt"
@@ -601,7 +602,7 @@ class ObservabilityService:
         run_result=None if run is None else {"run_id":run.run_id,"attempt":run.attempt,"agent":run.agent,"status":run.status.value,"started_at":run.started_at,"finished_at":run.finished_at,"exit_code":run.exit_code,"process_success":run.process_success,"effective_outcome":run.effective_outcome,"completion_evidence":run.completion_evidence,"error_type":run.error_type,"error_excerpt":self.redactor.redact_text(str(attempt_data.get("stderr") or ""),max_chars=500),"stdout_bytes":len(str(attempt_data.get("stdout") or "").encode()),"stderr_bytes":len(str(attempt_data.get("stderr") or "").encode())}
         publish_ids={x.publish_id for x in d["publishes"]};remote_store=RemoteDeliveryStore(project);remote_ids=tuple(sorted(x.delivery_id for x in remote_store.deliveries()[0] if x.source_publish_id in publish_ids));pr_ids=tuple(sorted(x.pr_record_id for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids))
         body={"schema_version":1,"trace":trace.to_dict(),"task":{"task_id":task_id,"attempt":attempt,"description":task_text,"source_fingerprint":task_store.source_fingerprint(task_id),"goal_id":task.goal_id,"plan_version_id":task.plan_version_id,"plan_node_id":task.plan_node_id},"requirements":requirements.to_dict() if requirements else None,"routing":routing.to_dict() if routing else None,"selected_agent":run.agent if run else routing.selected_agent if routing else None,"execution_context":context.to_dict() if context else None,"policy_id":context.policy_id if context else None,"policy_version":context.policy_version if context else None,"policy_fingerprint":context.policy_fingerprint if context else None,"dependency_snapshot_ids":list(context.dependency_snapshots) if context else [],"artifact_handoffs":list(context.artifact_handoffs) if context else [],"workspace":{"workspace_id":workspace.workspace_id,"base_revision":workspace.base_revision,"snapshot_commit":workspace.snapshot_commit,"changed_files_count":len(workspace.changed_files),"insertions":workspace.insertions,"deletions":workspace.deletions} if workspace else None,"validations":[{"validation_id":x.validation_id,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"workspace_fingerprint":x.workspace_fingerprint} for x in validations],"reviewer_routing":[{"selection_id":x.selection_id,"selected_reviewer":x.selected_reviewer,"reason":x.reason,"snapshot_commit":x.snapshot_commit} for x in reviewer],"advisory_reviews":[{"suggestion_id":x.suggestion_id,"reviewer":x.reviewer,"verdict":x.verdict.value,"status":x.status.value,"summary":self.redactor.redact_text(x.summary,max_chars=1000),"source_fingerprint":x.source_fingerprint} for x in advisory],"human_reviews":[{"review_id":x.review_id,"status":x.status.value,"reviewer":x.reviewer,"decision":x.decision,"reason":self.redactor.redact_text(x.reason or "",max_chars=1000),"snapshot_commit":x.snapshot_commit} for x in reviews],"run_result":run_result,"usage":usage.to_dict() if usage else None,"record_references":{"task":project.runtime_reference(task_record.state_path),"task_description":project.runtime_reference(task_record.task_path),"attempt":project.runtime_reference(project.tasks_dir/task_id/"attempts"/f"attempt_{attempt:03d}.json"),"run":project.runtime_reference(project.tasks_dir/task_id/"runs"/f"{run.run_id}.json") if run else None,"context":project.runtime_reference(project.tasks_dir/task_id/"execution-context"/f"{context.context_id}.json") if context else None,"local_publish_ids":sorted(publish_ids),"remote_delivery_ids":list(remote_ids),"pull_request_record_ids":list(pr_ids)},"issues":issues}
-        body=self._redact(body);fingerprint=canonical_fingerprint(body)
+        body=cast(Dict[str,Any],self._redact(body));fingerprint=canonical_fingerprint(body)
         return ExecutionReplayBundle(1,body["trace"],body["task"],body["requirements"],body["routing"],body["selected_agent"],body["execution_context"],body["policy_id"],body["policy_version"],body["policy_fingerprint"],tuple(body["dependency_snapshot_ids"]),tuple(body["artifact_handoffs"]),body["workspace"],tuple(body["validations"]),tuple(body["reviewer_routing"]),tuple(body["advisory_reviews"]),tuple(body["human_reviews"]),body["run_result"],body["usage"],body["record_references"],tuple(body["issues"]),fingerprint)
 
     def _records(self,project,task_id):

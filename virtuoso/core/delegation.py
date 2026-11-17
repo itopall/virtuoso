@@ -4,8 +4,8 @@ from dataclasses import asdict,dataclass
 from datetime import datetime,timezone
 from enum import Enum
 from typing import Optional,Tuple
-from virtuoso.agents.capabilities import AgentTaskCapability,parse_agent_capabilities
-from virtuoso.agents.roles import AgentRole,parse_agent_roles
+from virtuoso.agents.capabilities import parse_agent_capabilities
+from virtuoso.agents.roles import parse_agent_roles
 from virtuoso.core.artifacts import ArtifactType
 
 SAFE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")

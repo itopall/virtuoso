@@ -6,7 +6,7 @@ import hashlib
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 
 from virtuoso.core.authorization import AuthorizationService, Capability
 from virtuoso.core.events import Event
@@ -145,7 +145,7 @@ class ProjectPolicyService:
 
     def reconcile(self, project_name: str):
         project = ProjectStore.from_name(self.projects_root, project_name)
-        store = ProjectPolicyStore(project)
+        ProjectPolicyStore(project)
         journal = FilesystemOperationJournal(project)
         operations, issues = journal.scan()
         repaired = []

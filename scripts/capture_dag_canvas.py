@@ -1,9 +1,6 @@
 """Script to capture real screenshot of the Virtuoso Desktop V2 Interactive Workflow Canvas."""
 
 import os
-import sys
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QPixmap, QPainter
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow

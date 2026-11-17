@@ -8,7 +8,10 @@ from unittest.mock import MagicMock, patch
 # Force offscreen Qt platform plugin before PySide6 loads
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import Qt
+import env_guards  # noqa: E402
+
+env_guards.require_pyside6_module()
+
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient

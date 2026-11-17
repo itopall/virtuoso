@@ -2,7 +2,7 @@
 
 import shutil
 from pathlib import Path
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
@@ -16,7 +16,7 @@ class GitAdapter(VCSAdapter):
         repository_root: Path,
         git_directory: Path,
         *,
-        process_runner: ProcessRunner = None,
+        process_runner: Optional[ProcessRunner] = None,
     ) -> None:
         self.repository_root = Path(repository_root).resolve()
         self.git_directory = Path(git_directory).resolve()
@@ -133,5 +133,5 @@ class GitAdapter(VCSAdapter):
             return VCSResult(False, stderr=str(error), error_type="lock_timeout")
 
 
-def _failure(stderr: str, error_type: str) -> VCSResult:
+def _failure(stderr: str, error_type: Optional[str]) -> VCSResult:
     return VCSResult(False, stderr=stderr, error_type=error_type or "git_error")

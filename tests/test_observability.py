@@ -10,7 +10,7 @@ from virtuoso.core.authorization import (
     PrincipalSource,
     PrincipalType,
 )
-from virtuoso.core.models import ExecutionResult, TaskStatus
+from virtuoso.core.models import ExecutionResult
 from virtuoso.core.observability import (
     UsageCostRates,
     duration_ms,
