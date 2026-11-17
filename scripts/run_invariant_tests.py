@@ -26,6 +26,8 @@ PATTERNS = (
     "test_git_command_usage.py",
     "test_agent_box.py",
     "test_agent_network.py",
+    "test_agent_run_homes.py",
+    "test_agent_spawn_environment.py",
 )
 
 
