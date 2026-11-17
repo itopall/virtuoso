@@ -76,89 +76,101 @@ class TestDesktopUI(unittest.TestCase):
             "returned_lines": 3,
         }
 
+    def tearDown(self):
+        self.app.processEvents()
+
     def test_main_window_initialization_and_tree(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        # Directly trigger success handler to avoid threading delays in unit test
-        window._handle_fetch_success(
-            (
-                {"status": "ok"},
-                ["inventory-proj"],
-                self.mock_client.list_tasks.return_value,
-            ),
-            silent=True,
-        )
+        try:
+            # Directly trigger success handler to avoid threading delays in unit test
+            window._handle_fetch_success(
+                (
+                    {"status": "ok"},
+                    ["inventory-proj"],
+                    self.mock_client.list_tasks.return_value,
+                ),
+                silent=True,
+            )
 
-        self.assertEqual(window.tree_widget.topLevelItemCount(), 1)
-        proj_item = window.tree_widget.topLevelItem(0)
-        self.assertIn("inventory-proj", proj_item.text(0))
-        self.assertEqual(proj_item.childCount(), 2)
+            self.assertEqual(window.tree_widget.topLevelItemCount(), 1)
+            proj_item = window.tree_widget.topLevelItem(0)
+            self.assertIn("inventory-proj", proj_item.text(0))
+            self.assertEqual(proj_item.childCount(), 2)
 
-        task1_item = proj_item.child(0)
-        self.assertIn("task_1", task1_item.text(0))
-        self.assertEqual(task1_item.text(1), "REVIEW_PENDING")
-        self.assertEqual(task1_item.text(2), "codex")
+            task1_item = proj_item.child(0)
+            self.assertIn("task_1", task1_item.text(0))
+            self.assertEqual(task1_item.text(1), "REVIEW_PENDING")
+            self.assertEqual(task1_item.text(2), "codex")
 
-        task2_item = proj_item.child(1)
-        self.assertIn("task_2", task2_item.text(0))
-        self.assertEqual(task2_item.text(1), "COMPLETED")
+            task2_item = proj_item.child(1)
+            self.assertIn("task_2", task2_item.text(0))
+            self.assertEqual(task2_item.text(1), "COMPLETED")
+        finally:
+            window.close()
 
     def test_task_selection_and_button_states(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        window._handle_fetch_success(
-            (
-                {"status": "ok"},
-                ["inventory-proj"],
-                self.mock_client.list_tasks.return_value,
-            ),
-            silent=True,
-        )
+        try:
+            window._handle_fetch_success(
+                (
+                    {"status": "ok"},
+                    ["inventory-proj"],
+                    self.mock_client.list_tasks.return_value,
+                ),
+                silent=True,
+            )
 
-        # 1. Select task_1 (review_pending)
-        window._handle_task_detail_loaded((
-            self.mock_client.get_task.return_value,
-            self.mock_client.get_task_logs.return_value,
-        ))
+            # 1. Select task_1 (review_pending)
+            window._handle_task_detail_loaded((
+                self.mock_client.get_task.return_value,
+                self.mock_client.get_task_logs.return_value,
+            ))
 
-        self.assertEqual(window.lbl_task_id.text(), "task_1")
-        self.assertTrue(window.btn_accept.isEnabled())
-        self.assertTrue(window.btn_rework.isEnabled())
-        self.assertTrue(window.btn_reject.isEnabled())
-        self.assertTrue(window.btn_approve_plan.isEnabled())
-        self.assertIn("Validation PASSED", window.log_text_edit.toPlainText())
+            self.assertEqual(window.lbl_task_id.text(), "task_1")
+            self.assertTrue(window.btn_accept.isEnabled())
+            self.assertTrue(window.btn_rework.isEnabled())
+            self.assertTrue(window.btn_reject.isEnabled())
+            self.assertTrue(window.btn_approve_plan.isEnabled())
+            self.assertIn("Validation PASSED", window.log_text_edit.toPlainText())
 
-        # 2. Select task_2 (completed)
-        completed_detail = {
-            "state": {
-                "id": "task_2",
-                "project": "inventory-proj",
-                "status": "completed",
-                "agent": "claude",
+            # 2. Select task_2 (completed)
+            completed_detail = {
+                "state": {
+                    "id": "task_2",
+                    "project": "inventory-proj",
+                    "status": "completed",
+                    "agent": "claude",
+                }
             }
-        }
-        window._handle_task_detail_loaded((
-            completed_detail,
-            {"content": "Completed logs", "returned_lines": 1},
-        ))
+            window._handle_task_detail_loaded((
+                completed_detail,
+                {"content": "Completed logs", "returned_lines": 1},
+            ))
 
-        self.assertEqual(window.lbl_task_id.text(), "task_2")
-        # Review buttons MUST be disabled for completed tasks
-        self.assertFalse(window.btn_accept.isEnabled())
-        self.assertFalse(window.btn_rework.isEnabled())
-        self.assertFalse(window.btn_reject.isEnabled())
-        self.assertFalse(window.btn_approve_plan.isEnabled())
+            self.assertEqual(window.lbl_task_id.text(), "task_2")
+            # Review buttons MUST be disabled for completed tasks
+            self.assertFalse(window.btn_accept.isEnabled())
+            self.assertFalse(window.btn_rework.isEnabled())
+            self.assertFalse(window.btn_reject.isEnabled())
+            self.assertFalse(window.btn_approve_plan.isEnabled())
+        finally:
+            window.close()
 
     def test_log_filtering(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        window.raw_logs_content = "Line 1: init\nLine 2: error found\nLine 3: finished"
-        window.log_filter_input.setText("error")
-        window._filter_logs()
+        try:
+            window.raw_logs_content = "Line 1: init\nLine 2: error found\nLine 3: finished"
+            window.log_filter_input.setText("error")
+            window._filter_logs()
 
-        self.assertEqual(window.log_text_edit.toPlainText(), "Line 2: error found")
+            self.assertEqual(window.log_text_edit.toPlainText(), "Line 2: error found")
 
-        # Clear filter
-        window.log_filter_input.setText("")
-        window._filter_logs()
-        self.assertIn("Line 1: init", window.log_text_edit.toPlainText())
+            # Clear filter
+            window.log_filter_input.setText("")
+            window._filter_logs()
+            self.assertIn("Line 1: init", window.log_text_edit.toPlainText())
+        finally:
+            window.close()
 
     @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
     def test_rework_dialog_validation(self, mock_msg_warning):
@@ -269,22 +281,35 @@ class TestDesktopUI(unittest.TestCase):
         mock_warning.assert_called_once()
         self.mock_client.execute_publish.assert_not_called()
 
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
     @patch("virtuoso.ui.desktop.main_window.ReworkDialog.exec")
     @patch("virtuoso.ui.desktop.main_window.ReworkDialog.get_reason")
-    def test_main_window_rework_and_reject_actions(self, mock_get_reason, mock_exec):
+    def test_main_window_rework_and_reject_actions(self, mock_get_reason, mock_exec, mock_info, mock_critical):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        window.selected_project = "inventory-proj"
-        window.selected_task_id = "task_1"
+        try:
+            window.selected_project = "inventory-proj"
+            window.selected_task_id = "task_1"
 
-        mock_exec.return_value = ReworkDialog.Accepted
-        mock_get_reason.return_value = "Needs rework"
+            mock_exec.return_value = ReworkDialog.Accepted
+            mock_get_reason.return_value = "Needs rework"
 
-        # Test request rework
-        window._request_rework()
-        # Verify no NameError was raised and api client rework was dispatched
-        # Test reject task
-        mock_get_reason.return_value = "Task rejected"
-        window._reject_task()
+            # Test request rework
+            window._request_rework()
+            # Test reject task
+            mock_get_reason.return_value = "Task rejected"
+            window._reject_task()
+
+            if hasattr(window, "thread_pool") and window.thread_pool:
+                window.thread_pool.waitForDone(5000)
+            self.app.processEvents()
+            self.mock_client.rework_task.assert_called_once_with("inventory-proj", "task_1", "Needs rework")
+            self.mock_client.reject_task.assert_called_once_with("inventory-proj", "task_1", "Task rejected")
+        finally:
+            window.close()
+            if hasattr(window, "thread_pool") and window.thread_pool:
+                window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
 
 
 if __name__ == "__main__":

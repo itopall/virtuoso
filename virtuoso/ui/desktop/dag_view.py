@@ -331,7 +331,8 @@ class DagPanel(QWidget):
         # Header controls
         header = QHBoxLayout()
         header.setContentsMargins(4, 2, 4, 4)
-        self.lbl_title = QLabel("<b>⚡ ORKESTRASYON KANVASI (DAG)</b>", self)
+        header.setSpacing(6)
+        self.lbl_title = QLabel("<b>⚡ KANVAS</b>", self)
         self.lbl_title.setStyleSheet("color: #e2e8f0; font-size: 12px;")
         header.addWidget(self.lbl_title)
 
@@ -341,19 +342,19 @@ class DagPanel(QWidget):
 
         header.addStretch()
 
-        self.btn_refresh = QPushButton("⟳ Yenile", self)
+        self.btn_refresh = QPushButton("⟳", self)
         self.btn_refresh.setMaximumHeight(26)
         self.btn_refresh.setToolTip("Görev durumlarını daemon API'den anlık güncelle")
         self.btn_refresh.clicked.connect(self.refresh_requested.emit)
         header.addWidget(self.btn_refresh)
 
-        self.btn_auto_layout = QPushButton("⚡ Otomatik Yerleşim", self)
+        self.btn_auto_layout = QPushButton("⚡ Hizala", self)
         self.btn_auto_layout.setMaximumHeight(26)
         self.btn_auto_layout.setToolTip("Düğümleri bağımlılık sırasına göre otomatik hizala")
         self.btn_auto_layout.clicked.connect(self.auto_layout)
         header.addWidget(self.btn_auto_layout)
 
-        self.btn_fit = QPushButton("⊡ Sığdır (Fit)", self)
+        self.btn_fit = QPushButton("⊡ Sığdır", self)
         self.btn_fit.setMaximumHeight(26)
         self.btn_fit.setToolTip("Tüm iş akışını ekrana sığdır")
         self.btn_fit.clicked.connect(self.fit_view)

@@ -640,7 +640,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
         self.assertIn("DAG", window.center_tabs.tabText(0))
         self.assertIn("Ajan Oturumları", window.center_tabs.tabText(1))
         self.assertIn("Worktree Yönetimi", window.center_tabs.tabText(2))
-        self.assertIn("PR & İnceleme", window.center_tabs.tabText(3))
+        self.assertIn("PR && İnceleme", window.center_tabs.tabText(3))
 
     def test_main_window_quick_jump_navigation(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)

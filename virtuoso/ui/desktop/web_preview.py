@@ -1,6 +1,7 @@
 """Qt WebEngine integration with graceful fallback for Virtuoso Desktop."""
 
 import html
+import os
 from typing import Optional
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
@@ -21,12 +22,49 @@ except (ImportError, ModuleNotFoundError):
     QWebEngineView = None
 
 
+def is_headless() -> bool:
+    """Return True if running in headless CI or offscreen mode without a real display."""
+    platform = os.environ.get("QT_QPA_PLATFORM", "").lower()
+    if "offscreen" in platform or "minimal" in platform:
+        return True
+    try:
+        from PySide6.QtGui import QGuiApplication
+        app = QGuiApplication.instance()
+        if app is not None and app.platformName() in ("offscreen", "minimal"):
+            return True
+    except Exception:
+        pass
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return False
+
+
+def is_web_engine_available() -> bool:
+    """Check if native Qt WebEngine can be safely used in the current environment.
+
+    Qt WebEngine requires an active windowing display (X11 / Wayland) and does not
+    support the Qt offscreen QPA platform. In headless CI or offscreen mode,
+    the fallback HTML renderer must be used to avoid Chromium profile release crashes.
+    """
+    if not _WEB_ENGINE_AVAILABLE or QWebEngineView is None:
+        return False
+    if is_headless():
+        return False
+    return True
+
+
 class WebPreviewWidget(QWidget):
     """Optional Qt WebEngine view for live web routes, with automatic fallback."""
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, enable_web_engine: Optional[bool] = None) -> None:
         super().__init__(parent)
         self.current_url: Optional[str] = None
+        if enable_web_engine is False:
+            self._use_engine = False
+        elif enable_web_engine is True:
+            self._use_engine = is_web_engine_available()
+        else:
+            self._use_engine = is_web_engine_available()
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -40,12 +78,12 @@ class WebPreviewWidget(QWidget):
         header_bar.addWidget(self.lbl_title)
 
         self.lbl_engine_badge = QLabel(
-            "● Qt WebEngine" if _WEB_ENGINE_AVAILABLE else "○ HTML Renderer (Fallback)",
+            "● Qt WebEngine" if self._use_engine else "○ HTML Renderer (Fallback)",
             self,
         )
         self.lbl_engine_badge.setStyleSheet(
             "color: #10b981; font-size: 11px; font-weight: bold;"
-            if _WEB_ENGINE_AVAILABLE else
+            if self._use_engine else
             "color: #94a3b8; font-size: 11px;"
         )
         header_bar.addWidget(self.lbl_engine_badge)
@@ -58,7 +96,7 @@ class WebPreviewWidget(QWidget):
 
         layout.addLayout(header_bar)
 
-        if _WEB_ENGINE_AVAILABLE and QWebEngineView is not None:
+        if self._use_engine and QWebEngineView is not None:
             self.web_view = QWebEngineView(self)
             layout.addWidget(self.web_view)
             self.fallback_browser = None
@@ -75,6 +113,23 @@ class WebPreviewWidget(QWidget):
             "</div>"
         )
 
+    def cleanup(self) -> None:
+        """Explicitly release WebEngine page and view before destruction."""
+        if hasattr(self, "web_view") and self.web_view is not None:
+            try:
+                page = self.web_view.page()
+                self.web_view.setPage(None)
+                if page is not None:
+                    page.deleteLater()
+            except Exception:
+                pass
+            self.web_view.deleteLater()
+            self.web_view = None
+
+    def closeEvent(self, event) -> None:
+        self.cleanup()
+        super().closeEvent(event)
+
     def load_url(self, url: str) -> None:
         self.current_url = url
         if self.web_view is not None:
@@ -83,7 +138,7 @@ class WebPreviewWidget(QWidget):
             self.fallback_browser.setHtml(
                 f"<div style='font-family:sans-serif;color:#f8fafc;padding:20px;'>"
                 f"<h4>Canlı Sayfa URL: <a href='{html.escape(url)}'>{html.escape(url)}</a></h4>"
-                f"<p style='color:#94a3b8;'>Qt WebEngine bu ortamda yüklü olmadığından canlı sayfa URL bağlantısı olarak gösterilmektedir.</p>"
+                f"<p style='color:#94a3b8;'>Qt WebEngine bu ortamda yüklü olmadığından veya offscreen CI ortamında çalışıldığından canlı sayfa URL bağlantısı olarak gösterilmektedir.</p>"
                 f"</div>"
             )
 

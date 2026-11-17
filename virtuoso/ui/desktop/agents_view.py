@@ -23,6 +23,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QTableWidget,
@@ -469,7 +471,7 @@ class AgentFleetCard(QFrame):
                 background-color: #161e2e;
                 border: 1px solid #243047;
                 border-radius: 8px;
-                padding: 12px;
+                padding: 10px;
             }}
             QFrame#AgentFleetCard:hover {{
                 border-color: {accent_color};
@@ -484,115 +486,113 @@ class AgentFleetCard(QFrame):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # Header Row: Icon + Name + Priority + Status Badge
+        # Header Row: Title + Priority
         header = QHBoxLayout()
+        header.setSpacing(6)
         self.lbl_title = QLabel(f"<b>🤖 {self.display_name}</b>", self)
-        self.lbl_title.setStyleSheet("font-size: 14px; color: #f8fafc;")
+        self.lbl_title.setStyleSheet("font-size: 13px; color: #f8fafc;")
         header.addWidget(self.lbl_title)
 
         prio_badge = QLabel(f"Öncelik: {self.priority}", self)
-        prio_badge.setStyleSheet("background-color: #0f172a; color: #94a3b8; padding: 2px 6px; border-radius: 4px; font-size: 11px;")
+        prio_badge.setStyleSheet("background-color: #0f172a; color: #94a3b8; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 600;")
         header.addWidget(prio_badge)
-
         header.addStretch()
-
-        self.lbl_status = QLabel("● DENETLENİYOR", self)
-        self.lbl_status.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b;")
-        header.addWidget(self.lbl_status)
         layout.addLayout(header)
+
+        # Status Badge Row
+        self.lbl_status = QLabel("● DENETLENİYOR", self)
+        self.lbl_status.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b; background-color: #0f172a; padding: 3px 8px; border-radius: 4px;")
+        self.lbl_status.setWordWrap(True)
+        layout.addWidget(self.lbl_status)
 
         # Role & Capabilities
         self.lbl_role = QLabel(f"<span style='color:#94a3b8;'>Rol:</span> <b style='color:#cbd5e1;'>{self.role}</b>", self)
         self.lbl_role.setStyleSheet("font-size: 11px;")
+        self.lbl_role.setWordWrap(True)
         layout.addWidget(self.lbl_role)
 
         sep = QFrame(self)
         sep.setFrameShape(QFrame.HLine)
-        sep.setStyleSheet("color: #1e293b; background-color: #1e293b; height: 1px; margin: 4px 0px;")
+        sep.setStyleSheet("color: #1e293b; background-color: #1e293b; height: 1px; margin: 2px 0px;")
         layout.addWidget(sep)
 
-        # Telemetry Info Grid
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
+        # Structured Form Layout for Telemetry & Operations
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+
+        def add_info_row(label_text: str, widget: QWidget) -> None:
+            lbl = QLabel(f"<span style='color:#94a3b8;'>{label_text}</span>", self)
+            lbl.setStyleSheet("font-size: 11px;")
+            lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            widget.setWordWrap(True)
+            form.addRow(lbl, widget)
 
         # 1. CLI Durumu
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>CLI Durumu:</span>", self), 0, 0)
         self.lbl_cli = QLabel("Denetleniyor...", self)
         self.lbl_cli.setStyleSheet("color: #e2e8f0; font-size: 11px; font-family: monospace;")
-        grid.addWidget(self.lbl_cli, 0, 1)
+        add_info_row("CLI Durumu:", self.lbl_cli)
 
         # 2. Oturum / Giriş
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Oturum/Giriş:</span>", self), 1, 0)
         self.lbl_auth = QLabel("Denetleniyor...", self)
         self.lbl_auth.setStyleSheet("color: #e2e8f0; font-size: 11px;")
-        grid.addWidget(self.lbl_auth, 1, 1)
+        add_info_row("Oturum/Giriş:", self.lbl_auth)
 
         # 3. Canlı Kota Kullanılabilirliği (Live Quota Availability)
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Güncel Kota:</span>", self), 2, 0)
         self.lbl_live_quota = QLabel("Bilinmiyor (Aktif sorgu yapılmadı - Sıfır maliyet)", self)
         self.lbl_live_quota.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        self.lbl_live_quota.setWordWrap(True)
-        grid.addWidget(self.lbl_live_quota, 2, 1)
+        add_info_row("Güncel Kota:", self.lbl_live_quota)
 
         # 4. Geçmiş Kota Kaydı (Past Quota Record)
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Geçmiş Kota:</span>", self), 3, 0)
         self.lbl_past_quota = QLabel("Geçmiş kota hatası kaydı yok", self)
         self.lbl_past_quota.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.lbl_past_quota.setWordWrap(True)
-        grid.addWidget(self.lbl_past_quota, 3, 1)
+        add_info_row("Geçmiş Kota:", self.lbl_past_quota)
 
         # 5. Model
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Model:</span>", self), 4, 0)
         self.lbl_model = QLabel("-", self)
         self.lbl_model.setStyleSheet("color: #38bdf8; font-weight: 600; font-size: 11px;")
-        grid.addWidget(self.lbl_model, 4, 1)
+        add_info_row("Model:", self.lbl_model)
 
         # 6. Aktif Run
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Aktif Run:</span>", self), 5, 0)
         self.lbl_active = QLabel("Boşta (None)", self)
         self.lbl_active.setStyleSheet("color: #10b981; font-weight: 500; font-size: 11px;")
-        grid.addWidget(self.lbl_active, 5, 1)
+        add_info_row("Aktif Run:", self.lbl_active)
 
         # 7. Son Hata
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Son Hata:</span>", self), 6, 0)
         self.lbl_last_error = QLabel("Yok", self)
         self.lbl_last_error.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.lbl_last_error.setWordWrap(True)
-        grid.addWidget(self.lbl_last_error, 6, 1)
+        add_info_row("Son Hata:", self.lbl_last_error)
 
         # 8. Yürütme Geçmişi (Execution History)
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Geçmiş:</span>", self), 7, 0)
         self.lbl_history = QLabel("0 Run (0 Başarılı, 0 Hata)", self)
         self.lbl_history.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        grid.addWidget(self.lbl_history, 7, 1)
+        add_info_row("Geçmiş:", self.lbl_history)
 
         # 9. Fallback Rotası (Koşullu Açıklama)
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Fallback:</span>", self), 8, 0)
         fallback_str = f"➔ {', '.join(self.fallback_targets)} (yalnızca kota/erişim hatası ve yetenek uyumunda)" if self.fallback_targets else "Yok (Son Durak)"
         self.lbl_fallback = QLabel(fallback_str, self)
         self.lbl_fallback.setStyleSheet("color: #f59e0b; font-size: 11px;")
-        self.lbl_fallback.setWordWrap(True)
-        grid.addWidget(self.lbl_fallback, 8, 1)
+        add_info_row("Fallback:", self.lbl_fallback)
 
         # 10. Son Kontrol Zamanı
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Son Kontrol:</span>", self), 9, 0)
         self.lbl_last_check = QLabel("-", self)
         self.lbl_last_check.setStyleSheet("color: #94a3b8; font-size: 10px; font-family: monospace;")
-        grid.addWidget(self.lbl_last_check, 9, 1)
+        add_info_row("Son Kontrol:", self.lbl_last_check)
 
         # 11. Veri Kaynağı
-        grid.addWidget(QLabel("<span style='color:#94a3b8;'>Veri Kaynağı:</span>", self), 10, 0)
         self.lbl_data_source = QLabel("Yerel CLI & Görev Geçmişi", self)
         self.lbl_data_source.setStyleSheet("color: #64748b; font-size: 10px;")
-        self.lbl_data_source.setWordWrap(True)
-        grid.addWidget(self.lbl_data_source, 10, 1)
+        add_info_row("Veri Kaynağı:", self.lbl_data_source)
 
-        layout.addLayout(grid)
-
+        layout.addLayout(form)
         layout.addStretch()
 
         # Action button to filter sessions
@@ -773,9 +773,10 @@ class FallbackFlowWidget(QFrame):
         cp_layout.addWidget(cp_meta)
         flow_layout.addWidget(card_primary, 1)
 
-        arrow1 = QLabel("<b>──[ Koşullu: quota/unavailable & Yetenek ]──▶</b>", self)
+        arrow1 = QLabel("<b>➔</b><br><span style='font-size:10px; color:#f59e0b;'>Koşullu:<br>quota/unavailable<br>& Yetenek</span>", self)
         arrow1.setAlignment(Qt.AlignCenter)
-        arrow1.setStyleSheet("color: #f59e0b; font-weight: bold; font-size: 11px; border: none; background: transparent;")
+        arrow1.setWordWrap(True)
+        arrow1.setStyleSheet("border: none; background: transparent;")
         flow_layout.addWidget(arrow1)
 
         card_secondary = QFrame(self)
@@ -806,9 +807,10 @@ class FallbackFlowWidget(QFrame):
         cs_layout.addWidget(cs_meta)
         flow_layout.addWidget(card_secondary, 1)
 
-        arrow2 = QLabel("<b>──[ Koşul Yoksa / Hata Tekrarında ]──▶</b>", self)
+        arrow2 = QLabel("<b>➔</b><br><span style='font-size:10px; color:#ef4444;'>Koşul Yoksa /<br>Hata Tekrarında</span>", self)
         arrow2.setAlignment(Qt.AlignCenter)
-        arrow2.setStyleSheet("color: #ef4444; font-weight: bold; font-size: 11px; border: none; background: transparent;")
+        arrow2.setWordWrap(True)
+        arrow2.setStyleSheet("border: none; background: transparent;")
         flow_layout.addWidget(arrow2)
 
         card_barrier = QFrame(self)
@@ -1211,7 +1213,7 @@ class AgentsView(QWidget):
     task_selected = Signal(str)
     refresh_requested = Signal()
 
-    def __init__(self, sessions_panel: QWidget, api_client=None, parent=None) -> None:
+    def __init__(self, sessions_panel: QWidget, api_client=None, parent=None, auto_probe: bool = True) -> None:
         super().__init__(parent)
         self.sessions_panel = sessions_panel
         self.api_client = api_client
@@ -1223,7 +1225,8 @@ class AgentsView(QWidget):
         self.routing_decisions: List[Dict[str, Any]] = []
 
         self._init_ui()
-        self.refresh_telemetry(silent=True)
+        if auto_probe:
+            self.refresh_telemetry(silent=True)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -1261,8 +1264,16 @@ class AgentsView(QWidget):
 
         layout.addLayout(top_bar)
 
-        # 1. Agent Fleet Cards Grid
-        cards_grid = QGridLayout()
+        # 1. Agent Fleet Cards in Adaptive Scrollable Container
+        cards_scroll = QScrollArea(self)
+        cards_scroll.setWidgetResizable(True)
+        cards_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        cards_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        cards_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+        cards_widget = QWidget()
+        cards_grid = QGridLayout(cards_widget)
+        cards_grid.setContentsMargins(0, 0, 0, 0)
         cards_grid.setSpacing(10)
 
         self.card_claude = AgentFleetCard(
@@ -1301,7 +1312,7 @@ class AgentsView(QWidget):
         cards_grid.addWidget(self.card_claude, 0, 0)
         cards_grid.addWidget(self.card_codex, 0, 1)
         cards_grid.addWidget(self.card_antigravity, 0, 2)
-        layout.addLayout(cards_grid)
+        cards_scroll.setWidget(cards_widget)
 
         # 2. Multi-Tab Details (Sessions, Routing & Fallback, Telemetry)
         self.tabs = QTabWidget(self)
@@ -1354,7 +1365,16 @@ class AgentsView(QWidget):
         self.telemetry_panel = UsageQuotaTelemetryPanel(self)
         self.tabs.addTab(self.telemetry_panel, "📊 Token & Kota Telemetrisi (Usage & Quotas)")
 
-        layout.addWidget(self.tabs, 1)
+        # Splitter housing Cards + Tabs
+        self.v_splitter = QSplitter(Qt.Vertical, self)
+        self.v_splitter.setChildrenCollapsible(False)
+        self.v_splitter.addWidget(cards_scroll)
+        self.v_splitter.addWidget(self.tabs)
+        self.v_splitter.setStretchFactor(0, 1)
+        self.v_splitter.setStretchFactor(1, 1)
+        self.v_splitter.setSizes([380, 320])
+
+        layout.addWidget(self.v_splitter, 1)
 
     def refresh_telemetry(self, silent: bool = False) -> None:
         """Probe CLIs and scan telemetry records."""

@@ -79,73 +79,82 @@ class TestDesktopV2(unittest.TestCase):
             "events": [],
         }
 
+    def tearDown(self):
+        self.app.processEvents()
+
     def test_sidebar_navigation_switches_views(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        self.assertIsNotNone(window.dashboard_view)
-        self.assertIsNotNone(window.projects_view)
-        self.assertIsNotNone(window.settings_view)
+        try:
+            self.assertIsNotNone(window.dashboard_view)
+            self.assertIsNotNone(window.projects_view)
+            self.assertIsNotNone(window.settings_view)
 
-        # Switch to Dashboard
-        window.btn_side_dashboard.click()
-        self.assertEqual(window.main_stack.currentIndex(), 0)
+            # Switch to Dashboard
+            window.btn_side_dashboard.click()
+            self.assertEqual(window.main_stack.currentIndex(), 0)
 
-        # Switch to Projects
-        window.btn_side_projects.click()
-        self.assertEqual(window.main_stack.currentIndex(), 1)
+            # Switch to Projects
+            window.btn_side_projects.click()
+            self.assertEqual(window.main_stack.currentIndex(), 1)
 
-        # Switch to Workflows (DAG tab in projects)
-        window.btn_side_workflows.click()
-        self.assertEqual(window.main_stack.currentIndex(), 1)
-        self.assertEqual(window.center_tabs.currentIndex(), 0)
+            # Switch to Workflows (DAG tab in projects)
+            window.btn_side_workflows.click()
+            self.assertEqual(window.main_stack.currentIndex(), 1)
+            self.assertEqual(window.center_tabs.currentIndex(), 0)
 
-        # Switch to Agents (Sessions tab in projects)
-        window.btn_side_agents.click()
-        self.assertEqual(window.main_stack.currentIndex(), 1)
-        self.assertEqual(window.center_tabs.currentIndex(), 1)
+            # Switch to Agents (Sessions tab in projects)
+            window.btn_side_agents.click()
+            self.assertEqual(window.main_stack.currentIndex(), 1)
+            self.assertEqual(window.center_tabs.currentIndex(), 1)
 
-        # Switch to Reviews (PR review tab in projects)
-        window.btn_side_reviews.click()
-        self.assertEqual(window.main_stack.currentIndex(), 1)
-        self.assertEqual(window.center_tabs.currentIndex(), 3)
+            # Switch to Reviews (PR review tab in projects)
+            window.btn_side_reviews.click()
+            self.assertEqual(window.main_stack.currentIndex(), 1)
+            self.assertEqual(window.center_tabs.currentIndex(), 3)
 
-        # Switch to Settings
-        window.btn_side_settings.click()
-        self.assertEqual(window.main_stack.currentIndex(), 2)
+            # Switch to Settings
+            window.btn_side_settings.click()
+            self.assertEqual(window.main_stack.currentIndex(), 2)
+        finally:
+            window.close()
 
     def test_dashboard_metrics_and_recent_tasks(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
-        window._handle_fetch_success(
-            (
-                self.mock_client.health.return_value,
-                ["inventory-proj", "billing-service"],
-                self.mock_client.list_tasks.return_value,
-                {},
-                None,
-                None,
-                {},
-                window._refresh_generation,
-                None,
-                None,
-                None,
-                self.mock_client.get_supervisor.return_value,
-                self.mock_client.get_outbox.return_value,
-            ),
-            silent=True,
-        )
+        try:
+            window._handle_fetch_success(
+                (
+                    self.mock_client.health.return_value,
+                    ["inventory-proj", "billing-service"],
+                    self.mock_client.list_tasks.return_value,
+                    {},
+                    None,
+                    None,
+                    {},
+                    window._refresh_generation,
+                    None,
+                    None,
+                    None,
+                    self.mock_client.get_supervisor.return_value,
+                    self.mock_client.get_outbox.return_value,
+                ),
+                silent=True,
+            )
 
-        # Verify Dashboard Stat Cards
-        self.assertEqual(window.dashboard_view.card_projects.lbl_value.text(), "2")
-        self.assertEqual(window.dashboard_view.card_tasks.lbl_value.text(), "3")
-        self.assertEqual(window.dashboard_view.card_pending_reviews.lbl_value.text(), "1")
-        self.assertEqual(window.dashboard_view.card_running.lbl_value.text(), "1")
-        self.assertEqual(window.dashboard_view.card_succeeded.lbl_value.text(), "1")
-        self.assertEqual(window.dashboard_view.card_supervisor.lbl_value.text(), "ACTIVE")
+            # Verify Dashboard Stat Cards
+            self.assertEqual(window.dashboard_view.card_projects.lbl_value.text(), "2")
+            self.assertEqual(window.dashboard_view.card_tasks.lbl_value.text(), "3")
+            self.assertEqual(window.dashboard_view.card_pending_reviews.lbl_value.text(), "1")
+            self.assertEqual(window.dashboard_view.card_running.lbl_value.text(), "1")
+            self.assertEqual(window.dashboard_view.card_succeeded.lbl_value.text(), "1")
+            self.assertEqual(window.dashboard_view.card_supervisor.lbl_value.text(), "ACTIVE")
 
-        # Verify Recent tasks table
-        self.assertEqual(window.dashboard_view.tasks_table.rowCount(), 3)
-        self.assertEqual(window.dashboard_view.tasks_table.item(0, 1).text(), "task_1")
-        self.assertEqual(window.dashboard_view.tasks_table.item(1, 1).text(), "task_2")
-        self.assertEqual(window.dashboard_view.tasks_table.item(2, 1).text(), "task_3")
+            # Verify Recent tasks table
+            self.assertEqual(window.dashboard_view.tasks_table.rowCount(), 3)
+            self.assertEqual(window.dashboard_view.tasks_table.item(0, 1).text(), "task_1")
+            self.assertEqual(window.dashboard_view.tasks_table.item(1, 1).text(), "task_2")
+            self.assertEqual(window.dashboard_view.tasks_table.item(2, 1).text(), "task_3")
+        finally:
+            window.close()
 
     def test_create_task_dialog_validation_and_submission(self):
         self.mock_client.submit_task.return_value = {
@@ -187,26 +196,51 @@ class TestDesktopV2(unittest.TestCase):
 
     def test_settings_view_ping_and_interval(self):
         settings_view = SettingsView(self.mock_client, refresh_interval_ms=5000)
-        settings_view.update_diagnostics(
-            health=self.mock_client.health.return_value,
-            supervisor=self.mock_client.get_supervisor.return_value,
-            outbox=self.mock_client.get_outbox.return_value,
-        )
+        try:
+            settings_view.update_diagnostics(
+                health=self.mock_client.health.return_value,
+                supervisor=self.mock_client.get_supervisor.return_value,
+                outbox=self.mock_client.get_outbox.return_value,
+            )
 
-        diag_text = settings_view.lbl_diagnostics.text()
-        self.assertIn("VIRTUOSO STUDIO V2", diag_text)
-        self.assertIn("operator:local", diag_text)
-        self.assertIn("Supervisor PID: 42000", diag_text)
+            diag_text = settings_view.lbl_diagnostics.text()
+            self.assertIn("VIRTUOSO STUDIO V2", diag_text)
+            self.assertIn("operator:local", diag_text)
+            self.assertIn("Supervisor PID: 42000", diag_text)
 
-        # Test ping
-        settings_view._test_connection()
-        self.assertIn("Başarılı", settings_view.lbl_ping_result.text())
+            # Test ping
+            settings_view._test_connection()
+            self.assertIn("Başarılı", settings_view.lbl_ping_result.text())
+        finally:
+            settings_view.deleteLater()
 
     def test_web_preview_widget_fallback(self):
+        """Verify fallback HTML renderer is safely selected in headless CI / offscreen mode."""
         preview = WebPreviewWidget()
-        self.assertIsNotNone(preview.lbl_engine_badge)
-        preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
-        self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
+        try:
+            self.assertIsNotNone(preview.lbl_engine_badge)
+            self.assertIn("HTML Renderer", preview.lbl_engine_badge.text())
+            preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
+            self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
+        finally:
+            preview.close()
+            preview.deleteLater()
+
+    @unittest.skipIf(
+        os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")),
+        "Real X11/Wayland display required for native Qt WebEngine tests",
+    )
+    def test_web_preview_widget_x11_engine(self):
+        """Verify native Qt WebEngine is utilized when running in a real X11/Wayland environment."""
+        preview = WebPreviewWidget(enable_web_engine=True)
+        try:
+            self.assertIsNotNone(preview.lbl_engine_badge)
+            preview.load_url("http://127.0.0.1:8000/tasks/p/t/live")
+            self.assertEqual(preview.current_url, "http://127.0.0.1:8000/tasks/p/t/live")
+        finally:
+            preview.close()
+            preview.deleteLater()
 
 
 if __name__ == "__main__":

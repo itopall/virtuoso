@@ -51,3 +51,6 @@ class AsyncWorker(QRunnable):
                 self.signals.finished.emit()
             except RuntimeError:
                 pass
+            self.fn = None
+            self.args = ()
+            self.kwargs = {}
