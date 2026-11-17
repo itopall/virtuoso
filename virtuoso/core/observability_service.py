@@ -518,7 +518,7 @@ class ObservabilityService:
         for values,kind,title,subject,actor,status,reason,folder in sources:
             for value in values:
                 timestamp=getattr(value,"created_at",None) or getattr(value,"decided_at",None) or getattr(value,"approved_at",None)
-                state=getattr(value,status,None) if status else "recorded";state=state.value if hasattr(state,"value") else str(state)  # pyright: ignore[reportOptionalMemberAccess,reportAttributeAccessIssue]  (.value is read only when hasattr says it exists)
+                state=getattr(value,status,None) if status else "recorded";state=getattr(state,"value") if hasattr(state,"value") else str(state)
                 items.append(TimelineItem(timestamp,kind,title,getattr(value,subject),getattr(value,actor,None) if actor else None,state,getattr(value,reason,None) if reason else None,f"{folder}/{getattr(value,subject)}.json"))
         for task_id in self._goal_task_ids(store,goal_id):
             task=TaskStore(project).get_task(task_id).state
@@ -567,7 +567,8 @@ class ObservabilityService:
             provider=validate_provider_usage((attempt or {}).get("provider_reported_usage"));stdout=(attempt or {}).get("stdout");stderr=(attempt or {}).get("stderr")
             context_path=project.tasks_dir/task_id/"execution-context"/f"attempt_{run.attempt:03d}.md";context_bytes=context_path.stat().st_size if context_path.is_file() else None
             measured_duration=duration_ms(run.started_at,run.finished_at)
-            if measured_duration is None and isinstance((attempt or {}).get("duration_seconds"),(int,float)) and (attempt or {}).get("duration_seconds")>=0:measured_duration=int((attempt or {})["duration_seconds"]*1000)  # pyright: ignore[reportOptionalOperand]  (the isinstance test on the same key precedes the comparison)
+            attempt_duration=(attempt or {}).get("duration_seconds")
+            if measured_duration is None and isinstance(attempt_duration,(int,float)) and attempt_duration>=0:measured_duration=int(attempt_duration*1000)
             trace=self._trace(tasks.get_task(task_id).state,run)
             source=(attempt or {}).get("usage_source") if provider is not None else None
             if not isinstance(source,str) or not source.strip() or len(source)>200:source="durable_run+attempt"

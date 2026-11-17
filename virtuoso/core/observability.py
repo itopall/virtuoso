@@ -191,11 +191,12 @@ class UsageCostRates:
         return self.cost_per_input_token is not None and self.cost_per_output_token is not None
 
     def estimate(self, provider_usage: Optional[dict]) -> Optional[str]:
-        if not self.configured or provider_usage is None:
+        input_rate, output_rate = self.cost_per_input_token, self.cost_per_output_token
+        if input_rate is None or output_rate is None or provider_usage is None:  # == not self.configured
             return None
         value = (
-            Decimal(self.cost_per_input_token) * provider_usage["input_tokens"]  # pyright: ignore[reportArgumentType]  # baseline: see quality report
-            + Decimal(self.cost_per_output_token) * provider_usage["output_tokens"]  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            Decimal(input_rate) * provider_usage["input_tokens"]
+            + Decimal(output_rate) * provider_usage["output_tokens"]
         )
         return format(value.normalize(), "f")
 

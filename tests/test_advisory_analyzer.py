@@ -192,6 +192,10 @@ class AdvisoryAnalyzerTests(unittest.TestCase):
             output(kind="invented"),
             output(confidence=1.1),
             output(reason=""),
+            # Missing capability fields reach parse_agent_capabilities as
+            # None; the resulting TypeError must surface as AnalyzerResultError.
+            json.dumps({key: value for key, value in json.loads(output()).items() if key != "required_capabilities"}),
+            json.dumps({key: value for key, value in json.loads(output()).items() if key != "preferred_capabilities"}),
         )
         for raw in invalid:
             with self.subTest(raw=raw[:50]):
