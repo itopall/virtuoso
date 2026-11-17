@@ -22,12 +22,32 @@ from virtuoso.core.workspaces import TaskWorkspaceManager, WorkspaceError
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 from virtuoso.storage.project_store import ProjectBoundaryError, ProjectStore
+from virtuoso.storage.untrusted import (
+    UNTRUSTED_LINK,
+    UNTRUSTED_MISSING,
+    UNTRUSTED_NOT_REGULAR,
+    UNTRUSTED_REPLACED,
+    UntrustedFileError,
+    open_untrusted_file,
+    read_untrusted_prefix,
+)
 from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.vcs.base import CleanupInspection, CleanupRemoval
 
 
 SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 MAX_UNTRACKED_STAT_BYTES = 1024 * 1024
+# inspect_diff: an untracked entry changed between its checks and its read.
+WORKSPACE_CHANGED_DURING_READ = "workspace_changed_during_read"
+# What the untrusted reader says of a regular file that is gone, became a
+# link or became something else after lstat saw it.
+CHANGED_DURING_READ_CODES = frozenset({
+    UNTRUSTED_MISSING, UNTRUSTED_LINK, UNTRUSTED_NOT_REGULAR, UNTRUSTED_REPLACED,
+})
+
+
+def _changed_during_read() -> WorkspaceError:
+    return WorkspaceError(WORKSPACE_CHANGED_DURING_READ, error_type=WORKSPACE_CHANGED_DURING_READ)
 
 
 def _utc_now() -> str:
@@ -520,7 +540,15 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 continue
             if not candidate.is_file():
                 continue
-            with candidate.open("rb") as handle:
+            # Read through a descriptor, no link followed: what is hashed is
+            # the worktree's file even if an agent swaps it meanwhile.
+            try:
+                handle = open_untrusted_file(path, raw)
+            except UntrustedFileError as error:
+                digest.update(f"<unreadable:{error.code}>".encode("ascii"))
+                digest.update(b"\0")
+                continue
+            with handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
             digest.update(b"\0")
@@ -572,12 +600,19 @@ class GitWorktreeManager(TaskWorkspaceManager):
             candidate = self._contained_workspace_entry(path, raw)
             if candidate is None:
                 continue
-            metadata = candidate.lstat()
-            if stat.S_ISLNK(metadata.st_mode):
+            # An entry that changes between its checks and its read (an agent
+            # still writes the worktree) fails the diff with a fixed code,
+            # never an errno or a path.
+            try:
+                metadata = candidate.lstat()
+                target = os.readlink(candidate) if stat.S_ISLNK(metadata.st_mode) else None
+            except OSError as error:
+                raise _changed_during_read() from error
+            if target is not None:
                 addition = (
                     f"diff --git a/{raw} b/{raw}\nnew file mode 120000\n"
                     f"--- /dev/null\n+++ b/{raw}\n@@ -0,0 +1 @@\n"
-                    f"+{os.readlink(candidate)}\n"
+                    f"+{target}\n"
                 )
                 parts.append(addition)
                 byte_count += len(addition.encode("utf-8", errors="replace"))
@@ -585,8 +620,14 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 continue
             if not stat.S_ISREG(metadata.st_mode):
                 continue
-            with candidate.open("rb") as handle:
-                data = handle.read(max_bytes + 1)
+            # Its content goes into the diff (and a reviewer's prompt): read
+            # what was checked, never a link swapped in meanwhile.
+            try:
+                data = read_untrusted_prefix(path, raw, max_bytes=max_bytes)
+            except UntrustedFileError as error:
+                if error.code in CHANGED_DURING_READ_CODES:
+                    raise _changed_during_read() from error
+                continue
             if b"\0" in data:
                 addition = f"\nBinary file {raw} (untracked, {metadata.st_size} bytes)\n"
                 parts.append(addition)
@@ -1082,9 +1123,8 @@ class GitWorktreeManager(TaskWorkspaceManager):
             metadata = candidate.lstat()
             if not stat.S_ISREG(metadata.st_mode):
                 return 0
-            with candidate.open("rb") as handle:
-                data = handle.read(MAX_UNTRACKED_STAT_BYTES + 1)
-        except OSError:
+            data = read_untrusted_prefix(root, raw, max_bytes=MAX_UNTRACKED_STAT_BYTES)
+        except OSError:  # UntrustedFileError included
             return 0
         bounded = data[:MAX_UNTRACKED_STAT_BYTES]
         if b"\0" in bounded:
