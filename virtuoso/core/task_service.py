@@ -2805,7 +2805,7 @@ class CoordinationService:
                 on_run_started(run_id)
 
         execution_path = (
-            manager.workspace_path(workspace)  # pyright: ignore[reportAttributeAccessIssue]  # baseline: see quality report
+            manager.workspace_path(workspace)
             if workspace is not None and manager is not None
             else None
         )
@@ -3749,7 +3749,7 @@ class CoordinationService:
             )
             if bounded_diff.truncated:
                 raise InvalidReviewTransition("diff_byte_limit_exceeded_by_project_policy")
-            if governance.rules.validation.require_clean_diff and not manager.workspace_is_clean(project, workspace):  # pyright: ignore[reportAttributeAccessIssue]  # baseline: see quality report
+            if governance.rules.validation.require_clean_diff and not manager.workspace_is_clean(project, workspace):
                 raise InvalidReviewTransition("clean_diff_required_by_project_policy")
             current = manager.fingerprint_workspace(project, workspace)
             if current != validation.workspace_fingerprint:
