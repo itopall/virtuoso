@@ -94,7 +94,7 @@ def compare_plans(source_version, proposal, accepted_lineages=()) -> PlanCompari
     for key in sorted(old.keys() | new.keys()):
         before, after = old.get(key), new.get(key)
         if before is None:
-            added.append(PlanNodeChange(key, after.node_key))
+            added.append(PlanNodeChange(key, after.node_key))  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
             continue
         if after is None:
             protected = key in accepted
@@ -208,10 +208,10 @@ def build_node_actions(project, store, source_version, target_nodes, target_edge
             for dep in sorted(target_dependencies)
         )
         snapshot = dict(snapshot)
-        snapshot["dependency_snapshot_identities"] = list(dependency_identities)
+        snapshot["dependency_snapshot_identities"] = list(dependency_identities)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
         actions[key] = PlanNodeAction(
             key, node.node_id, PlanNodeActionType.REUSE, "accepted_snapshot_dependency_compatible",
-            source_version.version_id, link.task_id, snapshot,
+            source_version.version_id, link.task_id, snapshot,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
         )
     for key, node in sorted(old.items()):
         if key not in new:

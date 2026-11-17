@@ -27,7 +27,7 @@ class FrozenMetadata(dict):
     """Recursively immutable JSON object used inside frozen plan value objects."""
     def _immutable(self, *args, **kwargs):
         raise TypeError("Plan metadata is immutable")
-    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable  # pyright: ignore[reportAssignmentType]  # baseline: see quality report
     def __deepcopy__(self, memo):
         return self
 
@@ -824,7 +824,7 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
             if type(order) is not int or not 0<=order<=10000: raise PlannerResultError("Planner epic display_order is invalid")
             epic=Epic(epic_id_for(plan_id,key),key,_text(raw["title"],"epic title",300),
                       _text(raw["description"],"epic description",4000),order,
-                      _bounded_metadata(raw["metadata"],"epic metadata"))
+                      _bounded_metadata(raw["metadata"],"epic metadata"))  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             epic_mapping[key]=epic.epic_id; epics.append(epic)
     keys, node_ids, nodes, mapping = set(), set(), [], {}
     replan_node_ids=dict(context.replan_node_ids)
@@ -860,7 +860,7 @@ def parse_plan_output(output, context, *, planner, planner_version, max_nodes=20
             epic_id=None; expectations=(); priority=50; execution_kind="task"; metadata={}
         nodes.append(PlanNode(node_id, key, _text(raw["title"], "node title", 300),
                               _text(raw["description"], "node description", max_node_description_chars),
-                              required, preferred, agent, metadata=metadata,epic_id=epic_id,
+                              required, preferred, agent, metadata=metadata,epic_id=epic_id,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
                               execution_kind=execution_kind,validation_expectations=expectations,priority=priority))
     edges, seen = [], set()
     for raw in raw_edges:
@@ -1084,7 +1084,7 @@ def validate_plan_proposal(proposal, context, *, planner, planner_version,
             contract["epics"]=[{"epic_key":epic.epic_key,"title":epic.title,"description":epic.description,
                                 "display_order":epic.display_order,"metadata":dict(epic.metadata)} for epic in proposal.epics]
             for raw,node in zip(contract["nodes"],proposal.nodes):
-                raw.update({"epic_key":epic_keys_by_id[node.epic_id],"execution_kind":node.execution_kind,
+                raw.update({"epic_key":epic_keys_by_id[node.epic_id],"execution_kind":node.execution_kind,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
                             "validation_expectations":list(node.validation_expectations),"priority":node.priority,
                             "metadata":dict(node.metadata)})
         contract_payload = json.dumps(

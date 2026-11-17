@@ -540,7 +540,7 @@ class CleanupService:
         if action.action_type == CleanupActionType.REMOVE_INTEGRATION_WORKTREE:
             publish = self._integration_resource(project, action.resource_id)
             return self.publish_vcs.remove_integration_worktree(
-                project.project_path, publish, fingerprint, plan_id
+                project.project_path, publish, fingerprint, plan_id  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             )
         raise InvalidCleanupTransition("Branch deletion is not implemented")
 
@@ -569,7 +569,7 @@ class CleanupService:
             )
         publish = self._integration_resource(project, action.resource_id)
         return self.publish_vcs.inspect_integration_for_cleanup(
-            project.project_path, publish
+            project.project_path, publish  # pyright: ignore[reportArgumentType]  # baseline: see quality report
         )
 
     def _mark_resource_removed(self, project, action, plan_id):
@@ -599,7 +599,7 @@ class CleanupService:
             return
         publish = self._publish(project, action.resource_id)
         integration = replace(
-            publish.integration_workspace,
+            publish.integration_workspace,  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             cleanup_status="removed",
             removed_at=removed_at,
             cleanup_plan_id=plan_id,

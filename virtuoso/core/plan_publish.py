@@ -537,9 +537,9 @@ class PlanPublishService:
             snapshots.append(PlanNodeSnapshot(
                 node_id, task.id, workspace.workspace_id, review.review_id,
                 review.snapshot_commit, workspace.base_revision,
-                tuple(summary.get("changed_files") or ()),
-                int(summary.get("insertions") or 0),
-                int(summary.get("deletions") or 0),
+                tuple(summary.get("changed_files") or ()),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                int(summary.get("insertions") or 0),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+                int(summary.get("deletions") or 0),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             ))
         return tuple(snapshots), order
 

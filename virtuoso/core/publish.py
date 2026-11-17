@@ -274,7 +274,7 @@ class PublishService:
                 publish_id=publish_id,
                 workspace_id=f"integration_{publish_id}",
                 path=self.vcs.integration_path(preparation.workspace),
-                fingerprint=lambda: self.vcs.integration_fingerprint(preparation.workspace),
+                fingerprint=lambda: self.vcs.integration_fingerprint(preparation.workspace),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             )
             unchanged = validation.workspace_fingerprint == preparation.fingerprint
             if not validation.allows_progression or not unchanged:

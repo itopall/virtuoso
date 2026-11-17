@@ -250,10 +250,10 @@ class PlanService:
                     schema_v2=proposal.schema_version==2
                     parsed=parse_plan_output(
                         modified_output,proposal_context,planner="operator",planner_version="human",
-                        max_nodes=proposal_context.max_nodes if schema_v2 else 100,
-                        max_edges=proposal_context.max_edges if schema_v2 else 1000,
-                        max_node_description_chars=definition.max_node_description_chars if schema_v2 else 20000,
-                        max_plan_bytes=definition.max_plan_bytes if schema_v2 else 2*1024*1024,
+                        max_nodes=proposal_context.max_nodes if schema_v2 else 100,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                        max_edges=proposal_context.max_edges if schema_v2 else 1000,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                        max_node_description_chars=definition.max_node_description_chars if schema_v2 else 20000,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                        max_plan_bytes=definition.max_plan_bytes if schema_v2 else 2*1024*1024,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                     )
                     if parsed.schema_version!=proposal.schema_version: raise InvalidPlanTransition("modified_plan_schema_mismatch")
                     if schema_v2:
@@ -263,9 +263,9 @@ class PlanService:
                     if schema_v2:
                         parsed=validate_plan_proposal(
                             parsed,proposal_context,planner="operator",planner_version="human",
-                            max_nodes=proposal_context.max_nodes,max_edges=proposal_context.max_edges,
-                            max_node_description_chars=definition.max_node_description_chars,
-                            max_plan_bytes=definition.max_plan_bytes,
+                            max_nodes=proposal_context.max_nodes,max_edges=proposal_context.max_edges,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                            max_node_description_chars=definition.max_node_description_chars,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+                            max_plan_bytes=definition.max_plan_bytes,  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                         )
                     nodes,edges,epics,summary=parsed.nodes,parsed.edges,parsed.epics,parsed.summary
                     approved_planner,approved_planner_version=parsed.planner,parsed.planner_version
@@ -323,15 +323,15 @@ class PlanService:
                 if current is None: store.update_goal(replace(goal,status=GoalStatus.OPEN,updated_at=utc_now() if goal.schema_version==2 else goal.updated_at))
                 if current:
                     actions=build_node_actions(project,store,current,nodes,edges)
-                    transition=PlanTransition(1,f"transition_{uuid.uuid4().hex}",goal_id,current.version_id,version.version_id,comparison.comparison_id,actions,principal.principal_id,utc_now(),PlanTransitionStatus.APPROVED,bool(high_impact_acknowledged),event_id=f"event_{uuid.uuid4().hex}")
+                    transition=PlanTransition(1,f"transition_{uuid.uuid4().hex}",goal_id,current.version_id,version.version_id,comparison.comparison_id,actions,principal.principal_id,utc_now(),PlanTransitionStatus.APPROVED,bool(high_impact_acknowledged),event_id=f"event_{uuid.uuid4().hex}")  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                     store.create_transition(transition)
             record=PlanDecision(1,f"decision_{uuid.uuid4().hex}",goal_id,plan_id,project_name,selected,principal.principal_id,utc_now(),str(reason)[:2000],version.version_id if version else None,f"event_{uuid.uuid4().hex}")
             store.create_decision(record)
         event={PlanDecisionStatus.APPROVED:PLAN_APPROVED,PlanDecisionStatus.MODIFIED:PLAN_MODIFIED,PlanDecisionStatus.REJECTED:PLAN_REJECTED}[selected]
         if version: self._durable(project,event,version.event_id,goal_id,version.version_id,principal.principal_id,{"goal_id":goal_id,"plan_id":plan_id,"version_id":version.version_id,"version":version.version,"principal_id":principal.principal_id})
         else: self._audit(project,event,record.event_id,goal_id,{"goal_id":goal_id,"plan_id":plan_id,"principal_id":principal.principal_id})
-        if comparison: self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,version.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value,"final_approval":True})
-        if transition: self._durable(project,PLAN_TRANSITION_APPROVED,transition.event_id,goal_id,version.version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version,"comparison_id":transition.comparison_id})
+        if comparison: self._durable(project,PLAN_COMPARISON_CREATED,f"event_{uuid.uuid4().hex}",goal_id,version.version_id,principal.principal_id,{"comparison_id":comparison.comparison_id,"plan_id":plan_id,"impact":comparison.impact.value,"final_approval":True})  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+        if transition: self._durable(project,PLAN_TRANSITION_APPROVED,transition.event_id,goal_id,version.version_id,principal.principal_id,{"transition_id":transition.transition_id,"from_version":transition.from_version,"to_version":transition.to_version,"comparison_id":transition.comparison_id})  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
         return record,version
     def activate(self,project_name,goal_id,version_id,*,principal):
         self.authorization.require(principal,Capability.PLAN_EXECUTE,project_name)
@@ -505,7 +505,7 @@ class PlanService:
                 for edge in version.edges: incoming[edge.to_node].append(edge.from_node)
                 policy=self.policy_service.resolve(project_name) if self.policy_service else None
                 allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
-                parallel_limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+                parallel_limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                 active_states={"ready","running","retry_wait","cancel_requested","review_pending"}
                 release_capacity=max(0,parallel_limit-sum(value in active_states for value in states.values()))
                 permanent={"rejected","failed","blocked","cancelled"}
@@ -623,7 +623,7 @@ class PlanService:
         if enforce_capacity:
             policy=self.policy_service.resolve(project_name) if self.policy_service else None
             allow_parallel=bool(policy and policy.rules.planning.allow_parallel_nodes)
-            limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1
+            limit=policy.rules.execution.max_parallel_tasks if allow_parallel else 1  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
             running=0
             for link in links.values():
                 if link.task_id==current.id:

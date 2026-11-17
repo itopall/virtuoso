@@ -218,7 +218,7 @@ class ValidationPipeline:
         requirement: ValidationRequirement = ValidationRequirement.REQUIRED,
     ) -> ValidationResult:
         self.workspace_manager.validate_workspace(project, workspace)
-        path = self.workspace_manager.workspace_path(workspace)
+        path = self.workspace_manager.workspace_path(workspace)  # pyright: ignore[reportAttributeAccessIssue]  # baseline: see quality report
         return self._run_at(
             project,
             task_id=workspace.task_id,

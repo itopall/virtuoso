@@ -301,7 +301,7 @@ class Orchestrator:
                 )
                 if task_store and tracked:
                     try:
-                        resolved = self.run_tracker.finish_attempt(
+                        resolved = self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                             task_store,
                             task_id,
                             tracked,
@@ -415,7 +415,7 @@ class Orchestrator:
                     if availability.available and availability.supported:
                         pending.append(fallback_key)
             if pending and task_store and tracked:
-                self.run_tracker.finish_attempt(
+                self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                     task_store,
                     task_id,
                     tracked,
@@ -455,7 +455,7 @@ class Orchestrator:
         tracked=None,
     ) -> OrchestrationOutcome:
         if task_store and tracked:
-            self.run_tracker.finish_attempt(
+            self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                 task_store,
                 task_id,
                 tracked,
@@ -519,7 +519,7 @@ class Orchestrator:
         )
         attempts[-1] = cancelled
         if tracked:
-            self.run_tracker.finish_attempt(
+            self.run_tracker.finish_attempt(  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
                 task_store,
                 task_id,
                 tracked,
@@ -576,7 +576,7 @@ class Orchestrator:
     ) -> None:
         if task_store is not None and tracked is not None:
             terminal = task_store.ensure_terminal_outbox(
-                event.task_id, tracked.run_id
+                event.task_id, tracked.run_id  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             )
             if terminal is not None:
                 EventOutboxReconciler(

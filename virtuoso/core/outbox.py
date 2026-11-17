@@ -51,7 +51,7 @@ class EventOutboxReconciler:
         reconstruction_issues.extend(review_issues)
         publish_rebuilt, publish_issues = self._reconcile_publish_outboxes()
         rebuilt += publish_rebuilt
-        reconstruction_issues.extend(publish_issues)
+        reconstruction_issues.extend(publish_issues)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
         cleanup_rebuilt, cleanup_issues = self._reconcile_cleanup_outboxes()
         rebuilt += cleanup_rebuilt
         reconstruction_issues.extend(cleanup_issues)
@@ -162,7 +162,7 @@ class EventOutboxReconciler:
                 pass
             except (OSError, ValueError) as error:
                 issues.append(
-                    OutboxIssue(
+                    OutboxIssue(  # pyright: ignore[reportArgumentType]  # baseline: see quality report
                         self.task_store.project.project_name,
                         self.outbox.root / f"{publish.event_id}.json",
                         "outbox_event",

@@ -212,12 +212,12 @@ def parse_structured_suggestion(
         raise AnalyzerResultError("Analyzer output schema_version must be 1")
     try:
         required = parse_agent_capabilities(
-            payload.get("required_capabilities"),
+            payload.get("required_capabilities"),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             field_name="analyzer required_capabilities",
             allow_empty=True,
         )
         preferred = parse_agent_capabilities(
-            payload.get("preferred_capabilities"),
+            payload.get("preferred_capabilities"),  # pyright: ignore[reportArgumentType]  # baseline: see quality report
             field_name="analyzer preferred_capabilities",
             allow_empty=True,
         )

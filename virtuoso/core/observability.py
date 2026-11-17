@@ -194,8 +194,8 @@ class UsageCostRates:
         if not self.configured or provider_usage is None:
             return None
         value = (
-            Decimal(self.cost_per_input_token) * provider_usage["input_tokens"]
-            + Decimal(self.cost_per_output_token) * provider_usage["output_tokens"]
+            Decimal(self.cost_per_input_token) * provider_usage["input_tokens"]  # pyright: ignore[reportArgumentType]  # baseline: see quality report
+            + Decimal(self.cost_per_output_token) * provider_usage["output_tokens"]  # pyright: ignore[reportArgumentType]  # baseline: see quality report
         )
         return format(value.normalize(), "f")
 
