@@ -146,8 +146,11 @@ jobs:
 
       - name: Coverage gate (total, fail_under in .coveragerc)
         if: matrix.dont_write_bytecode == ''
+        shell: bash
         run: |
-          python -B -m coverage report --precision=2 | tail -n 1
+          # pipefail: the gate is coverage's exit status (fail_under), not grep's.
+          set -o pipefail
+          python -B -m coverage report --precision=2 | grep -E '^TOTAL'
           python -B -m coverage xml -o "$RUNNER_TEMP/coverage.xml"
           python -B -m coverage report --precision=2 --format=markdown >> "$GITHUB_STEP_SUMMARY"
 
