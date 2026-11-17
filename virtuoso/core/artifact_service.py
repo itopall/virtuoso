@@ -43,8 +43,9 @@ class ArtifactService:
         agent=source_agent or task.completed_by or task.agent
         if not agent: raise ArtifactTransitionError("artifact_source_agent_missing")
         if not internal:
-            self.authorization.require(principal,Capability.ARTIFACT_CREATE,project_name)  # pyright: ignore[reportArgumentType]  # baseline: see quality report
-            if principal.principal_type!=PrincipalType.AGENT or principal.principal_id!=f"agent:{agent}": raise ArtifactTransitionError("agent_can_create_only_own_artifact")  # pyright: ignore[reportOptionalMemberAccess]  # baseline: see quality report
+            if principal is None: raise ArtifactTransitionError("artifact_principal_required")
+            self.authorization.require(principal,Capability.ARTIFACT_CREATE,project_name)
+            if principal.principal_type!=PrincipalType.AGENT or principal.principal_id!=f"agent:{agent}": raise ArtifactTransitionError("agent_can_create_only_own_artifact")
         if task.status!=TaskStatus.SUCCEEDED or task.completed_by!=agent: raise ArtifactTransitionError("artifact_source_execution_not_successful")
         runs,run_issues=tasks.scan_runs(task_id)
         if run_issues: raise ArtifactTransitionError("artifact_source_run_corrupt")
