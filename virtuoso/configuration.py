@@ -132,6 +132,9 @@ class Settings:
     agent_proxy: Optional[str] = field(default=None, repr=False)
     agent_no_proxy: Optional[str] = None
     agent_credentials: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
+    # VIRTUOSO_AGENT_BOX: "required" runs agents only in a bubblewrap box
+    # (virtuoso/agent_box.py) and never without one; "off" runs them unboxed.
+    agent_box: str = "off"
     # One fresh home per agent execution (virtuoso/agent_home.py); allowlist
     # mode only. VIRTUOSO_AGENT_RUN_HOMES=off runs agents in HOME itself.
     agent_run_homes: bool = True
@@ -197,6 +200,7 @@ class Settings:
             "agent_environment_insecure": self.agent_environment_mode != "allowlist",
             "agent_environment_passthrough_count": len(self.agent_environment_passthrough),
             "agent_proxy_configured": self.agent_proxy is not None,
+            "agent_box": self.agent_box,
             "agent_run_homes": self.agent_run_homes_root is not None,
             # Names only, never values.
             "agent_credential_names": {
@@ -304,6 +308,10 @@ class Settings:
                 raise ConfigurationError(f"{name} requires VIRTUOSO_AGENT_ENV_MODE=allowlist and a value")
         if self.agent_home is not None and not Path(self.agent_home).is_absolute():
             raise ConfigurationError("VIRTUOSO_AGENT_HOME must be absolute")
+        if self.agent_box not in {"required", "off"}:
+            raise ConfigurationError("VIRTUOSO_AGENT_BOX must be required or off")
+        if self.agent_box == "required" and self.agent_environment_mode != "allowlist":
+            raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_ENV_MODE=allowlist")
         if self.web_bind not in {"tcp", "unix"}:
             raise ConfigurationError("VIRTUOSO_WEB_BIND must be tcp or unix")
         if self.web_bind == "unix":
@@ -471,6 +479,7 @@ class Settings:
             agent_proxy=values.get("VIRTUOSO_AGENT_PROXY"),
             agent_no_proxy=values.get("VIRTUOSO_AGENT_NO_PROXY"),
             agent_credentials=_agent_credentials(values),
+            agent_box=values.get("VIRTUOSO_AGENT_BOX", "off").strip().lower() or "off",
             agent_run_homes=_boolean(values.get("VIRTUOSO_AGENT_RUN_HOMES", "true")),
             allowed_remotes=tuple(
                 item.strip()
