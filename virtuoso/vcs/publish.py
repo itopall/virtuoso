@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from virtuoso.git_command import git_executable, run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 from virtuoso.storage.project_store import ProjectBoundaryError
+from virtuoso.storage.untrusted import UntrustedFileError, open_untrusted_file
 
 from .base import (
     IntegrationPreparation,
@@ -457,8 +459,26 @@ class GitPublishManager(PublishVCS):
                 raise ValueError("integration_workspace_invalid") from error
             digest.update(raw.encode("utf-8", errors="surrogateescape"))
             digest.update(b"\0")
-            if candidate.is_file():
-                digest.update(candidate.read_bytes())
+            # Through a descriptor, no link followed: a link is hashed as its
+            # target text, a regular file as the content that was checked.
+            try:
+                metadata = os.lstat(path / raw)
+            except OSError:
+                metadata = None
+            if metadata is not None and stat.S_ISLNK(metadata.st_mode):
+                try:
+                    digest.update(b"link:" + os.fsencode(os.readlink(path / raw)))
+                except OSError:
+                    digest.update(b"<unreadable>")
+            elif metadata is not None and stat.S_ISREG(metadata.st_mode):
+                try:
+                    handle = open_untrusted_file(path, raw)
+                except UntrustedFileError as error:
+                    digest.update(f"<unreadable:{error.code}>".encode("ascii"))
+                else:
+                    with handle:
+                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(chunk)
             digest.update(b"\0")
         return f"sha256:{digest.hexdigest()}"
 

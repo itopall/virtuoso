@@ -3,10 +3,21 @@
 import json
 import os
 import shutil
-import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
+
+from .untrusted import (
+    UNTRUSTED_HARDLINK,
+    UNTRUSTED_LINK,
+    UNTRUSTED_MISSING,
+    UNTRUSTED_NOT_REGULAR,
+    UNTRUSTED_OWNER,
+    UNTRUSTED_REPLACED,
+    UNTRUSTED_TOO_LARGE,
+    UntrustedFileError,
+    read_untrusted,
+)
 
 
 def sync_directory(directory: Path) -> None:
@@ -100,6 +111,16 @@ def atomic_copy_file(source: Path, destination: Path) -> bool:
         temporary_path.unlink(missing_ok=True)
 
 
+_CHANNEL_CODES = {
+    UNTRUSTED_LINK: "channel_file_symlink",
+    UNTRUSTED_NOT_REGULAR: "channel_file_not_regular",
+    UNTRUSTED_REPLACED: "channel_file_replaced",
+    UNTRUSTED_HARDLINK: "channel_file_hardlink",
+    UNTRUSTED_OWNER: "channel_file_owner",
+    UNTRUSTED_TOO_LARGE: "channel_file_too_large",
+}
+
+
 class UnsafeChannelFile(ValueError):
     """An agent-written channel file failed an ownership or file-type check."""
 
@@ -113,45 +134,17 @@ def read_agent_channel_file(
     non-regular files, a foreign owner and oversized content. The size limit is
     enforced on the bytes actually read, so growing the file after the check
     does not help. The file is never opened if lstat shows it is not regular, so
-    FIFOs and devices are not touched.
+    FIFOs and devices are not touched. The read itself is
+    ``virtuoso.storage.untrusted.read_untrusted`` (one reader for every file
+    an agent can write); this keeps the channel's own error codes.
     """
     path = Path(path)
     try:
-        before = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    if os.path.islink(path):
-        raise UnsafeChannelFile("channel_file_symlink")
-    if not stat.S_ISREG(before.st_mode):
-        raise UnsafeChannelFile("channel_file_not_regular")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        raise UnsafeChannelFile("channel_file_unopenable") from error
-    try:
-        current = os.fstat(fd)
-        if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
-            raise UnsafeChannelFile("channel_file_replaced")
-        if not stat.S_ISREG(current.st_mode):
-            raise UnsafeChannelFile("channel_file_not_regular")
-        if current.st_nlink != 1:
-            raise UnsafeChannelFile("channel_file_hardlink")
-        if current.st_uid != expected_uid:
-            raise UnsafeChannelFile("channel_file_owner")
-        chunks = []
-        remaining = max_bytes + 1
-        while remaining > 0:
-            chunk = os.read(fd, min(remaining, 65536))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        content = b"".join(chunks)
-        if len(content) > max_bytes:
-            raise UnsafeChannelFile("channel_file_too_large")
-        return content
-    finally:
-        os.close(fd)
+        return read_untrusted(
+            path.parent, path.name, max_bytes=max_bytes,
+            expected_uid=expected_uid, single_link=True,
+        )
+    except UntrustedFileError as error:
+        if error.code == UNTRUSTED_MISSING:
+            return None
+        raise UnsafeChannelFile(_CHANNEL_CODES.get(error.code, "channel_file_unopenable")) from error
