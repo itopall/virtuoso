@@ -189,6 +189,8 @@ jobs:
       PYTHONUNBUFFERED: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
+      VIRTUOSO_REQUIRE_BWRAP: '1'
+      VIRTUOSO_REQUIRE_SLIRP: '1'
       ANTHROPIC_API_KEY: ''
       OPENAI_API_KEY: ''
     steps:
@@ -203,6 +205,13 @@ jobs:
           python-version: '3.10.12'
           cache: pip
           cache-dependency-path: requirements-ci.txt
+
+      - name: Install runner system packages (libEGL for Qt, bubblewrap, slirp4netns)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 bubblewrap slirp4netns iproute2 util-linux
+          bwrap --version
+          slirp4netns --version
 
       - name: Install pinned dependencies
         run: python -m pip install --no-input -r requirements-ci.txt
