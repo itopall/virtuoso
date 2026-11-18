@@ -22,13 +22,16 @@ PATTERNS = (
     "test_worktree_execution.py",
     "test_pilot_deployment.py",
     "test_pilot_deploy_orchestrator.py",
+    "test_agent_run_homes.py",
+    "test_agent_spawn_environment.py",
+    "test_untrusted_files.py",
+    "test_worktree_reads_toctou.py",
+    "test_agent_channel_file.py",
     "test_git_hardening.py",
     "test_git_command_usage.py",
     "test_agent_box.py",
     "test_agent_network.py",
     "test_agent_box_runs.py",
-    "test_agent_run_homes.py",
-    "test_agent_spawn_environment.py",
 )
 
 

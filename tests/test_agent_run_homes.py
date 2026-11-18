@@ -280,5 +280,260 @@ class SettingsTests(unittest.TestCase):
         self.assertIsNone(policy.run_homes_root)
 
 
+class AgentHomeEdgeCoverageTests(RunHomeCase):
+    def test_relative_run_homes_root_rejected(self):
+        with self.assertRaises(ValueError):
+            AgentEnvironmentPolicy(run_homes_root="relative/path")
+
+    def test_claude_state_invalid_json(self):
+        from virtuoso.agent_home import _claude_state
+        state = json.loads(_claude_state(b"{not json", None).decode("utf-8"))
+        self.assertEqual(state, {"projects": {}})
+
+    def test_codex_config_no_workspace(self):
+        from virtuoso.agent_home import _codex_config
+        self.assertEqual(_codex_config(None, None), b"")
+
+    def test_parts_invalid(self):
+        from virtuoso.agent_home import _parts, AgentHomeError
+        for invalid in ("", "/abs", "a/../b", ".."):
+            with self.assertRaises(AgentHomeError):
+                _parts(invalid)
+
+    def test_walk_parent_missing_no_create(self):
+        from virtuoso.agent_home import _walk_parent, _open_root
+        root = _open_root(self.base, follow=True)
+        try:
+            self.assertIsNone(_walk_parent(root, ("nonexistent", "sub", "file"), create=False))
+        finally:
+            os.close(root)
+
+    def test_walk_parent_mkdir_error(self):
+        from virtuoso.agent_home import _walk_parent, _open_root
+        root = _open_root(self.base, follow=True)
+        try:
+            with mock.patch("os.mkdir", side_effect=OSError("mkdir failed")):
+                self.assertIsNone(_walk_parent(root, ("newdir", "file"), create=True))
+        finally:
+            os.close(root)
+
+    def test_read_home_file_open_oserror(self):
+        write(self.home / "somefile.txt", "content")
+        orig_open = os.open
+        def fake_open(*args, **kwargs):
+            if args and args[0] == "somefile.txt":
+                raise OSError("open failed")
+            return orig_open(*args, **kwargs)
+        with mock.patch("os.open", side_effect=fake_open):
+            self.assertIsNone(read_home_file(self.home, "somefile.txt", max_bytes=100))
+
+    def test_read_home_file_inode_mismatch(self):
+        write(self.home / "somefile.txt", "content")
+        orig_fstat = os.fstat
+        def fake_fstat(fd):
+            res = orig_fstat(fd)
+            return os.stat_result((res.st_mode, res.st_ino + 1, res.st_dev, res.st_nlink,
+                                   res.st_uid, res.st_gid, res.st_size, res.st_atime,
+                                   res.st_mtime, res.st_ctime))
+        with mock.patch("os.fstat", side_effect=fake_fstat):
+            self.assertIsNone(read_home_file(self.home, "somefile.txt", max_bytes=100))
+
+    def test_read_home_file_read_oserror(self):
+        write(self.home / "somefile.txt", "content")
+        with mock.patch("os.read", side_effect=OSError("read failed")):
+            self.assertIsNone(read_home_file(self.home, "somefile.txt", max_bytes=100))
+
+    def test_write_home_file_no_parent(self):
+        from virtuoso.agent_home import write_home_file
+        self.assertFalse(write_home_file(self.home, "missing_dir/file.txt", b"x", create_dirs=False))
+
+    def test_write_home_file_exception_cleanup(self):
+        from virtuoso.agent_home import write_home_file
+        with mock.patch("os.replace", side_effect=RuntimeError("replace failed")):
+            with mock.patch("os.unlink", side_effect=OSError("unlink failed")):
+                with self.assertRaises(RuntimeError):
+                    write_home_file(self.home, "clean_me.txt", b"content")
+
+    def test_open_wrong_owner_runs_root(self):
+        from virtuoso.agent_home import AgentHomeError
+        orig_lstat = os.lstat
+        def fake_lstat(path, *args, **kwargs):
+            res = orig_lstat(path, *args, **kwargs)
+            return os.stat_result((res.st_mode, res.st_ino, res.st_dev, res.st_nlink,
+                                   os.geteuid() + 1, res.st_gid, res.st_size, res.st_atime,
+                                   res.st_mtime, res.st_ctime))
+        with mock.patch("os.lstat", side_effect=fake_lstat):
+            with self.assertRaises(AgentHomeError):
+                RunHome.open(self.runs, CLAUDE, self.environment)
+
+    def test_open_lock_open_oserror(self):
+        from virtuoso.agent_home import AgentHomeError
+        orig_open = os.open
+        def fake_open(path, *args, **kwargs):
+            if isinstance(path, str) and "/runs/claude-" in path and path.endswith(".lock"):
+                raise OSError("run lock open failed")
+            return orig_open(path, *args, **kwargs)
+        with mock.patch("os.open", side_effect=fake_open):
+            with self.assertRaises(AgentHomeError) as caught:
+                RunHome.open(self.runs, CLAUDE, self.environment)
+            self.assertIn("cannot prepare a run home", str(caught.exception))
+
+    def test_copy_tree_root_error(self):
+        from virtuoso.agent_home import _copy_tree
+        with mock.patch("virtuoso.agent_home._open_root", side_effect=OSError("open root failed")):
+            _copy_tree(self.home, "tree", self.workspace)
+
+    def test_copy_tree_missing_parent(self):
+        from virtuoso.agent_home import _copy_tree
+        _copy_tree(self.home, "nonexistent/dir", self.workspace)
+
+    def test_copy_tree_stat_error(self):
+        from virtuoso.agent_home import _copy_tree
+        source = self.home / "mytree"
+        write(source / "file1", "a")
+        orig_stat = os.stat
+        def fake_stat(*args, **kwargs):
+            if args and args[0] == "file1":
+                raise OSError("stat failed")
+            return orig_stat(*args, **kwargs)
+        with mock.patch("os.stat", side_effect=fake_stat):
+            _copy_tree(self.home, "mytree", self.workspace)
+
+    def test_copy_tree_exceeds_max_bytes(self):
+        from virtuoso.agent_home import _copy_tree, AgentHomeError
+        source = self.home / "bigtree"
+        write(source / "bigfile", "x" * 100)
+        with mock.patch("virtuoso.agent_home.MAX_KEPT_TREE_BYTES", 10):
+            with self.assertRaises(AgentHomeError):
+                _copy_tree(self.home, "bigtree", self.workspace)
+
+    def test_copy_tree_open_error(self):
+        from virtuoso.agent_home import _copy_tree
+        source = self.home / "mytree"
+        write(source / "file1", "a")
+        orig_open = os.open
+        def fake_open(*args, **kwargs):
+            if args and args[0] == "file1":
+                raise OSError("open failed")
+            return orig_open(*args, **kwargs)
+        with mock.patch("os.open", side_effect=fake_open):
+            _copy_tree(self.home, "mytree", self.workspace)
+
+    def test_flock_errors(self):
+        from virtuoso.agent_home import _flock
+        lock_file = self.base / "test.lock"
+        fd1 = _flock(lock_file)
+        self.assertIsNotNone(fd1)
+        fd2 = _flock(lock_file, blocking=False)
+        self.assertIsNone(fd2)
+        os.close(fd1)
+        with mock.patch("fcntl.flock", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                _flock(lock_file)
+
+    def test_remove_tree(self):
+        from virtuoso.agent_home import _remove_tree
+        _remove_tree(self.base / "nonexistent")
+        file_path = write(self.base / "simple.txt", "hi")
+        with mock.patch("os.unlink", side_effect=OSError("cannot unlink")):
+            _remove_tree(file_path)
+
+    def test_write_back_oserror(self):
+        from virtuoso.agent_home import _write_back
+        run = self.base / "fake_run"
+        write(run / ".claude/.credentials.json", {"claudeAiOauth": {"accessToken": "newer"}})
+        started = {".claude/.credentials.json": "initial_digest"}
+        with mock.patch("virtuoso.agent_home.write_home_file", side_effect=OSError("write failed")):
+            written = _write_back(run, CLAUDE, self.environment, started)
+            self.assertEqual(written, [])
+
+    def test_open_missing_home(self):
+        from virtuoso.agent_home import AgentHomeError
+        with self.assertRaises(AgentHomeError) as caught:
+            RunHome.open(self.runs, CLAUDE, {})
+        self.assertIn("has no HOME", str(caught.exception))
+
+    def test_open_wrong_runs_root(self):
+        from virtuoso.agent_home import AgentHomeError
+        blocker = write(self.base / "runs_file", "x")
+        with self.assertRaises(AgentHomeError):
+            RunHome.open(blocker, CLAUDE, self.environment)
+
+    def test_open_oserror_wrapping(self):
+        from virtuoso.agent_home import AgentHomeError
+        with mock.patch("pathlib.Path.mkdir", side_effect=PermissionError("permission denied")):
+            with self.assertRaises(AgentHomeError) as caught:
+                RunHome.open(self.runs / "subdir", CLAUDE, self.environment)
+            self.assertIn("cannot prepare the run homes root", str(caught.exception))
+
+    def test_open_failure_cleanup(self):
+        with mock.patch("virtuoso.agent_home.write_home_file", side_effect=RuntimeError("write failed")):
+            with self.assertRaises(RuntimeError):
+                self.open()
+
+    def test_finish_idempotent(self):
+        run = self.open()
+        run.finish()
+        res2 = run.finish()
+        self.assertEqual(res2, [])
+
+    def test_finish_lock_already_unlinked(self):
+        run = self.open()
+        os.unlink(run._run_lock)
+        run.finish()
+
+    def test_clean_stale_runs_no_runs_dir(self):
+        from virtuoso.agent_home import clean_stale_runs
+        self.assertEqual(clean_stale_runs(self.base / "no_such_dir", CLAUDE, self.environment), [])
+
+    def test_clean_stale_runs_different_prefix(self):
+        from virtuoso.agent_home import clean_stale_runs
+        runs_dir = self.runs / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        write(runs_dir / "other-12345", "data")
+        self.assertEqual(clean_stale_runs(self.runs, CLAUDE, self.environment), [])
+
+    def test_clean_stale_runs_orphan_lock(self):
+        from virtuoso.agent_home import clean_stale_runs
+        runs_dir = self.runs / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        orphan_lock = runs_dir / "claude-orphan.lock"
+        write(orphan_lock, "{}")
+        with mock.patch("os.unlink", side_effect=OSError("unlink error")):
+            clean_stale_runs(self.runs, CLAUDE, self.environment)
+        clean_stale_runs(self.runs, CLAUDE, self.environment)
+        self.assertFalse(orphan_lock.exists())
+
+    def test_clean_stale_runs_corrupt_lock_content(self):
+        from virtuoso.agent_home import clean_stale_runs
+        runs_dir = self.runs / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = runs_dir / "claude-corrupt"
+        run_dir.mkdir()
+        lock_file = runs_dir / "claude-corrupt.lock"
+        write(lock_file, "not json")
+        removed = clean_stale_runs(self.runs, CLAUDE, self.environment)
+        self.assertIn("claude-corrupt", removed)
+        self.assertFalse(run_dir.exists())
+
+    def test_clean_stale_runs_lock_unlinked(self):
+        from virtuoso.agent_home import clean_stale_runs
+        runs_dir = self.runs / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = runs_dir / "claude-nolock"
+        run_dir.mkdir()
+        removed = clean_stale_runs(self.runs, CLAUDE, self.environment)
+        self.assertIn("claude-nolock", removed)
+
+    def test_clean_stale_runs_oserror(self):
+        from virtuoso.agent_home import clean_stale_runs
+        runs_dir = self.runs / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = runs_dir / "claude-error"
+        run_dir.mkdir()
+        with mock.patch("virtuoso.agent_home._remove_tree", side_effect=OSError("busy")):
+            clean_stale_runs(self.runs, CLAUDE, self.environment)
+
+
 if __name__ == "__main__":
     unittest.main()

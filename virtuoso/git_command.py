@@ -27,18 +27,18 @@ What a git started here never does, whatever the repository says:
 * use a transport outside the allowlist (default ``https`` and ``ssh``; a
   caller that needs a local path passes ``file``; ``ext`` never), and that
   binds the fetches git starts on its own too;
-* run in a repository whose config uses ``include``/``includeIf`` or is a
-  symlink: ``run_git`` refuses it (fail closed) before git starts.
+* run in a repository whose config uses ``include``/``includeIf``,
+  defines a filter/merge/diff command driver or is a symlink: ``run_git``
+  refuses it (fail closed) before git starts.
 
 The settings travel as ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` (git
 >= 2.31; ``GIT_CONFIG_GLOBAL`` needs 2.32), which git treats like ``-c`` on
 the command line: a repository's own config cannot override them, and git
 passes them to every git it starts.
 
-Not closed here (ADR 0029): filter and merge drivers defined in the
-repository's config, and a config changed between the include check and the
-git run. The agent box keeps an agent from writing the project's shared
-``.git`` config.
+Not closed here (ADR 0029): a config changed between the include check
+and the git run. The agent box keeps an agent from writing the project's
+shared ``.git`` config.
 """
 
 import atexit
@@ -356,6 +356,16 @@ def _config_problem(path: Path, executable: str) -> Optional[str]:
             if name.startswith("include.") or name.startswith("includeif."):
                 problem = "git_config_include"
                 break
+            parts = name.split(".")
+            if len(parts) >= 3:
+                section, action = parts[0], parts[-1]
+                if (
+                    (section == "filter" and action in ("clean", "smudge", "process"))
+                    or (section == "merge" and action == "driver")
+                    or (section == "diff" and action == "command")
+                ):
+                    problem = "git_config_command"
+                    break
     with _config_cache_lock:
         if len(_config_cache) > 4096:
             _config_cache.clear()
