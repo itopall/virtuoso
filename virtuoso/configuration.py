@@ -312,6 +312,8 @@ class Settings:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX must be required or off")
         if self.agent_box == "required" and self.agent_environment_mode != "allowlist":
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_ENV_MODE=allowlist")
+        if self.agent_box == "required" and not self.agent_run_homes:
+            raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_RUN_HOMES=on")
         if self.web_bind not in {"tcp", "unix"}:
             raise ConfigurationError("VIRTUOSO_WEB_BIND must be tcp or unix")
         if self.web_bind == "unix":

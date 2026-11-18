@@ -9,9 +9,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from .core.models import ExecutionResult
+
+
+# (argv, **popen_options) -> (process, cleanup); see ProcessRunner.run.
+Launcher = Callable[..., Tuple[subprocess.Popen, Callable[[], None]]]
 
 
 def _utc_now() -> str:
@@ -42,7 +46,12 @@ class ProcessRunner:
         control: Optional[ProcessControl] = None,
         max_stdout_bytes: Optional[int] = None,
         max_stderr_bytes: Optional[int] = None,
+        launcher: Optional[Launcher] = None,
     ) -> ExecutionResult:
+        """Run ``argv``. ``launcher(argv, **popen_options)`` starts it instead
+        of Popen and returns ``(process, cleanup)``; cleanup runs once the
+        process is done, whatever the outcome (the agent box: its network).
+        A launcher may raise to refuse the start; that propagates."""
         for name, limit in (
             ("max_stdout_bytes", max_stdout_bytes),
             ("max_stderr_bytes", max_stderr_bytes),
@@ -59,16 +68,20 @@ class ProcessRunner:
         if environment:
             env.update(environment)
         process = None
+        cleanup: Optional[Callable[[], None]] = None
+        popen_options = dict(
+            cwd=Path(cwd).resolve() if cwd else None,
+            env=env,
+            shell=False,
+            start_new_session=os.name == "posix",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
-            process = subprocess.Popen(
-                list(argv),
-                cwd=Path(cwd).resolve() if cwd else None,
-                env=env,
-                shell=False,
-                start_new_session=os.name == "posix",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            if launcher is None:
+                process = subprocess.Popen(list(argv), **popen_options)
+            else:
+                process, cleanup = launcher(list(argv), **popen_options)
             capture = _BoundedCapture(
                 process,
                 max_stdout_bytes=max_stdout_bytes,
@@ -227,6 +240,9 @@ class ProcessRunner:
                 finished_at=_utc_now(),
                 duration_seconds=monotonic() - started,
             )
+        finally:
+            if cleanup is not None:
+                cleanup()
 def _terminate(process: subprocess.Popen, grace_seconds: float) -> tuple[str, str]:
     """Backward-compatible helper retained for external imports."""
     _stop_process(process, grace_seconds)

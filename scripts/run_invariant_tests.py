@@ -31,6 +31,7 @@ PATTERNS = (
     "test_git_command_usage.py",
     "test_agent_box.py",
     "test_agent_network.py",
+    "test_agent_box_runs.py",
 )
 
 

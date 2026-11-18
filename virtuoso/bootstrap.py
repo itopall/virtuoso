@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from .agent_box import AgentBoxPolicy
 from .agents.environment import agent_process_runner
 from .agents.policy import load_compatible_agent_registry
 from .agents.registry import default_agent_config_path
@@ -207,4 +208,5 @@ def _with_agent_environment(registry, settings: Settings):
         )
     registry.use_environment_policy(policy)
     registry.use_process_runner(agent_process_runner(policy))
+    registry.use_box_policy(AgentBoxPolicy.from_settings(settings))
     return registry
