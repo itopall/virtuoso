@@ -132,6 +132,15 @@ class Settings:
     agent_proxy: Optional[str] = field(default=None, repr=False)
     agent_no_proxy: Optional[str] = None
     agent_credentials: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
+    # One fresh home per agent execution (virtuoso/agent_home.py); allowlist
+    # mode only. VIRTUOSO_AGENT_RUN_HOMES=off runs agents in HOME itself.
+    agent_run_homes: bool = True
+
+    @property
+    def agent_run_homes_root(self) -> Optional[Path]:
+        if not self.agent_run_homes or self.agent_environment_mode != "allowlist":
+            return None
+        return self.projects_root / ".virtuoso" / "agent-homes"
 
     def agent_environment_policy(self):
         from virtuoso.agents.environment import AgentEnvironmentPolicy
@@ -144,6 +153,9 @@ class Settings:
             proxy=self.agent_proxy,
             no_proxy=self.agent_no_proxy,
             credentials=self.agent_credentials,
+            run_homes_root=(
+                str(self.agent_run_homes_root) if self.agent_run_homes_root is not None else None
+            ),
         )
 
     @property
@@ -185,6 +197,7 @@ class Settings:
             "agent_environment_insecure": self.agent_environment_mode != "allowlist",
             "agent_environment_passthrough_count": len(self.agent_environment_passthrough),
             "agent_proxy_configured": self.agent_proxy is not None,
+            "agent_run_homes": self.agent_run_homes_root is not None,
             # Names only, never values.
             "agent_credential_names": {
                 kind: list(names) for kind, names in self.agent_credentials
@@ -458,6 +471,7 @@ class Settings:
             agent_proxy=values.get("VIRTUOSO_AGENT_PROXY"),
             agent_no_proxy=values.get("VIRTUOSO_AGENT_NO_PROXY"),
             agent_credentials=_agent_credentials(values),
+            agent_run_homes=_boolean(values.get("VIRTUOSO_AGENT_RUN_HOMES", "true")),
             allowed_remotes=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_ALLOWED_REMOTES", "").split(",")

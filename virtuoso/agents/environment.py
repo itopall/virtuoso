@@ -185,6 +185,9 @@ class AgentEnvironmentPolicy:
     proxy: Optional[str] = field(default=None, repr=False)
     no_proxy: Optional[str] = None
     credentials: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
+    # Where agent CLIs get one fresh home per execution (virtuoso.agent_home);
+    # None runs them in HOME itself.
+    run_homes_root: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.mode == "inherit":
@@ -199,6 +202,7 @@ class AgentEnvironmentPolicy:
         if not self.controlled and (
             self.passthrough or self.path is not None or self.home is not None
             or self.proxy is not None or self.no_proxy is not None or self.credentials
+            or self.run_homes_root is not None
         ):
             raise ValueError(
                 f"Agent environment settings require mode '{ALLOWLIST_MODE}'"
@@ -207,6 +211,8 @@ class AgentEnvironmentPolicy:
             raise ValueError("Agent PATH override must not be empty")
         if self.home is not None and not os.path.isabs(self.home):
             raise ValueError("Agent HOME override must be absolute")
+        if self.run_homes_root is not None and not os.path.isabs(self.run_homes_root):
+            raise ValueError("Agent run homes root must be absolute")
         if self.proxy is not None and not _PROXY_URL.match(self.proxy):
             # Do not echo the value: a proxy URL may embed credentials.
             raise ValueError("Agent proxy must be an http(s) URL without whitespace")

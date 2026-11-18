@@ -15,6 +15,7 @@ from .environment import AgentEnvironmentError
 class AntigravityAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "antigravity:exact-cwd+sandbox+mode"
+    home_profile = "agy"
 
     _supported_version = re.compile(r"^1\.1\.12$")
     _help_contract = (

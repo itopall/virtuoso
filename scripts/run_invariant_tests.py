@@ -22,6 +22,8 @@ PATTERNS = (
     "test_worktree_execution.py",
     "test_pilot_deployment.py",
     "test_pilot_deploy_orchestrator.py",
+    "test_agent_run_homes.py",
+    "test_agent_spawn_environment.py",
     "test_untrusted_files.py",
     "test_worktree_reads_toctou.py",
     "test_agent_channel_file.py",
