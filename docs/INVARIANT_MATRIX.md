@@ -29,3 +29,14 @@ operator-facing map. The curated runner validates these references with
 Each row has at least one named positive and negative test reference in the
 code-backed record. Several tests intentionally cover both the allowed path and
 the forbidden transition in one scenario.
+
+## Agent Box containment invariants
+
+> [!WARNING]
+> **VIRTUOSO_AGENT_BOX=off → ajan dosya sistemi ve ağ izolasyonu yok**
+
+| ID | Invariant | Enforced at | Positive / negative evidence | Failure mode |
+|---|---|---|---|---|
+| INV-BOX-001 | Agent cannot view other projects, daemon state, or host home | `AgentBoxPolicy`, `bwrap_argv`, bubblewrap bind mounts | `test_agent_box_runs.py::RealBoxedAgentTests.test_the_agent_sees_only_its_workspace_and_run_home`, `test_agent_box.py::RealBoxTests.test_only_the_workspace_and_home_are_visible` | Filesystem access denied (`DENIED:OSError`); hidden from mount namespace |
+| INV-BOX-002 | Virtuoso git never executes repository hooks or drivers | `git_command.py`, `AgentBoxPolicy.box_for`, `GitWorktreeManager.snapshot_workspace` | `test_git_hardening.py::GitHardeningTests.test_git_invocation_ignores_user_and_system_config`, `test_agent_box_git.py::RealGitInTheBoxTests.test_the_agent_stages_but_moves_no_ref_and_leaves_no_object`, `test_agent_box_git.py::RealGitInTheBoxTests.test_virtuoso_snapshot_rehashes_what_the_agent_staged` | Git hooks/drivers ignored via `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`; staged files re-hashed by clean Git |
+| INV-BOX-003 | If the box cannot be built, the agent does not run (fail-closed, no fallback) | `BaseAgentAdapter._run`, `BoxedProcessRunner.run`, `start_boxed` | `test_agent_box_runs.py::BoxedSpawnUnitTests.test_required_but_unavailable_starts_nothing_and_cleans_up`, `test_agent_box_tools.py::BoxedRunnerUnitTests.test_required_but_unavailable_runs_nothing`, `test_agent_network.py::StartBoxedTests.test_a_network_that_cannot_attach_kills_the_box_before_the_command` | Fail-closed (`agent_box_unavailable`); no process started; zero unboxed fallback |
