@@ -205,10 +205,16 @@ class ValidationPipeline:
         profile: ValidationProfile,
         workspace_manager: TaskWorkspaceManager,
         process_runner: Optional[ProcessRunner] = None,
+        check_runner: Optional[ProcessRunner] = None,
     ) -> None:
         self.profile = profile
         self.workspace_manager = workspace_manager
+        # Virtuoso's own git runs through process_runner; the configured
+        # check commands (code an agent wrote may run in them) through
+        # check_runner, the agent box runner when the coordination service
+        # sets one.
         self.process_runner = process_runner or ProcessRunner()
+        self.check_runner = check_runner
 
     def run(
         self,
@@ -302,7 +308,7 @@ class ValidationPipeline:
         required_failed = False
         errors = False
         for check in self.profile.checks:
-            result = self.process_runner.run(
+            result = (self.check_runner or self.process_runner).run(
                 check.command,
                 actor=f"validation:{check.name}",
                 cwd=path,

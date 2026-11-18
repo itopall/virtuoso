@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple, Type
 
 from virtuoso.core.analyzer import TaskRequirementAnalyzer
+from virtuoso.process import construct_with_runner
 
 
 ANALYZER_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -29,6 +30,10 @@ class AnalyzerDefinition:
 
 
 class AnalyzerRegistry:
+    def use_process_runner(self, runner) -> None:
+        """Run CLI adapters created from now on through ``runner``."""
+        self._process_runner = runner
+
     def __init__(
         self,
         definitions: Iterable[AnalyzerDefinition] = (),
@@ -102,7 +107,7 @@ class AnalyzerRegistry:
             raise AnalyzerConfigError(f"Analyzer is unavailable: {key}")
         if key not in self._instances:
             adapter = _load_adapter(definition.adapter_path)
-            self._instances[key] = adapter(definition)
+            self._instances[key] = construct_with_runner(adapter, definition, getattr(self, "_process_runner", None))
         return self._instances[key]
 
     def register_instance(

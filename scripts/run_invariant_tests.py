@@ -32,6 +32,8 @@ PATTERNS = (
     "test_agent_box.py",
     "test_agent_network.py",
     "test_agent_box_runs.py",
+    "test_agent_box_tools.py",
+    "test_agent_box_git.py",
 )
 
 

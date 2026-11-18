@@ -254,6 +254,7 @@ class PlanPublishService:
             ValidationProfile.from_file(source, payload["profile"].strip()),
             self.validation_pipeline.workspace_manager,
             self.validation_pipeline.process_runner,
+            check_runner=self.validation_pipeline.check_runner,
         )
 
     def create_publish_proposal(self, project_name, goal_id, integration_id, *, principal):

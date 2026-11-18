@@ -22,6 +22,8 @@ from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
 from virtuoso.critics.registry import CriticRegistry
+from virtuoso.agent_box import unboxed
+from virtuoso.boxed_runner import BoxedProcessRunner
 from virtuoso.git_command import run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.scripts.registry import ScriptRegistry
@@ -497,9 +499,28 @@ class CoordinationService:
         )
         self.planner_registry = planner_registry or PlannerRegistry()
         self.critic_registry = critic_registry or CriticRegistry()
+        # VIRTUOSO_AGENT_BOX: what the agent registry runs agents under also
+        # binds every other command an agent can influence
+        # (virtuoso/boxed_runner.py).
+        self.agent_box = getattr(agent_registry, "box_policy", None) or unboxed()
+        environment_policy = getattr(agent_registry, "environment_policy", None)
+        # Advisory CLIs run a model: read-only, no workspace but the
+        # critic's project (its cwd, read-only).
+        for registry, workspace in (
+            (self.analyzer_registry, None), (self.reviewer_registry, None),
+            (self.planner_registry, None), (self.critic_registry, "cwd"),
+        ):
+            registry.use_process_runner(
+                BoxedProcessRunner(self.agent_box, environment_policy, workspace=workspace)
+            )
         self.script_registry = ScriptRegistry(plugin_roots)
         self.script_registry.discover()
-        self.script_runner = ScriptRunner()
+        # Plugin scripts: the task workspace writable, the canonical project
+        # read-only.
+        self.script_runner = ScriptRunner(BoxedProcessRunner(
+            self.agent_box, environment_policy,
+            writable=lambda path: path is not None and self._is_task_workspace(path),
+        ))
         self.vcs = vcs
         self._snapshot_ignored: Dict[Path, bool] = {}
         self._snapshot_ignored_warned = False
@@ -518,6 +539,11 @@ class CoordinationService:
             raise ValueError("Worktree mode requires a workspace manager")
         self.workspace_mode = workspace_mode
         self.workspace_manager = workspace_manager
+        if validation_pipeline is not None and validation_pipeline.check_runner is None:
+            # Check commands run in the task worktree's box, writable.
+            validation_pipeline.check_runner = BoxedProcessRunner(
+                self.agent_box, environment_policy, writable=True,
+            )
         self.validation_pipeline = validation_pipeline
         if review_mode != "operator":
             raise ValueError("Only operator review mode is currently supported")
@@ -3093,6 +3119,17 @@ class CoordinationService:
         finally:
             try:manifest_path.unlink(missing_ok=True)
             except OSError as error:self.runtime.record_issue(project=project.project_name,path=str(manifest_path),record_type="delegation_manifest_cleanup",error=str(error))
+
+    def _is_task_workspace(self, path) -> bool:
+        """``path`` lies in a task worktree (not the canonical project)."""
+        root = getattr(self.workspace_manager, "worktree_root", None)
+        if root is None:
+            return False
+        try:
+            Path(os.path.realpath(path)).relative_to(Path(os.path.realpath(root)))
+        except ValueError:
+            return False
+        return True
 
     @staticmethod
     def _not_runnable_outcome(

@@ -215,6 +215,12 @@ class AgentRegistry:
         self._box_policy = policy
 
     @property
+    def box_policy(self):
+        from virtuoso.agent_box import unboxed
+
+        return self._box_policy or unboxed()
+
+    @property
     def environment_policy(self) -> AgentEnvironmentPolicy:
         return self._environment_policy or AgentEnvironmentPolicy()
 

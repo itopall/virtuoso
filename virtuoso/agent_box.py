@@ -96,6 +96,12 @@ class BoxSpec:
     # read-only where the box's /etc/resolv.conf leads (the slirp network's
     # DNS; virtuoso/agent_network.py writes it).
     resolv_conf: Optional[Tuple[Path, Path]] = None
+    # Directories made inside the box's own /tmp (a private Git object
+    # directory); nothing of them reaches the host.
+    box_dirs: Tuple[str, ...] = ()
+    # Variables bwrap sets inside the box (--setenv) after the caller's
+    # environment: the box's own Git object directory.
+    box_environment: Tuple[Tuple[str, str], ...] = ()
 
 
 def host_system_layout(paths: Sequence[str] = SYSTEM_PATHS) -> Tuple[SystemEntry, ...]:
@@ -201,8 +207,12 @@ def bwrap_argv(
         if not any(_within(target, system) for system in system_paths):
             command += ["--dir", str(target.parent)]
         command += ["--ro-bind", str(source), str(target)]
-    if spec.home is None:
-        command += ["--dir", EPHEMERAL_HOME]
+    for directory in ((EPHEMERAL_HOME,) if spec.home is None else ()) + tuple(spec.box_dirs):
+        if Path("/tmp") not in _absolute(directory).parents:
+            raise BoxSpecError(f"box directories live in the box's /tmp: {directory}")
+        command += ["--dir", str(_absolute(directory))]
+    for name, value in spec.box_environment:
+        command += ["--setenv", name, value]
     for kind, path in _mounts(spec):
         command += ["--ro-bind" if kind == READ_ONLY else "--bind", str(path), str(path)]
     home = EPHEMERAL_HOME if spec.home is None else str(_absolute(spec.home))
@@ -340,11 +350,18 @@ class AgentBoxPolicy:
     def box_for(
         self,
         executable: Optional[str],
-        workspace: Path,
+        workspace: Optional[Path],
         *,
         read_only: bool,
         home: Optional[Path] = None,
+        extra_read_only: Sequence[Path] = (),
+        git_writable: bool = False,
     ) -> Optional[BoxSpec]:
+        """``workspace`` is bound (writable unless ``read_only``) and is the
+        working directory; without one (an advisory CLI that gets all its
+        input in its prompt) only the home is there. In a linked task
+        worktree git works in the box (``worktree_git_binds``); only
+        ``git_writable`` (an agent run) may write the worktree's index."""
         if not self.required:
             return None
         availability = self.probe(self.network)
@@ -353,23 +370,39 @@ class AgentBoxPolicy:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             raise AgentBoxUnavailable("bwrap is not installed")
-        workspace = Path(os.path.realpath(workspace))
-        workspace_binds = (workspace,) + git_metadata_binds(workspace)
+        git = GitBinds()
+        if workspace is None:
+            workspace_binds: Tuple[Path, ...] = ()
+        else:
+            workspace = Path(os.path.realpath(workspace))
+            workspace_binds = (workspace,) + git_metadata_binds(workspace)
+            dotgit = workspace / ".git"
+            if dotgit.is_file() and not dotgit.is_symlink() and self.projects_root is not None:
+                git = worktree_git_binds(
+                    workspace, Path(self.projects_root), writable=git_writable and not read_only,
+                )
         protected = ()
         if self.control_socket is not None:
             protected = (Path(self.control_socket).parent,)
         sealed = (Path(os.path.realpath(self.projects_root)),) if self.projects_root else ()
-        openings = (workspace, *(() if home is None else (Path(os.path.realpath(home)),)))
+        extra = tuple(Path(os.path.realpath(path)) for path in extra_read_only)
+        openings = (
+            *workspace_binds[:1], *(() if home is None else (Path(os.path.realpath(home)),)),
+            *git.read_only, *git.writable, *extra,
+        )
         try:
             spec = BoxSpec(
                 home=None if home is None else Path(os.path.realpath(home)),
-                writable=() if read_only else (workspace,),
+                writable=(() if read_only or workspace is None else (workspace,)) + git.writable,
                 read_only=(workspace_binds if read_only else workspace_binds[1:])
+                + git.read_only + extra
                 + toolchain_paths(
                     shutil.which(executable) if executable else None, self.host_home,
                     node=shutil.which("node"),
                 ),
                 workdir=workspace,
+                box_dirs=git.box_dirs,
+                box_environment=git.environment,
                 network=self.network,
                 protected=protected,
                 sealed=sealed,
@@ -384,6 +417,83 @@ class AgentBoxPolicy:
         except BoxSpecError as error:
             raise AgentBoxUnavailable(str(error)) from error
         return spec
+
+
+# The agent's own Git objects (``git add`` in the box) go here, inside the
+# box; the common objects stay read-only as an alternate. Virtuoso never
+# reads them: its snapshot hashes every file it commits again from the
+# worktree (GitWorktreeManager.snapshot_workspace, ``add --renormalize``).
+BOX_GIT_OBJECTS = "/tmp/git-objects"
+# Admin directory files bound read-only over a writable admin directory: git
+# would follow commondir/gitdir to another repository, and HEAD moves the
+# branch the snapshot checks.
+ADMIN_READ_ONLY = ("HEAD", "commondir", "gitdir", "config.worktree")
+
+
+@dataclass(frozen=True)
+class GitBinds:
+    read_only: Tuple[Path, ...] = ()
+    writable: Tuple[Path, ...] = ()
+    environment: Tuple[Tuple[str, str], ...] = ()
+    box_dirs: Tuple[str, ...] = ()
+
+
+def _read_line(path: Path) -> Optional[str]:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def linked_worktree_git(workspace: Path, projects_root: Path) -> Tuple[Path, Path]:
+    """(common directory, admin directory) of a linked task worktree,
+    checked both ways: the admin directory lies in ``<common>/worktrees/``,
+    the common directory is a project's own ``.git`` directly under the
+    projects root, and the admin directory's ``gitdir`` points back at this
+    worktree's ``.git`` (the worktree's ``.git`` file is the agent's to
+    rewrite, so it alone is never trusted)."""
+    workspace = Path(os.path.realpath(workspace))
+    root = Path(os.path.realpath(projects_root))
+    pointer = _read_line(workspace / ".git")
+    if pointer is None or not pointer.startswith("gitdir:"):
+        raise AgentBoxUnavailable(f"{workspace} has no readable Git link")
+    admin = Path(pointer[len("gitdir:"):].strip())
+    admin = Path(os.path.normpath(admin if admin.is_absolute() else workspace / admin))
+    common = admin.parent.parent
+    if (
+        admin.is_symlink() or not admin.is_dir()
+        or admin.parent.name != "worktrees" or common.name != ".git"
+        or common.is_symlink() or not common.is_dir()
+        or common.parent.parent != root or common.parent.is_symlink()
+    ):
+        raise AgentBoxUnavailable(f"{workspace} is not a worktree of a project under the projects root")
+    commondir = _read_line(admin / "commondir")
+    back = _read_line(admin / "gitdir")
+    if commondir is None or Path(os.path.normpath(admin / commondir)) != common:
+        raise AgentBoxUnavailable(f"{workspace} Git link is not trusted: commondir")
+    if back is None or Path(os.path.normpath(back)) != workspace / ".git":
+        raise AgentBoxUnavailable(f"{workspace} Git link is not trusted: gitdir")
+    return common, admin
+
+
+def worktree_git_binds(workspace: Path, projects_root: Path, *, writable: bool) -> GitBinds:
+    """What git in the box needs for a linked task worktree: the common
+    directory read-only, the admin directory writable only when the agent
+    may stage (``writable``; HEAD, commondir, gitdir and config.worktree
+    pinned read-only over it), and a private object directory in the box."""
+    common, admin = linked_worktree_git(workspace, projects_root)
+    pinned = tuple(admin / name for name in ADMIN_READ_ONLY if (admin / name).exists())
+    return GitBinds(
+        read_only=(common, *pinned) + (() if writable else (admin,)),
+        writable=(admin,) if writable else (),
+        environment=(
+            ("GIT_OBJECT_DIRECTORY", BOX_GIT_OBJECTS),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(common / "objects")),
+        ),
+        box_dirs=(BOX_GIT_OBJECTS,),
+    )
 
 
 def unboxed() -> AgentBoxPolicy:
