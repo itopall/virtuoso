@@ -314,6 +314,7 @@ class AgentBoxPreflightTests(unittest.TestCase):
         _, check = self.check("off", False)
         self.assertEqual(check.status, PilotCheckStatus.PASS)
         self.assertEqual(check.details["mode"], "off")
+        self.assertIn("VIRTUOSO_AGENT_BOX=off → ajan dosya sistemi ve ağ izolasyonu yok", check.summary)
 
 
 @require_bwrap

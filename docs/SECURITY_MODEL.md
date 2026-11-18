@@ -49,6 +49,40 @@ There is no confidence threshold or automatic conversion from AI output.
 - Local publish checks clean/stable target state and exact provenance before an
   atomic ref advance or fast-forward under repository locking.
 
+## Agent containment (Agent Box)
+
+> [!WARNING]
+> **VIRTUOSO_AGENT_BOX=off → ajan dosya sistemi ve ağ izolasyonu yok**
+
+When containment is enabled (`VIRTUOSO_AGENT_BOX=required`), agents, validation checks,
+plugin scripts, and advisory CLIs execute inside a lightweight unprivileged `bubblewrap`
+(`bwrap`) container with `slirp4netns` user-mode networking.
+
+Key containment invariants:
+- **Agent cannot view other projects, daemon state, or host home**: The container view
+  is strictly restricted to the assigned workspace and an ephemeral per-execution run home.
+  The host `$HOME` (including `.ssh` keys and daemon tokens), `/run/virtuoso`, other project
+  directories under the projects root, and daemon internal state are completely hidden and
+  unreadable (`DENIED:OSError`).
+  *(Tests: `test_agent_box_runs.py::RealBoxedAgentTests.test_the_agent_sees_only_its_workspace_and_run_home`,
+  `test_agent_box.py::RealBoxTests.test_only_the_workspace_and_home_are_visible`)*
+- **Virtuoso git never executes repository hooks or drivers**: Git commands executed by
+  Virtuoso enforce `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`. Inside the
+  box, agents can stage in the task worktree, but repository configuration, hooks, and refs
+  are read-only; snapshotting always re-hashes staged files with clean Git commands without
+  triggering repo hooks or custom smudge/clean filters.
+  *(Tests: `test_git_hardening.py::GitHardeningTests.test_git_invocation_ignores_user_and_system_config`,
+  `test_agent_box_git.py::RealGitInTheBoxTests.test_the_agent_stages_but_moves_no_ref_and_leaves_no_object`,
+  `test_agent_box_git.py::RealGitInTheBoxTests.test_virtuoso_snapshot_rehashes_what_the_agent_staged`)*
+- **If the box cannot be built, the agent does not run (fail-closed, no fallback)**:
+  When `VIRTUOSO_AGENT_BOX=required`, any failure to construct the container (e.g. missing
+  `bwrap`, disabled unprivileged user namespaces, or failing `slirp4netns` network attachment)
+  immediately aborts the execution with `agent_box_unavailable`. Execution never falls back
+  to running unboxed.
+  *(Tests: `test_agent_box_runs.py::BoxedSpawnUnitTests.test_required_but_unavailable_starts_nothing_and_cleans_up`,
+  `test_agent_box_tools.py::BoxedRunnerUnitTests.test_required_but_unavailable_runs_nothing`,
+  `test_agent_network.py::StartBoxedTests.test_a_network_that_cannot_attach_kills_the_box_before_the_command`)*
+
 ## Secrets and redaction
 
 Tokens/passwords remain configuration inputs and are not intended durable data.
@@ -91,7 +125,7 @@ retry is capability-gated and does not edit source records.
 |---|---|---|---|
 | Malicious task text | Gateway/agent prompt | Size bounds, text-as-data, isolated worktree, no authority from output | Agent may still produce harmful code requiring validation/review |
 | Malicious artifact | Artifact service/handoff | Closed schema, bounds, untrusted status, explicit acceptance | Human may accept misleading content |
-| Agent overreach | Authorization/application services | Hard agent denials plus service checks | Host-level agent process has permissions of configured OS account |
+| Agent overreach | Authorization/application services, Agent Box | Hard agent denials plus service checks; bubblewrap container and slirp4netns network isolation when VIRTUOSO_AGENT_BOX=required | Unboxed execution when VIRTUOSO_AGENT_BOX=off (warning issued); residual user-namespace risks |
 | Reviewer self-approval | Reviewer/human review | Implementer exclusion; agent cannot decide | Misidentified external operator configuration |
 | Path traversal/symlink escape | Project/store/VCS | basename/internal IDs, resolve/containment, Git common-dir validation | Host filesystem compromise outside model |
 | Git ref injection | VCS/remote providers | strict branch/commit/remote validation; argv arrays | Git implementation vulnerabilities |

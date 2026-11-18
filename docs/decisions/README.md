@@ -34,3 +34,4 @@ older decisions.
 | [0026](0026-project-policy-workflow-profiles.md) | Project policy and profiles | Add typed versioned project governance that only narrows authority. | project policy service/store |
 | [0027](0027-controlled-pilot-deployment.md) | Controlled pilot deployment | Make install, health, backup/restore and soak explicit operator evidence. | pilot operations, deployment, backup/restore |
 | [0028](0028-pilot-release-activation.md) | Pilot release activation | Activate immutable releases through an atomic pointer and exact recovery journal. | release manager, systemd, pilot operations |
+| [0029](0029-agent-box.md) | Agent execution containment (agent-box) | Run agents and tools inside a bubblewrap box with fail-closed semantics and user-mode networking. | agent-box, sandbox, bubblewrap, slirp4netns |

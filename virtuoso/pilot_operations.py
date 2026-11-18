@@ -132,7 +132,7 @@ def _agent_box_check(settings: Settings, probe: Callable[[str], BoxAvailability]
         return PilotCheck(
             "agent_box",
             PilotCheckStatus.PASS,
-            "Agents run without the agent box (VIRTUOSO_AGENT_BOX=off).",
+            "VIRTUOSO_AGENT_BOX=off → ajan dosya sistemi ve ağ izolasyonu yok",
             {"mode": settings.agent_box},
         )
     availability = probe(AgentBoxPolicy.from_settings(settings).network)
