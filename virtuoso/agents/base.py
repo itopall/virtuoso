@@ -12,6 +12,7 @@ from virtuoso.core.models import (
     WorkspaceAccessPolicy,
 )
 from virtuoso.core.artifacts import ExecutionContextDelivery
+from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
 from virtuoso.process import ProcessControl, ProcessRunner
 
 from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
@@ -36,6 +37,9 @@ class BaseAgentAdapter(ABC):
     # (see virtuoso.agents.environment.CREDENTIAL_VARIABLES). Bound to the
     # trusted adapter class, never to configuration keys or agent output.
     credential_kind: Optional[str] = None
+    # The CLI's home profile (virtuoso.agent_home.PROFILES): with run homes
+    # enabled, each execution gets a fresh home holding only its login.
+    home_profile: Optional[str] = None
 
     def __init__(
         self,
@@ -250,15 +254,32 @@ class BaseAgentAdapter(ABC):
         argv = self.build_command(
             capability.executable, prompt, execution, access_policy
         )
-        result = self.process_runner.run(
-            argv,
-            actor=self.key,
-            cwd=execution,
-            timeout_seconds=self.timeout_seconds,
-            control=control,
-            environment=environment,
-            inherit_environment=inherit,
-        )
+        try:
+            run_home = self._open_run_home(environment, execution)
+        except AgentHomeError as error:
+            return ExecutionResult(
+                success=False,
+                agent=self.key,
+                exit_code=None,
+                stderr=f"Agent run home unavailable: {error}",
+                error_type="agent_home_unavailable",
+                workspace_access=access_evidence,
+            )
+        try:
+            if run_home is not None and environment is not None:
+                environment = {**environment, **run_home.environment_overrides()}
+            result = self.process_runner.run(
+                argv,
+                actor=self.key,
+                cwd=execution,
+                timeout_seconds=self.timeout_seconds,
+                control=control,
+                environment=environment,
+                inherit_environment=inherit,
+            )
+        finally:
+            if run_home is not None:
+                run_home.finish()
         result.process_success = result.success
         result.workspace_access = access_evidence
         combined = f"{result.stdout}\n{result.stderr}".lower()
@@ -266,6 +287,15 @@ class BaseAgentAdapter(ABC):
             result.success = False
             result.error_type = "quota"
         return result
+
+    def _open_run_home(self, environment: Optional[dict], workspace: Path) -> Optional[RunHome]:
+        """A fresh home for one execution, or None (run homes off, legacy
+        inherit mode or a CLI without a home profile)."""
+        root = self.environment_policy.run_homes_root
+        profile = home_profile(self.home_profile)
+        if root is None or profile is None or environment is None:
+            return None
+        return RunHome.open(Path(root), profile, environment, workspace)
 
     def supports_workspace_access(self, policy: WorkspaceAccessPolicy) -> bool:
         return not policy.mutation_required or self.bounded_workspace_write_supported

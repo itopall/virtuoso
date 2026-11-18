@@ -399,6 +399,15 @@ class RealChildEnvIMinusTests(unittest.TestCase):
                 root.setLevel(previous)
             self.assertTrue(result.success, result.stderr)
             seen = json.loads((bin_dir / "spawned.json").read_text())
+            # Run homes are on by default: HOME is a fresh home for this one
+            # execution (virtuoso/agent_home.py), gone once it ends; every
+            # other variable is exactly the allowlist.
+            runs = Path(tmp).resolve() / ".virtuoso" / "agent-homes" / "runs"
+            run_home = Path(seen["HOME"])
+            self.assertEqual(run_home.parent, runs)
+            self.assertTrue(run_home.name.startswith(f"{key}-"), run_home)
+            self.assertFalse(run_home.exists(), "the run home outlived the run")
+            seen["HOME"] = env["HOME"]
             return seen, env, result, stream.getvalue()
 
     def test_claude_child_sees_exactly_allowlist_plus_own_credentials(self):
