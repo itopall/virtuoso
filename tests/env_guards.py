@@ -9,6 +9,7 @@ a broken runner can never pass by skipping:
 
 * ``VIRTUOSO_REQUIRE_BWRAP=1``   bubblewrap must work
 * ``VIRTUOSO_REQUIRE_PYSIDE6=1`` PySide6 must import
+* ``VIRTUOSO_REQUIRE_SLIRP=1``   the agent box's slirp network must work
 
 Running as root has no "require" switch: root is never a valid operator, so
 the root-only skips stay skips everywhere.
@@ -23,6 +24,7 @@ import unittest
 
 REQUIRE_BWRAP = "VIRTUOSO_REQUIRE_BWRAP"
 REQUIRE_PYSIDE6 = "VIRTUOSO_REQUIRE_PYSIDE6"
+REQUIRE_SLIRP = "VIRTUOSO_REQUIRE_SLIRP"
 
 
 class RequiredDependencyMissing(AssertionError):
@@ -96,6 +98,31 @@ def bwrap_missing(detail):
     if _required(REQUIRE_BWRAP):
         raise RequiredDependencyMissing(f"{REQUIRE_BWRAP}=1 but {detail}")
     raise unittest.SkipTest(f"{detail} (set {REQUIRE_BWRAP}=1 to make this a failure)")
+
+
+@functools.lru_cache(maxsize=None)
+def slirp_status():
+    """``(usable, reason)``: bwrap works and slirp4netns, nsenter and ip exist."""
+    usable, reason = bwrap_status()
+    if not usable:
+        return False, reason
+    for tool in ("slirp4netns", "nsenter", "ip"):
+        if shutil.which(tool) is None:
+            return False, f"{tool} is not installed"
+    return True, ""
+
+
+def require_slirp(test_item=None):
+    """Skip (or, with VIRTUOSO_REQUIRE_SLIRP=1, fail) when the slirp network
+    cannot be built. Class/method decorator, or a statement without argument."""
+    reason = _decision(slirp_status(), REQUIRE_SLIRP)
+    if test_item is None:
+        if reason is not None:
+            raise unittest.SkipTest(reason)
+        return None
+    if reason is None:
+        return test_item
+    return unittest.skip(reason)(test_item)
 
 
 def require_pyside6_module():
