@@ -1,7 +1,6 @@
 """Preserve-first Git worktree implementation for task workspaces."""
 
 import re
-import shutil
 import uuid
 import difflib
 import hashlib
@@ -19,6 +18,7 @@ from virtuoso.core.models import (
 )
 from virtuoso.core.product_changes import ProductArtifactFilter
 from virtuoso.core.workspaces import TaskWorkspaceManager, WorkspaceError
+from virtuoso.git_command import git_executable, run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 from virtuoso.storage.project_store import ProjectBoundaryError, ProjectStore
@@ -71,7 +71,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 "Worktree root must be inside the configured projects root"
             ) from error
         self.process_runner = process_runner or ProcessRunner()
-        self.executable = shutil.which("git") or "git"
+        self.executable = git_executable()
         self.product_filter = ProductArtifactFilter()
 
     def create_workspace(
@@ -561,9 +561,9 @@ class GitWorktreeManager(TaskWorkspaceManager):
             raise ValueError("Diff limit must be positive")
         self.validate_workspace(project, workspace)
         path = self.workspace_path(workspace)
-        tracked = self.process_runner.run(
+        tracked = run_git(
+            self.process_runner,
             [
-                self.executable,
                 "diff",
                 "--no-ext-diff",
                 "--no-color",
@@ -572,6 +572,7 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 ".",
                 *self.product_filter.git_exclusion_pathspecs,
             ],
+            executable=self.executable,
             actor="git-worktree",
             cwd=path,
             timeout_seconds=60,
@@ -796,11 +797,13 @@ class GitWorktreeManager(TaskWorkspaceManager):
                 workspace.snapshot_commit, "--",
             ],
         )
-        patch = self.process_runner.run(
+        patch = run_git(
+            self.process_runner,
             [
-                self.executable, "diff", "--no-ext-diff", "--no-color",
+                "diff", "--no-ext-diff", "--no-color",
                 workspace.base_revision, workspace.snapshot_commit, "--",
             ],
+            executable=self.executable,
             actor="git-worktree",
             cwd=path,
             timeout_seconds=60,
@@ -1005,8 +1008,10 @@ class GitWorktreeManager(TaskWorkspaceManager):
         *,
         timeout_seconds: float = 30,
     ):
-        return self.process_runner.run(
-            [self.executable, *arguments],
+        return run_git(
+            self.process_runner,
+            arguments,
+            executable=self.executable,
             actor="git-worktree",
             cwd=Path(cwd).resolve(),
             timeout_seconds=timeout_seconds,

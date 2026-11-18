@@ -25,6 +25,8 @@ PATTERNS = (
     "test_untrusted_files.py",
     "test_worktree_reads_toctou.py",
     "test_agent_channel_file.py",
+    "test_git_hardening.py",
+    "test_git_command_usage.py",
 )
 
 

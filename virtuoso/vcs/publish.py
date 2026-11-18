@@ -3,7 +3,6 @@
 import hashlib
 import os
 import re
-import shutil
 import stat
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Tuple, cast
 
 from virtuoso.core.models import IntegrationWorkspaceState
+from virtuoso.git_command import git_executable, run_git
 from virtuoso.process import ProcessRunner
 from virtuoso.storage.locking import FileLock, LockTimeoutError
 from virtuoso.storage.project_store import ProjectBoundaryError
@@ -56,7 +56,7 @@ class GitPublishManager(PublishVCS):
                 "Integration root must be inside the configured projects root"
             ) from error
         self.process_runner = process_runner or ProcessRunner()
-        self.executable = shutil.which("git") or "git"
+        self.executable = git_executable()
 
     def resolve_target(
         self,
@@ -903,8 +903,10 @@ class GitPublishManager(PublishVCS):
             raise ProjectBoundaryError("Integration path escapes projects root") from error
 
     def _git(self, cwd: Path, arguments: Sequence[str], *, timeout_seconds: float = 30):
-        return self.process_runner.run(
-            [self.executable, *arguments],
+        return run_git(
+            self.process_runner,
+            arguments,
+            executable=self.executable,
             actor="git-publish",
             cwd=Path(cwd).resolve(),
             timeout_seconds=timeout_seconds,

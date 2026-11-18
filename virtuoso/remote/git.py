@@ -1,7 +1,6 @@
 """No-force Git transport for dedicated remote delivery branches."""
 
 import re
-import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,6 +13,7 @@ from virtuoso.core.remote_delivery import (
     validate_commit,
     validate_remote_name,
 )
+from virtuoso.git_command import DEFAULT_PROTOCOLS, git_executable, run_git
 from virtuoso.process import ProcessRunner
 
 
@@ -46,10 +46,12 @@ def github_repository_identity(remote_url: str):
 
 
 class GitRemoteDeliveryProvider:
-    def __init__(self, *, process_runner=None, timeout_seconds=30):
+    def __init__(self, *, process_runner=None, timeout_seconds=30, protocols=DEFAULT_PROTOCOLS):
         self.process_runner = process_runner or ProcessRunner()
         self.timeout_seconds = timeout_seconds
-        self.executable = shutil.which("git") or "git"
+        self.executable = git_executable()
+        # git transports remote delivery may use (virtuoso/git_command.py).
+        self.protocols = tuple(protocols)
 
     def discover_remotes(self, repository: Path):
         result = self._git(repository, ["remote"])
@@ -188,8 +190,9 @@ class GitRemoteDeliveryProvider:
         return "remote_unavailable"
 
     def _git(self, repository, arguments, *, timeout_seconds=None):
-        return self.process_runner.run(
-            [self.executable, *arguments], actor="git-remote-delivery",
+        return run_git(
+            self.process_runner, arguments, executable=self.executable,
+            credentials=True, protocols=self.protocols, actor="git-remote-delivery",
             cwd=Path(repository).resolve(),
             timeout_seconds=timeout_seconds or self.timeout_seconds,
             max_stdout_bytes=256 * 1024, max_stderr_bytes=32 * 1024,
