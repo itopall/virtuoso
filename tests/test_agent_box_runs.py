@@ -17,7 +17,7 @@ from virtuoso.agent_box import AgentBoxPolicy, BoxAvailability
 from virtuoso.agents import base as agent_base
 from virtuoso.agents.claude import ClaudeAdapter
 from virtuoso.agents.environment import AgentEnvironmentPolicy
-from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.agents.registry import AgentConfigError, AgentDefinition, AgentRegistry
 from virtuoso.configuration import ConfigurationError, Settings
 from virtuoso.core.models import ExecutionResult, WorkspaceAccessPolicy
 from virtuoso.process import ProcessRunner
@@ -151,6 +151,21 @@ class BoxedSpawnUnitTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn("launcher", calls[0])
 
+    def test_box_requires_allowlist_environment(self):
+        runner, calls = self.recording_runner()
+        adapter = ClaudeAdapter(
+            "claude", "Claude", "claude", 20, process_runner=runner,
+            environment_policy=AgentEnvironmentPolicy(mode="insecure-legacy-inherit"),
+            box_policy=self.layout.box_policy(available=True),
+        )
+        daemon_env = {**DAEMON, "PATH": f"{self.layout.bin}:/usr/bin:/bin"}
+        with mock.patch.dict(os.environ, daemon_env, clear=True):
+            result = adapter.execute(self.layout.task, self.layout.project)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, "agent_box_unavailable")
+        self.assertIn("the agent box needs the allowlist environment", result.stderr)
+        self.assertEqual(calls, [])
+
     @require_bwrap
     def test_box_keeps_the_policy_environment(self):
         runner, calls = self.recording_runner()
@@ -261,6 +276,25 @@ class SettingsTests(unittest.TestCase):
                     "VIRTUOSO_REPOSITORY_ROOT": tmp, "VIRTUOSO_PROJECTS_ROOT": tmp,
                     "VIRTUOSO_AGENT_BOX": "required", "VIRTUOSO_AGENT_RUN_HOMES": "off",
                 })
+
+
+class RegistryBoxPolicyTests(unittest.TestCase):
+    def test_use_box_policy_validation(self):
+        registry = AgentRegistry(
+            [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "Claude", True, "claude", 60)],
+            default_agent="claude",
+        )
+        with self.assertRaises(AgentConfigError) as cm:
+            registry.use_box_policy("not-a-policy")
+        self.assertIn("Agent box policy is invalid", str(cm.exception))
+
+        adapter = registry.get("claude")
+        self.assertIsNotNone(adapter)
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = AgentBoxPolicy("off", projects_root=Path(tmp))
+            with self.assertRaises(AgentConfigError) as cm:
+                registry.use_box_policy(policy)
+            self.assertIn("Agent box policy must be set before adapters are created", str(cm.exception))
 
 
 if __name__ == "__main__":
