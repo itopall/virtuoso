@@ -24,6 +24,7 @@ from virtuoso.agents.policy import inspect_agent_policy_compatibility
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.analyzers.registry import AnalyzerRegistry
 from virtuoso.configuration import Settings
+from virtuoso.git_command import DEFAULT_PROTOCOLS, GitConfigRefused, run_git_subprocess
 from virtuoso.core.models import PublishStatus, TaskStatus
 from virtuoso.core.pilot import (
     BackupManifest,
@@ -109,7 +110,7 @@ def application_identity(repository_root: Path, projects_root: Path) -> Deployme
         return existing
     revision = "unknown"
     try:
-        revision = _run(("git", "-C", str(root), "rev-parse", "HEAD")).stdout.strip()
+        revision = _git("-C", str(root), "rev-parse", "HEAD").stdout.strip()
     except PilotOperationError:
         pass
     return DeploymentIdentity(
@@ -578,8 +579,8 @@ class PilotBackupManager:
                 project_path = (self.projects_root / name).resolve()
                 bundle_rel = f"repositories/{name}.bundle"
                 bundle = temporary / bundle_rel
-                _run(("git", "-C", str(project_path), "bundle", "create", str(bundle), "--all"))
-                _run(("git", "-C", str(project_path), "bundle", "verify", str(bundle)))
+                _git("-C", str(project_path), "bundle", "create", str(bundle), "--all")
+                _git("-C", str(project_path), "bundle", "verify", str(bundle))
                 repositories.append({"project": name, "strategy": "git_bundle_all_refs", "path": bundle_rel})
                 state_source = self.projects_root / ".virtuoso" / "projects" / name
                 state_kind = "runtime_state"
@@ -656,8 +657,8 @@ class PilotBackupManager:
                 raise PilotOperationError(f"backup_checksum_mismatch:{relative}")
         for item in manifest.repositories:
             with tempfile.TemporaryDirectory(prefix="virtuoso-bundle-verify-") as verify_root:
-                _run(("git", "init", "--bare", verify_root))
-                _run(("git", "-C", verify_root, "bundle", "verify", str(_contained_manifest_path(root, item["path"]))))
+                _git("init", "--bare", verify_root)
+                _git("-C", verify_root, "bundle", "verify", str(_contained_manifest_path(root, item["path"])))
         verification = BackupVerificationRecord(
             1, manifest.backup_id, utc_now(), None, "verified",
             manifest.manifest_fingerprint, f"backup_verification_{uuid.uuid4().hex}",
@@ -690,8 +691,8 @@ class PilotBackupManager:
         for name in selected:
             repo = next(item for item in manifest.repositories if item["project"] == name)
             project_target = target_root / name
-            _run(("git", "clone", str(_contained_manifest_path(root, repo["path"])), str(project_target)))
-            _run(("git", "-C", str(project_target), "fsck", "--full"))
+            _git("clone", str(_contained_manifest_path(root, repo["path"])), str(project_target), protocols=("file",))
+            _git("-C", str(project_target), "fsck", "--full")
             metadata = next(
                 item for item in manifest.ai_metadata if item["project"] == name
             )
@@ -769,6 +770,17 @@ class PilotBackupManager:
             raise PilotOperationError(f"backup_dirty_canonical_repository:{name}")
 
 
+def _git(*arguments: str, protocols: Sequence[str] = DEFAULT_PROTOCOLS) -> subprocess.CompletedProcess:
+    """A hardened git (virtuoso/git_command.py); failures as PilotOperationError."""
+    try:
+        return run_git_subprocess(arguments, protocols=protocols)
+    except GitConfigRefused as error:
+        raise PilotOperationError(f"command_failed:git:{error.code}") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        raise PilotOperationError(f"command_failed:git:{str(detail)[:300]}") from error
+
+
 def _run(argv: Sequence[str]) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
@@ -781,10 +793,10 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess:
 
 
 def _git_dirty(path: Path, *, exclude_ai: bool = False) -> bool:
-    argv = ["git", "-C", str(path), "status", "--porcelain", "--untracked-files=all", "--", "."]
+    arguments = ["-C", str(path), "status", "--porcelain", "--untracked-files=all", "--", "."]
     if exclude_ai:
-        argv.append(":(exclude).ai")
-    return bool(_run(tuple(argv)).stdout.strip())
+        arguments.append(":(exclude).ai")
+    return bool(_git(*arguments).stdout.strip())
 
 
 def _filesystem_type(path: Path) -> Optional[str]:
