@@ -10,11 +10,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from virtuoso.configuration import Settings
+from virtuoso.git_command import run_git_subprocess
 from virtuoso.storage.project_store import ProjectStore
 
 
-def run(argv):
-    subprocess.run(argv, check=True, shell=False)
+def run(arguments):
+    run_git_subprocess(arguments)
 
 
 def main(argv=None) -> int:
@@ -30,17 +31,17 @@ def main(argv=None) -> int:
         return 2
     try:
         project = ProjectStore.from_name(settings.projects_root, args.name)
-        run(["git", "init", "-b", "main", str(project.project_path)])
-        run(["git", "-C", str(project.project_path), "config", "user.name", args.git_name])
-        run(["git", "-C", str(project.project_path), "config", "user.email", args.git_email])
+        run(["init", "-b", "main", str(project.project_path)])
+        run(["-C", str(project.project_path), "config", "user.name", args.git_name])
+        run(["-C", str(project.project_path), "config", "user.email", args.git_email])
         (project.project_path / "README.md").write_text(f"# {project.project_name}\n", encoding="utf-8")
         project.context_path.write_text(project.default_context(), encoding="utf-8")
         project.conventions_path.write_text(project.default_conventions(), encoding="utf-8")
         run([
-            "git", "-C", str(project.project_path), "add",
+            "-C", str(project.project_path), "add",
             "README.md", ".ai/CONTEXT.md", ".ai/conventions.md",
         ])
-        run(["git", "-C", str(project.project_path), "commit", "-m", "chore: initialize controlled pilot project"])
+        run(["-C", str(project.project_path), "commit", "-m", "chore: initialize controlled pilot project"])
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Pilot project creation failed: {error}", file=sys.stderr)
         return 1

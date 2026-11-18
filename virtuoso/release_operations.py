@@ -20,6 +20,7 @@ from typing import Callable, Mapping, Optional, Sequence
 from virtuoso.agents.policy import inspect_agent_policy_compatibility
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.configuration import Settings
+from virtuoso.git_command import GitConfigRefused, git_argv, git_environment, preflight
 from virtuoso.core.authorization import (
     AuthorizationService,
     Capability,
@@ -186,10 +187,10 @@ class PilotReleaseManager:
     def revision_agent_policy(self, revision: str) -> Mapping[str, object]:
         """Read and validate the immutable pilot policy from an exact commit."""
         exact = self.resolve_revision(revision)
-        result = self.command_runner((
-            "git", "-C", str(self.source_root), "show",
+        result = self._git(
+            "-C", str(self.source_root), "show",
             f"{exact}:config/agents.pilot.example.json",
-        ))
+        )
         try:
             payload = json.loads(result.stdout)
             AgentRegistry.from_mapping(payload)
@@ -693,11 +694,19 @@ class PilotReleaseManager:
         if self.current_pointer.exists() and not self.current_pointer.is_symlink():
             raise PilotReleaseError("current_release_pointer_must_be_symlink")
 
+    def _git(self, *arguments: str) -> subprocess.CompletedProcess:
+        """A hardened git (virtuoso/git_command.py) through command_runner."""
+        try:
+            preflight(None, arguments)
+        except GitConfigRefused as error:
+            raise PilotReleaseError(f"release_command_failed:git:{error.code}") from error
+        return self.command_runner(git_argv(arguments), env=git_environment())
+
     def _resolve_revision(self, revision: str) -> str:
         if not REVISION_PATTERN.fullmatch(revision):
             raise PilotReleaseError("release_revision_must_be_full_hex")
-        result = self.command_runner(
-            ("git", "-C", str(self.source_root), "rev-parse", "--verify", f"{revision}^{{commit}}")
+        result = self._git(
+            "-C", str(self.source_root), "rev-parse", "--verify", f"{revision}^{{commit}}"
         )
         exact = result.stdout.strip().lower()
         if exact != revision:
@@ -865,8 +874,8 @@ class PilotReleaseManager:
         app = staging / "app"
         venv = staging / "venv"
         app.mkdir()
-        self.command_runner(
-            ("git", "-C", str(self.source_root), "archive", "--format=tar", f"--output={archive}", revision)
+        self._git(
+            "-C", str(self.source_root), "archive", "--format=tar", f"--output={archive}", revision
         )
         self.command_runner(("tar", "-xf", str(archive), "-C", str(app)))
         archive.unlink()
