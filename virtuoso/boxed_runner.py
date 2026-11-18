@@ -83,9 +83,8 @@ class BoxedProcessRunner(ProcessRunner):
                 home=run_home.path if run_home is not None else None,
                 extra_read_only=self.extra_read_only,
             )
-            if spec is None:  # not required after all (policy swapped)
-                return self.base.run(argv, actor=actor, cwd=cwd, environment=environment,
-                                     inherit_environment=inherit_environment, **kwargs)
+            if spec is None:
+                return self._refused(actor, "agent box specification unavailable")
             merged = {**built, **dict(environment or {})}
             if run_home is not None:
                 merged.update(run_home.environment_overrides())
