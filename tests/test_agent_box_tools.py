@@ -117,8 +117,9 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         base = Recording()
         box_policy = mock.Mock(required=True, box_for=mock.Mock(return_value=None))
         runner = BoxedProcessRunner(box_policy, self.layout.environment(), base=base)
-        runner.run(["make"], actor="x", cwd=self.layout.workspace)
-        self.assertEqual(len(base.calls), 1)
+        result = runner.run(["make"], actor="x", cwd=self.layout.workspace)
+        self.assertEqual(result.error_type, AGENT_BOX_UNAVAILABLE)
+        self.assertEqual(base.calls, [])
 
     @require_bwrap
     def test_a_model_cli_gets_its_credentials_and_a_run_home(self):
