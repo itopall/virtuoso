@@ -7,10 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from env_guards import require_slirp
+from env_guards import require_bwrap, require_slirp
 
 from virtuoso.agent_box import AgentBoxPolicy, BoxAvailability, unboxed
-from virtuoso.agents.environment import AgentEnvironmentPolicy
+from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from virtuoso.boxed_runner import AGENT_BOX_UNAVAILABLE, BoxedProcessRunner
 from virtuoso.core.models import ExecutionResult
 
@@ -22,6 +22,12 @@ class Recording:
     def run(self, argv, **kwargs):
         self.calls.append((list(argv), kwargs))
         return ExecutionResult(True, kwargs.get("actor", "x"), 0)
+
+
+class DummyAdvisoryAdapter:
+    def __init__(self, definition, process_runner=None):
+        self.definition = definition
+        self.process_runner = process_runner
 
 
 class Layout:
@@ -93,6 +99,28 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         self.assertEqual(result.error_type, AGENT_BOX_UNAVAILABLE)
         self.assertEqual(base.calls, [])
 
+    def test_workspace_argument_validation(self):
+        with self.assertRaises(ValueError):
+            BoxedProcessRunner(unboxed(), self.layout.environment(), workspace="invalid")
+
+    def test_agent_environment_error_refuses(self):
+        base = Recording()
+        env_policy = mock.Mock()
+        env_policy.build_for_agent.side_effect = AgentEnvironmentError("missing key")
+        runner = BoxedProcessRunner(self.layout.box(available=True), env_policy, base=base)
+        result = runner.run(["make"], actor="x", cwd=self.layout.workspace)
+        self.assertEqual(result.error_type, AGENT_BOX_UNAVAILABLE)
+        self.assertIn("missing key", result.stderr)
+        self.assertEqual(base.calls, [])
+
+    def test_box_policy_swapped_to_unboxed(self):
+        base = Recording()
+        box_policy = mock.Mock(required=True, box_for=mock.Mock(return_value=None))
+        runner = BoxedProcessRunner(box_policy, self.layout.environment(), base=base)
+        runner.run(["make"], actor="x", cwd=self.layout.workspace)
+        self.assertEqual(len(base.calls), 1)
+
+    @require_bwrap
     def test_a_model_cli_gets_its_credentials_and_a_run_home(self):
         base = Recording()
         runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(),
@@ -108,6 +136,7 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         self.assertFalse(kwargs["inherit_environment"])
         self.assertIn("launcher", kwargs)
 
+    @require_bwrap
     def test_a_plain_command_gets_no_credentials(self):
         base = Recording()
         runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(),
@@ -120,6 +149,7 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         self.assertEqual(environment["CI"], "1")
         self.assertEqual(environment["HOME"], "/tmp/home")
 
+    @require_bwrap
     def test_writable_predicate(self):
         specs = []
         from virtuoso import boxed_runner
@@ -178,6 +208,76 @@ class WiringTests(unittest.TestCase):
                 self.assertFalse(runner.writable)
             self.assertEqual(service.critic_registry._process_runner.workspace, "cwd")
             self.assertIsNone(service.reviewer_registry._process_runner.workspace)
+
+    def test_is_task_workspace(self):
+        from virtuoso.core.task_service import CoordinationService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Layout(Path(tmp))
+            service = CoordinationService(
+                repository_root=layout.root, projects_root=layout.projects,
+                agent_registry=mock.Mock(),
+            )
+            service.workspace_manager = mock.Mock(worktree_root=layout.projects / ".virtuoso" / "worktrees")
+            worktree_path = service.workspace_manager.worktree_root / "demo" / "task"
+            self.assertTrue(service._is_task_workspace(worktree_path))
+            self.assertFalse(service._is_task_workspace(layout.project))
+            service.workspace_manager = None
+            self.assertFalse(service._is_task_workspace(worktree_path))
+
+    def test_construct_with_runner(self):
+        from virtuoso.process import construct_with_runner
+
+        dummy_runner = Recording()
+
+        class AdapterWithRunner:
+            def __init__(self, definition, process_runner=None):
+                self.definition = definition
+                self.runner = process_runner
+
+        class AdapterWithoutRunner:
+            def __init__(self, definition):
+                self.definition = definition
+
+        obj1 = construct_with_runner(AdapterWithRunner, "def1", dummy_runner)
+        self.assertIs(obj1.runner, dummy_runner)
+
+        obj2 = construct_with_runner(AdapterWithoutRunner, "def2", dummy_runner)
+        self.assertEqual(obj2.definition, "def2")
+
+        obj3 = construct_with_runner(AdapterWithRunner, "def3", None)
+        self.assertIsNone(obj3.runner)
+
+        def bad_adapter(defn):
+            return defn
+
+        with mock.patch("inspect.signature", side_effect=TypeError):
+            obj4 = construct_with_runner(bad_adapter, "def4", dummy_runner)
+            self.assertEqual(obj4, "def4")
+
+    def test_advisory_registries_construct_with_runner(self):
+        from virtuoso.analyzers.registry import AnalyzerDefinition, AnalyzerRegistry
+        from virtuoso.critics.registry import CriticDefinition, CriticRegistry
+        from virtuoso.planners.registry import PlannerDefinition, PlannerRegistry
+        from virtuoso.reviewers.registry import ReviewerDefinition, ReviewerRegistry
+
+        runner = Recording()
+
+        ar = AnalyzerRegistry([AnalyzerDefinition("a", "virtuoso.analyzers.cli:ConfiguredCliRequirementAnalyzer", True, "echo", ("{prompt}",), 5, "1.0")], default_analyzer="a")
+        ar.use_process_runner(runner)
+        self.assertIs(ar.get("a").process_runner, runner)
+
+        cr = CriticRegistry([CriticDefinition("c", "virtuoso.critics.antigravity:AntigravityPlanCritic", True, "echo", 5, "1.0", ("plan.review",))], default_critic="c")
+        cr.use_process_runner(runner)
+        self.assertIs(cr.get("c").process_runner, runner)
+
+        pr = PlannerRegistry([PlannerDefinition("p", "virtuoso.planners.cli:ConfiguredCliAdvisoryPlanner", True, "echo", ("{prompt}",), 5, "1.0")], default_planner="p")
+        pr.use_process_runner(runner)
+        self.assertIs(pr.get("p").process_runner, runner)
+
+        rr = ReviewerRegistry([ReviewerDefinition("r", "claude", "virtuoso.reviewers.cli:ConfiguredCliAdvisoryReviewer", True, "echo", ("{prompt}",), 5, "1.0")], default_reviewer="r")
+        rr.use_process_runner(runner)
+        self.assertIs(rr.get("r").process_runner, runner)
 
 
 @require_slirp

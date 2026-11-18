@@ -118,6 +118,8 @@ class BwrapArgvTests(unittest.TestCase):
 
     def test_invalid_specs(self):
         with self.assertRaises(BoxSpecError):
+            bwrap_argv(spec(box_dirs=(Path("/var/log"),)), ["x"])
+        with self.assertRaises(BoxSpecError):
             bwrap_argv(spec(writable=(Path("relative"),)), ["x"])
         with self.assertRaises(BoxSpecError):
             bwrap_argv(spec(), [])

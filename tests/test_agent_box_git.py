@@ -75,6 +75,29 @@ class LinkVerificationTests(GitBoxCase):
         with self.assertRaises(AgentBoxUnavailable):
             linked_worktree_git(self.path, self.root / "somewhere-else")
 
+    def test_pointer_without_gitdir_prefix(self):
+        (self.path / ".git").write_text("invalid git link format\n")
+        with self.assertRaises(AgentBoxUnavailable):
+            linked_worktree_git(self.path, self.projects)
+
+    def test_commondir_mismatch(self):
+        _, admin = linked_worktree_git(self.path, self.projects)
+        (admin / "commondir").write_text(f"{self.root}/wrong-common\n")
+        with self.assertRaises(AgentBoxUnavailable):
+            linked_worktree_git(self.path, self.projects)
+
+    def test_read_line_edge_cases(self):
+        from virtuoso.agent_box import _read_line
+
+        self.assertIsNone(_read_line(self.path / "non-existent-file"))
+        sym = self.path / "sym"
+        sym.symlink_to(self.path / "a.txt")
+        self.assertIsNone(_read_line(sym))
+        self.assertIsNone(_read_line(self.path))
+        bad_utf8 = self.path / "bad.txt"
+        bad_utf8.write_bytes(b"\xff\xfe\x00\xd8")
+        self.assertIsNone(_read_line(bad_utf8))
+
 
 @require_bwrap
 class RealGitInTheBoxTests(GitBoxCase):
