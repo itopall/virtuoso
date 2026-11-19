@@ -135,6 +135,11 @@ class Settings:
     # VIRTUOSO_AGENT_BOX: "required" runs agents only in a bubblewrap box
     # (virtuoso/agent_box.py) and never without one; "off" runs them unboxed.
     agent_box: str = "off"
+    # VIRTUOSO_CODEX_BOXED_NETWORK: "off" (default) keeps Codex's inner
+    # workspace-write sandbox network closed even inside the box; "on" opts in
+    # to `-c sandbox_workspace_write.network_access=true` only when the box is
+    # active and mutation_required=True.
+    codex_boxed_network: str = "off"
     # One fresh home per agent execution (virtuoso/agent_home.py); allowlist
     # mode only. VIRTUOSO_AGENT_RUN_HOMES=off runs agents in HOME itself.
     agent_run_homes: bool = True
@@ -201,6 +206,7 @@ class Settings:
             "agent_environment_passthrough_count": len(self.agent_environment_passthrough),
             "agent_proxy_configured": self.agent_proxy is not None,
             "agent_box": self.agent_box,
+            "codex_boxed_network": self.codex_boxed_network,
             "agent_run_homes": self.agent_run_homes_root is not None,
             # Names only, never values.
             "agent_credential_names": {
@@ -310,6 +316,8 @@ class Settings:
             raise ConfigurationError("VIRTUOSO_AGENT_HOME must be absolute")
         if self.agent_box not in {"required", "off"}:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX must be required or off")
+        if self.codex_boxed_network not in {"off", "on"}:
+            raise ConfigurationError("VIRTUOSO_CODEX_BOXED_NETWORK must be off or on")
         if self.agent_box == "required" and self.agent_environment_mode != "allowlist":
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_ENV_MODE=allowlist")
         if self.agent_box == "required" and not self.agent_run_homes:
@@ -482,6 +490,9 @@ class Settings:
             agent_no_proxy=values.get("VIRTUOSO_AGENT_NO_PROXY"),
             agent_credentials=_agent_credentials(values),
             agent_box=values.get("VIRTUOSO_AGENT_BOX", "off").strip().lower() or "off",
+            codex_boxed_network=(
+                values.get("VIRTUOSO_CODEX_BOXED_NETWORK", "off").strip().lower() or "off"
+            ),
             agent_run_homes=_boolean(values.get("VIRTUOSO_AGENT_RUN_HOMES", "true")),
             allowed_remotes=tuple(
                 item.strip()

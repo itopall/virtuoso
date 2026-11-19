@@ -13,6 +13,8 @@ from .environment import AgentEnvironmentError
 class CodexAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "codex:sandbox+approval-never"
+    boxed_network_access_contract = "codex:boxed+workspace-write-net"
+    _boxed_network_config_override = "sandbox_workspace_write.network_access=true"
     credential_kind = "codex"
     home_profile = "codex"
 
@@ -91,6 +93,33 @@ class CodexAdapter(BaseAgentAdapter):
                     version,
                     f"Codex {sandbox} argv contract probe failed",
                 )
+        if self.box_policy.required and self.box_policy.codex_boxed_network:
+            # Argv parser probe only: --version exits before execution, so a
+            # passing probe verifies CLI flag parsing and does not prove that
+            # network access is opened at runtime.
+            boxed_net_probe = self._probe(
+                executable,
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                self._boxed_network_config_override,
+                "--ask-for-approval",
+                "never",
+                "--cd",
+                ".",
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--color",
+                "never",
+                "--version",
+            )
+            if not boxed_net_probe.success:
+                return self._unsupported(
+                    executable,
+                    version,
+                    "Codex boxed network argv parser probe failed",
+                )
         return AgentCapability(
             True,
             executable,
@@ -125,12 +154,43 @@ class CodexAdapter(BaseAgentAdapter):
             self.bounded_workspace_write_supported,
         )
 
+    def _boxed_network_enabled(
+        self, workspace_access: WorkspaceAccessPolicy, *, boxed: bool
+    ) -> bool:
+        return bool(
+            boxed
+            and workspace_access.mutation_required
+            and self.box_policy.codex_boxed_network
+        )
+
+    def _workspace_access_contract(
+        self, policy: WorkspaceAccessPolicy, *, boxed: bool = False
+    ) -> str:
+        if self._boxed_network_enabled(policy, boxed=boxed):
+            return self.boxed_network_access_contract
+        return self.workspace_access_contract
+
+    def _build_execution_command(
+        self,
+        executable: str,
+        prompt: str,
+        project_path: Path,
+        workspace_access: WorkspaceAccessPolicy,
+        *,
+        boxed: bool = False,
+    ) -> List[str]:
+        return self.build_command(
+            executable, prompt, project_path, workspace_access, boxed=boxed
+        )
+
     def build_command(
         self,
         executable: str,
         prompt: str,
         project_path: Path,
         workspace_access: WorkspaceAccessPolicy,
+        *,
+        boxed: bool = False,
     ) -> List[str]:
         sandbox = (
             "workspace-write" if workspace_access.mutation_required else "read-only"
@@ -139,14 +199,16 @@ class CodexAdapter(BaseAgentAdapter):
             executable,
             "--sandbox",
             sandbox,
-            "--ask-for-approval",
-            "never",
-            "--cd",
-            str(project_path),
-            "exec",
         ]
+        if self._boxed_network_enabled(workspace_access, boxed=boxed):
+            argv.extend(["-c", self._boxed_network_config_override])
         argv.extend(
             [
+                "--ask-for-approval",
+                "never",
+                "--cd",
+                str(project_path),
+                "exec",
                 "--ephemeral",
                 "--ignore-user-config",
                 "--color",

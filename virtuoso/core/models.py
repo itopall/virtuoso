@@ -709,6 +709,7 @@ class ExecutionResult:
     process_success: Optional[bool] = None
     completion_evidence: Optional[CompletionEvidence] = None
     workspace_access: Optional[WorkspaceAccessEvidence] = None
+    argv: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
