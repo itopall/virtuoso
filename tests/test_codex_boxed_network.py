@@ -12,10 +12,18 @@ from virtuoso.agent_box import (
     AgentBoxPolicy,
     BoxAvailability,
 )
+from virtuoso.agents.antigravity import AntigravityAdapter
+from virtuoso.agents.base import BaseAgentAdapter
+from virtuoso.agents.claude import ClaudeAdapter
 from virtuoso.agents.codex import CodexAdapter
 from virtuoso.agents.environment import AgentEnvironmentPolicy
+from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import ConfigurationError, Settings
+from virtuoso.core.artifacts import ExecutionContextDelivery
 from virtuoso.core.models import ExecutionResult, WorkspaceAccessPolicy
+from virtuoso.core.orchestrator import Orchestrator
+from virtuoso.storage.project_store import ProjectStore
+from virtuoso.storage.task_store import TaskStore
 
 
 class _RecordingCodexRunner:
@@ -416,6 +424,191 @@ class CodexBoxedNetworkDetectTests(unittest.TestCase):
         self.assertFalse(capability.supported)
         self.assertIn("argv parser probe", capability.reason or "")
         self.assertEqual(len(parser_calls), 3)
+
+
+class _UniversalFakeRunner:
+    """Fake runner supporting Claude, Codex, Antigravity, and custom probes."""
+
+    def __init__(self) -> None:
+        self.exec_calls = []
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        name = Path(arguments[0]).name
+        if arguments[1:] == ["--version"]:
+            if name == "codex":
+                return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.147.0")
+            if name == "agy":
+                return ExecutionResult(True, "antigravity", 0, stdout="1.1.12")
+            return ExecutionResult(True, name, 0, stdout="1.0.0")
+        if arguments[-1] == "--help":
+            if name == "codex":
+                return ExecutionResult(
+                    True,
+                    "codex",
+                    0,
+                    stdout=(
+                        "Run Codex non-interactively\n"
+                        "--sandbox read-only workspace-write\n"
+                        "--ask-for-approval never\n"
+                        "--cd --ephemeral --ignore-user-config --color\n"
+                    ),
+                )
+            if name == "agy":
+                return ExecutionResult(
+                    True,
+                    "antigravity",
+                    0,
+                    stdout="--mode accept-edits plan --print --sandbox\n",
+                )
+        if arguments[-1] == "--version":
+            return ExecutionResult(True, name, 0, stdout="ok")
+        self.exec_calls.append((arguments, kwargs))
+        return ExecutionResult(True, name, 0, stdout="done")
+
+
+class _CustomPromptFlagAdapter(BaseAgentAdapter):
+    bounded_workspace_write_supported = True
+
+    def build_command(self, executable, prompt, project_path, workspace_access):
+        del project_path, workspace_access
+        return [executable, "--flag", f"--prompt={prompt}"]
+
+
+class AttemptArgvRecordingTests(unittest.TestCase):
+    def test_recordable_argv_replaces_prompt_and_handles_empty_prompt(self):
+        self.assertEqual(
+            BaseAgentAdapter._recordable_argv(["agent", "--run", "secret prompt"], "secret prompt"),
+            ["agent", "--run", "<prompt>"],
+        )
+        self.assertEqual(
+            BaseAgentAdapter._recordable_argv(["agent", "--prompt=secret prompt"], "secret prompt"),
+            ["agent", "--prompt=<prompt>"],
+        )
+        self.assertEqual(
+            BaseAgentAdapter._recordable_argv(["agent", "", "--flag"], ""),
+            ["agent", "<prompt>", "--flag"],
+        )
+
+    def test_attempt_records_include_prompt_redacted_argv_for_all_agents(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        projects_root = root / "projects"
+        projects_root.mkdir()
+        home_dir = root / "home"
+        home_dir.mkdir()
+        stub_dir = root / "bin"
+        stub_dir.mkdir()
+        for exe in ("claude", "codex", "agy", "custom-cli"):
+            stub = stub_dir / exe
+            stub.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+        project_path = projects_root / "demo"
+        project_path.mkdir()
+        project = ProjectStore(project_path, projects_root)
+        task_store = TaskStore(project)
+        env_policy = AgentEnvironmentPolicy(
+            mode="allowlist",
+            path=str(stub_dir),
+            home=str(home_dir),
+        )
+
+        cases = [
+            ("claude", ClaudeAdapter, "virtuoso.agents.claude:ClaudeAdapter", "claude"),
+            ("codex", CodexAdapter, "virtuoso.agents.codex:CodexAdapter", "codex"),
+            ("antigravity", AntigravityAdapter, "virtuoso.agents.antigravity:AntigravityAdapter", "agy"),
+            ("custom", _CustomPromptFlagAdapter, f"{__name__}:_CustomPromptFlagAdapter", "custom-cli"),
+        ]
+
+        for agent_key, _cls, adapter_path, exe in cases:
+            with self.subTest(agent=agent_key):
+                runner = _UniversalFakeRunner()
+                registry = AgentRegistry(
+                    [
+                        AgentDefinition(
+                            key=agent_key,
+                            adapter_path=adapter_path,
+                            display_name=agent_key,
+                            enabled=True,
+                            executable=exe,
+                            timeout_seconds=5,
+                        )
+                    ],
+                    default_agent=agent_key,
+                )
+                registry.use_process_runner(runner)
+                registry.use_environment_policy(env_policy)
+
+                record = task_store.create_task(
+                    f"# Task for {agent_key}\n\nUnique sentinel prompt body for argv check\n",
+                    agent=agent_key,
+                )
+                orchestrator = Orchestrator(registry)
+                outcome = orchestrator.execute_task(
+                    task_store,
+                    record.state.id,
+                    agent_key,
+                    execution_context_factory=lambda attempt_num, _agent, _reason, tid=record.state.id: (
+                        ExecutionContextDelivery(
+                            schema_version=1,
+                            task_id=tid,
+                            attempt=attempt_num,
+                            context_id=f"ctx-{attempt_num}",
+                            content_fingerprint=f"cfp-{attempt_num}",
+                            delivery_fingerprint=f"fp-{attempt_num}",
+                            rendered="Unique sentinel prompt body for argv check\n",
+                        )
+                    ),
+                )
+                self.assertTrue(outcome.result.success, outcome.result.stderr)
+                self.assertEqual(len(runner.exec_calls), 1)
+                executed_argv = runner.exec_calls[0][0]
+
+                attempt = task_store.get_attempt(record.state.id, 1)
+                self.assertIn("argv", attempt)
+                recorded_argv = attempt["argv"]
+                self.assertIsInstance(recorded_argv, list)
+                self.assertEqual(len(recorded_argv), len(executed_argv))
+                self.assertTrue(any("<prompt>" in item for item in recorded_argv))
+                # Raw prompt text must never leak into recorded argv.
+                for item in recorded_argv:
+                    self.assertNotIn("Unique sentinel prompt body", item)
+                    self.assertNotIn("BEGIN FROZEN EXECUTION CONTEXT", item)
+                # Executable and flags match the actually executed argv.
+                self.assertEqual(recorded_argv[:-1], executed_argv[:-1])
+
+    def test_blocked_execution_leaves_argv_none(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        project = root / "demo"
+        project.mkdir()
+        task = project / "task.md"
+        task.write_text("# Task\n", encoding="utf-8")
+        stub_bin = _install_stub_executable(self, "codex")
+        home_dir = root / "home"
+        home_dir.mkdir()
+        adapter = CodexAdapter(
+            "codex",
+            "Codex",
+            "codex",
+            5,
+            process_runner=_RecordingCodexRunner(),
+            environment_policy=AgentEnvironmentPolicy(
+                mode="allowlist", path=stub_bin, home=str(home_dir)
+            ),
+            box_policy=AgentBoxPolicy(
+                AGENT_BOX_REQUIRED,
+                projects_root=root,
+                probe=lambda _net: BoxAvailability(False, "no bwrap"),
+            ),
+        )
+        result = adapter.execute(task, project)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, "agent_box_unavailable")
+        self.assertIsNone(result.argv)
 
 
 if __name__ == "__main__":

@@ -307,6 +307,7 @@ class BaseAgentAdapter(ABC):
                     inherit_environment=inherit,
                     **options,
                 )
+                result.argv = self._recordable_argv(argv, prompt)
             except AgentBoxUnavailable as error:
                 # Required and not buildable: the agent does not run, and
                 # never runs unboxed instead.
@@ -346,6 +347,15 @@ class BaseAgentAdapter(ABC):
     ) -> str:
         del policy, boxed
         return self.workspace_access_contract
+
+    @staticmethod
+    def _recordable_argv(argv: Sequence[str], prompt: str) -> List[str]:
+        if not prompt:
+            return ["<prompt>" if arg == prompt else arg for arg in argv]
+        return [
+            "<prompt>" if arg == prompt else arg.replace(prompt, "<prompt>")
+            for arg in argv
+        ]
 
     def _build_execution_command(
         self,
