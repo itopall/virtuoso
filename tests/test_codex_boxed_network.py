@@ -329,5 +329,94 @@ class CodexBoxedNetworkBehaviorTests(unittest.TestCase):
         self.assertEqual(runner.exec_calls, [])
 
 
+class CodexBoxedNetworkDetectTests(unittest.TestCase):
+    """detect() probes only CLI argv parsing (--version); it does not prove
+    runtime network access is opened."""
+
+    def _detect_with(
+        self,
+        *,
+        box_mode: str,
+        codex_boxed_network: bool,
+        reject_boxed_network_probe: bool = False,
+    ):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stub_bin = _install_stub_executable(self, "codex")
+        home_dir = Path(tmp.name) / "home"
+        home_dir.mkdir()
+        env_policy = AgentEnvironmentPolicy(
+            mode="allowlist",
+            path=stub_bin,
+            home=str(home_dir),
+        )
+        box_policy = AgentBoxPolicy(
+            box_mode,
+            codex_boxed_network=codex_boxed_network,
+        )
+        runner = _RecordingCodexRunner(
+            reject_boxed_network_probe=reject_boxed_network_probe
+        )
+        adapter = CodexAdapter(
+            "codex",
+            "Codex",
+            "codex",
+            5,
+            process_runner=runner,
+            environment_policy=env_policy,
+            box_policy=box_policy,
+        )
+        capability = adapter.detect()
+        parser_calls = [
+            argv for argv, _kwargs in runner.calls if argv[-1] == "--version" and len(argv) > 2
+        ]
+        return capability, parser_calls
+
+    def test_detect_skips_boxed_network_parser_probe_when_box_or_setting_off(self):
+        for box_mode, setting_on in (
+            (AGENT_BOX_OFF, False),
+            (AGENT_BOX_OFF, True),
+            (AGENT_BOX_REQUIRED, False),
+        ):
+            with self.subTest(box_mode=box_mode, codex_boxed_network=setting_on):
+                capability, parser_calls = self._detect_with(
+                    box_mode=box_mode, codex_boxed_network=setting_on
+                )
+                self.assertTrue(capability.supported, capability.reason)
+                self.assertEqual(len(parser_calls), 2)
+                for argv in parser_calls:
+                    self.assertNotIn("-c", argv)
+                    self.assertNotIn("danger-full-access", argv)
+
+    def test_detect_runs_argv_parser_probe_when_box_and_setting_on(self):
+        capability, parser_calls = self._detect_with(
+            box_mode=AGENT_BOX_REQUIRED, codex_boxed_network=True
+        )
+        self.assertTrue(capability.supported, capability.reason)
+        self.assertEqual(len(parser_calls), 3)
+        boxed_probe = parser_calls[-1]
+        self.assertEqual(
+            boxed_probe[1:5],
+            [
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+            ],
+        )
+        self.assertEqual(boxed_probe[-1], "--version")
+        self.assertNotIn("danger-full-access", boxed_probe)
+
+    def test_detect_fails_closed_when_boxed_network_argv_parser_probe_fails(self):
+        capability, parser_calls = self._detect_with(
+            box_mode=AGENT_BOX_REQUIRED,
+            codex_boxed_network=True,
+            reject_boxed_network_probe=True,
+        )
+        self.assertFalse(capability.supported)
+        self.assertIn("argv parser probe", capability.reason or "")
+        self.assertEqual(len(parser_calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

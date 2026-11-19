@@ -93,6 +93,33 @@ class CodexAdapter(BaseAgentAdapter):
                     version,
                     f"Codex {sandbox} argv contract probe failed",
                 )
+        if self.box_policy.required and self.box_policy.codex_boxed_network:
+            # Argv parser probe only: --version exits before execution, so a
+            # passing probe verifies CLI flag parsing and does not prove that
+            # network access is opened at runtime.
+            boxed_net_probe = self._probe(
+                executable,
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                self._boxed_network_config_override,
+                "--ask-for-approval",
+                "never",
+                "--cd",
+                ".",
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--color",
+                "never",
+                "--version",
+            )
+            if not boxed_net_probe.success:
+                return self._unsupported(
+                    executable,
+                    version,
+                    "Codex boxed network argv parser probe failed",
+                )
         return AgentCapability(
             True,
             executable,
