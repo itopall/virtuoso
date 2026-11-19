@@ -42,6 +42,11 @@ AGENT_BOX_REQUIRED = "required"
 AGENT_BOX_OFF = "off"
 AGENT_BOX_MODES = (AGENT_BOX_REQUIRED, AGENT_BOX_OFF)
 
+# Settings.codex_boxed_network (VIRTUOSO_CODEX_BOXED_NETWORK).
+CODEX_BOXED_NETWORK_OFF = "off"
+CODEX_BOXED_NETWORK_ON = "on"
+CODEX_BOXED_NETWORK_MODES = (CODEX_BOXED_NETWORK_OFF, CODEX_BOXED_NETWORK_ON)
+
 SYSTEM_PATHS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt")
 # Inside the system paths, covered by an empty tmpfs when they exist:
 # Virtuoso's own configuration (its EnvironmentFile holds tokens).
@@ -328,12 +333,15 @@ class AgentBoxPolicy:
     host_home: Path = field(default_factory=Path.home)
     network: str = NETWORK_SLIRP
     probe: Callable[[str], BoxAvailability] = box_available
+    codex_boxed_network: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in AGENT_BOX_MODES:
             raise ValueError(f"agent box must be 'required' or 'off', got {self.mode!r}")
         if self.network not in NETWORKS:
             raise ValueError(f"unknown box network: {self.network!r}")
+        if not isinstance(self.codex_boxed_network, bool):
+            raise ValueError("codex_boxed_network must be a boolean")
 
     @classmethod
     def from_settings(cls, settings) -> "AgentBoxPolicy":
@@ -341,6 +349,10 @@ class AgentBoxPolicy:
             settings.agent_box,
             projects_root=Path(settings.projects_root),
             control_socket=Path(settings.web_socket_path),
+            codex_boxed_network=(
+                getattr(settings, "codex_boxed_network", CODEX_BOXED_NETWORK_OFF)
+                == CODEX_BOXED_NETWORK_ON
+            ),
         )
 
     @property

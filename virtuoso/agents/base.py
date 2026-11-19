@@ -256,9 +256,6 @@ class BaseAgentAdapter(ABC):
             execution_context=execution_context,
             workspace_access=access_policy,
         )
-        argv = self.build_command(
-            capability.executable, prompt, execution, access_policy
-        )
         try:
             run_home = self._open_run_home(environment, execution)
         except AgentHomeError as error:
@@ -281,11 +278,25 @@ class BaseAgentAdapter(ABC):
                     home=run_home.path if run_home is not None else None,
                     git_writable=True,
                 )
+                boxed = box is not None
                 if box is not None:
                     if environment is None:
                         raise AgentBoxUnavailable("the agent box needs the allowlist environment")
                     environment = box_environment(box, environment)
                     options["launcher"] = box_launcher(box)
+                access_evidence = WorkspaceAccessEvidence(
+                    1,
+                    access_policy,
+                    access_accepted,
+                    self._workspace_access_contract(access_policy, boxed=boxed),
+                )
+                argv = self._build_execution_command(
+                    capability.executable,
+                    prompt,
+                    execution,
+                    access_policy,
+                    boxed=boxed,
+                )
                 result = self.process_runner.run(
                     argv,
                     actor=self.key,
@@ -329,6 +340,24 @@ class BaseAgentAdapter(ABC):
 
     def supports_workspace_access(self, policy: WorkspaceAccessPolicy) -> bool:
         return not policy.mutation_required or self.bounded_workspace_write_supported
+
+    def _workspace_access_contract(
+        self, policy: WorkspaceAccessPolicy, *, boxed: bool = False
+    ) -> str:
+        del policy, boxed
+        return self.workspace_access_contract
+
+    def _build_execution_command(
+        self,
+        executable: str,
+        prompt: str,
+        project_path: Path,
+        workspace_access: WorkspaceAccessPolicy,
+        *,
+        boxed: bool = False,
+    ) -> List[str]:
+        del boxed
+        return self.build_command(executable, prompt, project_path, workspace_access)
 
     def build_prompt(
         self,
