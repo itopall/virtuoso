@@ -59,7 +59,11 @@ def _resolve_validation_command(name: str, command: List[str]) -> List[str]:
         raise ValidationConfigurationError(
             f"Check {name} cannot resolve the controlled service Python"
         )
-    return [str(executable), *command[1:]]
+    # Canonicalize only the parent directory (e.g. current -> releases/<commit>)
+    # without following the bin/python file symlink, so PEP 405 pyvenv.cfg
+    # discovery and venv site-packages semantics remain intact inside the box.
+    canonical = Path(os.path.realpath(executable.parent)) / executable.name
+    return [str(canonical), *command[1:]]
 
 
 @dataclass(frozen=True)

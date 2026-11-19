@@ -54,3 +54,10 @@ When OpenAI Codex runs inside the bubblewrap box (`VIRTUOSO_AGENT_BOX=required`)
 3. **Limits of the `detect()` Probe**:
    - When `VIRTUOSO_AGENT_BOX=required` and `VIRTUOSO_CODEX_BOXED_NETWORK=on`, `CodexAdapter.detect()` runs a `--version` probe with `-c sandbox_workspace_write.network_access=true`.
    - This probe **only verifies that the Codex CLI parses the `argv`** (`--version` exits before execution). It is **not** proof that network access is actually opened for agent commands at runtime.
+
+## Read-Only Runtime Binds for Boxed Validation
+
+1. **Validation Service Python (`@VIRTUOSO_SERVICE_PYTHON@`)**:
+   - Canonical validation checks resolve `@VIRTUOSO_SERVICE_PYTHON@` by canonicalizing only `Path(sys.executable).parent` (without following the `bin/python` file symlink), preserving PEP 405 `pyvenv.cfg` and venv `site-packages` semantics inside the box.
+   - When the active service Python prefix (`os.path.realpath(sys.prefix)`) lies outside `SYSTEM_PATHS` (for example a desktop user release venv under `~/.local/share/virtuoso/releases/<commit>/venv`), `CoordinationService` binds only that canonical `sys.prefix` directory read-only (`--ro-bind`) into the validation box.
+   - This bind never grants write access, never exposes host `$HOME` or sibling `app/` directories, and is refused (fail-closed) if the prefix lies under `projects_root` or overlaps a writable path.
