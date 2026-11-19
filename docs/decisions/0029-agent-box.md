@@ -36,3 +36,21 @@ Introduce an operating system isolation box powered by `bubblewrap` (`bwrap`) an
 
 3. **bubblewrap 0.6.1 lacking `--disable-userns`**:
    Older bubblewrap versions (such as 0.6.1 found on Ubuntu 22.04 LTS) do not provide `--disable-userns` / `--disable-userns-regular`. Processes inside the container may attempt to create nested user namespaces unless restricted by host-level kernel sysctls (`kernel.unprivileged_userns_clone=0` or user namespace limits).
+
+## Codex Inner Sandbox Inside the Box (`VIRTUOSO_CODEX_BOXED_NETWORK`)
+
+When OpenAI Codex runs inside the bubblewrap box (`VIRTUOSO_AGENT_BOX=required`), Codex itself reaches its model API over the box's `slirp4netns` network, while its own inner `--sandbox workspace-write` sandbox still closes network access a second time for shell commands executed by the agent.
+
+1. **Default Off (`VIRTUOSO_CODEX_BOXED_NETWORK=off`)**:
+   - `VIRTUOSO_CODEX_BOXED_NETWORK` accepts `off` or `on` and defaults to `off`.
+   - When `off` (or when `VIRTUOSO_AGENT_BOX=off`, or when `mutation_required=False`), Virtuoso passes the exact baseline Codex `argv` without any network override.
+   - Only when all three conditions hold — `VIRTUOSO_AGENT_BOX=required` (box active), `mutation_required=True`, and `VIRTUOSO_CODEX_BOXED_NETWORK=on` — does `CodexAdapter` add `-c sandbox_workspace_write.network_access=true` (keeping `--sandbox workspace-write`).
+   - `danger-full-access` (and `--dangerously-bypass-approvals-and-sandbox`) is never used on any path.
+
+2. **Exfiltration Risk**:
+   - Allowing outbound internet access to agent-executed commands opens a **data exfiltration channel**: any file readable inside the box (the task workspace, staged changes, or anything in the per-run home) can be transmitted over outbound HTTPS/DNS by a prompt-injected or misbehaving command.
+   - Although `bwrap` and `slirp4netns` still block the host home, `/etc/virtuoso`, other projects, host loopback, and internal LAN addresses, outbound internet to agent commands remains an explicit risk. That is why `VIRTUOSO_CODEX_BOXED_NETWORK` stays `off` by default and requires deliberate operator opt-in.
+
+3. **Limits of the `detect()` Probe**:
+   - When `VIRTUOSO_AGENT_BOX=required` and `VIRTUOSO_CODEX_BOXED_NETWORK=on`, `CodexAdapter.detect()` runs a `--version` probe with `-c sandbox_workspace_write.network_access=true`.
+   - This probe **only verifies that the Codex CLI parses the `argv`** (`--version` exits before execution). It is **not** proof that network access is actually opened for agent commands at runtime.
