@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sys
 import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
@@ -22,7 +23,7 @@ from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
 from virtuoso.planners.registry import PlannerRegistry
 from virtuoso.critics.registry import CriticRegistry
-from virtuoso.agent_box import unboxed
+from virtuoso.agent_box import SYSTEM_PATHS, unboxed
 from virtuoso.boxed_runner import BoxedProcessRunner
 from virtuoso.git_command import run_git
 from virtuoso.process import ProcessRunner
@@ -443,6 +444,30 @@ class TaskDetails:
         return payload
 
 
+def _path_within(path: Path, directory: Path) -> bool:
+    return path == directory or directory in path.parents
+
+
+def _validation_python_extra_read_only(projects_root: Path) -> Tuple[Path, ...]:
+    """Read-only bind for the service Python prefix when it lies outside
+    SYSTEM_PATHS (e.g. a user-installed release venv). Refuses to open
+    anything inside projects_root (fail-closed)."""
+    executable = Path(sys.executable)
+    canonical_parent = Path(os.path.realpath(executable.parent))
+    prefix = Path(os.path.realpath(sys.prefix))
+    in_system = any(_path_within(prefix, Path(item)) for item in SYSTEM_PATHS)
+    if (
+        not executable.is_absolute()
+        or not prefix.is_dir()
+        or in_system
+        or not _path_within(canonical_parent, prefix)
+    ):
+        return ()
+    if _path_within(prefix, Path(os.path.realpath(projects_root))):
+        return ()
+    return (prefix,)
+
+
 class CoordinationService:
     def __init__(
         self,
@@ -542,7 +567,10 @@ class CoordinationService:
         if validation_pipeline is not None and validation_pipeline.check_runner is None:
             # Check commands run in the task worktree's box, writable.
             validation_pipeline.check_runner = BoxedProcessRunner(
-                self.agent_box, environment_policy, writable=True,
+                self.agent_box,
+                environment_policy,
+                writable=True,
+                extra_read_only=_validation_python_extra_read_only(self.projects_root),
             )
         self.validation_pipeline = validation_pipeline
         if review_mode != "operator":

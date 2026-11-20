@@ -3,10 +3,28 @@
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Protocol
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol
 
 from virtuoso.core.events import EventDispatcher
 from virtuoso.core.models import Event
+
+MAX_SCRIPT_ERROR_STDERR_CHARS = 500
+
+
+def _format_script_failure(
+    name: str,
+    error_type: Optional[str],
+    stderr: Optional[str],
+) -> str:
+    cleaned = (stderr or "").replace("\x00", "").strip()
+    if len(cleaned) > MAX_SCRIPT_ERROR_STDERR_CHARS:
+        cleaned = f"{cleaned[:MAX_SCRIPT_ERROR_STDERR_CHARS]}..."
+    detail = (
+        f"{error_type}: {cleaned}"
+        if error_type and cleaned
+        else (error_type or cleaned or "unknown_error")
+    )
+    return f"Script {name} failed: {detail}"
 
 
 class ManifestError(ValueError):
@@ -148,7 +166,9 @@ class ScriptRegistry:
                     )
                     if not result.success:
                         raise RuntimeError(
-                            f"Script {selected.name} failed: {result.error_type or result.stderr}"
+                            _format_script_failure(
+                                selected.name, result.error_type, result.stderr
+                            )
                         )
                     return result
 

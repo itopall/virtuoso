@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Dict
 
+from virtuoso.boxed_runner import BoxedProcessRunner
 from virtuoso.core.models import Event, ExecutionResult
 from virtuoso.process import ProcessRunner
 
@@ -83,6 +84,15 @@ class ScriptRunner:
             working_directories.get("task_workspace", "")
         )
 
+        if isinstance(self.process_runner, BoxedProcessRunner):
+            return self.process_runner.run(
+                entrypoint,
+                actor=f"script:{manifest.name}",
+                cwd=cwd,
+                timeout_seconds=manifest.timeout_seconds,
+                environment=environment,
+                extra_read_only=(manifest.plugin_dir,),
+            )
         return self.process_runner.run(
             entrypoint,
             actor=f"script:{manifest.name}",

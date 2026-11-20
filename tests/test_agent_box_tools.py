@@ -1,7 +1,9 @@
 """Validation checks, plugin scripts and advisory CLIs run in the agent box
 when it is required (virtuoso/boxed_runner.py); off leaves them as they were."""
 
+import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +14,16 @@ from env_guards import require_bwrap, require_slirp
 from virtuoso.agent_box import AgentBoxPolicy, BoxAvailability, unboxed
 from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from virtuoso.boxed_runner import AGENT_BOX_UNAVAILABLE, BoxedProcessRunner
-from virtuoso.core.models import ExecutionResult
+from virtuoso.core.models import Event, ExecutionResult, ValidationStatus, WorkspaceState
+from virtuoso.core.validation import (
+    SERVICE_PYTHON_PLACEHOLDER,
+    ValidationCheck,
+    ValidationPipeline,
+    ValidationProfile,
+)
+from virtuoso.scripts.registry import ScriptManifest
+from virtuoso.scripts.runner import ScriptRunner
+from virtuoso.storage.project_store import ProjectStore
 
 
 class Recording:
@@ -173,6 +184,51 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         self.assertEqual(specs[1].writable, ())
 
 
+def _make_symlinked_venv(base_dir: Path):
+    """Create a desktop-style symlinked release venv:
+    <base>/releases/abc123/venv/bin/python -> real python executable,
+    with <base>/current -> <base>/releases/abc123 and a marker module in site-packages."""
+    release_dir = base_dir / "releases" / "abc123"
+    venv_dir = release_dir / "venv"
+    bin_dir = venv_dir / "bin"
+    site_packages = (
+        venv_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    )
+    bin_dir.mkdir(parents=True)
+    site_packages.mkdir(parents=True)
+    real_python = Path(os.path.realpath(sys.executable))
+    (venv_dir / "pyvenv.cfg").write_text(
+        f"home = {real_python.parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "python").symlink_to(real_python)
+    (site_packages / "virtuoso_venv_marker.py").write_text(
+        "MARKER = 'virtuoso-service-venv'\n",
+        encoding="utf-8",
+    )
+    current_link = base_dir / "current"
+    current_link.symlink_to(release_dir)
+    return venv_dir, current_link / "venv", current_link / "venv" / "bin" / "python"
+
+
+def _make_example_plugin(plugin_dir: Path, script_body: str) -> ScriptManifest:
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "run.py").write_text(script_body, encoding="utf-8")
+    manifest_payload = {
+        "name": "completion_message",
+        "version": "1.0",
+        "entrypoint": ["python3", "run.py"],
+        "events": ["task.completed"],
+        "timeout_seconds": 30,
+        "failure_policy": "continue",
+        "working_directory": "project",
+        "idempotent": True,
+    }
+    manifest_path = plugin_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest_payload), encoding="utf-8")
+    return ScriptManifest.from_file(manifest_path)
+
+
 class WiringTests(unittest.TestCase):
     def test_validation_checks_use_the_check_runner(self):
         from virtuoso.core.validation import ValidationPipeline
@@ -280,6 +336,158 @@ class WiringTests(unittest.TestCase):
         rr.use_process_runner(runner)
         self.assertIs(rr.get("r").process_runner, runner)
 
+    @require_bwrap
+    def test_validation_service_python_binds_canonical_venv_read_only(self):
+        from virtuoso import boxed_runner
+        from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+        from virtuoso.core.task_service import CoordinationService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Layout(Path(tmp))
+            venv_dir, symlink_prefix, symlink_python = _make_symlinked_venv(
+                layout.host_home / ".local" / "share" / "virtuoso"
+            )
+            registry = AgentRegistry(
+                [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "C", True, "claude", 5)],
+                default_agent="claude",
+            )
+            registry.use_box_policy(layout.box(available=True))
+            registry.use_environment_policy(layout.environment())
+
+            with mock.patch.object(sys, "executable", str(symlink_python)), \
+                    mock.patch.object(sys, "prefix", str(symlink_prefix)), \
+                    mock.patch.object(sys, "base_prefix", "/usr"):
+                profile = ValidationProfile(
+                    "default",
+                    [ValidationCheck(
+                        "python-unittest-discovery",
+                        [SERVICE_PYTHON_PLACEHOLDER, "-m", "unittest", "discover"],
+                        30.0,
+                        True,
+                        "task_workspace",
+                        {},
+                    )],
+                )
+                pipeline = ValidationPipeline(profile, mock.Mock())
+                CoordinationService(
+                    repository_root=layout.root,
+                    projects_root=layout.projects,
+                    agent_registry=registry,
+                    validation_pipeline=pipeline,
+                )
+
+            expected_python = venv_dir / "bin" / "python"
+            self.assertEqual(profile.checks[0].command[0], str(expected_python))
+            self.assertNotEqual(
+                profile.checks[0].command[0],
+                os.path.realpath(str(symlink_python)),
+            )
+
+            specs = []
+            real_launcher = boxed_runner.box_launcher
+
+            def capture(spec):
+                specs.append(spec)
+                return real_launcher(spec)
+
+            assert isinstance(pipeline.check_runner, BoxedProcessRunner)
+            pipeline.check_runner.base = Recording()
+            with mock.patch.object(boxed_runner, "box_launcher", side_effect=capture), \
+                    mock.patch.dict(os.environ, DAEMON, clear=True):
+                result = pipeline.check_runner.run(
+                    profile.checks[0].command,
+                    actor="validation:python-unittest-discovery",
+                    cwd=layout.workspace,
+                )
+            self.assertTrue(result.success, result.stderr)
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            self.assertIn(venv_dir, spec.read_only)
+            self.assertNotIn(venv_dir, spec.writable)
+            self.assertNotIn(layout.host_home, spec.read_only)
+            self.assertNotIn(layout.projects, spec.read_only)
+            self.assertNotIn(layout.projects, spec.openings)
+
+    def test_validation_venv_inside_projects_root_is_not_bound(self):
+        from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+        from virtuoso.core.task_service import CoordinationService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Layout(Path(tmp))
+            _, symlink_prefix, symlink_python = _make_symlinked_venv(
+                layout.projects / "sneaky-venv"
+            )
+            registry = AgentRegistry(
+                [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "C", True, "claude", 5)],
+                default_agent="claude",
+            )
+            registry.use_box_policy(layout.box(available=True))
+            registry.use_environment_policy(layout.environment())
+            pipeline = ValidationPipeline(mock.Mock(checks=()), mock.Mock())
+            with mock.patch.object(sys, "executable", str(symlink_python)), \
+                    mock.patch.object(sys, "prefix", str(symlink_prefix)), \
+                    mock.patch.object(sys, "base_prefix", "/usr"):
+                CoordinationService(
+                    repository_root=layout.root,
+                    projects_root=layout.projects,
+                    agent_registry=registry,
+                    validation_pipeline=pipeline,
+                )
+            assert isinstance(pipeline.check_runner, BoxedProcessRunner)
+            self.assertEqual(pipeline.check_runner.extra_read_only, ())
+
+    @require_bwrap
+    def test_script_runner_binds_plugin_dir_read_only_in_box(self):
+        from virtuoso import boxed_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Layout(Path(tmp))
+            plugin_dir = (
+                layout.host_home
+                / ".local"
+                / "share"
+                / "virtuoso"
+                / "releases"
+                / "abc123"
+                / "app"
+                / "scripts"
+                / "plugins"
+                / "example_plugin"
+            )
+            manifest = _make_example_plugin(plugin_dir, "print('ok')\n")
+            specs = []
+            real_launcher = boxed_runner.box_launcher
+
+            def capture(spec):
+                specs.append(spec)
+                return real_launcher(spec)
+
+            runner = ScriptRunner(
+                BoxedProcessRunner(
+                    layout.box(available=True),
+                    layout.environment(),
+                    writable=False,
+                    base=Recording(),
+                )
+            )
+            event = Event("task.completed", "2026-01-01T00:00:00+00:00", "demo")
+            with mock.patch.object(boxed_runner, "box_launcher", side_effect=capture), \
+                    mock.patch.dict(os.environ, DAEMON, clear=True):
+                result = runner.run(
+                    manifest,
+                    event,
+                    project_path=layout.project,
+                    repository_path=layout.root,
+                )
+            self.assertTrue(result.success, result.stderr)
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            resolved_plugin_dir = plugin_dir.resolve()
+            self.assertIn(resolved_plugin_dir, spec.read_only)
+            self.assertNotIn(resolved_plugin_dir, spec.writable)
+            self.assertNotIn(layout.host_home, spec.read_only)
+            self.assertNotIn(plugin_dir.parent.resolve(), spec.read_only)
+
 
 @require_slirp
 class RealBoxedCommandTests(unittest.TestCase):
@@ -316,6 +524,130 @@ class RealBoxedCommandTests(unittest.TestCase):
         self.assertNotIn("SAW-WORKSPACE", result.stdout)
         self.assertIn("/tmp/home", result.stdout)
         self.assertNotIn("demo", result.stdout)
+
+    def test_validation_pipeline_runs_service_venv_python_in_box(self):
+        from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+        from virtuoso.core.task_service import CoordinationService
+
+        venv_dir, symlink_prefix, symlink_python = _make_symlinked_venv(
+            self.layout.host_home / ".local" / "share" / "virtuoso"
+        )
+        project = ProjectStore.from_name(self.layout.projects, "demo")
+        (self.layout.workspace / "test_box_venv.py").write_text(
+            "import errno, os, sys, unittest\n"
+            "import virtuoso_venv_marker\n\n"
+            "class BoxVenvTest(unittest.TestCase):\n"
+            "    def test_venv_semantics_and_isolation(self):\n"
+            "        self.assertEqual(virtuoso_venv_marker.MARKER, 'virtuoso-service-venv')\n"
+            f"        self.assertEqual(os.path.realpath(sys.prefix), {str(venv_dir)!r})\n"
+            f"        with self.assertRaises(OSError) as ctx:\n"
+            f"            open({str(venv_dir / 'write_probe')!r}, 'w').close()\n"
+            "        self.assertEqual(ctx.exception.errno, errno.EROFS)\n"
+            f"        self.assertFalse(os.path.exists({str(self.layout.host_home / '.ssh' / 'id')!r}))\n"
+            f"        self.assertFalse(os.path.exists({str(self.layout.projects / 'other' / 'secret.txt')!r}))\n",
+            encoding="utf-8",
+        )
+        workspace_manager = mock.Mock()
+        workspace_manager.workspace_path.return_value = self.layout.workspace
+        workspace_manager.fingerprint_workspace.return_value = "sha256:test"
+        workspace = WorkspaceState(
+            schema_version=1,
+            workspace_id="ws_1",
+            project="demo",
+            task_id="task_1",
+            attempt=1,
+            repository=str(self.layout.project),
+            path=str(self.layout.workspace),
+            branch="virtuoso/task_1",
+            base_revision="abc123",
+            created_at="2026-01-01T00:00:00+00:00",
+        )
+        registry = AgentRegistry(
+            [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "C", True, "claude", 5)],
+            default_agent="claude",
+        )
+        registry.use_box_policy(self.layout.box())
+        registry.use_environment_policy(self.layout.environment())
+
+        with mock.patch.object(sys, "executable", str(symlink_python)), \
+                mock.patch.object(sys, "prefix", str(symlink_prefix)), \
+                mock.patch.object(sys, "base_prefix", "/usr"):
+            profile = ValidationProfile(
+                "default",
+                [ValidationCheck(
+                    "python-unittest-discovery",
+                    [SERVICE_PYTHON_PLACEHOLDER, "-m", "unittest", "discover"],
+                    30.0,
+                    True,
+                    "task_workspace",
+                    {},
+                )],
+            )
+            pipeline = ValidationPipeline(profile, workspace_manager)
+            CoordinationService(
+                repository_root=self.layout.root,
+                projects_root=self.layout.projects,
+                agent_registry=registry,
+                validation_pipeline=pipeline,
+            )
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            result = pipeline.run(project, workspace)
+
+        self.assertEqual(
+            result.status,
+            ValidationStatus.PASSED,
+            msg=result.checks[0].message if result.checks else result.summary,
+        )
+
+    def test_script_runner_executes_plugin_from_host_home_in_box(self):
+        plugin_dir = (
+            self.layout.host_home
+            / ".local"
+            / "share"
+            / "virtuoso"
+            / "releases"
+            / "abc123"
+            / "app"
+            / "scripts"
+            / "plugins"
+            / "example_plugin"
+        )
+        script_body = (
+            "import errno, json, os, sys\n"
+            "event = json.loads(os.environ['VIRTUOSO_EVENT_JSON'])\n"
+            "plugin_dir = os.path.dirname(os.path.abspath(__file__))\n"
+            "try:\n"
+            "    open(os.path.join(plugin_dir, 'write_probe'), 'w').close()\n"
+            "    sys.exit(99)\n"
+            "except OSError as exc:\n"
+            "    assert exc.errno == errno.EROFS, exc\n"
+            f"assert not os.path.exists({str(self.layout.host_home / '.ssh' / 'id')!r})\n"
+            "print(f\"handled:{event['event_id']}:{event['project']}\")\n"
+        )
+        manifest = _make_example_plugin(plugin_dir, script_body)
+        runner = ScriptRunner(
+            BoxedProcessRunner(
+                self.layout.box(),
+                self.layout.environment(),
+                writable=False,
+            )
+        )
+        event = Event(
+            "task.completed",
+            "2026-01-01T00:00:00+00:00",
+            "demo",
+            event_id="event_boxed_plugin_52",
+        )
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            result = runner.run(
+                manifest,
+                event,
+                project_path=self.layout.project,
+                repository_path=self.layout.root,
+            )
+        self.assertTrue(result.success, f"error_type={result.error_type} stderr={result.stderr}")
+        self.assertEqual(result.stdout.strip(), "handled:event_boxed_plugin_52:demo")
 
 
 if __name__ == "__main__":
