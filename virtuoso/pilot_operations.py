@@ -408,6 +408,16 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.PASS, "Agent configuration schema is valid.", {}))
     except (OSError, ValueError) as error:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.FAIL, "Agent configuration is invalid.", {"error": str(error)[:200]}))
+    checks.append(PilotCheck(
+        "agent_policy_baseline",
+        PilotCheckStatus.PASS if settings.agent_policy_baseline == "pilot" else PilotCheckStatus.FAIL,
+        (
+            "Pilot agent policy baseline is configured."
+            if settings.agent_policy_baseline == "pilot"
+            else "Pilot deployments must use VIRTUOSO_AGENT_POLICY_BASELINE=pilot."
+        ),
+        {"agent_policy_baseline": settings.agent_policy_baseline},
+    ))
     release_local_agent_config = default_agent_config_path().resolve()
     compatibility, _ = inspect_agent_policy_compatibility(
         settings.agent_config,

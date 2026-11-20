@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
-from .registry import AgentConfigError, AgentDefinition, AgentRegistry
+from .registry import (
+    AgentConfigError,
+    AgentDefinition,
+    AgentRegistry,
+    default_agent_config_path,
+)
 
 
 @dataclass(frozen=True)
@@ -86,6 +91,15 @@ class AgentPolicyMigrationPlan:
 def release_agent_policy_path() -> Path:
     """Return the immutable pilot policy shipped beside the running code."""
     return Path(__file__).resolve().parents[2] / "config" / "agents.pilot.example.json"
+
+
+def resolve_release_agent_policy_path(baseline: str = "pilot") -> Path:
+    """Return the immutable release agent policy path for a named baseline."""
+    if baseline == "pilot":
+        return release_agent_policy_path()
+    if baseline == "desktop":
+        return default_agent_config_path()
+    raise ValueError(f"Unsupported agent policy baseline: {baseline!r}")
 
 
 def inspect_agent_policy_compatibility(

@@ -143,6 +143,9 @@ class Settings:
     # One fresh home per agent execution (virtuoso/agent_home.py); allowlist
     # mode only. VIRTUOSO_AGENT_RUN_HOMES=off runs agents in HOME itself.
     agent_run_homes: bool = True
+    # VIRTUOSO_AGENT_POLICY_BASELINE: "pilot" (default, fail-closed against
+    # config/agents.pilot.example.json) or "desktop" (against config/agents.json).
+    agent_policy_baseline: str = "pilot"
 
     @property
     def agent_run_homes_root(self) -> Optional[Path]:
@@ -208,6 +211,7 @@ class Settings:
             "agent_box": self.agent_box,
             "codex_boxed_network": self.codex_boxed_network,
             "agent_run_homes": self.agent_run_homes_root is not None,
+            "agent_policy_baseline": self.agent_policy_baseline,
             # Names only, never values.
             "agent_credential_names": {
                 kind: list(names) for kind, names in self.agent_credentials
@@ -322,6 +326,10 @@ class Settings:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_ENV_MODE=allowlist")
         if self.agent_box == "required" and not self.agent_run_homes:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_RUN_HOMES=on")
+        if self.agent_policy_baseline not in {"pilot", "desktop"}:
+            raise ConfigurationError(
+                "VIRTUOSO_AGENT_POLICY_BASELINE must be pilot or desktop"
+            )
         if self.web_bind not in {"tcp", "unix"}:
             raise ConfigurationError("VIRTUOSO_WEB_BIND must be tcp or unix")
         if self.web_bind == "unix":
@@ -494,6 +502,10 @@ class Settings:
                 values.get("VIRTUOSO_CODEX_BOXED_NETWORK", "off").strip().lower() or "off"
             ),
             agent_run_homes=_boolean(values.get("VIRTUOSO_AGENT_RUN_HOMES", "true")),
+            agent_policy_baseline=(
+                values.get("VIRTUOSO_AGENT_POLICY_BASELINE", "pilot").strip().lower()
+                or "pilot"
+            ),
             allowed_remotes=tuple(
                 item.strip()
                 for item in values.get("VIRTUOSO_ALLOWED_REMOTES", "").split(",")

@@ -200,6 +200,7 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
         "PATH": path_value,
         "VIRTUOSO_AGENT_PATH": path_value,
         "VIRTUOSO_WORKSPACE_MODE": "worktree",
+        "VIRTUOSO_AGENT_POLICY_BASELINE": "desktop",
     }
     for key, value in values.items():
         if "\n" in value or value != value.strip():
@@ -402,6 +403,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
+Environment=VIRTUOSO_AGENT_POLICY_BASELINE=desktop
 EnvironmentFile={_unit_quote(layout.env_file)}
 WorkingDirectory={_unit_quote(app)}
 ExecStart={_unit_quote(python)} {_unit_quote(app / "scripts" / "run_pilot_service.py")}
