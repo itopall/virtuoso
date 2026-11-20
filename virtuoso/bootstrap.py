@@ -6,7 +6,10 @@ from typing import Optional
 
 from .agent_box import AgentBoxPolicy
 from .agents.environment import agent_process_runner
-from .agents.policy import load_compatible_agent_registry
+from .agents.policy import (
+    load_compatible_agent_registry,
+    resolve_release_agent_policy_path,
+)
 from .agents.registry import default_agent_config_path
 from .analyzers.registry import AnalyzerRegistry
 from .reviewers.registry import ReviewerRegistry
@@ -42,7 +45,7 @@ def create_service(
     selected_agent_baseline = (
         release_local_agent_config
         if Path(settings.agent_config).resolve() == release_local_agent_config
-        else None
+        else resolve_release_agent_policy_path(settings.agent_policy_baseline).resolve()
     )
     selected_vcs = vcs
     if selected_vcs is None and auto_vcs:

@@ -8,9 +8,11 @@ from virtuoso.agents.policy import (
     inspect_agent_policy_compatibility,
     load_compatible_agent_registry,
     release_agent_policy_path,
+    resolve_release_agent_policy_path,
 )
+from virtuoso.agents.registry import default_agent_config_path
 from virtuoso.bootstrap import create_service
-from virtuoso.configuration import Settings
+from virtuoso.configuration import ConfigurationError, Settings
 
 
 class AgentPolicyCompatibilityTests(unittest.TestCase):
@@ -193,6 +195,113 @@ class AgentPolicyCompatibilityTests(unittest.TestCase):
         ):
             create_service(settings, auto_vcs=False)
         self.assertFalse((self.root / "projects").exists())
+
+    def test_desktop_baseline_accepts_restrictive_override_and_disables_fallback(self):
+        desktop_payload = json.loads(
+            default_agent_config_path().read_text(encoding="utf-8")
+        )
+        desktop_payload["agents"]["claude-code"]["fallback"] = []
+        desktop_payload["agents"]["claude-code"]["fallback_on"] = []
+        override_path = self.root / "desktop-agents-override.json"
+        self._write(override_path, desktop_payload)
+
+        settings = Settings.from_environment(
+            {
+                "VIRTUOSO_PROJECTS_ROOT": str(self.root / "projects"),
+                "VIRTUOSO_PLUGIN_ROOT": str(self.root / "plugins"),
+                "VIRTUOSO_AGENT_CONFIG": str(override_path),
+                "VIRTUOSO_AGENT_POLICY_BASELINE": "desktop",
+            }
+        )
+        service = create_service(settings, auto_vcs=False)
+        claude = next(
+            item
+            for item in service.agent_registry.definitions()
+            if item.key == "claude-code"
+        )
+        self.assertEqual(list(claude.fallback), [])
+        self.assertEqual(list(claude.fallback_on), [])
+        self.assertEqual(
+            settings.sanitized_summary()["agent_policy_baseline"], "desktop"
+        )
+        self.assertEqual(
+            service.system_config_summary["agent_policy_baseline"], "desktop"
+        )
+
+    def test_desktop_baseline_rejects_expansions_and_executable_changes(self):
+        base_payload = json.loads(
+            default_agent_config_path().read_text(encoding="utf-8")
+        )
+        cases = {
+            "enabled_expansion": lambda payload: payload["agents"]["antigravity"].update(
+                {"enabled": True, "capabilities": ["code.modify"]}
+            ),
+            "capability_expansion": lambda payload: payload["agents"]["codex"][
+                "capabilities"
+            ].append("research.perform"),
+            "fallback_expansion": lambda payload: payload["agents"]["codex"].update(
+                {"fallback": ["claude-code"]}
+            ),
+            "executable_change": lambda payload: payload["agents"]["codex"].update(
+                {"executable": "/tmp/codex"}
+            ),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                payload = json.loads(json.dumps(base_payload))
+                mutate(payload)
+                override_path = self.root / f"desktop-{name}.json"
+                projects_dir = self.root / f"projects-{name}"
+                self._write(override_path, payload)
+                settings = Settings.from_environment(
+                    {
+                        "VIRTUOSO_PROJECTS_ROOT": str(projects_dir),
+                        "VIRTUOSO_PLUGIN_ROOT": str(self.root / "plugins"),
+                        "VIRTUOSO_AGENT_CONFIG": str(override_path),
+                        "VIRTUOSO_AGENT_POLICY_BASELINE": "desktop",
+                    }
+                )
+                with self.assertRaisesRegex(
+                    AgentPolicyCompatibilityError, "runtime_agent_policy_incompatible"
+                ):
+                    create_service(settings, auto_vcs=False)
+                self.assertFalse(projects_dir.exists())
+
+    def test_default_pilot_baseline_still_rejects_external_desktop_copy(self):
+        desktop_payload = json.loads(
+            default_agent_config_path().read_text(encoding="utf-8")
+        )
+        override_path = self.root / "desktop-copy-under-pilot.json"
+        projects_dir = self.root / "projects-pilot-reject"
+        self._write(override_path, desktop_payload)
+
+        settings = Settings.from_environment(
+            {
+                "VIRTUOSO_PROJECTS_ROOT": str(projects_dir),
+                "VIRTUOSO_PLUGIN_ROOT": str(self.root / "plugins"),
+                "VIRTUOSO_AGENT_CONFIG": str(override_path),
+            }
+        )
+        self.assertEqual(settings.agent_policy_baseline, "pilot")
+        self.assertEqual(
+            settings.sanitized_summary()["agent_policy_baseline"], "pilot"
+        )
+        with self.assertRaisesRegex(
+            AgentPolicyCompatibilityError,
+            "executable_contract_changed.*runtime_requirement_removed",
+        ):
+            create_service(settings, auto_vcs=False)
+        self.assertFalse(projects_dir.exists())
+
+    def test_invalid_agent_policy_baseline_fails_closed(self):
+        with self.assertRaisesRegex(
+            ConfigurationError, "VIRTUOSO_AGENT_POLICY_BASELINE"
+        ):
+            Settings.from_environment(
+                {"VIRTUOSO_AGENT_POLICY_BASELINE": "custom"}
+            )
+        with self.assertRaises(ValueError):
+            resolve_release_agent_policy_path("custom")
 
 
 if __name__ == "__main__":
