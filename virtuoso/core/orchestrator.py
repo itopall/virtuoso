@@ -24,11 +24,13 @@ from .events import (
     TASK_STARTED,
 )
 from .models import (
+    BOX_EVIDENCE_MODES,
     CompletionEvidence,
     Event,
     ExecutionResult,
     TaskStatus,
     WorkspaceAccessPolicy,
+    normalize_box_evidence,
 )
 from .outbox import EventOutboxReconciler
 
@@ -147,6 +149,7 @@ class Orchestrator:
                     payload={
                         "attempt": attempt_number,
                         "run_id": tracked.run_id if tracked else None,
+                        "box_mode": self._configured_box_mode(),
                     },
                 )
             )
@@ -297,6 +300,7 @@ class Orchestrator:
                             result.completion_evidence.to_dict()
                             if result.completion_evidence else None
                         ),
+                        "box_evidence": normalize_box_evidence(result.box_evidence),
                     },
                 )
                 if task_store and tracked and self.run_tracker is not None:
@@ -324,6 +328,7 @@ class Orchestrator:
                             usage_source=result.usage_source,
                             process_success=result.process_success,
                             completion_evidence=result.completion_evidence,
+                            box_evidence=result.box_evidence,
                         )
                         attempts[-1] = result
                         return self._finish_failure(
@@ -350,6 +355,7 @@ class Orchestrator:
                             usage_source=result.usage_source,
                             process_success=result.process_success,
                             completion_evidence=result.completion_evidence,
+                            box_evidence=result.box_evidence,
                         )
                         attempts[-1] = cancelled
                         return self._cancelled_outcome(
@@ -483,6 +489,7 @@ class Orchestrator:
                         result.completion_evidence.to_dict()
                         if result.completion_evidence else None
                     ),
+                    "box_evidence": normalize_box_evidence(result.box_evidence),
                 },
             ),
             task_store=task_store,
@@ -516,6 +523,7 @@ class Orchestrator:
             usage_source=result.usage_source,
             process_success=result.process_success,
             completion_evidence=result.completion_evidence,
+            box_evidence=result.box_evidence,
         )
         attempts[-1] = cancelled
         if tracked and self.run_tracker is not None:
@@ -559,6 +567,7 @@ class Orchestrator:
                 payload={
                     "attempt": len(attempts),
                     "run_id": tracked.run_id if tracked else None,
+                    "box_evidence": normalize_box_evidence(result.box_evidence),
                 },
             ),
             task_store=task_store,
@@ -629,4 +638,10 @@ class Orchestrator:
             process_success=result.process_success,
             completion_evidence=result.completion_evidence,
             workspace_access=result.workspace_access,
+            box_evidence=result.box_evidence,
         )
+
+    def _configured_box_mode(self) -> Optional[str]:
+        policy = getattr(self.registry, "box_policy", None)
+        mode = getattr(policy, "mode", None)
+        return mode if mode in BOX_EVIDENCE_MODES else None

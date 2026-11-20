@@ -17,6 +17,7 @@ from virtuoso.core.models import (
     RunStatus,
     TaskState,
     TaskStatus,
+    normalize_box_evidence,
 )
 from virtuoso.agents.capabilities import parse_agent_capabilities
 from virtuoso.core.analyzer import (
@@ -746,6 +747,7 @@ class TaskStore:
                 if execution.completion_evidence is not None
                 else None
             )
+            run.state.box_evidence = normalize_box_evidence(execution.box_evidence)
             run.state.finished_at = execution.finished_at or now
             run.state.heartbeat_at = now
             if resolved_status == TaskStatus.CANCELLED or execution.error_type == "cancelled":
@@ -912,6 +914,7 @@ class TaskStore:
                 "base_revision": run.workspace_base_revision,
                 "process_success": run.process_success,
                 "completion_evidence": run.completion_evidence,
+                "box_evidence": normalize_box_evidence(run.box_evidence),
             },
             delivery_status="delivered" if delivered else "pending",
             delivery_attempts=0,
