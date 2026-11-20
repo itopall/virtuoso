@@ -128,6 +128,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(values["VIRTUOSO_WEB_HOST"], "127.0.0.1")
         self.assertEqual(values["VIRTUOSO_WEB_PORT"], "8123")
         self.assertEqual(values["PATH"], values["VIRTUOSO_AGENT_PATH"])
+        self.assertEqual(values["VIRTUOSO_AGENT_POLICY_BASELINE"], "desktop")
         release = self.layout.releases / self.first[:12]
         self.assertEqual(self.target(self.layout.current), release.name)
         self.assertEqual(stat.S_IMODE(release.stat().st_mode), 0o700)
@@ -136,7 +137,12 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.layout.previous.exists())
         unit = self.layout.unit_file.read_text()
         self.assertIn(installer.MARKER, unit)
+        self.assertIn("Environment=VIRTUOSO_AGENT_POLICY_BASELINE=desktop", unit)
         self.assertIn(f"EnvironmentFile={env}", unit)
+        self.assertLess(
+            unit.index("Environment=VIRTUOSO_AGENT_POLICY_BASELINE=desktop"),
+            unit.index(f"EnvironmentFile={env}"),
+        )
         self.assertIn("current/app/scripts/run_pilot_service.py", unit)
         self.assertIn("--server http://127.0.0.1:8123", self.layout.desktop_file.read_text())
         backups = list(self.layout.backups.iterdir())
