@@ -388,5 +388,103 @@ class RealBoxTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "0")
 
 
+class BoxEvidenceModelTests(unittest.TestCase):
+    def test_allowed_sets_match_agent_box_constants(self):
+        from virtuoso.agent_box import AGENT_BOX_MODES, NETWORKS
+        from virtuoso.core.models import BOX_EVIDENCE_MODES, BOX_EVIDENCE_NETWORKS
+
+        self.assertEqual(BOX_EVIDENCE_MODES, AGENT_BOX_MODES)
+        self.assertEqual(BOX_EVIDENCE_NETWORKS, NETWORKS)
+
+    def test_valid_boxed_and_unboxed_round_trip(self):
+        from virtuoso.core.models import BoxEvidence, ExecutionResult
+
+        boxed = BoxEvidence(
+            box_mode="required",
+            boxed=True,
+            box_runtime="bwrap",
+            box_network="slirp",
+            run_home_isolated=True,
+            codex_boxed_network=True,
+        )
+        self.assertEqual(BoxEvidence.from_dict(boxed.to_dict()), boxed)
+
+        unboxed_ev = BoxEvidence(
+            box_mode="off",
+            boxed=False,
+            box_runtime=None,
+            box_network=None,
+            run_home_isolated=False,
+        )
+        self.assertEqual(BoxEvidence.from_dict(unboxed_ev.to_dict()), unboxed_ev)
+
+        res = ExecutionResult(True, "codex", 0, box_evidence=boxed)
+        self.assertEqual(res.to_dict()["box_evidence"], boxed.to_dict())
+
+    def test_rejects_paths_unknown_values_and_inconsistent_fields(self):
+        from virtuoso.core.models import BoxEvidence
+
+        invalid_kwargs = [
+            dict(box_mode="invalid", boxed=False, box_runtime=None, box_network=None, run_home_isolated=False),
+            dict(box_mode="required", boxed=True, box_runtime="/usr/bin/bwrap", box_network="slirp", run_home_isolated=True),
+            dict(box_mode="required", boxed=True, box_runtime="bwrap", box_network="/tmp/net", run_home_isolated=True),
+            dict(box_mode="required", boxed=True, box_runtime=None, box_network="slirp", run_home_isolated=True),
+            dict(box_mode="required", boxed=True, box_runtime="bwrap", box_network=None, run_home_isolated=True),
+            dict(box_mode="off", boxed=False, box_runtime="bwrap", box_network=None, run_home_isolated=False),
+            dict(box_mode="off", boxed=False, box_runtime=None, box_network="slirp", run_home_isolated=False),
+        ]
+        for kwargs in invalid_kwargs:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                BoxEvidence(**kwargs)
+
+        with self.assertRaises(ValueError):
+            BoxEvidence.from_dict({
+                "schema_version": 1,
+                "box_mode": "required",
+                "boxed": True,
+                "box_runtime": "bwrap",
+                "box_network": "slirp",
+                "run_home_isolated": True,
+                "run_home_path": "/tmp/leaked-path",
+            })
+
+    def test_run_state_and_validation_check_validate_and_preserve_legacy_none(self):
+        from virtuoso.core.models import BoxEvidence, RunState, ValidationCheckResult
+
+        legacy_run = RunState.from_dict({
+            "run_id": "run_1", "task_id": "task_1", "attempt": 1, "agent": "codex", "status": "succeeded",
+        })
+        self.assertIsNone(legacy_run.box_evidence)
+
+        legacy_check = ValidationCheckResult.from_dict({
+            "name": "pytest", "status": "passed", "exit_code": 0, "duration_seconds": 0.1,
+        })
+        self.assertIsNone(legacy_check.box_evidence)
+
+        valid = BoxEvidence("required", True, "bwrap", "slirp", True).to_dict()
+        run = RunState.from_dict({
+            "run_id": "run_2", "task_id": "task_1", "attempt": 1, "agent": "codex",
+            "status": "succeeded", "box_evidence": valid,
+        })
+        self.assertEqual(run.box_evidence, valid)
+
+        check = ValidationCheckResult("pytest", "passed", 0, 0.1, box_evidence=valid)
+        self.assertEqual(check.to_dict()["box_evidence"], valid)
+
+        bad = {**valid, "box_runtime": "/usr/bin/bwrap"}
+        with self.assertRaises(ValueError):
+            RunState.from_dict({
+                "run_id": "run_3", "task_id": "task_1", "attempt": 1, "agent": "codex",
+                "status": "succeeded", "box_evidence": bad,
+            })
+        with self.assertRaises(ValueError):
+            ValidationCheckResult("pytest", "passed", 0, 0.1, box_evidence=bad)
+        with self.assertRaises(ValueError):
+            ValidationCheckResult.from_dict({
+                "name": "pytest", "status": "passed", "exit_code": 0, "duration_seconds": 0.1,
+                "box_evidence": bad,
+            })
+
+
 if __name__ == "__main__":
     unittest.main()
