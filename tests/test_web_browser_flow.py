@@ -15,6 +15,9 @@ from virtuoso.core.authorization import (
     PrincipalType,
 )
 from virtuoso.core.task_service import CoordinationService
+from virtuoso.storage.audit import read_audit_log
+from virtuoso.storage.outbox import OutboxStore
+from virtuoso.storage.review_store import ReviewStore
 from web_legacy_fixture import legacy_create_app as create_app
 
 HTML = {"response_mode": "html"}
@@ -171,6 +174,124 @@ class WebBrowserFlowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertNotIn("location", response.headers)
         self.assertEqual(service.list_tasks(), [])
+
+    def _execute_and_snapshot(self, client):
+        submission, detail = self.execute()
+        workspace_id = detail.workspaces[0].workspace_id
+        snap = client.post(
+            f"/workspaces/demo/{workspace_id}/snapshot", follow_redirects=False
+        )
+        self.assertEqual(snap.status_code, 200)
+        return submission
+
+    def test_accept_records_optional_reason_in_response_review_and_event(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={"reason": "  Looks good: tests passed  "},
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "accepted")
+        self.assertEqual(payload["reason"], "Looks good: tests passed")
+
+        stored = ReviewStore(self.project).get(submission.task_id, payload["review_id"])
+        self.assertEqual(stored.reason, "Looks good: tests passed")
+        self.assertEqual(
+            self.task("demo", submission.task_id)["review"]["reason"],
+            "Looks good: tests passed",
+        )
+
+        records, _ = OutboxStore(self.project).scan()
+        accepted_events = [
+            item
+            for item in records
+            if item.event_name == "review.accepted" and item.task_id == submission.task_id
+        ]
+        self.assertEqual(len(accepted_events), 1)
+        self.assertEqual(accepted_events[0].payload["reason"], "Looks good: tests passed")
+        audit = [
+            item
+            for item in read_audit_log(self.project.log_path)
+            if item.get("event_id") == payload["event_id"]
+        ]
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["payload"]["reason"], "Looks good: tests passed")
+
+    def test_accept_omitted_or_whitespace_reason_remains_none(self):
+        client = self.client()
+        for case, data in (("omitted", None), ("whitespace", {"reason": "   \t\n  "})):
+            with self.subTest(case=case):
+                submission = self._execute_and_snapshot(client)
+                response = client.post(
+                    f"/tasks/demo/{submission.task_id}/accept",
+                    data=data,
+                    follow_redirects=False,
+                )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertEqual(payload["status"], "accepted")
+                self.assertIsNone(payload["reason"])
+                stored = ReviewStore(self.project).get(
+                    submission.task_id, payload["review_id"]
+                )
+                self.assertIsNone(stored.reason)
+                records, _ = OutboxStore(self.project).scan()
+                accepted_events = [
+                    item
+                    for item in records
+                    if item.event_name == "review.accepted"
+                    and item.task_id == submission.task_id
+                ]
+                self.assertEqual(len(accepted_events), 1)
+                self.assertIsNone(accepted_events[0].payload["reason"])
+
+    def test_accept_long_reason_preserves_full_review_reason_and_truncates_event_payload(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        long_reason = ("A" * 500) + ("B" * 250)
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={"reason": f"  {long_reason}  "},
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["reason"], long_reason)
+
+        stored = ReviewStore(self.project).get(submission.task_id, payload["review_id"])
+        self.assertEqual(stored.reason, long_reason)
+        self.assertEqual(len(stored.reason or ""), 750)
+
+        records, _ = OutboxStore(self.project).scan()
+        accepted_events = [
+            item
+            for item in records
+            if item.event_name == "review.accepted" and item.task_id == submission.task_id
+        ]
+        self.assertEqual(len(accepted_events), 1)
+        self.assertEqual(accepted_events[0].payload["reason"], long_reason[:500])
+        self.assertEqual(len(accepted_events[0].payload["reason"]), 500)
+        audit = [
+            item
+            for item in read_audit_log(self.project.log_path)
+            if item.get("event_id") == payload["event_id"]
+        ]
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["payload"]["reason"], long_reason[:500])
+
+    def test_accept_reason_over_2000_chars_returns_400(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={"reason": "x" * 2001},
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("2000", response.json()["detail"])
 
 
 if __name__ == "__main__":
