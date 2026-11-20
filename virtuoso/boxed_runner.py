@@ -57,7 +57,8 @@ class BoxedProcessRunner(ProcessRunner):
 
     def run(self, argv: Sequence[str], *, actor: str, cwd: Optional[Path] = None,
             environment: Optional[Mapping[str, str]] = None,
-            inherit_environment: bool = True, **kwargs) -> ExecutionResult:
+            inherit_environment: bool = True,
+            extra_read_only: Sequence[Path] = (), **kwargs) -> ExecutionResult:
         if not self.box_policy.required:
             return self.base.run(argv, actor=actor, cwd=cwd, environment=environment,
                                  inherit_environment=inherit_environment, **kwargs)
@@ -81,7 +82,7 @@ class BoxedProcessRunner(ProcessRunner):
                 str(argv[0]) if argv else None, workspace,
                 read_only=not (self.writable(workspace) if callable(self.writable) else self.writable),
                 home=run_home.path if run_home is not None else None,
-                extra_read_only=self.extra_read_only,
+                extra_read_only=self.extra_read_only + tuple(extra_read_only),
             )
             if spec is None:
                 return self._refused(actor, "agent box specification unavailable")

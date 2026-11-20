@@ -1,6 +1,7 @@
 """Validation checks, plugin scripts and advisory CLIs run in the agent box
 when it is required (virtuoso/boxed_runner.py); off leaves them as they were."""
 
+import json
 import os
 import sys
 import tempfile
@@ -13,13 +14,15 @@ from env_guards import require_bwrap, require_slirp
 from virtuoso.agent_box import AgentBoxPolicy, BoxAvailability, unboxed
 from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from virtuoso.boxed_runner import AGENT_BOX_UNAVAILABLE, BoxedProcessRunner
-from virtuoso.core.models import ExecutionResult, ValidationStatus, WorkspaceState
+from virtuoso.core.models import Event, ExecutionResult, ValidationStatus, WorkspaceState
 from virtuoso.core.validation import (
     SERVICE_PYTHON_PLACEHOLDER,
     ValidationCheck,
     ValidationPipeline,
     ValidationProfile,
 )
+from virtuoso.scripts.registry import ScriptManifest
+from virtuoso.scripts.runner import ScriptRunner
 from virtuoso.storage.project_store import ProjectStore
 
 
@@ -206,6 +209,24 @@ def _make_symlinked_venv(base_dir: Path):
     current_link = base_dir / "current"
     current_link.symlink_to(release_dir)
     return venv_dir, current_link / "venv", current_link / "venv" / "bin" / "python"
+
+
+def _make_example_plugin(plugin_dir: Path, script_body: str) -> ScriptManifest:
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "run.py").write_text(script_body, encoding="utf-8")
+    manifest_payload = {
+        "name": "completion_message",
+        "version": "1.0",
+        "entrypoint": ["python3", "run.py"],
+        "events": ["task.completed"],
+        "timeout_seconds": 30,
+        "failure_policy": "continue",
+        "working_directory": "project",
+        "idempotent": True,
+    }
+    manifest_path = plugin_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest_payload), encoding="utf-8")
+    return ScriptManifest.from_file(manifest_path)
 
 
 class WiringTests(unittest.TestCase):
@@ -415,6 +436,58 @@ class WiringTests(unittest.TestCase):
             assert isinstance(pipeline.check_runner, BoxedProcessRunner)
             self.assertEqual(pipeline.check_runner.extra_read_only, ())
 
+    @require_bwrap
+    def test_script_runner_binds_plugin_dir_read_only_in_box(self):
+        from virtuoso import boxed_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Layout(Path(tmp))
+            plugin_dir = (
+                layout.host_home
+                / ".local"
+                / "share"
+                / "virtuoso"
+                / "releases"
+                / "abc123"
+                / "app"
+                / "scripts"
+                / "plugins"
+                / "example_plugin"
+            )
+            manifest = _make_example_plugin(plugin_dir, "print('ok')\n")
+            specs = []
+            real_launcher = boxed_runner.box_launcher
+
+            def capture(spec):
+                specs.append(spec)
+                return real_launcher(spec)
+
+            runner = ScriptRunner(
+                BoxedProcessRunner(
+                    layout.box(available=True),
+                    layout.environment(),
+                    writable=False,
+                    base=Recording(),
+                )
+            )
+            event = Event("task.completed", "2026-01-01T00:00:00+00:00", "demo")
+            with mock.patch.object(boxed_runner, "box_launcher", side_effect=capture), \
+                    mock.patch.dict(os.environ, DAEMON, clear=True):
+                result = runner.run(
+                    manifest,
+                    event,
+                    project_path=layout.project,
+                    repository_path=layout.root,
+                )
+            self.assertTrue(result.success, result.stderr)
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            resolved_plugin_dir = plugin_dir.resolve()
+            self.assertIn(resolved_plugin_dir, spec.read_only)
+            self.assertNotIn(resolved_plugin_dir, spec.writable)
+            self.assertNotIn(layout.host_home, spec.read_only)
+            self.assertNotIn(plugin_dir.parent.resolve(), spec.read_only)
+
 
 @require_slirp
 class RealBoxedCommandTests(unittest.TestCase):
@@ -526,6 +599,55 @@ class RealBoxedCommandTests(unittest.TestCase):
             ValidationStatus.PASSED,
             msg=result.checks[0].message if result.checks else result.summary,
         )
+
+    def test_script_runner_executes_plugin_from_host_home_in_box(self):
+        plugin_dir = (
+            self.layout.host_home
+            / ".local"
+            / "share"
+            / "virtuoso"
+            / "releases"
+            / "abc123"
+            / "app"
+            / "scripts"
+            / "plugins"
+            / "example_plugin"
+        )
+        script_body = (
+            "import errno, json, os, sys\n"
+            "event = json.loads(os.environ['VIRTUOSO_EVENT_JSON'])\n"
+            "plugin_dir = os.path.dirname(os.path.abspath(__file__))\n"
+            "try:\n"
+            "    open(os.path.join(plugin_dir, 'write_probe'), 'w').close()\n"
+            "    sys.exit(99)\n"
+            "except OSError as exc:\n"
+            "    assert exc.errno == errno.EROFS, exc\n"
+            f"assert not os.path.exists({str(self.layout.host_home / '.ssh' / 'id')!r})\n"
+            "print(f\"handled:{event['event_id']}:{event['project']}\")\n"
+        )
+        manifest = _make_example_plugin(plugin_dir, script_body)
+        runner = ScriptRunner(
+            BoxedProcessRunner(
+                self.layout.box(),
+                self.layout.environment(),
+                writable=False,
+            )
+        )
+        event = Event(
+            "task.completed",
+            "2026-01-01T00:00:00+00:00",
+            "demo",
+            event_id="event_boxed_plugin_52",
+        )
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            result = runner.run(
+                manifest,
+                event,
+                project_path=self.layout.project,
+                repository_path=self.layout.root,
+            )
+        self.assertTrue(result.success, f"error_type={result.error_type} stderr={result.stderr}")
+        self.assertEqual(result.stdout.strip(), "handled:event_boxed_plugin_52:demo")
 
 
 if __name__ == "__main__":
