@@ -86,7 +86,7 @@ class AuthorizationAndUsageTests(HandlerHarness):
             telegram.cancel_task: "/cancel <task_id>",
             telegram.retry_task: "/retry <task_id>",
             telegram.resume_task: "/resume <task_id>",
-            telegram.accept_review: "/accepted <task_id>",
+            telegram.accept_review: "/accept <task_id> [reason]",
             telegram.rework_review: "/rework <task_id> <reason>",
             telegram.reject_review: "/rejected <task_id> <reason>",
         }
@@ -94,6 +94,44 @@ class AuthorizationAndUsageTests(HandlerHarness):
             with self.subTest(handler=handler.__name__):
                 self.assertReplies(self.run_handler(handler), usage)
         self.service.find_task.assert_not_called()
+
+    # --- #62: /accept help and usage show the optional reason -------------
+    def test_start_help_shows_accept_optional_reason(self):
+        self.assertReplies(self.run_handler(telegram.start),
+                           "/accept <task_id> [reason]", "2000")
+
+    def test_accept_usage_mentions_optional_reason_limit(self):
+        replies = self.run_handler(telegram.accept_review)
+        self.assertReplies(replies, "/accept <task_id> [reason]", "2000")
+        self.assertNotIn("/accepted", replies[0])
+        self.service.find_task.assert_not_called()
+
+    def test_accept_forwards_multiword_reason(self):
+        self.service.find_task.return_value = task_record()
+        self.service.review_task.return_value = SimpleNamespace(
+            review_id="review_1", status=SimpleNamespace(value="accepted"))
+        self.assertReplies(self.run_handler(telegram.accept_review, "task_1", "gerekçe", "metni"),
+                           "review_1")
+        call = self.service.review_task.call_args
+        self.assertEqual(call.args[2], "accepted")
+        self.assertEqual(call.kwargs["reason"], "gerekçe metni")
+
+    def test_accept_without_reason_forwards_none(self):
+        self.service.find_task.return_value = task_record()
+        self.service.review_task.return_value = SimpleNamespace(
+            review_id="review_1", status=SimpleNamespace(value="accepted"))
+        replies = self.run_handler(telegram.accept_review, "task_1")
+        self.assertReplies(replies, "review_1")
+        self.assertNotIn("Kullanım", replies[0])
+        self.assertIsNone(self.service.review_task.call_args.kwargs["reason"])
+
+    def test_accept_over_limit_reason_is_passed_through_and_error_reported(self):
+        self.service.find_task.return_value = task_record()
+        self.service.review_task.side_effect = ValueError("Review reason exceeds 2000 characters")
+        long_reason = "x" * 2001
+        replies = self.run_handler(telegram.accept_review, "task_1", long_reason)
+        self.assertReplies(replies, "Review uygulanamadı", "2000")
+        self.assertEqual(self.service.review_task.call_args.kwargs["reason"], long_reason)
 
     def test_rework_with_task_but_no_reason_prints_usage(self):
         self.assertReplies(self.run_handler(telegram.rework_review, "task_1"), "<reason>")
