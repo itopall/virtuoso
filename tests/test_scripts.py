@@ -173,6 +173,55 @@ class ScriptPluginTests(unittest.TestCase):
             self.assertFalse(escaped.success)
             self.assertEqual(escaped.error_type, "workspace_invalid")
 
+    def test_failed_script_preserves_bounded_stderr_with_error_type(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_manifest(
+                root / "short_err",
+                entrypoint=[
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stderr.write('missing run.py\\x00\\n'); raise SystemExit(2)",
+                ],
+            )
+            write_manifest(
+                root / "long_err",
+                entrypoint=[
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stderr.write('E' * 700); raise SystemExit(2)",
+                ],
+            )
+            registry = ScriptRegistry([root])
+            registry.discover()
+            dispatcher = EventDispatcher()
+            registry.subscribe_all(
+                dispatcher,
+                ScriptRunner(),
+                project_path=root,
+                repository_path=root,
+            )
+
+            results = dispatcher.emit(Event("task.completed", "now", "demo"))
+            by_handler = {item.handler: item for item in results}
+
+            short_result = by_handler["script:short_err"]
+            self.assertFalse(short_result.success)
+            self.assertIsNotNone(short_result.error)
+            self.assertIn("nonzero_exit", short_result.error)
+            self.assertIn("missing run.py", short_result.error)
+            self.assertNotIn("\x00", short_result.error)
+
+            long_result = by_handler["script:long_err"]
+            self.assertFalse(long_result.success)
+            self.assertIsNotNone(long_result.error)
+            self.assertIn("nonzero_exit", long_result.error)
+            self.assertTrue(long_result.error.endswith("..."))
+            self.assertLessEqual(
+                len(long_result.error),
+                len("Script long_err failed: nonzero_exit: ") + 503,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
