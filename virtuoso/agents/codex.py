@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from virtuoso.core.models import WorkspaceAccessPolicy
 
@@ -169,6 +169,11 @@ class CodexAdapter(BaseAgentAdapter):
         if self._boxed_network_enabled(policy, boxed=boxed):
             return self.boxed_network_access_contract
         return self.workspace_access_contract
+
+    def _codex_boxed_network_evidence(
+        self, policy: WorkspaceAccessPolicy, *, boxed: bool = False
+    ) -> Optional[bool]:
+        return self._boxed_network_enabled(policy, boxed=boxed)
 
     def _build_execution_command(
         self,

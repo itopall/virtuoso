@@ -297,5 +297,155 @@ class RegistryBoxPolicyTests(unittest.TestCase):
             self.assertIn("Agent box policy must be set before adapters are created", str(cm.exception))
 
 
+class BoxEvidenceExecutionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.layout = Layout(Path(directory.name))
+        self.layout.write_agent()
+
+    def _adapter(self, runner, box_policy, **env_overrides):
+        return ClaudeAdapter(
+            "claude",
+            "Claude",
+            "claude",
+            20,
+            process_runner=runner,
+            environment_policy=self.layout.environment_policy(**env_overrides),
+            box_policy=box_policy,
+        )
+
+    def test_required_and_off_and_unavailable_record_box_evidence(self):
+        class FakeRunner:
+            def __init__(self, *, exit_code=0, error_type=None):
+                self.exit_code = exit_code
+                self.error_type = error_type
+
+            def run(self, argv, **kwargs):
+                if list(argv)[1:] == ["--version"]:
+                    return ExecutionResult(True, "claude", 0, stdout="2.0.0 (Claude Code)")
+                return ExecutionResult(
+                    self.exit_code == 0,
+                    "claude",
+                    self.exit_code,
+                    error_type=self.error_type,
+                )
+
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            req_adapter = self._adapter(FakeRunner(), self.layout.box_policy("required", available=True))
+            req_result = req_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertIsNotNone(req_result.box_evidence)
+        self.assertEqual(req_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            off_adapter = self._adapter(FakeRunner(), self.layout.box_policy("off"), run_homes_root=None)
+            off_result = off_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertIsNotNone(off_result.box_evidence)
+        self.assertEqual(off_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "off",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            unavail_adapter = self._adapter(FakeRunner(), self.layout.box_policy("required", available=False))
+            unavail_result = unavail_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertEqual(unavail_result.error_type, "agent_box_unavailable")
+        self.assertIsNotNone(unavail_result.box_evidence)
+        self.assertEqual(unavail_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+    def test_boxed_launcher_oserror_records_boxed_true_and_unavailable(self):
+        def failing_launcher(spec):
+            def _launch(argv, **popen_options):
+                raise FileNotFoundError("bwrap vanished")
+            return _launch
+
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+        adapter = self._adapter(ProcessRunner(), self.layout.box_policy("required", available=True))
+        with (
+            mock.patch.dict(os.environ, DAEMON, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+            mock.patch.object(agent_base, "box_launcher", side_effect=failing_launcher),
+        ):
+            result = adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, "unavailable")
+        self.assertIsNone(result.exit_code)
+        self.assertIsNotNone(result.box_evidence)
+        self.assertEqual(result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+    def test_codex_records_codex_boxed_network_flag(self):
+        from virtuoso.agents.codex import CodexAdapter
+
+        class FakeCodexRunner:
+            def run(self, argv, **kwargs):
+                args = list(argv)
+                if args[-1] == "--help":
+                    return ExecutionResult(
+                        True, "codex", 0,
+                        stdout="Run Codex non-interactively\n--sandbox read-only workspace-write\n--ask-for-approval never\n--cd --ephemeral --ignore-user-config --color\n",
+                    )
+                if args[1:] == ["--version"] or args[-1] == "--version":
+                    return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.147.0")
+                return ExecutionResult(True, "codex", 0, stdout="done")
+
+        (self.layout.daemon_home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.layout.daemon_home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+        codex_bin = self.layout.bin / "codex"
+        codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        codex_bin.chmod(0o755)
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+
+        for enabled in (True, False):
+            policy = AgentBoxPolicy(
+                "required",
+                projects_root=self.layout.projects,
+                control_socket=Path("/run/virtuoso/control.sock"),
+                host_home=self.layout.host_home,
+                probe=lambda network: BoxAvailability(True),
+                codex_boxed_network=enabled,
+            )
+            adapter = CodexAdapter(
+                "codex", "Codex", "codex", 20,
+                process_runner=FakeCodexRunner(),
+                environment_policy=self.layout.environment_policy(),
+                box_policy=policy,
+            )
+            with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                result = adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+            self.assertIsNotNone(result.box_evidence)
+            self.assertEqual(result.box_evidence.codex_boxed_network, enabled)
+
+
 if __name__ == "__main__":
     unittest.main()
