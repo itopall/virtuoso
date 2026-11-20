@@ -88,7 +88,7 @@ class AuthorizationAndUsageTests(HandlerHarness):
             telegram.resume_task: "/resume <task_id>",
             telegram.accept_review: "/accept <task_id> [reason]",
             telegram.rework_review: "/rework <task_id> <reason>",
-            telegram.reject_review: "/rejected <task_id> <reason>",
+            telegram.reject_review: "/reject <task_id> <reason>",
         }
         for handler, usage in cases.items():
             with self.subTest(handler=handler.__name__):
@@ -142,6 +142,14 @@ class AuthorizationAndUsageTests(HandlerHarness):
             with self.subTest(args=args):
                 replies = self.run_handler(telegram.rework_review, *args)
                 self.assertEqual(replies, ["Kullanım: /rework <task_id> <reason>"])
+        self.service.find_task.assert_not_called()
+
+    def test_reject_usage_text_is_exact(self):
+        for args in ((), ("task_1",)):
+            with self.subTest(args=args):
+                replies = self.run_handler(telegram.reject_review, *args)
+                self.assertEqual(replies, ["Kullanım: /reject <task_id> <reason>"])
+                self.assertNotIn("/rejected", replies[0])
         self.service.find_task.assert_not_called()
 
     def test_accept_usage_text_is_exact(self):
