@@ -179,6 +179,20 @@ class PilotDeploymentTests(unittest.TestCase):
         )
         self.assertEqual(check.status, PilotCheckStatus.FAIL)
 
+    def test_pilot_configuration_rejects_non_pilot_agent_policy_baseline(self):
+        settings = self._settings()
+        object.__setattr__(settings, "agent_policy_baseline", "desktop")
+
+        report = validate_pilot_configuration(settings)
+
+        self.assertEqual(report.status, PilotCheckStatus.FAIL)
+        check = next(
+            item for item in report.checks
+            if item.name == "agent_policy_baseline"
+        )
+        self.assertEqual(check.status, PilotCheckStatus.FAIL)
+        self.assertEqual(check.details["agent_policy_baseline"], "desktop")
+
     def test_pilot_remote_provider_absence_is_irrelevant_while_remote_disabled(self):
         report = run_host_preflight(self._settings(), minimum_free_gb=0, hard_fail_free_gb=0)
         remote = next(item for item in report.checks if item.name == "remote_disabled_first")
