@@ -63,7 +63,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /remote <task_id> - Read-only remote delivery status\n"
         "• /observe <task_id> - Read-only timeline ve kullanım özeti\n"
         "• /cancel, /retry, /resume <task_id> - Operator işlemleri\n"
-        "• /review, /snapshot, /accept <task_id> - Review işlemleri\n"
+        "• /review, /snapshot <task_id> - Review işlemleri\n"
+        "• /accept <task_id> [reason] - Kabul; gerekçe isteğe bağlı (en fazla 2000 karakter)\n"
         "• /publishstatus <task_id> - Read-only publish durumu\n"
         "• /cleanupstatus [project] - Read-only retention durumu\n"
         "• /planstatus <goal-id> - Read-only DAG durumu\n"
@@ -508,7 +509,11 @@ async def snapshot_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def accept_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _review_action(update, context, "accepted", reason_required=False)
+    await _review_action(
+        update, context, "accepted", reason_required=False,
+        usage="Kullanım: /accept <task_id> [reason]\n"
+              "Gerekçe isteğe bağlı, en fazla 2000 karakter.",
+    )
 
 
 async def rework_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -519,14 +524,17 @@ async def reject_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _review_action(update, context, "rejected", reason_required=True)
 
 
-async def _review_action(update, context, decision: str, *, reason_required: bool):
+async def _review_action(
+    update, context, decision: str, *, reason_required: bool, usage: Optional[str] = None
+):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
         return
     minimum = 2 if reason_required else 1
     if len(context.args) < minimum:
         await _message(update).reply_text(
-            f"Kullanım: /{decision.split('_')[0]} <task_id>"
+            usage
+            or f"Kullanım: /{decision.split('_')[0]} <task_id>"
             + (" <reason>" if reason_required else "")
         )
         return
