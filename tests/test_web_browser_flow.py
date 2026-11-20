@@ -294,5 +294,91 @@ class WebBrowserFlowTests(unittest.TestCase):
         self.assertIn("2000", response.json()["detail"])
 
 
+    # --- #57: dashboard accept form carries an optional reason -------------
+
+    def _accept_form(self, page, task_id):
+        start = page.index(f'<form method="post" action="/tasks/demo/{task_id}/accept">')
+        return page[start:page.index("</form>", start)]
+
+    def test_dashboard_accept_form_has_optional_reason_input(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        form = self._accept_form(client.get("/").text, submission.task_id)
+        self.assertIn(
+            '<input name="reason" maxlength="2000" placeholder="Reason (optional)">', form
+        )
+        self.assertNotIn("required", form)
+
+    def test_browser_accept_with_reason_redirects_and_records_stripped_reason(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={**HTML, "reason": "  Approved from dashboard  "},
+            follow_redirects=False,
+        )
+        self.assertDashboardRedirect(response, submission.task_id)
+        review = self.task("demo", submission.task_id)["review"]
+        self.assertEqual(review["status"], "accepted")
+        self.assertEqual(review["reason"], "Approved from dashboard")
+
+    def test_browser_accept_with_empty_or_whitespace_reason_records_none(self):
+        client = self.client()
+        for case, reason in (("empty", ""), ("whitespace", "   ")):
+            with self.subTest(case=case):
+                submission = self._execute_and_snapshot(client)
+                response = client.post(
+                    f"/tasks/demo/{submission.task_id}/accept",
+                    data={**HTML, "reason": reason},
+                    follow_redirects=False,
+                )
+                self.assertDashboardRedirect(response, submission.task_id)
+                review = self.task("demo", submission.task_id)["review"]
+                self.assertEqual(review["status"], "accepted")
+                self.assertIsNone(review["reason"])
+
+    def test_browser_accept_with_reason_over_2000_chars_returns_400_without_redirect(self):
+        client = self.client()
+        submission = self._execute_and_snapshot(client)
+        before = self.task("demo", submission.task_id)["review"]["status"]
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={**HTML, "reason": "x" * 2001},
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("location", response.headers)
+        self.assertEqual(before, "pending")
+        self.assertEqual(self.task("demo", submission.task_id)["review"]["status"], "pending")
+
+    XSS_REASON = '<script>alert("xss")</script>'
+
+    def _accept_with_xss_reason(self, client):
+        submission = self._execute_and_snapshot(client)
+        response = client.post(
+            f"/tasks/demo/{submission.task_id}/accept",
+            data={**HTML, "reason": self.XSS_REASON},
+            follow_redirects=False,
+        )
+        self.assertDashboardRedirect(response, submission.task_id)
+        return submission
+
+    def test_accept_reason_is_html_escaped_on_live_page(self):
+        client = self.client()
+        submission = self._accept_with_xss_reason(client)
+        page = client.get(f"/tasks/demo/{submission.task_id}/live")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("<script>", page.text)
+        self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", page.text)
+
+    def test_accept_reason_is_html_escaped_in_observability_timeline(self):
+        client = self.client()
+        submission = self._accept_with_xss_reason(client)
+        page = client.get(f"/tasks/demo/{submission.task_id}/observability")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("<script>", page.text)
+        self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", page.text)
+
+
 if __name__ == "__main__":
     unittest.main()

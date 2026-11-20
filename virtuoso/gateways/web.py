@@ -2654,6 +2654,8 @@ def _task_row(task, permissions=None):
             buttons += (
                 f'<form method="post" action="/tasks/{project}/{task_id}/accept">'
                 f'{_BROWSER_FORM_FIELD}{advisory_link}'
+                # Optional: no `required`, never prefilled from the advisory summary.
+                '<input name="reason" maxlength="2000" placeholder="Reason (optional)">'
                 '<button type="submit">Accept</button></form>'
             )
         decisions = (
