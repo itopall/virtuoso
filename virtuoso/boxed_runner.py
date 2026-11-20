@@ -23,11 +23,18 @@ import os
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence, Union
 
-from virtuoso.agent_box import AgentBoxPolicy, AgentBoxUnavailable, box_environment
+from virtuoso.agent_box import (
+    AGENT_BOX_MODES,
+    AGENT_BOX_OFF,
+    AGENT_BOX_REQUIRED,
+    AgentBoxPolicy,
+    AgentBoxUnavailable,
+    box_environment,
+)
 from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
 from virtuoso.agent_network import box_launcher
 from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
-from virtuoso.core.models import ExecutionResult
+from virtuoso.core.models import BOX_RUNTIME_BWRAP, BoxEvidence, ExecutionResult
 from virtuoso.process import ProcessRunner
 
 AGENT_BOX_UNAVAILABLE = "agent_box_unavailable"
@@ -60,8 +67,16 @@ class BoxedProcessRunner(ProcessRunner):
             inherit_environment: bool = True,
             extra_read_only: Sequence[Path] = (), **kwargs) -> ExecutionResult:
         if not self.box_policy.required:
-            return self.base.run(argv, actor=actor, cwd=cwd, environment=environment,
-                                 inherit_environment=inherit_environment, **kwargs)
+            result = self.base.run(argv, actor=actor, cwd=cwd, environment=environment,
+                                   inherit_environment=inherit_environment, **kwargs)
+            result.box_evidence = BoxEvidence(
+                box_mode=self._box_mode(),
+                boxed=False,
+                box_runtime=None,
+                box_network=None,
+                run_home_isolated=False,
+            )
+            return result
         name = os.path.basename(str(argv[0])) if argv else ""
         profile_name, kind = MODEL_CLIS.get(name, (None, None))
         try:
@@ -85,25 +100,53 @@ class BoxedProcessRunner(ProcessRunner):
                 extra_read_only=self.extra_read_only + tuple(extra_read_only),
             )
             if spec is None:
-                return self._refused(actor, "agent box specification unavailable")
+                return self._refused(
+                    actor,
+                    "agent box specification unavailable",
+                    run_home_isolated=run_home is not None,
+                )
             merged = {**built, **dict(environment or {})}
             if run_home is not None:
                 merged.update(run_home.environment_overrides())
-            return self.base.run(
+            result = self.base.run(
                 argv, actor=actor, cwd=cwd, environment=box_environment(spec, merged),
                 inherit_environment=False, launcher=box_launcher(spec), **kwargs,
             )
+            result.box_evidence = BoxEvidence(
+                box_mode=self._box_mode(),
+                boxed=True,
+                box_runtime=BOX_RUNTIME_BWRAP,
+                box_network=spec.network,
+                run_home_isolated=run_home is not None,
+            )
+            return result
         except (AgentBoxUnavailable, AgentHomeError) as error:
-            return self._refused(actor, str(error))
+            return self._refused(
+                actor, str(error), run_home_isolated=run_home is not None
+            )
         finally:
             if run_home is not None:
                 run_home.finish()
 
-    @staticmethod
-    def _refused(actor: str, reason: str) -> ExecutionResult:
+    def _box_mode(self) -> str:
+        mode = getattr(self.box_policy, "mode", None)
+        if mode in AGENT_BOX_MODES:
+            return mode
+        return AGENT_BOX_REQUIRED if self.box_policy.required else AGENT_BOX_OFF
+
+    def _refused(
+        self, actor: str, reason: str, *, run_home_isolated: bool = False
+    ) -> ExecutionResult:
         return ExecutionResult(
             success=False, agent=actor, exit_code=None,
             stderr=f"Agent box unavailable: {reason}", error_type=AGENT_BOX_UNAVAILABLE,
+            box_evidence=BoxEvidence(
+                box_mode=self._box_mode(),
+                boxed=False,
+                box_runtime=None,
+                box_network=None,
+                run_home_isolated=run_home_isolated,
+            ),
         )
 
 

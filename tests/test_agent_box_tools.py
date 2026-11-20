@@ -650,5 +650,113 @@ class RealBoxedCommandTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "handled:event_boxed_plugin_52:demo")
 
 
+class BoxedRunnerEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.layout = Layout(Path(directory.name))
+
+    def test_boxed_runner_records_evidence_for_off_required_refused_and_oserror(self):
+        import virtuoso.boxed_runner as boxed_runner_mod
+        from virtuoso.process import ProcessRunner
+
+        off_runner = BoxedProcessRunner(unboxed(), self.layout.environment(), base=Recording())
+        off_res = off_runner.run(["make"], actor="validation:x", cwd=self.layout.workspace)
+        self.assertIsNotNone(off_res.box_evidence)
+        self.assertEqual(off_res.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "off",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+        refused_runner = BoxedProcessRunner(self.layout.box(available=False), self.layout.environment(), base=Recording())
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            refused_res = refused_runner.run(["make"], actor="validation:x", cwd=self.layout.workspace)
+        self.assertEqual(refused_res.error_type, AGENT_BOX_UNAVAILABLE)
+        self.assertIsNotNone(refused_res.box_evidence)
+        self.assertEqual(refused_res.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+        req_runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(), base=Recording())
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            req_res = req_runner.run(["make"], actor="validation:x", cwd=self.layout.workspace)
+        self.assertIsNotNone(req_res.box_evidence)
+        self.assertEqual(req_res.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+        def failing_launcher(spec):
+            def _launch(argv, **popen_options):
+                raise FileNotFoundError("bwrap vanished")
+            return _launch
+
+        oserr_runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(), base=ProcessRunner())
+        with (
+            mock.patch.dict(os.environ, DAEMON, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+            mock.patch.object(boxed_runner_mod, "box_launcher", side_effect=failing_launcher),
+        ):
+            oserr_res = oserr_runner.run(["make"], actor="validation:x", cwd=self.layout.workspace)
+        self.assertEqual(oserr_res.error_type, "unavailable")
+        self.assertIsNotNone(oserr_res.box_evidence)
+        self.assertTrue(oserr_res.box_evidence.boxed)
+        self.assertEqual(oserr_res.box_evidence.box_runtime, "bwrap")
+
+    def test_validation_pipeline_persists_check_box_evidence(self):
+        from virtuoso.storage.validation_store import ValidationStore
+
+        project = ProjectStore(self.layout.project, allowed_root=self.layout.projects)
+        workspace = WorkspaceState(
+            schema_version=1,
+            workspace_id="ws_ev",
+            project="demo",
+            task_id="task_ev",
+            attempt=1,
+            repository=str(self.layout.project),
+            path=str(self.layout.workspace),
+            branch="virtuoso/task_ev/attempt-1",
+            base_revision="0" * 40,
+            created_at="2026-01-01T00:00:00+00:00",
+        )
+        manager = mock.Mock()
+        manager.workspace_path.return_value = self.layout.workspace
+        manager.fingerprint_workspace.return_value = "sha256:ev"
+        profile = ValidationProfile(
+            "default",
+            [ValidationCheck("unit", ["true"], 10.0, True, "task_workspace", {})],
+        )
+        check_runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(), base=Recording())
+        pipeline = ValidationPipeline(profile, manager, check_runner=check_runner)
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            result = pipeline.run(project, workspace)
+        persisted = ValidationStore(project).get("task_ev", result.validation_id)
+        self.assertEqual(persisted.checks[0].box_evidence, {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

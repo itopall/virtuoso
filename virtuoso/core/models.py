@@ -4,7 +4,15 @@ import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Union
+
+from virtuoso.agent_box import AGENT_BOX_MODES, NETWORKS
+
+BOX_EVIDENCE_SCHEMA_VERSION = 1
+BOX_EVIDENCE_MODES = AGENT_BOX_MODES
+BOX_EVIDENCE_NETWORKS = NETWORKS
+BOX_RUNTIME_BWRAP = "bwrap"
+BOX_EVIDENCE_RUNTIMES = (BOX_RUNTIME_BWRAP,)
 
 
 RETRYABLE_ERROR_TYPES = frozenset(
@@ -213,10 +221,12 @@ class RunState:
     workspace_path: Optional[str] = None
     workspace_branch: Optional[str] = None
     workspace_base_revision: Optional[str] = None
+    box_evidence: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
         payload["status"] = self.status.value
+        payload["box_evidence"] = normalize_box_evidence(self.box_evidence)
         return payload
 
     @classmethod
@@ -224,6 +234,10 @@ class RunState:
         accepted = {item.name for item in fields(cls)}
         values = {key: value for key, value in payload.items() if key in accepted}
         values["status"] = RunStatus(values.get("status", RunStatus.STARTING))
+        if values.get("box_evidence") is not None:
+            values["box_evidence"] = BoxEvidence.from_dict(
+                values["box_evidence"]
+            ).to_dict()
         return cls(**values)
 
 
@@ -289,14 +303,26 @@ class ValidationCheckResult:
     duration_seconds: float
     message: str = ""
     required: bool = True
+    box_evidence: Optional[Dict[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        if self.box_evidence is not None:
+            self.box_evidence = normalize_box_evidence(self.box_evidence)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["box_evidence"] = normalize_box_evidence(self.box_evidence)
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Dict[str, Any]) -> "ValidationCheckResult":
         accepted = {item.name for item in fields(cls)}
-        return cls(**{key: value for key, value in payload.items() if key in accepted})
+        values = {key: value for key, value in payload.items() if key in accepted}
+        if values.get("box_evidence") is not None:
+            values["box_evidence"] = BoxEvidence.from_dict(
+                values["box_evidence"]
+            ).to_dict()
+        return cls(**values)
 
 
 @dataclass
@@ -693,6 +719,126 @@ class WorkspaceAccessEvidence:
         }
 
 
+@dataclass(frozen=True)
+class BoxEvidence:
+    """Non-secret, path-free evidence of agent-box usage for an execution.
+
+    ``boxed`` is True if and only if a box launcher (``bwrap``) was constructed
+    from a validated ``BoxSpec`` and process launch through that boxed launcher
+    was attempted — including when the boxed launch subsequently fails at the
+    OS/process layer (e.g., ``OSError`` -> ``error_type='unavailable'`` or a
+    non-zero ``bwrap`` exit code). It is False when the box was disabled
+    (``box_mode='off'``) or refused before/during box setup
+    (``agent_box_unavailable``, ``agent_home_unavailable``), in which case
+    ``box_runtime`` and ``box_network`` are ``None``.
+    """
+
+    box_mode: str
+    boxed: bool
+    box_runtime: Optional[str]
+    box_network: Optional[str]
+    run_home_isolated: bool
+    codex_boxed_network: Optional[bool] = None
+    schema_version: int = BOX_EVIDENCE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.schema_version, bool)
+            or not isinstance(self.schema_version, int)
+            or self.schema_version != BOX_EVIDENCE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                f"box_evidence.schema_version must be {BOX_EVIDENCE_SCHEMA_VERSION}"
+            )
+        if self.box_mode not in BOX_EVIDENCE_MODES:
+            raise ValueError(
+                f"box_evidence.box_mode must be one of {BOX_EVIDENCE_MODES!r}, got {self.box_mode!r}"
+            )
+        if not isinstance(self.boxed, bool):
+            raise ValueError("box_evidence.boxed must be a boolean")
+        if not isinstance(self.run_home_isolated, bool):
+            raise ValueError("box_evidence.run_home_isolated must be a boolean")
+        if self.codex_boxed_network is not None and not isinstance(
+            self.codex_boxed_network, bool
+        ):
+            raise ValueError(
+                "box_evidence.codex_boxed_network must be a boolean or None"
+            )
+        if self.boxed:
+            if self.box_runtime not in BOX_EVIDENCE_RUNTIMES:
+                raise ValueError(
+                    f"box_evidence.box_runtime must be one of {BOX_EVIDENCE_RUNTIMES!r} when boxed=True, got {self.box_runtime!r}"
+                )
+            if self.box_network not in BOX_EVIDENCE_NETWORKS:
+                raise ValueError(
+                    f"box_evidence.box_network must be one of {BOX_EVIDENCE_NETWORKS!r} when boxed=True, got {self.box_network!r}"
+                )
+        else:
+            if self.box_runtime is not None:
+                raise ValueError(
+                    f"box_evidence.box_runtime must be None when boxed=False, got {self.box_runtime!r}"
+                )
+            if self.box_network is not None:
+                raise ValueError(
+                    f"box_evidence.box_network must be None when boxed=False, got {self.box_network!r}"
+                )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "box_mode": self.box_mode,
+            "boxed": self.boxed,
+            "box_runtime": self.box_runtime,
+            "box_network": self.box_network,
+            "run_home_isolated": self.run_home_isolated,
+            "codex_boxed_network": self.codex_boxed_network,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "BoxEvidence":
+        if not isinstance(payload, Mapping):
+            raise ValueError("box_evidence must be a mapping")
+        allowed = {item.name for item in fields(cls)}
+        unknown = set(payload.keys()) - allowed
+        if unknown:
+            raise ValueError(
+                f"box_evidence contains unknown fields: {sorted(unknown)!r}"
+            )
+        required = {
+            "box_mode",
+            "boxed",
+            "box_runtime",
+            "box_network",
+            "run_home_isolated",
+        }
+        missing = required - set(payload.keys())
+        if missing:
+            raise ValueError(
+                f"box_evidence is missing required fields: {sorted(missing)!r}"
+            )
+        return cls(
+            box_mode=payload["box_mode"],
+            boxed=payload["boxed"],
+            box_runtime=payload["box_runtime"],
+            box_network=payload["box_network"],
+            run_home_isolated=payload["run_home_isolated"],
+            codex_boxed_network=payload.get("codex_boxed_network"),
+            schema_version=payload.get("schema_version", BOX_EVIDENCE_SCHEMA_VERSION),
+        )
+
+
+def normalize_box_evidence(
+    value: Optional[Union[BoxEvidence, Mapping[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    if value is None:
+        return None
+    if isinstance(value, BoxEvidence):
+        return value.to_dict()
+    if isinstance(value, Mapping):
+        return BoxEvidence.from_dict(value).to_dict()
+    raise ValueError("box_evidence must be a BoxEvidence instance, mapping, or None")
+
+
 @dataclass
 class ExecutionResult:
     success: bool
@@ -710,6 +856,7 @@ class ExecutionResult:
     completion_evidence: Optional[CompletionEvidence] = None
     workspace_access: Optional[WorkspaceAccessEvidence] = None
     argv: Optional[List[str]] = None
+    box_evidence: Optional[BoxEvidence] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -717,6 +864,8 @@ class ExecutionResult:
             payload["completion_evidence"] = self.completion_evidence.to_dict()
         if self.workspace_access is not None:
             payload["workspace_access"] = self.workspace_access.to_dict()
+        if self.box_evidence is not None:
+            payload["box_evidence"] = self.box_evidence.to_dict()
         return payload
 
 

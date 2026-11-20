@@ -233,6 +233,62 @@ class ObservabilityTests(unittest.TestCase):
                 "demo", task.task_id, 1, principal=agent
             )
 
+    def test_task_logs_and_replay_expose_box_evidence_and_preserve_legacy_none(self):
+        from virtuoso.core.models import BoxEvidence
+        from virtuoso.storage.audit import read_audit_log
+        from virtuoso.storage.validation_store import ValidationStore
+
+        task = self._execute_single("box evidence replay and logs")
+        expected = BoxEvidence(
+            box_mode="required",
+            boxed=True,
+            box_runtime="bwrap",
+            box_network="slirp",
+            run_home_isolated=True,
+        ).to_dict()
+
+        attempt_path = self.project.tasks_dir / task.task_id / "attempts" / "attempt_001.json"
+        attempt_payload = json.loads(attempt_path.read_text(encoding="utf-8"))
+        attempt_payload["box_evidence"] = expected
+        attempt_path.write_text(json.dumps(attempt_payload), encoding="utf-8")
+
+        run_files = list((self.project.tasks_dir / task.task_id / "runs").glob("run_*.json"))
+        self.assertEqual(len(run_files), 1)
+        run_payload = json.loads(run_files[0].read_text(encoding="utf-8"))
+        run_payload["box_evidence"] = expected
+        run_files[0].write_text(json.dumps(run_payload), encoding="utf-8")
+
+        logs = self.service.get_task_logs("demo", task.task_id, principal=self.operator)
+        self.assertEqual(logs["attempts"][0]["box_evidence"], expected)
+
+        replay = self.service.export_execution_replay(
+            "demo", task.task_id, 1, principal=self.operator
+        )
+        self.assertEqual(replay["run_result"]["box_evidence"], expected)
+
+        # Legacy records lacking box_evidence must remain readable and default to None.
+        attempt_payload.pop("box_evidence", None)
+        attempt_path.write_text(json.dumps(attempt_payload), encoding="utf-8")
+        run_payload.pop("box_evidence", None)
+        run_files[0].write_text(json.dumps(run_payload), encoding="utf-8")
+        for val_path in (self.project.tasks_dir / task.task_id / "validations").glob("validation_*.json"):
+            val_payload = json.loads(val_path.read_text(encoding="utf-8"))
+            for check_item in val_payload.get("checks", []):
+                check_item.pop("box_evidence", None)
+            val_path.write_text(json.dumps(val_payload), encoding="utf-8")
+
+        legacy_logs = self.service.get_task_logs("demo", task.task_id, principal=self.operator)
+        self.assertIsNone(legacy_logs["attempts"][0]["box_evidence"])
+        legacy_replay = self.service.export_execution_replay(
+            "demo", task.task_id, 1, principal=self.operator
+        )
+        self.assertIsNone(legacy_replay["run_result"]["box_evidence"])
+        self.assertIsNone(TaskStore(self.project).get_run(task.task_id, run_files[0].stem).state.box_evidence)
+        for validation in ValidationStore(self.project).scan(task.task_id)[0]:
+            for check in validation.checks:
+                self.assertIsNone(check.box_evidence)
+        self.assertTrue(len(read_audit_log(self.project.log_path, project="demo")) >= 1)
+
     def test_web_operations_trace_replay_escape_and_telegram_command(self):
         task = self._execute_single("<script>trace</script>")
         app = create_app(settings=self._settings(), service=self.service)

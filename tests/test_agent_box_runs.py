@@ -297,5 +297,283 @@ class RegistryBoxPolicyTests(unittest.TestCase):
             self.assertIn("Agent box policy must be set before adapters are created", str(cm.exception))
 
 
+class BoxEvidenceExecutionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.layout = Layout(Path(directory.name))
+        self.layout.write_agent()
+
+    def _adapter(self, runner, box_policy, **env_overrides):
+        return ClaudeAdapter(
+            "claude",
+            "Claude",
+            "claude",
+            20,
+            process_runner=runner,
+            environment_policy=self.layout.environment_policy(**env_overrides),
+            box_policy=box_policy,
+        )
+
+    def test_required_and_off_and_unavailable_record_box_evidence(self):
+        class FakeRunner:
+            def __init__(self, *, exit_code=0, error_type=None):
+                self.exit_code = exit_code
+                self.error_type = error_type
+
+            def run(self, argv, **kwargs):
+                if list(argv)[1:] == ["--version"]:
+                    return ExecutionResult(True, "claude", 0, stdout="2.0.0 (Claude Code)")
+                return ExecutionResult(
+                    self.exit_code == 0,
+                    "claude",
+                    self.exit_code,
+                    error_type=self.error_type,
+                )
+
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            req_adapter = self._adapter(FakeRunner(), self.layout.box_policy("required", available=True))
+            req_result = req_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertIsNotNone(req_result.box_evidence)
+        self.assertEqual(req_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            off_adapter = self._adapter(FakeRunner(), self.layout.box_policy("off"), run_homes_root=None)
+            off_result = off_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertIsNotNone(off_result.box_evidence)
+        self.assertEqual(off_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "off",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": False,
+            "codex_boxed_network": None,
+        })
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            unavail_adapter = self._adapter(FakeRunner(), self.layout.box_policy("required", available=False))
+            unavail_result = unavail_adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertEqual(unavail_result.error_type, "agent_box_unavailable")
+        self.assertIsNotNone(unavail_result.box_evidence)
+        self.assertEqual(unavail_result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": False,
+            "box_runtime": None,
+            "box_network": None,
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+    def test_boxed_launcher_oserror_records_boxed_true_and_unavailable(self):
+        def failing_launcher(spec):
+            def _launch(argv, **popen_options):
+                raise FileNotFoundError("bwrap vanished")
+            return _launch
+
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+        adapter = self._adapter(ProcessRunner(), self.layout.box_policy("required", available=True))
+        with (
+            mock.patch.dict(os.environ, DAEMON, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+            mock.patch.object(agent_base, "box_launcher", side_effect=failing_launcher),
+        ):
+            result = adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, "unavailable")
+        self.assertIsNone(result.exit_code)
+        self.assertIsNotNone(result.box_evidence)
+        self.assertEqual(result.box_evidence.to_dict(), {
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": True,
+            "codex_boxed_network": None,
+        })
+
+    def test_codex_records_codex_boxed_network_flag(self):
+        from virtuoso.agents.codex import CodexAdapter
+
+        class FakeCodexRunner:
+            def run(self, argv, **kwargs):
+                args = list(argv)
+                if args[-1] == "--help":
+                    return ExecutionResult(
+                        True, "codex", 0,
+                        stdout="Run Codex non-interactively\n--sandbox read-only workspace-write\n--ask-for-approval never\n--cd --ephemeral --ignore-user-config --color\n",
+                    )
+                if args[1:] == ["--version"] or args[-1] == "--version":
+                    return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.147.0")
+                return ExecutionResult(True, "codex", 0, stdout="done")
+
+        (self.layout.daemon_home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.layout.daemon_home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+        codex_bin = self.layout.bin / "codex"
+        codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        codex_bin.chmod(0o755)
+        access = WorkspaceAccessPolicy.for_workspace(self.layout.project, mutation_required=True)
+
+        for enabled in (True, False):
+            policy = AgentBoxPolicy(
+                "required",
+                projects_root=self.layout.projects,
+                control_socket=Path("/run/virtuoso/control.sock"),
+                host_home=self.layout.host_home,
+                probe=lambda network: BoxAvailability(True),
+                codex_boxed_network=enabled,
+            )
+            adapter = CodexAdapter(
+                "codex", "Codex", "codex", 20,
+                process_runner=FakeCodexRunner(),
+                environment_policy=self.layout.environment_policy(),
+                box_policy=policy,
+            )
+            with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                result = adapter.execute(self.layout.task, self.layout.project, workspace_access=access)
+            self.assertIsNotNone(result.box_evidence)
+            self.assertEqual(result.box_evidence.codex_boxed_network, enabled)
+
+
+class BoxEvidencePersistenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.layout = Layout(Path(directory.name))
+        self.layout.write_agent()
+
+    def _run_orchestrated(self, mode: str, *, available: bool = True):
+        from virtuoso.core.artifacts import ExecutionContextDelivery
+        from virtuoso.core.events import (
+            TASK_CANCELLED,
+            TASK_COMPLETED,
+            TASK_FAILED,
+            TASK_STARTED,
+            EventDispatcher,
+        )
+        from virtuoso.core.orchestrator import Orchestrator
+        from virtuoso.core.supervisor import DurableRunTracker
+        from virtuoso.storage.audit import AuditLogger
+        from virtuoso.storage.project_store import ProjectStore
+        from virtuoso.storage.task_store import TaskStore
+
+        class FakeRunner:
+            def run(self, argv, **kwargs):
+                if list(argv)[1:] == ["--version"]:
+                    return ExecutionResult(True, "claude", 0, stdout="2.0.0 (Claude Code)")
+                return ExecutionResult(True, "claude", 0, stdout="done")
+
+        registry = AgentRegistry(
+            [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "Claude", True, "claude", 20)],
+            default_agent="claude",
+        )
+        registry.use_environment_policy(self.layout.environment_policy(run_homes_root=None if mode == "off" else str(self.layout.projects / ".virtuoso" / "agent-homes")))
+        registry.use_process_runner(FakeRunner())
+        registry.use_box_policy(self.layout.box_policy(mode, available=available))
+
+        project = ProjectStore(self.layout.project, allowed_root=self.layout.projects)
+        task_store = TaskStore(project)
+        task = task_store.create_task("implement", agent="claude")
+        dispatcher = EventDispatcher()
+        AuditLogger(project.log_path, project.project_name).subscribe(
+            dispatcher, (TASK_STARTED, TASK_COMPLETED, TASK_FAILED, TASK_CANCELLED)
+        )
+        tracker = DurableRunTracker(supervisor_id="sup_test")
+        orchestrator = Orchestrator(registry, dispatcher, run_tracker=tracker)
+
+        def context_factory(attempt_num, run_id, agent_key):
+            return ExecutionContextDelivery(
+                schema_version=1,
+                task_id=task.state.id,
+                attempt=attempt_num,
+                context_id=f"ctx_{attempt_num}",
+                content_fingerprint="sha256:test",
+                delivery_fingerprint="sha256:delivery",
+                rendered="# task\n",
+            )
+
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            outcome = orchestrator.execute_task(
+                task_store,
+                task.state.id,
+                "claude",
+                required_capabilities=("code.modify",),
+                execution_context_factory=context_factory,
+            )
+        return project, task_store, task.state.id, outcome
+
+    def test_persists_box_evidence_to_attempt_run_and_audit_log_without_path_leaks(self):
+        from virtuoso.storage.audit import read_audit_log
+
+        for mode, available, expected_boxed, expected_runtime, expected_net, expected_home in (
+            ("required", True, True, "bwrap", "slirp", True),
+            ("off", True, False, None, None, False),
+            ("required", False, False, None, None, True),
+        ):
+            with self.subTest(mode=mode, available=available):
+                project, task_store, task_id, outcome = self._run_orchestrated(mode, available=available)
+                expected = {
+                    "schema_version": 1,
+                    "box_mode": mode,
+                    "boxed": expected_boxed,
+                    "box_runtime": expected_runtime,
+                    "box_network": expected_net,
+                    "run_home_isolated": expected_home,
+                    "codex_boxed_network": None,
+                }
+                attempt = task_store.get_attempt(task_id, 1)
+                self.assertEqual(attempt.get("box_evidence"), expected)
+                encoded_ev = json.dumps(attempt["box_evidence"])
+                for forbidden in (str(self.layout.root), str(self.layout.host_home), "/usr/bin/bwrap", "sk-ant-own"):
+                    self.assertNotIn(forbidden, encoded_ev)
+
+                runs = list(task_store.iter_runs(task_id))
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(runs[0].state.box_evidence, expected)
+
+                events = [e for e in read_audit_log(project.log_path, project=project.project_name) if e.get("task_id") == task_id]
+                started = [e for e in events if e.get("event") == "task.started"]
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0]["payload"].get("box_mode"), mode)
+
+                terminal_name = "task.completed" if outcome.success else "task.failed"
+                terminal = [e for e in events if e.get("event") == terminal_name]
+                self.assertEqual(len(terminal), 1)
+                self.assertEqual(terminal[0]["payload"].get("box_evidence"), expected)
+
+    def test_finish_run_rejects_invalid_box_evidence_dict(self):
+        from virtuoso.core.models import TaskStatus
+        from virtuoso.storage.project_store import ProjectStore
+        from virtuoso.storage.task_store import TaskStore
+
+        project = ProjectStore(self.layout.project, allowed_root=self.layout.projects)
+        task_store = TaskStore(project)
+        task = task_store.create_task("bad evidence", agent="claude")
+        _, run = task_store.begin_run(task.state.id, "claude")
+        bad_result = ExecutionResult(True, "claude", 0)
+        bad_result.box_evidence = {  # type: ignore[assignment]
+            "schema_version": 1,
+            "box_mode": "required",
+            "boxed": True,
+            "box_runtime": "/usr/bin/bwrap",
+            "box_network": "slirp",
+            "run_home_isolated": True,
+        }
+        with self.assertRaises(ValueError):
+            task_store.finish_run(task.state.id, run.state.run_id, bad_result, task_status=TaskStatus.SUCCEEDED)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from virtuoso.core.models import (
+    BOX_RUNTIME_BWRAP,
+    BoxEvidence,
     ExecutionResult,
     WorkspaceAccessEvidence,
     WorkspaceAccessPolicy,
@@ -266,6 +268,16 @@ class BaseAgentAdapter(ABC):
                 stderr=f"Agent run home unavailable: {error}",
                 error_type="agent_home_unavailable",
                 workspace_access=access_evidence,
+                box_evidence=BoxEvidence(
+                    box_mode=self.box_policy.mode,
+                    boxed=False,
+                    box_runtime=None,
+                    box_network=None,
+                    run_home_isolated=False,
+                    codex_boxed_network=self._codex_boxed_network_evidence(
+                        access_policy, boxed=False
+                    ),
+                ),
             )
         try:
             if run_home is not None and environment is not None:
@@ -308,6 +320,16 @@ class BaseAgentAdapter(ABC):
                     **options,
                 )
                 result.argv = self._recordable_argv(argv, prompt)
+                result.box_evidence = BoxEvidence(
+                    box_mode=self.box_policy.mode,
+                    boxed=boxed,
+                    box_runtime=BOX_RUNTIME_BWRAP if boxed else None,
+                    box_network=box.network if box is not None else None,
+                    run_home_isolated=run_home is not None,
+                    codex_boxed_network=self._codex_boxed_network_evidence(
+                        access_policy, boxed=boxed
+                    ),
+                )
             except AgentBoxUnavailable as error:
                 # Required and not buildable: the agent does not run, and
                 # never runs unboxed instead.
@@ -318,6 +340,16 @@ class BaseAgentAdapter(ABC):
                     stderr=f"Agent box unavailable: {error}",
                     error_type="agent_box_unavailable",
                     workspace_access=access_evidence,
+                    box_evidence=BoxEvidence(
+                        box_mode=self.box_policy.mode,
+                        boxed=False,
+                        box_runtime=None,
+                        box_network=None,
+                        run_home_isolated=run_home is not None,
+                        codex_boxed_network=self._codex_boxed_network_evidence(
+                            access_policy, boxed=False
+                        ),
+                    ),
                 )
         finally:
             if run_home is not None:
@@ -347,6 +379,12 @@ class BaseAgentAdapter(ABC):
     ) -> str:
         del policy, boxed
         return self.workspace_access_contract
+
+    def _codex_boxed_network_evidence(
+        self, policy: WorkspaceAccessPolicy, *, boxed: bool = False
+    ) -> Optional[bool]:
+        del policy, boxed
+        return None
 
     @staticmethod
     def _recordable_argv(argv: Sequence[str], prompt: str) -> List[str]:

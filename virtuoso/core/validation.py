@@ -20,6 +20,7 @@ from .models import (
     ValidationRequirement,
     ValidationStatus,
     WorkspaceState,
+    normalize_box_evidence,
 )
 from .workspaces import TaskWorkspaceManager
 
@@ -331,6 +332,7 @@ class ValidationPipeline:
                     result.duration_seconds,
                     message[:1000],
                     check.required,
+                    box_evidence=normalize_box_evidence(result.box_evidence),
                 )
             )
             if check.required and not result.success:
