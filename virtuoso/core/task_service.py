@@ -1448,6 +1448,13 @@ class CoordinationService:
                     if err_msg else None
                 )
 
+                raw_box_evidence = item.get("box_evidence")
+                try:
+                    from virtuoso.core.models import normalize_box_evidence
+                    parsed_box_evidence = normalize_box_evidence(raw_box_evidence)
+                except ValueError:
+                    parsed_box_evidence = None
+
                 redacted_attempts.append({
                     "attempt": item.get("attempt", idx + 1),
                     "agent": str(item.get("agent") or "unknown")[:128],
@@ -1460,6 +1467,7 @@ class CoordinationService:
                     "stderr": redactor.redact_text(se_text, max_chars=max_stream_chars) if se_text else "",
                     "run_id": str(item.get("run_id") or "")[:128],
                     "workspace": str(item.get("workspace") or item.get("workspace_path") or "")[:256],
+                    "box_evidence": parsed_box_evidence,
                 })
         else:
             state = task.state
