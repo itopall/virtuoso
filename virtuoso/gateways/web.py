@@ -1383,11 +1383,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
     def accept_review(
         project: str,
         task_id: str,
+        reason: Optional[str] = Form(None),
         advisory_suggestion_id: Optional[str] = Form(None),
         response_mode: Optional[str] = Form(None),
     ):
         return _browser_redirect(response_mode, task_id, _review_operation(
-            coordination, principal, "accepted", project, task_id, None,
+            coordination, principal, "accepted", project, task_id, reason,
             advisory_suggestion_id,
         ))
 
@@ -2043,7 +2044,7 @@ def _review_operation(
             task_id,
             decision,
             principal=principal,
-            reason=reason,
+            reason=reason if isinstance(reason, str) else None,
             advisory_suggestion_id=(
                 advisory_suggestion_id.strip()
                 if isinstance(advisory_suggestion_id, str)
