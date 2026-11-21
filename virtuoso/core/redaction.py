@@ -40,6 +40,28 @@ PEM_PRIVATE_KEY = re.compile(
 )
 PEM_ORPHAN_END = re.compile(r"\A.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL)
 PEM_REDACTED = "[REDACTED PRIVATE KEY]"
+# Text scanned past the bound so a secret crossing it is seen whole (#72). It
+# also caps the cost of redacting unbounded input such as agent stdout.
+REDACTION_OVERSCAN_CHARS = 4096
+
+
+def _redact_all(text: str) -> str:
+    """Apply every pattern to the whole text, without bounding it."""
+    text = PEM_PRIVATE_KEY.sub(PEM_REDACTED, text)
+    text = PEM_ORPHAN_END.sub(PEM_REDACTED, text)
+    text = AUTHORIZATION_HEADER.sub(
+        lambda match: match.group(1)
+        + (f"{match.group(2)} " if match.group(2) else "")
+        + "[REDACTED]",
+        text,
+    )
+    text = SECRET_ASSIGNMENT.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]", text
+    )
+    text = BEARER_TOKEN.sub(lambda match: f"{match.group(1)} [REDACTED]", text)
+    text = TELEGRAM_BOT_TOKEN.sub("[REDACTED]", text)
+    text = URL_USERINFO.sub(r"\1[REDACTED]@", text)
+    return KNOWN_TOKEN.sub("[REDACTED]", text)
 
 
 class ContextRedactor(ABC):
@@ -54,24 +76,25 @@ class ContextRedactor(ABC):
 
 class ConservativeContextRedactor(ContextRedactor):
     def redact_text(self, value: str, *, max_chars: int) -> str:
+        """Redact first, then bound (#72).
+
+        Text within ``max_chars`` is redacted whole and never cut, so the output
+        may be longer than the input. Longer text is redacted over a window of
+        ``max_chars + REDACTION_OVERSCAN_CHARS`` and then cut to ``max_chars``.
+        """
         if max_chars <= 0:
             raise ValueError("Redaction bound must be positive")
-        bounded = str(value)[:max_chars]
-        bounded = PEM_PRIVATE_KEY.sub(PEM_REDACTED, bounded)
-        bounded = PEM_ORPHAN_END.sub(PEM_REDACTED, bounded)
-        bounded = AUTHORIZATION_HEADER.sub(
-            lambda match: match.group(1)
-            + (f"{match.group(2)} " if match.group(2) else "")
-            + "[REDACTED]",
-            bounded,
-        )
-        bounded = SECRET_ASSIGNMENT.sub(
-            lambda match: f"{match.group(1)}=[REDACTED]", bounded
-        )
-        bounded = BEARER_TOKEN.sub(lambda match: f"{match.group(1)} [REDACTED]", bounded)
-        bounded = TELEGRAM_BOT_TOKEN.sub("[REDACTED]", bounded)
-        bounded = URL_USERINFO.sub(r"\1[REDACTED]@", bounded)
-        return KNOWN_TOKEN.sub("[REDACTED]", bounded)
+        text = str(value)
+        if len(text) <= max_chars:
+            return _redact_all(text)
+        window = text[: max_chars + REDACTION_OVERSCAN_CHARS]
+        redacted = _redact_all(window)
+        if len(text) > len(window):
+            # Fail closed: a secret cut at the window end matches no pattern and
+            # ends the redacted text; earlier markers may have shortened the text
+            # enough to pull it inside the bound, so the tail is dropped.
+            redacted = redacted[: max(0, len(redacted) - REDACTION_OVERSCAN_CHARS)]
+        return redacted[:max_chars]
 
     def redact_mapping(self, value: Mapping[str, Any], *, max_chars: int) -> dict:
         result = {}

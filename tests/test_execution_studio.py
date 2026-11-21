@@ -419,6 +419,20 @@ class TestExecutionStudio(unittest.TestCase):
         self.assertIn("[REDACTED]", rendered)
         self.assertIn("timeout=900", rendered)
 
+    def test_run_error_secret_split_at_bound_is_not_leaked(self) -> None:
+        """#72: the run error label is bounded to 500 characters after redaction."""
+        token = "Zq7Xw9LmPk2Rt"  # fake
+        message = "e" * (500 - len(" Bearer ") - 7) + " Bearer " + token
+        detail = {"state": {"id": "task_err", "status": "failed", "attempt": 1, "agent": "codex"}}
+        logs = {"attempts": [{"attempt": 1, "agent": "codex", "exit_code": 1,
+                              "error_type": "Boom", "error_message": message}]}
+
+        self.studio.details_panel.update_run_details(detail, logs, "p1", "task_err")
+
+        shown = self.studio.details_panel.lbl_error_msg.text()
+        self.assertTrue(shown)
+        self.assertNotIn(token[:7], shown)
+
     def test_transition_to_review_studio_signal(self) -> None:
         """Requirement #7: Verify transition to Review Studio when task finishes or is review_pending."""
         panel = self.studio.details_panel
