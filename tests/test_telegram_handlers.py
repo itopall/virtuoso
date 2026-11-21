@@ -371,8 +371,8 @@ class ProjectAndSubmissionTests(HandlerHarness):
             with self.subTest(args=args):
                 self.assertEqual(
                     self.run_handler(telegram.analyze_task, *args),
-                    ["Kullanım: /analyze <metin>\n"
-                     "Dosya değiştirmeyen salt okuma/analiz görevi açar."],
+                    ["Kullanım: /analyze <görev metni>\n"
+                     "Salt okuma görevi: dosya değiştirmez, yayınlanacak değişiklik üretmez."],
                 )
         self.service.submit_task.assert_not_called()
 
@@ -388,7 +388,7 @@ class ProjectAndSubmissionTests(HandlerHarness):
         self.service.submit_task.assert_not_called()
 
     def test_start_help_lists_analyze(self):
-        self.assertReplies(self.run_handler(telegram.start), "/analyze <metin>")
+        self.assertReplies(self.run_handler(telegram.start), "/analyze <görev metni>")
 
     def test_analyze_command_is_registered(self):
         settings = SimpleNamespace(telegram_token="123456:TEST", allowed_user_id=OPERATOR)

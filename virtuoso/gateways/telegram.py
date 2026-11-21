@@ -79,7 +79,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /issues - Data ve event delivery issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
-        "• /analyze <metin> - Salt okuma/analiz görevi (dosya değiştirmez)\n"
+        "• /analyze <görev metni> - Salt okuma görevi (dosya değiştirmez)\n"
         "• Metin, resim veya doküman göndererek görev başlatın."
     )
 
@@ -686,8 +686,8 @@ async def analyze_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     description = " ".join(context.args or ()).strip()
     if not description:
         await _message(update).reply_text(
-            "Kullanım: /analyze <metin>\n"
-            "Dosya değiştirmeyen salt okuma/analiz görevi açar."
+            "Kullanım: /analyze <görev metni>\n"
+            "Salt okuma görevi: dosya değiştirmez, yayınlanacak değişiklik üretmez."
         )
         return
     try:
