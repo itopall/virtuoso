@@ -18,6 +18,11 @@ from virtuoso.agents.capabilities import (
     requires_workspace_mutation,
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.core.read_only_report import (
+    ReadOnlyReport,
+    build_read_only_report,
+    read_only_report_attempt,
+)
 from virtuoso.agents.roles import parse_agent_roles
 from virtuoso.analyzers.registry import AnalyzerConfigError, AnalyzerRegistry
 from virtuoso.reviewers.registry import ReviewerConfigError, ReviewerRegistry
@@ -1315,6 +1320,34 @@ class CoordinationService:
     def get_task(self, project_name: str, task_id: str) -> TaskDetails:
         project = ProjectStore.from_name(self.projects_root, project_name)
         return self._task_details(TaskStore(project), task_id)
+
+    def get_read_only_report(
+        self, details: TaskDetails, *, principal: Principal
+    ) -> Optional[ReadOnlyReport]:
+        """Redacted latest-attempt stdout of a succeeded read-only task, else None."""
+        project_name = details.state.project
+        task_id = details.state.id
+        self.require_capability(
+            principal,
+            Capability.TASK_READ,
+            project_name,
+            resource_type="task_report",
+            resource_id=task_id,
+        )
+        attempt = read_only_report_attempt(details)
+        if attempt is None:
+            return None
+        tasks = TaskStore(ProjectStore.from_name(self.projects_root, project_name))
+        try:
+            payload = tasks.get_attempt(task_id, attempt)
+        except (OSError, ValueError, TypeError) as error:
+            # Fail closed: an unreadable or mismatched record shows no report.
+            LOGGER.warning(
+                "Read-only report unavailable for %s/%s attempt %s: %s",
+                project_name, task_id, attempt, error,
+            )
+            return None
+        return build_read_only_report(payload, attempt)
 
     def get_task_logs(
         self,

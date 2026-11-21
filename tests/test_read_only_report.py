@@ -5,6 +5,8 @@ scripted fake adapter: no model call, no network, no real runtime state.
 """
 
 import asyncio
+import dataclasses
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,12 +15,29 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import test_reviews_snapshot as _review_fixture
+from test_authorization import policy
+from test_web_live_task_view import NOISY_OUTPUT, SECRETS
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
+from virtuoso.core.authorization import (
+    AuthorizationDenied,
+    AuthorizationService,
+    Principal,
+    PrincipalSource,
+    PrincipalType,
+)
 from virtuoso.core.models import ExecutionResult, TaskStatus
+from virtuoso.core.read_only_report import (
+    REDACTION_WINDOW_CHARS,
+    ReadOnlyReport,
+    bound_utf16,
+    utf16_units,
+)
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.gateways import telegram
+from virtuoso.storage.filesystem import atomic_write_json
+from virtuoso.storage.task_store import TaskStore
 from web_legacy_fixture import legacy_create_app as create_app
 
 OPERATOR = 4242
@@ -147,6 +166,165 @@ class UnchangedBehaviourGuardTests(ReportFixture):
         replies = self.telegram(telegram.review_task, service, task_id)
         self.assertEqual(replies, [self.formatted(service, task_id)])
         self.assertNotIn(SENTINEL, replies[0])
+
+
+class ReadOnlyReportServiceTests(ReportFixture):
+    def report(self, service, task_id, details=None):
+        return service.get_read_only_report(
+            details or service.find_task(task_id), principal=self.principal
+        )
+
+    def latest_run(self, service, task_id):
+        records, _ = TaskStore(self.project).scan_runs(task_id)
+        return max(records, key=lambda item: item.state.attempt)
+
+    def attempt_path(self, task_id, attempt=1):
+        record = TaskStore(self.project).get_task(task_id)
+        return record.state_path.parent / "attempts" / f"attempt_{attempt:03d}.json"
+
+    def test_succeeded_read_only_task_reports_latest_attempt_stdout(self):
+        service, task_id = self.run_task((True, f"analysis\n{SENTINEL}"))
+        self.assertEqual(
+            self.report(service, task_id), ReadOnlyReport(1, f"analysis\n{SENTINEL}")
+        )
+
+    def test_report_is_redacted(self):
+        service, task_id = self.run_task((True, NOISY_OUTPUT))
+        text = self.report(service, task_id).text
+        for secret in SECRETS:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, text)
+        self.assertIn("ANTHROPIC_API_KEY=[REDACTED]", text)
+        self.assertIn("agent finished", text)
+
+    def test_empty_stdout_is_an_empty_report(self):
+        service, task_id = self.run_task((True, ""))
+        self.assertEqual(self.report(service, task_id), ReadOnlyReport(1, ""))
+
+    def test_only_the_redaction_window_is_read(self):
+        tail = "TAIL-BEYOND-WINDOW"
+        stdout = f"Bearer {'a' * 40}\n" + "x" * REDACTION_WINDOW_CHARS + tail
+        service, task_id = self.run_task((True, stdout))
+        text = self.report(service, task_id).text
+        self.assertTrue(text.startswith("Bearer [REDACTED]\n"), text[:40])
+        self.assertNotIn(tail, text)
+        self.assertLessEqual(len(text), REDACTION_WINDOW_CHARS)
+
+    def test_no_report_unless_task_succeeded(self):
+        failed_service, failed = self.run_task((False, SENTINEL))
+        self.assertIsNone(self.report(failed_service, failed))
+        queued = failed_service.submit_task(
+            "later", project_name="demo", required_capabilities=READ_ONLY
+        ).task_id
+        self.assertEqual(failed_service.find_task(queued).state.status, TaskStatus.QUEUED)
+        self.assertIsNone(self.report(failed_service, queued))
+        # Requeued after a succeeded run (e.g. rework): the run alone is not enough.
+        service, task_id = self.run_task((True, SENTINEL))
+        record = TaskStore(self.project).get_task(task_id)
+        state = record.state.to_dict()
+        state["status"] = TaskStatus.QUEUED.value
+        atomic_write_json(record.state_path, state)
+        self.assertIsNone(self.report(service, task_id))
+
+    def test_no_report_for_mutating_requirements(self):
+        for required in ((), ("code.modify",), ("research.perform", "code.modify")):
+            with self.subTest(required=required):
+                adapter = ScriptedAdapter([(True, SENTINEL)], write=True)
+                service = self.service_for(adapter)
+                task_id = service.submit_task(
+                    "change", project_name="demo", required_capabilities=required
+                ).task_id
+                service.execute_task("demo", task_id)
+                self.assertEqual(service.find_task(task_id).state.status, TaskStatus.SUCCEEDED)
+                self.assertIsNone(self.report(service, task_id))
+
+    def test_no_report_without_read_only_requirement_resolution(self):
+        service, task_id = self.run_task((True, SENTINEL))
+        details = service.find_task(task_id)
+        self.assertIsNotNone(self.report(service, task_id, details))
+        self.assertIsNone(self.report(
+            service, task_id, dataclasses.replace(details, requirement_resolutions=[])
+        ))
+        empty = dataclasses.replace(
+            details.requirement_resolutions[-1], required_capabilities=()
+        )
+        self.assertIsNone(self.report(
+            service, task_id,
+            dataclasses.replace(details, requirement_resolutions=[empty]),
+        ))
+
+    def test_no_report_unless_run_evidence_says_no_mutation(self):
+        for evidence in ("mutation_true", "missing"):
+            with self.subTest(evidence=evidence):
+                service, task_id = self.run_task((True, SENTINEL))
+                run = self.latest_run(service, task_id)
+                payload = run.state.to_dict()
+                if evidence == "missing":
+                    payload["completion_evidence"] = None
+                else:
+                    payload["completion_evidence"]["mutation_required"] = True
+                atomic_write_json(run.state_path, payload)
+                self.assertIsNone(self.report(service, task_id))
+
+    def test_no_report_when_attempt_record_is_missing_corrupt_or_mismatched(self):
+        cases = {
+            "missing": None,
+            "corrupt": "{",
+            "identity": json.dumps({"attempt": 2, "success": True, "stdout": SENTINEL}),
+            "unsuccessful": json.dumps({"attempt": 1, "success": False, "stdout": SENTINEL}),
+            "non_string": json.dumps({"attempt": 1, "success": True, "stdout": 7}),
+        }
+        for name, content in cases.items():
+            with self.subTest(case=name):
+                service, task_id = self.run_task((True, SENTINEL))
+                path = self.attempt_path(task_id)
+                path.chmod(0o600)
+                if content is None:
+                    path.unlink()
+                else:
+                    path.write_text(content)
+                self.assertIsNone(self.report(service, task_id))
+
+    def test_latest_attempt_wins_after_retry(self):
+        adapter = ScriptedAdapter([(False, "FIRST-ATTEMPT"), (True, "SECOND-ATTEMPT")])
+        service = self.service_for(adapter)
+        task_id = service.submit_task(
+            "inspect", project_name="demo", required_capabilities=READ_ONLY
+        ).task_id
+        service.execute_task("demo", task_id)
+        service.retry_task("demo", task_id, principal=self.principal)
+        service.execute_task("demo", task_id)
+        self.assertEqual(adapter.calls, 2)
+        self.assertEqual(self.report(service, task_id), ReadOnlyReport(2, "SECOND-ATTEMPT"))
+
+    def test_report_requires_task_read(self):
+        service, task_id = self.run_task((True, SENTINEL))
+        reader = Principal("operator:reader", PrincipalType.OPERATOR, "Reader", PrincipalSource.WEB, True)
+        outsider = Principal("operator:outsider", PrincipalType.OPERATOR, "Outsider", PrincipalSource.WEB, True)
+        guarded = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_registry=service.agent_registry,
+            authorization=AuthorizationService(policy(
+                [(reader, ("reader",), ("*",)), (outsider, ("outsider",), ("*",))],
+                {"reader": ["task.read"], "outsider": ["supervisor.read"]},
+            )),
+        )
+        details = guarded.find_task(task_id)
+        self.assertEqual(
+            guarded.get_read_only_report(details, principal=reader), ReadOnlyReport(1, SENTINEL)
+        )
+        with self.assertRaises(AuthorizationDenied):
+            guarded.get_read_only_report(details, principal=outsider)
+
+
+class Utf16BoundTests(unittest.TestCase):
+    def test_units_and_prefix_never_split_a_surrogate_pair(self):
+        self.assertEqual(utf16_units("a😀b"), 4)
+        self.assertEqual(bound_utf16("a😀b", 2), "a")
+        self.assertEqual(bound_utf16("a😀b", 3), "a😀")
+        self.assertEqual(bound_utf16("a😀b", 4), "a😀b")
+        self.assertEqual(bound_utf16("", 0), "")
 
 
 if __name__ == "__main__":
