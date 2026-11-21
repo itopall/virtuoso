@@ -327,5 +327,111 @@ class Utf16BoundTests(unittest.TestCase):
         self.assertEqual(bound_utf16("", 0), "")
 
 
+def telegram_marker(shown, total, task_id):
+    return (
+        f"\n… [truncated: {shown}/{total} chars shown. "
+        f"More: Web /tasks/demo/{task_id}/live]"
+    )
+
+
+class TelegramStatusReportTests(ReportFixture):
+    def status(self, stdout):
+        service, task_id = self.run_task((True, stdout))
+        replies = self.telegram(telegram.status, service, task_id)
+        self.assertEqual(len(replies), 1, replies)
+        return replies[0], self.formatted(service, task_id), task_id
+
+    def test_short_report_is_appended_verbatim(self):
+        reply, body, _ = self.status("analysis\nline 2")
+        self.assertEqual(
+            reply,
+            body + "\n\n📄 Report (read-only, attempt 1, redacted):\n" + "analysis\nline 2",
+        )
+
+    def test_empty_report_text_is_exact(self):
+        reply, body, _ = self.status("")
+        self.assertEqual(reply, body + "\n\n📄 Report (read-only, attempt 1): (empty output)")
+
+    def test_long_report_is_truncated_with_exact_marker_within_limit(self):
+        stdout = "".join(f"line {index:05d}\n" for index in range(1000))
+        reply, body, task_id = self.status(stdout)
+        self.assertLess(utf16_units(body), 1900, "fixture body must leave the full 2000 budget")
+        self.assertEqual(
+            reply,
+            body
+            + "\n\n📄 Report (read-only, attempt 1, redacted):\n"
+            + stdout[:2000]
+            + telegram_marker(2000, len(stdout), task_id),
+        )
+        self.assertLessEqual(utf16_units(reply), 4096)
+
+    def test_secrets_are_redacted(self):
+        reply, _, _ = self.status(NOISY_OUTPUT)
+        for secret in SECRETS:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, reply)
+        self.assertIn("ANTHROPIC_API_KEY=[REDACTED]", reply)
+        self.assertIn("agent finished", reply)
+
+    def test_secret_at_the_cut_is_redacted_before_truncation(self):
+        token = "S3CRETTOKEN0123456789abcdef"
+        stdout = "x" * 1989 + f"\nBearer {token}\nmore"
+        reply, body, task_id = self.status(stdout)
+        self.assertNotIn("S3C", reply)
+        redacted = "x" * 1989 + "\nBearer [REDACTED]\nmore"
+        self.assertEqual(
+            reply,
+            body
+            + "\n\n📄 Report (read-only, attempt 1, redacted):\n"
+            + redacted[:2000]
+            + telegram_marker(2000, len(redacted), task_id),
+        )
+
+    def test_limit_is_measured_in_utf16_units(self):
+        stdout = "😀" * 3000
+        reply, body, task_id = self.status(stdout)
+        self.assertEqual(
+            reply,
+            body
+            + "\n\n📄 Report (read-only, attempt 1, redacted):\n"
+            + "😀" * 1000
+            + telegram_marker(1000, 3000, task_id),
+        )
+        self.assertLessEqual(utf16_units(reply), 4096)
+
+
+class TelegramReportBudgetTests(unittest.TestCase):
+    def section(self, body, text):
+        return telegram._format_read_only_report(body, ReadOnlyReport(3, text), "demo", "task_x")
+
+    def test_report_budget_shrinks_with_the_body(self):
+        text = "r" * 5000
+        for size in (0, 1000, 2500, 3500, 3800, 3890, 3990, 4096):
+            with self.subTest(body=size):
+                body = "b" * size
+                self.assertLessEqual(utf16_units(body + self.section(body, text)), max(4096, size))
+
+    def test_partial_budget_shows_what_fits(self):
+        body = "b" * 3000
+        section = self.section(body, "r" * 5000)
+        header = "\n\n📄 Report (read-only, attempt 3, redacted):\n"
+        marker = "\n… [truncated: {}/5000 chars shown. More: Web /tasks/demo/task_x/live]"
+        shown = 4096 - 3000 - utf16_units(header) - utf16_units(marker.format(5000))
+        self.assertEqual(section, header + "r" * shown + marker.format(shown))
+        self.assertLessEqual(utf16_units(body + section), 4096)
+
+    def test_too_long_line_when_budget_is_below_minimum(self):
+        body = "b" * 3900
+        self.assertEqual(
+            self.section(body, "r" * 5000),
+            "\n\n📄 Report (read-only, attempt 3): too long for Telegram; "
+            "see Web /tasks/demo/task_x/live",
+        )
+
+    def test_nothing_is_added_when_even_the_notice_does_not_fit(self):
+        self.assertEqual(self.section("b" * 4090, "r" * 5000), "")
+        self.assertEqual(self.section("b" * 4090, ""), "")
+
+
 if __name__ == "__main__":
     unittest.main()

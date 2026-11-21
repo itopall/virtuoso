@@ -36,6 +36,7 @@ class HandlerHarness(unittest.TestCase):
     def setUp(self):
         self.service = mock.MagicMock(name="service")
         self.service.can.return_value = True
+        self.service.get_read_only_report.return_value = None
         self.settings = SimpleNamespace(allowed_user_id=OPERATOR, telegram_default_agent="codex")
         self.bot_data = {"settings": self.settings, "coordination": self.service}
         patcher = mock.patch.object(telegram, "_principal", return_value=mock.sentinel.principal)
