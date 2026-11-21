@@ -303,6 +303,8 @@ only the first 262 144 characters are read, and they are redacted with
 2000 UTF-16 units inside the 4096-unit message limit, the Web at most 20 000
 characters, each with an explicit truncation marker.
 
+Web task JSON, task list, dashboard, live and observability views redact `result`, `error`, `last_error_message` and `last_error` in full with `ConservativeContextRedactor` before display; the stored task record stays raw.
+
 ## Validation boundary
 
 Execution, validation, and review are independent facts:

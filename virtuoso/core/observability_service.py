@@ -17,6 +17,7 @@ from virtuoso.core.observability import (
     stable_id, validate_provider_usage,
 )
 from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.task_redaction import redact_task_fields, redact_task_text
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.delegation_store import DelegationStore
@@ -463,9 +464,11 @@ class ObservabilityService:
     def _task_timeline(self, project, task_id):
         data = self._records(project, task_id); task = data["task"]
         items = [TimelineItem(task.created_at,"task","Task created",task_id,None,"created",None,"state.json")]
-        def add(values, kind, title, subject, actor, status, reason, reference, timestamp="created_at"):
+        def add(values, kind, title, subject, actor, status, reason, reference, timestamp="created_at", redact=False):
             for item in values:
-                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(getattr(item,status,"unknown"),"value") if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),getattr(item,reason,None) if reason else None,reference(item)))
+                text=getattr(item,reason,None) if reason else None
+                # redact: the reason may carry raw stderr/exception text (#70).
+                items.append(TimelineItem(getattr(item,timestamp,None),kind,title,getattr(item,subject),getattr(item,actor,None) if actor else None,str(getattr(getattr(item,status,"unknown"),"value") if hasattr(getattr(item,status,""),"value") else getattr(item,status,"unknown")),redact_task_text(text,redactor=self.redactor) if redact else text,reference(item)))
         for resolution in data["requirements"]:
             items.append(TimelineItem(
                 resolution.created_at, "requirement_resolution",
@@ -480,7 +483,7 @@ class ObservabilityService:
                 "selected" if routing.succeeded else "failed", routing.reason,
                 f"routing/{routing.routing_id}.json",
             ))
-        add(data["workspaces"],"workspace","Workspace generation","workspace_id",None,"status","last_error",lambda x:f"workspaces/{x.workspace_id}.json")
+        add(data["workspaces"],"workspace","Workspace generation","workspace_id",None,"status","last_error",lambda x:f"workspaces/{x.workspace_id}.json",redact=True)
         add(data["runs"],"execution","Agent execution","run_id","agent","status","error_type",lambda x:f"runs/{x.run_id}.json",timestamp="started_at")
         add(data["validations"],"validation","Validation","validation_id",None,"status","summary",lambda x:f"validations/{x.validation_id}.json",timestamp="started_at")
         add(data["reviewer_routing"],"advisory_review","Reviewer routing decided","selection_id","selected_reviewer","reason","reason",lambda x:f"reviewer-routing/{x.selection_id}.json")
@@ -509,7 +512,7 @@ class ObservabilityService:
                 if item.authorized_at:items.append(TimelineItem(item.authorized_at,"pull_request","Pull request creation authorized",item.pr_record_id,item.authorized_by,"authorized",None,reference))
                 if item.remote_created_at:items.append(TimelineItem(item.remote_created_at,"pull_request","Remote pull request created",item.pr_record_id,item.authorized_by,"created",None,reference))
                 if item.remote_state_observed_at:items.append(TimelineItem(item.remote_state_observed_at,"pull_request","Remote pull request state observed",item.pr_record_id,None,item.remote_state.value,None,reference))
-        items.append(TimelineItem(task.updated_at,"task","Current task state",task_id,task.completed_by,task.status.value,task.last_error_message or task.error,"state.json"))
+        items.append(TimelineItem(task.updated_at,"task","Current task state",task_id,task.completed_by,task.status.value,redact_task_text(task.last_error_message or task.error,redactor=self.redactor),"state.json"))
         return sorted(items,key=lambda x:(x.timestamp is None,x.timestamp or "",x.kind,x.record_reference))
 
     def _goal_timeline(self, project, goal_id):
@@ -585,7 +588,7 @@ class ObservabilityService:
         contexts=artifact_details["execution_contexts"]
         latest_context=max(contexts,key=lambda item:(item.get("attempt",0),item.get("created_at", "")),default=None)
         policy={"policy_id":latest_context.get("policy_id"),"policy_version":latest_context.get("policy_version"),"policy_fingerprint":latest_context.get("policy_fingerprint")} if latest_context else {"policy_id":None,"policy_version":None,"policy_fingerprint":None}
-        return {"task":d["task"].to_dict(),"policy":policy,"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":contexts,"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
+        return {"task":redact_task_fields(d["task"].to_dict(),redactor=self.redactor),"policy":policy,"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":contexts,"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
 
     def _replay(self,project,task_id,attempt):
         if isinstance(attempt,bool) or not isinstance(attempt,int) or attempt<1:raise ValueError("Replay attempt must be positive")
@@ -646,7 +649,7 @@ class ObservabilityService:
         raw=state.last_error_message or state.error or state.last_failure_type or "blocked"
         mapping={"dependency_blocked":("dependency_rejected","A dependency failed or was rejected."),"plan_superseded":("plan_superseded","The bound plan version was superseded."),"delegation_parent_plan_not_active":("plan_superseded","The parent plan version is not active."),"no_eligible_agent":("no_eligible_agent","No capability-eligible available agent was found."),"artifact_context_too_large":("context_too_large","Accepted handoff context exceeds the configured bound.")}
         if state.dependency_state=="waiting":return {"code":"dependency_pending","title":"Dependency pending","reason":"One or more DAG dependencies are not human accepted."}
-        code,reason=mapping.get(raw,(self._normalize_failure(raw,state) or "blocked",str(raw)[:500]));return {"code":code,"title":code.replace("_"," ").title(),"reason":reason}
+        code,reason=mapping.get(raw,(self._normalize_failure(raw,state) or "blocked",str(redact_task_text(raw,redactor=self.redactor))[:500]));return {"code":code,"title":code.replace("_"," ").title(),"reason":reason}
 
     @staticmethod
     def _normalize_failure(reason,state):
