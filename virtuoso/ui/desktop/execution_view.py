@@ -1477,7 +1477,7 @@ class ExecutionRunDetailsPanel(QWidget):
         self.lbl_error_type.setText(str(error_type))
 
         if error_msg:
-            redacted_err = self.redactor.redact_text(str(error_msg)[:500], max_chars=500)
+            redacted_err = self.redactor.redact_text(str(error_msg), max_chars=500)
             self.lbl_error_msg.setText(redacted_err)
             self.lbl_error_msg.setVisible(True)
         else:

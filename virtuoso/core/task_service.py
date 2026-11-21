@@ -1477,7 +1477,7 @@ class CoordinationService:
 
                 err_msg = item.get("error_message")
                 bounded_err_msg = (
-                    redactor.redact_text(str(err_msg)[:1000], max_chars=1000)
+                    redactor.redact_text(str(err_msg), max_chars=1000)
                     if err_msg else None
                 )
 
@@ -1943,7 +1943,7 @@ class CoordinationService:
 
                         err_msg = matching_att.get("error_message") or (f"exit {st.exit_code}" if st.exit_code not in (None, 0) else "")
                         if err_msg:
-                            err_msg = redactor.redact_text(str(err_msg)[:300], max_chars=300)
+                            err_msg = redactor.redact_text(str(err_msg), max_chars=300)
 
                         all_sessions.append({
                             "session_id": st.run_id,
@@ -1985,7 +1985,7 @@ class CoordinationService:
 
                         err_msg = a.get("error_message") or (f"exit {exit_code}" if exit_code not in (None, 0) else "")
                         if err_msg:
-                            err_msg = redactor.redact_text(str(err_msg)[:300], max_chars=300)
+                            err_msg = redactor.redact_text(str(err_msg), max_chars=300)
 
                         all_sessions.append({
                             "session_id": f"{tid}#att_{att_num}",

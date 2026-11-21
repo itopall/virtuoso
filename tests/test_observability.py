@@ -307,6 +307,24 @@ class ObservabilityTests(unittest.TestCase):
         self.assertNotIn(self.BOUND_TOKEN[:7], logs["attempts"][0]["stdout"])
         self.assertNotIn(self.BOUND_TOKEN[:7], logs["content"])
 
+    def test_task_logs_error_message_secret_split_at_bound_is_not_leaked(self):
+        # error_message is bounded to 1000 characters (#72).
+        message = "e" * (1000 - len(" Bearer ") - 7) + " Bearer " + self.BOUND_TOKEN
+        task = self._task_with_attempt_fields(error_message=message)
+        logs = self.service.get_task_logs("demo", task.task_id, principal=self.operator)
+        self.assertNotIn(self.BOUND_TOKEN[:7], logs["attempts"][0]["error_message"])
+
+    def test_agent_session_error_secret_split_at_bound_is_not_leaked(self):
+        # Session errors are bounded to 300 characters (#72).
+        message = "e" * (300 - len(" Bearer ") - 7) + " Bearer " + self.BOUND_TOKEN
+        task = self._task_with_attempt_fields(error_message=message)
+        sessions = self.service.list_agent_sessions(
+            "demo", principal=self.operator, task_id=task.task_id
+        )["sessions"]
+        self.assertTrue(sessions)
+        for session in sessions:
+            self.assertNotIn(self.BOUND_TOKEN[:7], session["error"])
+
     def test_web_operations_trace_replay_escape_and_telegram_command(self):
         task = self._execute_single("<script>trace</script>")
         app = create_app(settings=self._settings(), service=self.service)
