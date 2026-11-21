@@ -56,6 +56,14 @@ class RedactionBoundPreservationTests(unittest.TestCase):
                 with self.subTest(value=value, max_chars=max_chars):
                     self.assertEqual(redact(value, max_chars), expected)
 
+    def test_text_exactly_at_bound_is_redacted_whole_and_not_cut(self):
+        # len(text) == max_chars belongs to the in-bound branch: the marker may
+        # grow the output past the bound and must not be cut.
+        value = "Bearer abcdefgh"
+        out = redact(value, len(value))
+        self.assertEqual(out, "Bearer [REDACTED]")
+        self.assertGreater(len(out), len(value))
+
     def test_empty_text_and_non_positive_bound(self):
         self.assertEqual(redact("", 1), "")
         for max_chars in (0, -1):
