@@ -20,6 +20,7 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
 from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace_mutation
 from virtuoso.core.models import TaskStatus
+from virtuoso.core.read_only_report import ReadOnlyReport
 from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
@@ -928,7 +929,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 coordination, principal, Capability.TASK_READ, project,
                 resource_type="task", resource_id=task_id,
             )
-            payload = coordination.get_task(project, task_id).to_dict()
+            details = coordination.get_task(project, task_id)
+            payload = details.to_dict()
             if not coordination.can(principal, Capability.ARTIFACT_READ, project):
                 for key in (
                     "artifacts", "incoming_artifact_handoffs",
@@ -956,6 +958,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                                       if item.get("delivery_id") in delivery_ids],
                     "status_url": f"/remote/{project}",
                 }
+            report = coordination.get_read_only_report(details, principal=principal)
+            if report is not None:
+                payload["read_only_report"] = _read_only_report_view(report)
             return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -974,7 +979,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 coordination, principal, Capability.TASK_READ, project,
                 resource_type="task", resource_id=task_id,
             )
-            task = coordination.get_task(project, task_id).to_dict()
+            details = coordination.get_task(project, task_id)
+            task = details.to_dict()
+            report = coordination.get_read_only_report(details, principal=principal)
             logs = coordination.get_task_logs(
                 project, task_id, principal=principal, tail=_LIVE_LOG_TAIL
             )
@@ -989,7 +996,10 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=404, detail="Task not found") from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        return _task_live_page(task, logs, events)
+        return _task_live_page(
+            task, logs, events,
+            report=None if report is None else _read_only_report_view(report),
+        )
 
     @application.get("/tasks/{project}/{task_id}/logs")
     def task_logs(project: str, task_id: str, tail: int = 1000):
@@ -2793,7 +2803,38 @@ def _live_value(value, limit=200):
     return html.escape(str(value if value not in (None, "") else "-")[:limit])
 
 
-def _task_live_page(task: dict, logs: dict, events) -> str:
+# Read-only task report (#68): bounded in Python str length after redaction.
+READ_ONLY_REPORT_WEB_LIMIT = 20_000
+
+
+def _read_only_report_view(report: ReadOnlyReport) -> dict:
+    text = report.text[:READ_ONLY_REPORT_WEB_LIMIT]
+    return {
+        "attempt": report.attempt,
+        "text": text,
+        "truncated": len(text) < len(report.text),
+        "shown_chars": len(text),
+        "total_chars": len(report.text),
+    }
+
+
+def _read_only_report_section(view: Optional[dict]) -> str:
+    if view is None:
+        return ""
+    text = view["text"]
+    if view["truncated"]:
+        text += f"\n… [truncated: {view['shown_chars']}/{view['total_chars']} chars shown]"
+    return (
+        '<section id="live-report"><h2>Read-only report</h2>'
+        f"<p>Redacted; attempt {int(view['attempt'])}; {int(view['shown_chars'])} "
+        f"of {int(view['total_chars'])} chars.</p>"
+        f"<pre>{html.escape(text)}</pre></section>"
+    )
+
+
+def _task_live_page(
+    task: dict, logs: dict, events, *, report: Optional[dict] = None
+) -> str:
     project = html.escape(str(task.get("project") or ""))
     task_id = html.escape(str(task.get("id") or ""))
     status = str(task.get("status") or "")
@@ -2859,6 +2900,7 @@ def _task_live_page(task: dict, logs: dict, events) -> str:
         f'<section id="live-run"><h2>Run</h2><table>{run_rows}</table></section>'
         f'<section id="live-outcome"><h2>Validation / Review / Snapshot</h2><table>{outcome_rows}</table></section>'
         f'<section id="live-events"><h2>Recent execution events</h2>{events_html}</section>'
+        f"{_read_only_report_section(report)}"
         f'<section id="live-logs"><h2>Logs</h2><p>Redacted; last {int(logs.get("returned_lines") or 0)} '
         f'of {int(logs.get("total_lines") or 0)} lines across {int(logs.get("attempts_count") or 0)} attempts.</p>'
         f"<pre>{html.escape(log_text)}</pre></section>"

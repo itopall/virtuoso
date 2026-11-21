@@ -433,5 +433,60 @@ class TelegramReportBudgetTests(unittest.TestCase):
         self.assertEqual(self.section("b" * 4090, ""), "")
 
 
+class WebReportTests(ReportFixture):
+    def fetch(self, stdout):
+        service, task_id = self.run_task((True, stdout))
+        client = self.web(service)
+        payload = client.get(f"/tasks/demo/{task_id}").json()
+        page = client.get(f"/tasks/demo/{task_id}/live").text
+        return payload, page
+
+    def test_json_and_live_section_for_short_report(self):
+        payload, page = self.fetch("analysis <b>bold</b>")
+        self.assertEqual(payload["read_only_report"], {
+            "attempt": 1,
+            "text": "analysis <b>bold</b>",
+            "truncated": False,
+            "shown_chars": 20,
+            "total_chars": 20,
+        })
+        self.assertIn(
+            '<section id="live-report"><h2>Read-only report</h2>'
+            "<p>Redacted; attempt 1; 20 of 20 chars.</p>"
+            "<pre>analysis &lt;b&gt;bold&lt;/b&gt;</pre></section>",
+            page,
+        )
+        self.assertLess(page.index('id="live-report"'), page.index('id="live-logs"'))
+
+    def test_secrets_are_redacted_and_html_is_escaped(self):
+        payload, page = self.fetch(NOISY_OUTPUT)
+        report = payload["read_only_report"]["text"]
+        start = page.index('id="live-report"')
+        section = page[start:page.index("</section>", start)]
+        for secret in SECRETS:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, report)
+                self.assertNotIn(secret, section)
+        self.assertIn("ANTHROPIC_API_KEY=[REDACTED]", section)
+        self.assertNotIn("<script>alert(1)</script>", section)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", section)
+
+    def test_long_report_is_bounded_with_exact_marker(self):
+        stdout = "w" * 25_000
+        payload, page = self.fetch(stdout)
+        self.assertEqual(payload["read_only_report"], {
+            "attempt": 1,
+            "text": "w" * 20_000,
+            "truncated": True,
+            "shown_chars": 20_000,
+            "total_chars": 25_000,
+        })
+        self.assertIn(
+            "<p>Redacted; attempt 1; 20000 of 25000 chars.</p>"
+            "<pre>" + "w" * 20_000 + "\n… [truncated: 20000/25000 chars shown]</pre>",
+            page,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
