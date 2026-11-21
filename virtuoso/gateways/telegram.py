@@ -517,26 +517,28 @@ async def accept_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def rework_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _review_action(update, context, "rework_requested", reason_required=True)
+    await _review_action(
+        update, context, "rework_requested", reason_required=True,
+        usage="Kullanım: /rework <task_id> <reason>",
+    )
 
 
 async def reject_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _review_action(update, context, "rejected", reason_required=True)
+    await _review_action(
+        update, context, "rejected", reason_required=True,
+        usage="Kullanım: /reject <task_id> <reason>",
+    )
 
 
 async def _review_action(
-    update, context, decision: str, *, reason_required: bool, usage: Optional[str] = None
+    update, context, decision: str, *, reason_required: bool, usage: str
 ):
     settings, service = _dependencies(context)
     if not _authorized(update, settings):
         return
     minimum = 2 if reason_required else 1
     if len(context.args) < minimum:
-        await _message(update).reply_text(
-            usage
-            or f"Kullanım: /{decision.split('_')[0]} <task_id>"
-            + (" <reason>" if reason_required else "")
-        )
+        await _message(update).reply_text(usage)
         return
     try:
         detail = service.find_task(context.args[0])
