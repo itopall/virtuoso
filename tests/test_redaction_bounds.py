@@ -73,7 +73,8 @@ class RedactionBoundPreservationTests(unittest.TestCase):
             with self.subTest(value=value[:30]):
                 out = redact(value, max_chars)
                 self.assertNotIn(secret, out)
-                self.assertIn("REDACT", out)
+                # Redacted whole, then cut: the cut may split the marker itself.
+                self.assertTrue(redact(value, len(value)).startswith(out), out)
 
     def test_secret_cut_at_the_scan_window_end_does_not_slide_into_view(self):
         # A large private key shrinks to a short marker; a Bearer token cut at
@@ -93,6 +94,30 @@ class RedactionBoundPreservationTests(unittest.TestCase):
         dirty = json.dumps({"remote": "https://bob:pw@host/x"}, sort_keys=True)
         self.assertEqual(redact(clean, len(clean)), clean)
         self.assertNotEqual(redact(dirty, len(dirty)), dirty)
+
+
+class RedactionBoundLeakTests(unittest.TestCase):
+    def test_bearer_split_at_bound_is_not_leaked(self):
+        value = "x" * 9 + " Bearer " + TOKEN
+        out = redact(value, len(value) - len(TOKEN) + 7)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_known_tokens_split_at_bound_are_not_leaked(self):
+        cases = (
+            ("x ghp_A1b2C3d4E5f6G7h8I9j0K1", 25, "A1b2C3d4E5f6G7h8I9j"),
+            ("x github_pat_A1b2C3d4E5f6G7h8I9j0K1", 32, "A1b2C3d4E5f6G7h8I9j"),
+            ("x sk-abcDEF123456ghiJKL", 20, "abcDEF123456ghi"),
+            ("x 123456789:" + "A" * 35, 41, "A" * 29),
+            ("x https://bob:S3cretPassw0rd@host/x", 24, "S3cretPass"),
+        )
+        for value, max_chars, leaked in cases:
+            with self.subTest(value=value):
+                self.assertNotIn(leaked, redact(value, max_chars))
+
+    def test_output_is_bounded_when_input_exceeds_bound(self):
+        # Cut-then-redact let "Bearer abcdefgh" grow to 17 characters.
+        value = "Bearer abcdefgh and more text"
+        self.assertLessEqual(len(redact(value, 15)), 15)
 
 
 if __name__ == "__main__":

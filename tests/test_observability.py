@@ -289,6 +289,24 @@ class ObservabilityTests(unittest.TestCase):
                 self.assertIsNone(check.box_evidence)
         self.assertTrue(len(read_audit_log(self.project.log_path, project="demo")) >= 1)
 
+    BOUND_TOKEN = "Zq7Xw9LmPk2Rt"  # fake; its first 7 characters must never be shown
+
+    def _task_with_attempt_fields(self, **fields):
+        task = self._execute_single("redaction bound")
+        attempt_path = self.project.tasks_dir / task.task_id / "attempts" / "attempt_001.json"
+        payload = json.loads(attempt_path.read_text(encoding="utf-8"))
+        payload.update(fields)
+        attempt_path.write_text(json.dumps(payload), encoding="utf-8")
+        return task
+
+    def test_task_logs_stream_secret_split_at_bound_is_not_leaked(self):
+        # Stream bound is max(50_000, tail * 2000) = 50_000 for tail=10 (#72).
+        line = "o" * (50_000 - len(" Bearer ") - 7) + " Bearer " + self.BOUND_TOKEN
+        task = self._task_with_attempt_fields(stdout=line)
+        logs = self.service.get_task_logs("demo", task.task_id, principal=self.operator, tail=10)
+        self.assertNotIn(self.BOUND_TOKEN[:7], logs["attempts"][0]["stdout"])
+        self.assertNotIn(self.BOUND_TOKEN[:7], logs["content"])
+
     def test_web_operations_trace_replay_escape_and_telegram_command(self):
         task = self._execute_single("<script>trace</script>")
         app = create_app(settings=self._settings(), service=self.service)
