@@ -339,6 +339,16 @@ class ProjectAndSubmissionTests(HandlerHarness):
                            "task_9", "codex için queued")
         self.assertEqual(self.service.submit_task.call_args.args[0], "cap")
 
+    # --- #45: plain messages keep the default (code.modify) routing ------
+    def test_plain_message_submits_without_capabilities(self):
+        self.service.submit_task.return_value = SimpleNamespace(
+            project="demo", task_id="task_9", agent="codex")
+        self.run_handler(telegram.handle_media_and_task, text="Salt okuma: README'yi incele")
+        self.service.submit_task.assert_called_once()
+        call = self.service.submit_task.call_args
+        self.assertEqual(call.args, ("Salt okuma: README'yi incele",))
+        self.assertNotIn("required_capabilities", call.kwargs)
+
     def test_submission_denied(self):
         self.service.submit_task.side_effect = denied()
         self.assertReplies(self.run_handler(telegram.handle_media_and_task), "yetkiniz yok")
