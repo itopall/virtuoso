@@ -180,7 +180,7 @@ def create_app(
         ]
         task_rows = "".join(
             _task_row(
-                item.to_dict(),
+                _task_payload(item),
                 frozenset(
                     capability.value for capability in Capability
                     if coordination.can(principal, capability, item.state.project)
@@ -192,7 +192,7 @@ def create_app(
             task_rows = '<tr><td colspan="14">Henüz görev yok</td></tr>'
         suggestion_rows = "".join(
             _suggestion_rows(
-                item.to_dict(),
+                _task_payload(item),
                 frozenset(
                     capability.value for capability in Capability
                     if coordination.can(principal, capability, item.state.project)
@@ -205,7 +205,7 @@ def create_app(
             suggestion_rows = '<tr><td colspan="9">No requirement suggestions</td></tr>'
         advisory_review_rows = "".join(
             _advisory_review_rows(
-                item.to_dict(),
+                _task_payload(item),
                 frozenset(
                     capability.value for capability in Capability
                     if coordination.can(principal, capability, item.state.project)
@@ -981,7 +981,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 resource_type="task", resource_id=task_id,
             )
             details = coordination.get_task(project, task_id)
-            task = details.to_dict()
+            task = _task_payload(details)
             report = coordination.get_read_only_report(details, principal=principal)
             logs = coordination.get_task_logs(
                 project, task_id, principal=principal, tail=_LIVE_LOG_TAIL

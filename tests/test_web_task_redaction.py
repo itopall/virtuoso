@@ -123,6 +123,18 @@ class WebTaskRedactionTests(unittest.TestCase):
                     json.dumps({key: tasks[task_id][key] for key in TASK_FIELDS})
                 )
 
+    def test_dashboard_last_error_redacted(self):  # R4
+        self.run_task(stderr=NOISY_OUTPUT)
+        self.assert_no_secrets(self.client().get("/").text)
+
+    def test_live_last_error_redacted(self):  # R5 (Last error)
+        task_id = self.run_task(stderr=NOISY_OUTPUT)
+        body = self.client().get(f"/tasks/demo/{task_id}/live").text
+        cell = re.search(r"<th>Last error</th><td>(.*?)</td>", body, re.DOTALL)
+        assert cell
+        self.assertIn("[REDACTED]", cell.group(1))
+        self.assert_no_secrets(_section(body, "live-run"))
+
     def test_redaction_failure_fails_closed(self):  # R7
         task_id = self.run_task(stderr=NOISY_OUTPUT)
         stored = self.stored(task_id)
