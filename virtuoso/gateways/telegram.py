@@ -14,6 +14,7 @@ from telegram.ext import (
     filters,
 )
 
+from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
 from virtuoso.core.authorization import (
@@ -28,6 +29,9 @@ from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 from virtuoso.gateways.identity import TelegramPrincipalResolver
 
+# /analyze tasks use a capability outside MUTATION_REQUIRED_CAPABILITIES, so a
+# zero-diff run completes instead of failing with no_required_changes (#45).
+READ_ONLY_TASK_CAPABILITY = AgentTaskCapability.RESEARCH_PERFORM.value
 
 def _authorized(update: Update, settings: Settings) -> bool:
     return bool(
@@ -75,6 +79,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /issues - Data ve event delivery issues\n"
         "• /status - Aktif projenin CONTEXT.md içeriği\n"
         "• /project <proje_adi> - Projeyi sabitle\n"
+        "• /analyze <görev metni> - Salt okuma görevi (dosya değiştirmez)\n"
         "• Metin, resim veya doküman göndererek görev başlatın."
     )
 
@@ -673,6 +678,40 @@ async def handle_media_and_task(
     )
 
 
+async def analyze_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Submit a read-only task: research.perform never requires a workspace diff."""
+    settings, service = _dependencies(context)
+    if not _authorized(update, settings):
+        return
+    description = " ".join(context.args or ()).strip()
+    if not description:
+        await _message(update).reply_text(
+            "Kullanım: /analyze <görev metni>\n"
+            "Salt okuma görevi: dosya değiştirmez, yayınlanacak değişiklik üretmez."
+        )
+        return
+    try:
+        submission = service.submit_task(
+            description,
+            principal=_principal(update, service),
+            agent=settings.telegram_default_agent or service.agent_registry.default_agent,
+            project_name=context.application.bot_data.get("current_project"),
+            source="Telegram Remote Gateway",
+            required_capabilities=(READ_ONLY_TASK_CAPABILITY,),
+        )
+    except AuthorizationDenied:
+        await _deny(update)
+        return
+    except (KeyError, ValueError) as error:
+        await _message(update).reply_text(f"❌ Görev reddedildi: {error}")
+        return
+    await _message(update).reply_text(
+        f"🎯 Proje: `{submission.project}`\n"
+        f"🔎 Salt okuma görevi alındı: `{submission.task_id}`\n"
+        f"⏳ {submission.agent} için queued."
+    )
+
+
 def _principal(update: Update, service: CoordinationService) -> Principal:
     if update.effective_user is None:
         service.authorization.require(ANONYMOUS_PRINCIPAL, Capability.TASK_READ)
@@ -740,6 +779,7 @@ def build_application(
     application.add_handler(CommandHandler("pilothealth", pilot_health))
     application.add_handler(CommandHandler("issues", issues))
     application.add_handler(CommandHandler("project", set_project))
+    application.add_handler(CommandHandler("analyze", analyze_task))
     application.add_handler(
         MessageHandler(
             filters.PHOTO | filters.Document.ALL | filters.TEXT,

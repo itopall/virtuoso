@@ -1219,6 +1219,38 @@ class WorktreeExecutionTests(unittest.TestCase):
         self.assertEqual(evidence.workspace_effect.value, "no_changes")
         self.assertEqual(evidence.effective_outcome.value, "completed")
 
+    def test_readonly_submission_with_no_effect_adapter_completes(self):
+        # #45: the exact argument shape the Telegram /analyze command sends.
+        selected = definition(
+            capabilities=(
+                AgentTaskCapability.CODE_MODIFY,
+                AgentTaskCapability.RESEARCH_PERFORM,
+            )
+        )
+        registry = AgentRegistry([selected], default_agent="worker")
+        adapter = NoEffectThenWriteAdapter()
+        registry.register_instance(selected, adapter)
+        service = self.service(None, registry=registry)
+        submission = service.submit_task(
+            "Salt okuma: README'yi incele ve özetle",
+            project_name="demo",
+            required_capabilities=("research.perform",),
+        )
+
+        outcome = service.execute_task("demo", submission.task_id)
+
+        self.assertTrue(outcome.success, outcome.result.stderr)
+        self.assertEqual(adapter.calls, 1)
+        self.assertIsNone(outcome.result.error_type)
+        evidence = outcome.result.completion_evidence
+        self.assertFalse(evidence.mutation_required)
+        self.assertEqual(evidence.workspace_effect.value, "no_changes")
+        self.assertEqual(evidence.effective_outcome.value, "completed")
+        self.assertEqual(
+            TaskStore(self.project).get_task(submission.task_id).state.status,
+            TaskStatus.SUCCEEDED,
+        )
+
     def test_read_only_requirement_receives_no_workspace_write_root(self):
         selected = definition(
             capabilities=(AgentTaskCapability.RESEARCH_PERFORM,)

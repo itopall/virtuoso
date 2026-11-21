@@ -339,6 +339,68 @@ class ProjectAndSubmissionTests(HandlerHarness):
                            "task_9", "codex için queued")
         self.assertEqual(self.service.submit_task.call_args.args[0], "cap")
 
+    # --- #45: plain messages keep the default (code.modify) routing ------
+    def test_plain_message_submits_without_capabilities(self):
+        self.service.submit_task.return_value = SimpleNamespace(
+            project="demo", task_id="task_9", agent="codex")
+        self.run_handler(telegram.handle_media_and_task, text="Salt okuma: README'yi incele")
+        self.service.submit_task.assert_called_once()
+        call = self.service.submit_task.call_args
+        self.assertEqual(call.args, ("Salt okuma: README'yi incele",))
+        self.assertNotIn("required_capabilities", call.kwargs)
+
+    # --- #45: /analyze submits a read-only research.perform task ---------
+    def test_analyze_submits_research_perform_task(self):
+        self.bot_data["current_project"] = "demo"
+        self.service.agent_registry.default_agent = "claude-code"
+        self.service.submit_task.return_value = SimpleNamespace(
+            project="demo", task_id="task_9", agent="codex")
+        replies = self.run_handler(telegram.analyze_task, "README'yi", "incele")
+        self.assertReplies(replies, "task_9", "codex için queued", "Salt okuma görevi alındı")
+        self.service.submit_task.assert_called_once_with(
+            "README'yi incele",
+            principal=mock.sentinel.principal,
+            agent="codex",
+            project_name="demo",
+            source="Telegram Remote Gateway",
+            required_capabilities=("research.perform",),
+        )
+
+    def test_analyze_usage_text_is_exact(self):
+        for args in ((), ("  ",)):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self.run_handler(telegram.analyze_task, *args),
+                    ["Kullanım: /analyze <görev metni>\n"
+                     "Salt okuma görevi: dosya değiştirmez, yayınlanacak değişiklik üretmez."],
+                )
+        self.service.submit_task.assert_not_called()
+
+    def test_analyze_denied_and_rejected(self):
+        self.service.submit_task.side_effect = denied()
+        self.assertReplies(self.run_handler(telegram.analyze_task, "incele"), "yetkiniz yok")
+        self.service.submit_task.side_effect = ValueError("no_eligible_agent")
+        self.assertReplies(self.run_handler(telegram.analyze_task, "incele"),
+                           "Görev reddedildi: no_eligible_agent")
+
+    def test_analyze_unauthorized_user_gets_no_reply(self):
+        self.assertEqual(self.run_handler(telegram.analyze_task, "x", user=OPERATOR + 1), [])
+        self.service.submit_task.assert_not_called()
+
+    def test_start_help_lists_analyze(self):
+        self.assertReplies(self.run_handler(telegram.start), "/analyze <görev metni>")
+
+    def test_analyze_command_is_registered(self):
+        settings = SimpleNamespace(telegram_token="123456:TEST", allowed_user_id=OPERATOR)
+        application = telegram.build_application(settings=settings, service=self.service)
+        handlers = {
+            command: handler.callback
+            for group in application.handlers.values()
+            for handler in group
+            for command in getattr(handler, "commands", ())
+        }
+        self.assertIs(handlers.get("analyze"), telegram.analyze_task)
+
     def test_submission_denied(self):
         self.service.submit_task.side_effect = denied()
         self.assertReplies(self.run_handler(telegram.handle_media_and_task), "yetkiniz yok")
