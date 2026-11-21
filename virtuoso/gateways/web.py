@@ -22,6 +22,7 @@ from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.read_only_report import ReadOnlyReport
 from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.task_redaction import redact_task_fields
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
@@ -468,7 +469,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                     principal, Capability.TASK_READ, item.state.project
                 ):
                     continue
-                payload = item.to_dict()
+                payload = _task_payload(item)
                 if not coordination.can(
                     principal, Capability.REVIEW_ADVISORY_READ, item.state.project
                 ):
@@ -930,7 +931,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 resource_type="task", resource_id=task_id,
             )
             details = coordination.get_task(project, task_id)
-            payload = details.to_dict()
+            payload = _task_payload(details)
             if not coordination.can(principal, Capability.ARTIFACT_READ, project):
                 for key in (
                     "artifacts", "incoming_artifact_handoffs",
@@ -2797,6 +2798,14 @@ def _recent_task_events(coordination, principal, project, task_id):
         limit=_LIVE_EVENT_LIMIT,
     )
     return details
+
+
+def _task_payload(details) -> dict:
+    """Task dict for display: result/error text redacted in full (#70).
+
+    The stored task record stays raw; display bounds are applied afterwards.
+    """
+    return redact_task_fields(details.to_dict())
 
 
 def _live_value(value, limit=200):
