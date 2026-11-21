@@ -292,6 +292,17 @@ status, and change counts. Telegram `/status <task-id>` shows the latest
 workspace summary. Supervisor health exposes active task IDs and
 `active_task_count / max_parallel_tasks`.
 
+For a succeeded read-only task, Telegram `/status <task-id>`, the Web task
+JSON (`read_only_report`) and the live view's "Read-only report" section also
+show the latest attempt's stdout (#68). Eligibility is fail-closed: task and
+latest run succeeded, the run's `completion_evidence.mutation_required` is
+false, and the latest requirement resolution is non-empty with no mutation
+capability; otherwise nothing is added. Agent runs do not bound stdout, so
+only the first 262 144 characters are read, and they are redacted with
+`ConservativeContextRedactor` before any display bound: Telegram shows at most
+2000 UTF-16 units inside the 4096-unit message limit, the Web at most 20 000
+characters, each with an explicit truncation marker.
+
 ## Validation boundary
 
 Execution, validation, and review are independent facts:

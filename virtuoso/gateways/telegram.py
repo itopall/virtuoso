@@ -23,6 +23,7 @@ from virtuoso.core.authorization import (
     Capability,
     Principal,
 )
+from virtuoso.core.read_only_report import ReadOnlyReport, bound_utf16, utf16_units
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -32,6 +33,10 @@ from virtuoso.gateways.identity import TelegramPrincipalResolver
 # /analyze tasks use a capability outside MUTATION_REQUIRED_CAPABILITIES, so a
 # zero-diff run completes instead of failing with no_required_changes (#45).
 READ_ONLY_TASK_CAPABILITY = AgentTaskCapability.RESEARCH_PERFORM.value
+# /status read-only report (#68). Telegram counts message length in UTF-16 units.
+TELEGRAM_MESSAGE_LIMIT = 4096
+READ_ONLY_REPORT_TELEGRAM_LIMIT = 2000
+READ_ONLY_REPORT_TELEGRAM_MINIMUM = 200
 
 def _authorized(update: Update, settings: Settings) -> bool:
     return bool(
@@ -91,20 +96,25 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         task_id = context.args[0]
         try:
-            detail = service.find_task(task_id).to_dict()
+            details = service.find_task(task_id)
+            detail = details.to_dict()
             principal = _principal(update, service)
             _require(service, principal, Capability.TASK_READ, detail["project"], "task", task_id)
             if not service.can(
                 principal, Capability.REVIEW_ADVISORY_READ, detail["project"]
             ):
                 detail.pop("advisory_reviews", None)
+            report = service.get_read_only_report(details, principal=principal)
         except AuthorizationDenied:
             await _deny(update)
             return
         except TaskNotFoundError:
             await _message(update).reply_text("❌ Task bulunamadı.")
             return
-        await _message(update).reply_text(_format_task(detail))
+        text = _format_task(detail)
+        if report is not None:
+            text += _format_read_only_report(text, report, detail["project"], detail["id"])
+        await _message(update).reply_text(text)
         return
     project = context.application.bot_data.get("current_project")
     if not project:
@@ -795,6 +805,41 @@ def main() -> None:
     application = build_application(settings=settings, service=service)
     print(f"🚀 Virtuoso Telegram Gateway Aktif [{platform.system()}]...")
     application.run_polling()
+
+
+def _format_read_only_report(
+    body: str, report: ReadOnlyReport, project: str, task_id: str
+) -> str:
+    """Report section that keeps ``body`` + section within the Telegram limit."""
+    attempt = report.attempt
+    live = f"/tasks/{project}/{task_id}/live"
+
+    def fits(section: str) -> str:
+        return section if utf16_units(body + section) <= TELEGRAM_MESSAGE_LIMIT else ""
+
+    if not report.text:
+        return fits(f"\n\n📄 Report (read-only, attempt {attempt}): (empty output)")
+    header = f"\n\n📄 Report (read-only, attempt {attempt}, redacted):\n"
+    total = len(report.text)
+    if utf16_units(report.text) <= READ_ONLY_REPORT_TELEGRAM_LIMIT and fits(
+        header + report.text
+    ):
+        return header + report.text
+
+    def marker(shown: int) -> str:
+        return f"\n… [truncated: {shown}/{total} chars shown. More: Web {live}]"
+
+    # marker(total) is the longest marker: shown never exceeds total.
+    budget = min(
+        READ_ONLY_REPORT_TELEGRAM_LIMIT,
+        TELEGRAM_MESSAGE_LIMIT - utf16_units(body + header + marker(total)),
+    )
+    if budget >= READ_ONLY_REPORT_TELEGRAM_MINIMUM:
+        shown = bound_utf16(report.text, budget)
+        return header + shown + marker(len(shown))
+    return fits(
+        f"\n\n📄 Report (read-only, attempt {attempt}): too long for Telegram; see Web {live}"
+    )
 
 
 def _format_task(task) -> str:
