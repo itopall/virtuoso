@@ -10,9 +10,10 @@ from fastapi.encoders import jsonable_encoder
 import test_reviews_snapshot as _review_fixture
 from test_web_live_task_view import NOISY_OUTPUT, SECRETS
 from virtuoso.configuration import Settings
-from virtuoso.core.models import ExecutionResult
+from virtuoso.core.models import ExecutionResult, WorkspaceStatus
 from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.workspace_store import WorkspaceStore
 from web_legacy_fixture import legacy_create_app as create_app
 
 TASK_FIELDS = ("result", "error", "last_error_message", "last_error")
@@ -135,6 +136,58 @@ class WebTaskRedactionTests(unittest.TestCase):
         self.assertIn("[REDACTED]", cell.group(1))
         self.assert_no_secrets(_section(body, "live-run"))
 
+    def test_live_events_redacted(self):  # R5 (events)
+        task_id = self.run_task(stderr=NOISY_OUTPUT)
+        workspace = self.service.get_task("demo", task_id).workspaces[0]
+        WorkspaceStore(self.project).update(
+            task_id, workspace.workspace_id,
+            status=WorkspaceStatus.INVALID, last_error=NOISY_OUTPUT,
+        )
+        body = self.client().get(f"/tasks/demo/{task_id}/live").text
+        events = _section(body, "live-events")
+        self.assertIn("Current task state", events)
+        self.assertIn("Workspace generation", events)
+        self.assert_no_secrets(events)
+
+    def test_observability_task_fields_redacted(self):  # R6
+        failed = self.run_task(stderr=NOISY_OUTPUT)
+        workspace = self.service.get_task("demo", failed).workspaces[0]
+        WorkspaceStore(self.project).update(
+            failed, workspace.workspace_id,
+            status=WorkspaceStatus.INVALID, last_error=NOISY_OUTPUT,
+        )
+        view = self.observability(failed)
+        items = view["timeline"]["items"]
+        with self.subTest(part="decision_trace"):
+            task = view["decision_trace"]["task"]
+            self.assert_no_secrets(json.dumps({key: task.get(key) for key in TASK_FIELDS}))
+            self.assertIn("[REDACTED]", task["error"])
+        with self.subTest(part="timeline"):
+            reasons = [x["reason"] for x in items if x["title"] == "Current task state"]
+            self.assertEqual(len(reasons), 1)
+            self.assert_no_secrets(reasons[0])
+            self.assertIn("[REDACTED]", reasons[0])
+        with self.subTest(part="workspace_timeline"):
+            reasons = [x["reason"] for x in items if x["title"] == "Workspace generation"]
+            self.assertEqual(len(reasons), 1)
+            self.assert_no_secrets(reasons[0])
+            self.assertIn("[REDACTED]", reasons[0])
+        with self.subTest(part="blocker"):
+            blocked = self.blocked_task(NOISY_OUTPUT)
+            reason = self.observability(blocked)["blocker"]["reason"]
+            self.assert_no_secrets(reason)
+            self.assertIn("[REDACTED]", reason)
+            page = self.client().get(f"/tasks/demo/{blocked}/observability").text
+            timeline = page.split("<h2>Timeline</h2>", 1)[1].split("<h2>Usage</h2>", 1)[0]
+            blocker = page.split("<h2>Why is this task blocked?</h2>", 1)[1].split("</section>", 1)[0]
+            self.assert_no_secrets(timeline + blocker)
+        with self.subTest(part="blocker_redacts_before_bound"):
+            # Redaction shortens the secret, so text past the raw 500-char
+            # bound must become visible; truncating first would drop it.
+            raw = "password=" + "A" * 520 + "\nEND-OF-BLOCKER-MARKER"
+            reason = self.observability(self.blocked_task(raw))["blocker"]["reason"]
+            self.assertEqual(reason, "password=[REDACTED]\nEND-OF-BLOCKER-MARKER")
+
     def test_redaction_failure_fails_closed(self):  # R7
         task_id = self.run_task(stderr=NOISY_OUTPUT)
         stored = self.stored(task_id)
@@ -223,6 +276,24 @@ class WebTaskRedactionTests(unittest.TestCase):
                     self.assertIn(secret, value)
         on_disk = TaskStore(self.project).get_task(task_id).state_path.read_text()
         self.assertIn(SECRETS[0], on_disk)
+
+    def test_observability_non_task_fields_unchanged(self):  # G5
+        failed = self.run_task(stderr=CLEAN_OUTPUT)
+        workspace = self.service.get_task("demo", failed).workspaces[0]
+        WorkspaceStore(self.project).update(
+            failed, workspace.workspace_id,
+            status=WorkspaceStatus.INVALID, last_error=CLEAN_OUTPUT,
+        )
+        state = self.stored(failed)
+        view = self.observability(failed)
+        self.assertEqual(view["decision_trace"]["task"], state.to_dict())
+        reasons = {x["title"]: x["reason"] for x in view["timeline"]["items"]}
+        self.assertEqual(reasons["Current task state"], state.last_error_message or state.error)
+        self.assertEqual(reasons["Workspace generation"], CLEAN_OUTPUT)
+        blocked = self.blocked_task(CLEAN_OUTPUT * 3)
+        blocked_state = self.stored(blocked)
+        raw = blocked_state.last_error_message or blocked_state.error
+        self.assertEqual(self.observability(blocked)["blocker"]["reason"], str(raw)[:500])
 
 
 if __name__ == "__main__":
