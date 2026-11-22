@@ -34,6 +34,11 @@ ARCHITECTURE_NOTE = (
     "`result`, `error`, `last_error_message` and `last_error` in full with "
     "`ConservativeContextRedactor` before display; the stored task record stays raw."
 )
+WORKSPACE_ARCHITECTURE_NOTE = (
+    "Workspace `last_error` (task JSON `workspace`/`workspaces[]`, "
+    "`GET /workspaces`, Decision Trace) is redacted the same way before display; "
+    "stored workspace records stay raw."
+)
 
 
 class RaisingRedactor(ContextRedactor):
@@ -68,6 +73,15 @@ class TaskRedactionUnitTests(unittest.TestCase):
             encoding="utf-8"
         ).splitlines()
         self.assertIn(ARCHITECTURE_NOTE, lines)
+
+    def test_workspace_architecture_note_pinned(self):
+        lines = (Path(__file__).resolve().parents[1] / "ARCHITECTURE.md").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertIn(WORKSPACE_ARCHITECTURE_NOTE, lines)
+        self.assertEqual(
+            lines[lines.index(ARCHITECTURE_NOTE) + 2], WORKSPACE_ARCHITECTURE_NOTE
+        )
 
     def test_none_and_empty_are_preserved(self):
         self.assertIsNone(redact_task_text(None))
