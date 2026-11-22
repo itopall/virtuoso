@@ -155,6 +155,34 @@ class WebWorkspaceRedactionTests(unittest.TestCase):
         self.assert_no_workspace_secrets(list_resp.text)
         self.assert_failed_redaction_logs(list_logs.output, len(NOISY_WORKSPACE_ERROR))
 
+    def test_workspaces_endpoint_last_error_redacted(self):  # R3
+        _, ws_id = self.create_workspace_with_error(NOISY_WORKSPACE_ERROR)
+        workspaces = {
+            item["workspace_id"]: item
+            for item in self.client().get("/workspaces", params={"project": "demo"}).json()["workspaces"]
+        }
+        value = workspaces[ws_id]["last_error"]
+        self.assert_no_workspace_secrets(value)
+        self.assertIn("https://[REDACTED]@github.com/org/repo.git/", value)
+        self.assertIn("Authorization: Bearer [REDACTED]", value)
+        self.assertIn("git worktree add failed", value)
+
+    def test_workspaces_endpoint_redaction_failure_fails_closed(self):  # R5 (/workspaces)
+        _, ws_id = self.create_workspace_with_error(NOISY_WORKSPACE_ERROR)
+        client = self.client()
+        with mock.patch.object(
+            ConservativeContextRedactor,
+            "redact_text",
+            side_effect=RuntimeError(f"boom {NOISY_WORKSPACE_ERROR}"),
+        ), self.assertLogs("virtuoso.core.task_redaction", "WARNING") as logs:
+            resp = client.get("/workspaces", params={"project": "demo"})
+        self.assertEqual(resp.status_code, 200)
+        workspaces = {item["workspace_id"]: item for item in resp.json()["workspaces"]}
+        self.assertEqual(workspaces[ws_id]["last_error"], TASK_REDACTION_FAILED)
+        self.assert_no_workspace_secrets(resp.text)
+        self.assertEqual(len(logs.output), 1)
+        self.assert_failed_redaction_logs(logs.output, len(NOISY_WORKSPACE_ERROR))
+
     # --- G: green before and after the fix -----------------------------------
 
     def test_non_secret_workspace_errors_byte_identical(self):  # G1

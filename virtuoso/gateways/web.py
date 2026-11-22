@@ -225,7 +225,8 @@ def create_app(
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
         workspace_rows = "".join(
-            _workspace_row(item.to_dict()) for item in workspaces[:50]
+            _workspace_row(redact_workspace_fields(item.to_dict()))
+            for item in workspaces[:50]
         )
         if not workspace_rows:
             workspace_rows = '<tr><td colspan="8">Workspace yok</td></tr>'
@@ -809,7 +810,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 )
             return {
                 "workspaces": [
-                    item.to_dict()
+                    redact_workspace_fields(item.to_dict())
                     for item in coordination.list_workspaces(project, task_id=task_id)
                     if coordination.can(
                         principal, Capability.WORKSPACE_READ, item.project
