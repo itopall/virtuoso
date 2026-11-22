@@ -16,6 +16,14 @@ from fastapi.testclient import TestClient
 
 import test_reviews_snapshot as _review_fixture
 from test_authorization import policy
+from test_redaction_bounds import (
+    KEY_BODY,
+    SCAN_END,
+    SHRINKING_PREFIXES,
+    TOKEN,
+    UNCLOSED_PEM,
+    split_at,
+)
 from test_web_live_task_view import NOISY_OUTPUT, SECRETS
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
@@ -399,6 +407,22 @@ class TelegramStatusReportTests(ReportFixture):
         )
         self.assertLessEqual(utf16_units(reply), 4096)
 
+    def test_window_edge_guards_show_no_secret_fragment(self):
+        cases = {"unclosed PEM": split_at(UNCLOSED_PEM, REDACTION_WINDOW_CHARS)}
+        for name, prefix in SHRINKING_PREFIXES.items():
+            cases[f"{name}, cut at scan end"] = split_at(prefix, SCAN_END)
+        for name, stdout in cases.items():
+            with self.subTest(name):
+                reply, _, _ = self.status(stdout)
+                self.assertNotIn(TOKEN[:7], reply)
+                self.assertNotIn(KEY_BODY, reply)
+
+    def test_secret_cut_at_the_window_end_is_not_shown(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                reply, _, _ = self.status(split_at(prefix, REDACTION_WINDOW_CHARS))
+                self.assertNotIn(TOKEN[:7], reply)
+
 
 class TelegramReportBudgetTests(unittest.TestCase):
     def section(self, body, text):
@@ -486,6 +510,36 @@ class WebReportTests(ReportFixture):
             "<pre>" + "w" * 20_000 + "\n… [truncated: 20000/25000 chars shown]</pre>",
             page,
         )
+
+
+    def test_window_edge_guards_show_no_secret_fragment(self):
+        cases = {"unclosed PEM": split_at(UNCLOSED_PEM, REDACTION_WINDOW_CHARS)}
+        for name, prefix in SHRINKING_PREFIXES.items():
+            cases[f"{name}, cut at scan end"] = split_at(prefix, SCAN_END)
+        for name, stdout in cases.items():
+            with self.subTest(name):
+                payload, page = self.fetch(stdout)
+                start = page.index('id="live-report"')
+                section = page[start:page.index("</section>", start)]
+                for shown in (payload["read_only_report"]["text"], section):
+                    self.assertNotIn(TOKEN[:7], shown)
+                    self.assertNotIn(KEY_BODY, shown)
+
+    def test_long_stdout_total_is_the_full_window(self):
+        payload, _ = self.fetch("x" * (SCAN_END + 1000))
+        report = payload["read_only_report"]
+        self.assertEqual(report["total_chars"], REDACTION_WINDOW_CHARS)
+        self.assertEqual(report["shown_chars"], 20_000)
+
+
+    def test_secret_cut_at_the_window_end_is_not_shown(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                payload, page = self.fetch(split_at(prefix, REDACTION_WINDOW_CHARS))
+                start = page.index('id="live-report"')
+                section = page[start:page.index("</section>", start)]
+                self.assertNotIn(TOKEN[:7], payload["read_only_report"]["text"])
+                self.assertNotIn(TOKEN[:7], section)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import json
 import unittest
 
 from virtuoso.core.read_only_report import REDACTION_WINDOW_CHARS, build_read_only_report
-from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.redaction import REDACTION_OVERSCAN_CHARS, ConservativeContextRedactor
 from virtuoso.core.task_redaction import redact_task_text
 
 TOKEN = "Zq7Xw9LmPk2Rt"
@@ -26,6 +26,39 @@ GOLDEN = {
 
 def redact(value, max_chars):
     return ConservativeContextRedactor().redact_text(value, max_chars=max_chars)
+
+
+# #81: read-only report window edge. A Bearer token is cut 7 characters in at a
+# chosen offset of stdout; large closed private keys before it shrink the
+# redacted text so the cut can land inside the display limits.
+EDGE = " Bearer " + TOKEN[:7]
+PEM_HEAD = "-----BEGIN RSA PRIVATE KEY-----\n"
+PEM_FOOT = "\n-----END RSA PRIVATE KEY-----"
+SCAN_END = REDACTION_WINDOW_CHARS + REDACTION_OVERSCAN_CHARS
+
+
+def closed_pem(body_chars):
+    return PEM_HEAD + "M" * body_chars + PEM_FOOT
+
+
+def split_at(prefix, offset):
+    """stdout whose first ``offset`` characters end with a cut Bearer token."""
+    fill = offset - len(prefix) - len(EDGE)
+    assert fill >= 0, fill
+    return prefix + "a" * fill + EDGE + TOKEN[7:] + "\n" + "z" * 50_000
+
+
+SHRINKING_PREFIXES = {
+    "one closed PEM ~250k": closed_pem(250_000),
+    "60 closed PEMs x4300": closed_pem(4300) * 60,
+    "one closed PEM ~261k": closed_pem(261_000),
+}
+UNCLOSED_PEM = PEM_HEAD + "M" * 250_000
+KEY_BODY = "M" * 64
+
+
+def report_text(stdout):
+    return build_read_only_report({"attempt": 1, "success": True, "stdout": stdout}, 1).text
 
 
 class RedactionBoundPreservationTests(unittest.TestCase):
@@ -126,6 +159,42 @@ class RedactionBoundLeakTests(unittest.TestCase):
         # Cut-then-redact let "Bearer abcdefgh" grow to 17 characters.
         value = "Bearer abcdefgh and more text"
         self.assertLessEqual(len(redact(value, 15)), 15)
+
+
+class ReadOnlyReportWindowEdgeGuardTests(unittest.TestCase):
+    """Behaviour that holds before and after #81."""
+
+    def test_unclosed_private_key_past_the_window_shows_nothing_of_it(self):
+        out = report_text(split_at(UNCLOSED_PEM, REDACTION_WINDOW_CHARS))
+        self.assertNotIn(TOKEN[:7], out)
+        self.assertNotIn(KEY_BODY, out)
+
+    def test_stdout_within_the_window_is_redacted_whole(self):
+        token_at_end = "a" * (REDACTION_WINDOW_CHARS - len(" Bearer " + TOKEN)) + " Bearer " + TOKEN
+        shrunk = closed_pem(250_000) + " Bearer " + TOKEN
+        shrunk += "a" * (REDACTION_WINDOW_CHARS - len(shrunk))
+        for stdout in (token_at_end, shrunk, "analysis\nBearer abcdefghij\nline 3"):
+            with self.subTest(length=len(stdout)):
+                self.assertLessEqual(len(stdout), REDACTION_WINDOW_CHARS)
+                self.assertEqual(report_text(stdout), redact(stdout, len(stdout)))
+        self.assertEqual(len(token_at_end), REDACTION_WINDOW_CHARS)
+
+    def test_long_stdout_without_secrets_keeps_the_full_window(self):
+        stdout = "x" * (SCAN_END + 1000)
+        self.assertEqual(report_text(stdout), "x" * REDACTION_WINDOW_CHARS)
+
+    def test_secret_cut_at_the_scan_end_does_not_slide_into_view(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                self.assertNotIn(TOKEN[:7], report_text(split_at(prefix, SCAN_END)))
+
+
+class ReadOnlyReportWindowEdgeLeakTests(unittest.TestCase):
+    def test_secret_cut_at_the_window_end_does_not_slide_into_view(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                out = report_text(split_at(prefix, REDACTION_WINDOW_CHARS))
+                self.assertNotIn(TOKEN[:7], out)
 
 
 if __name__ == "__main__":
