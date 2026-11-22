@@ -17,7 +17,11 @@ from virtuoso.core.observability import (
     stable_id, validate_provider_usage,
 )
 from virtuoso.core.redaction import ConservativeContextRedactor
-from virtuoso.core.task_redaction import redact_task_fields, redact_task_text
+from virtuoso.core.task_redaction import (
+    redact_task_fields,
+    redact_task_text,
+    redact_workspace_fields,
+)
 from virtuoso.storage.advisory_review_store import AdvisoryReviewStore
 from virtuoso.storage.artifact_store import ArtifactStore
 from virtuoso.storage.delegation_store import DelegationStore
@@ -588,7 +592,7 @@ class ObservabilityService:
         contexts=artifact_details["execution_contexts"]
         latest_context=max(contexts,key=lambda item:(item.get("attempt",0),item.get("created_at", "")),default=None)
         policy={"policy_id":latest_context.get("policy_id"),"policy_version":latest_context.get("policy_version"),"policy_fingerprint":latest_context.get("policy_fingerprint")} if latest_context else {"policy_id":None,"policy_version":None,"policy_fingerprint":None}
-        return {"task":redact_task_fields(d["task"].to_dict(),redactor=self.redactor),"policy":policy,"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[x.to_dict() for x in d["workspaces"]],"execution_contexts":contexts,"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
+        return {"task":redact_task_fields(d["task"].to_dict(),redactor=self.redactor),"policy":policy,"requirements":[x.to_dict() for x in d["requirements"]],"routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["routing"]],"selected_agent":d["task"].completed_by or d["task"].selected_agent,"workspaces":[redact_workspace_fields(x.to_dict(),redactor=self.redactor) for x in d["workspaces"]],"execution_contexts":contexts,"runs":[x.to_dict() for x in d["runs"]],"validations":[x.to_dict() for x in d["validations"]],"reviewer_routing":[{**x.to_dict(),"why_selected":x.reason} for x in d["reviewer_routing"]],"advisory_reviews":[x.to_dict() for x in d["advisory"]],"human_reviews":[x.to_dict() for x in d["reviews"]],"artifacts":artifact_details["artifacts"],"delegations":delegations["delegations"],"continuations":delegations["continuations"],"publishes":[x.to_dict() for x in d["publishes"]],"remote_deliveries":[x.to_dict() for x in remote],"pull_requests":[x.to_dict() for x in remote_store.pull_requests()[0] if x.delivery_id in remote_ids]}
 
     def _replay(self,project,task_id,attempt):
         if isinstance(attempt,bool) or not isinstance(attempt,int) or attempt<1:raise ValueError("Replay attempt must be positive")

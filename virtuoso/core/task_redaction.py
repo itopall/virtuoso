@@ -13,6 +13,7 @@ from virtuoso.core.redaction import ConservativeContextRedactor, ContextRedactor
 LOGGER = logging.getLogger(__name__)
 
 TASK_TEXT_FIELDS = ("result", "error", "last_error_message", "last_error")
+WORKSPACE_TEXT_FIELDS = ("last_error",)
 TASK_REDACTION_FAILED = "[REDACTED: redaction failed]"
 
 _DEFAULT_REDACTOR = ConservativeContextRedactor()
@@ -41,6 +42,17 @@ def redact_task_fields(
     """Return a shallow copy with only ``TASK_TEXT_FIELDS`` redacted."""
     output = dict(payload)
     for key in TASK_TEXT_FIELDS:
+        if key in output:
+            output[key] = redact_task_text(output[key], redactor=redactor)
+    return output
+
+
+def redact_workspace_fields(
+    payload: Mapping[str, Any], *, redactor: Optional[ContextRedactor] = None
+) -> dict:
+    """Return a shallow copy with only ``WORKSPACE_TEXT_FIELDS`` redacted (#75)."""
+    output = dict(payload)
+    for key in WORKSPACE_TEXT_FIELDS:
         if key in output:
             output[key] = redact_task_text(output[key], redactor=redactor)
     return output

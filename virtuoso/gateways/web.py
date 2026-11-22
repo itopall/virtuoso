@@ -3,7 +3,7 @@
 import html
 import json
 import re
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.exception_handlers import (
@@ -22,7 +22,7 @@ from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.read_only_report import ReadOnlyReport
 from virtuoso.core.redaction import ConservativeContextRedactor
-from virtuoso.core.task_redaction import redact_task_fields
+from virtuoso.core.task_redaction import redact_task_fields, redact_workspace_fields
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
@@ -225,7 +225,8 @@ def create_app(
         if not issue_rows:
             issue_rows = '<tr><td colspan="5">Data issue yok</td></tr>'
         workspace_rows = "".join(
-            _workspace_row(item.to_dict()) for item in workspaces[:50]
+            _workspace_row(redact_workspace_fields(item.to_dict()))
+            for item in workspaces[:50]
         )
         if not workspace_rows:
             workspace_rows = '<tr><td colspan="8">Workspace yok</td></tr>'
@@ -809,7 +810,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 )
             return {
                 "workspaces": [
-                    item.to_dict()
+                    redact_workspace_fields(item.to_dict())
                     for item in coordination.list_workspaces(project, task_id=task_id)
                     if coordination.can(
                         principal, Capability.WORKSPACE_READ, item.project
@@ -2801,11 +2802,21 @@ def _recent_task_events(coordination, principal, project, task_id):
 
 
 def _task_payload(details) -> dict:
-    """Task dict for display: result/error text redacted in full (#70).
+    """Task dict for display: result/error text redacted in full (#70, #75).
 
-    The stored task record stays raw; display bounds are applied afterwards.
+    The stored task and workspace records stay raw; display bounds are applied afterwards.
     """
-    return redact_task_fields(details.to_dict())
+    payload = redact_task_fields(details.to_dict())
+    workspace = payload.get("workspace")
+    if isinstance(workspace, Mapping):
+        payload["workspace"] = redact_workspace_fields(workspace)
+    workspaces = payload.get("workspaces")
+    if isinstance(workspaces, list):
+        payload["workspaces"] = [
+            redact_workspace_fields(item) if isinstance(item, Mapping) else item
+            for item in workspaces
+        ]
+    return payload
 
 
 def _live_value(value, limit=200):

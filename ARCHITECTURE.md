@@ -305,6 +305,8 @@ characters, each with an explicit truncation marker.
 
 Web task JSON, task list, dashboard, live and observability views redact `result`, `error`, `last_error_message` and `last_error` in full with `ConservativeContextRedactor` before display; the stored task record stays raw.
 
+Workspace `last_error` (task JSON `workspace`/`workspaces[]`, `GET /workspaces`, Decision Trace) is redacted the same way before display; stored workspace records stay raw.
+
 ## Validation boundary
 
 Execution, validation, and review are independent facts:
