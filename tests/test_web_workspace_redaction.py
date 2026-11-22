@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 import test_reviews_snapshot as _review_fixture
-from test_task_redaction import ARCHITECTURE_NOTE
+from test_task_redaction import ARCHITECTURE_NOTE, RaisingRedactor
 from virtuoso.configuration import Settings
 from virtuoso.core.models import ExecutionResult, WorkspaceStatus
 from virtuoso.core.redaction import ConservativeContextRedactor
@@ -181,6 +181,31 @@ class WebWorkspaceRedactionTests(unittest.TestCase):
         self.assertEqual(workspaces[ws_id]["last_error"], TASK_REDACTION_FAILED)
         self.assert_no_workspace_secrets(resp.text)
         self.assertEqual(len(logs.output), 1)
+        self.assert_failed_redaction_logs(logs.output, len(NOISY_WORKSPACE_ERROR))
+
+    def test_observability_decision_trace_workspace_last_error_redacted(self):  # R4
+        task_id, _ = self.create_workspace_with_error(NOISY_WORKSPACE_ERROR)
+        view = self.observability(task_id)
+        trace_error = view["decision_trace"]["workspaces"][0]["last_error"]
+        self.assert_no_workspace_secrets(trace_error)
+        self.assertIn("https://[REDACTED]@github.com/org/repo.git/", trace_error)
+        self.assertIn("Authorization: Bearer [REDACTED]", trace_error)
+        self.assertIn("git worktree add failed", trace_error)
+
+        page = self.client().get(f"/tasks/demo/{task_id}/observability").text
+        self.assert_no_workspace_secrets(page)
+        self.assertIn("https://[REDACTED]@github.com/org/repo.git/", page)
+        self.assertIn("Authorization: Bearer [REDACTED]", page)
+
+    def test_decision_trace_redaction_failure_fails_closed(self):  # R5 (_decision_trace)
+        task_id, _ = self.create_workspace_with_error(NOISY_WORKSPACE_ERROR)
+        with mock.patch.object(
+            self.service.observability_service, "redactor", RaisingRedactor()
+        ), self.assertLogs("virtuoso.core.task_redaction", "WARNING") as logs:
+            view = self.observability(task_id)
+        trace_ws = view["decision_trace"]["workspaces"][0]
+        self.assertEqual(trace_ws["last_error"], TASK_REDACTION_FAILED)
+        self.assert_no_workspace_secrets(json.dumps(view["decision_trace"]))
         self.assert_failed_redaction_logs(logs.output, len(NOISY_WORKSPACE_ERROR))
 
     # --- G: green before and after the fix -----------------------------------
