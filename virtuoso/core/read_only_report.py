@@ -1,9 +1,13 @@
 """Bounded, redacted report of a succeeded read-only task's latest attempt (#68).
 
-Agent runs do not bound stdout (no ``max_stdout_bytes`` on execution), so only a
-leading window is redacted. The window is redacted whole *before* any display
-bound is applied: cutting first could leave a secret fragment its pattern no
-longer matches. Display limits (Telegram, Web) are far below the window.
+Agent runs do not bound stdout (no ``max_stdout_bytes`` on execution), so the
+report is a leading window of it, bounded by ``ConservativeContextRedactor``'s
+redact-then-bound rule (#72): stdout within the window is redacted whole and
+never cut; longer stdout is scanned ``REDACTION_OVERSCAN_CHARS`` past the window
+and, fail-closed, that much is dropped from the end of the redacted text before
+it is cut to the window (#81). Without the drop, a secret cut at the window end
+could slide inside the display limits (Telegram, Web) once earlier markers have
+shortened the text. Another ``ContextRedactor`` must keep the same rule.
 """
 
 from __future__ import annotations
@@ -21,7 +25,8 @@ REDACTION_WINDOW_CHARS = 262_144
 @dataclass(frozen=True)
 class ReadOnlyReport:
     attempt: int
-    # Redacted leading window of the attempt's stdout; surfaces bound it further.
+    # Redacted, bounded leading window of the attempt's stdout; surfaces bound it
+    # further for display.
     text: str
 
 
@@ -59,11 +64,12 @@ def build_read_only_report(
     stdout = payload.get("stdout")
     if not isinstance(stdout, str):
         return None
-    window = stdout[:REDACTION_WINDOW_CHARS]
-    if not window:
+    if not stdout:
         return ReadOnlyReport(attempt, "")
     redactor = redactor or ConservativeContextRedactor()
-    return ReadOnlyReport(attempt, redactor.redact_text(window, max_chars=len(window)))
+    return ReadOnlyReport(
+        attempt, redactor.redact_text(stdout, max_chars=REDACTION_WINDOW_CHARS)
+    )
 
 
 def utf16_units(text: str) -> int:

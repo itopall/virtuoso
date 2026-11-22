@@ -189,5 +189,13 @@ class ReadOnlyReportWindowEdgeGuardTests(unittest.TestCase):
                 self.assertNotIn(TOKEN[:7], report_text(split_at(prefix, SCAN_END)))
 
 
+class ReadOnlyReportWindowEdgeLeakTests(unittest.TestCase):
+    def test_secret_cut_at_the_window_end_does_not_slide_into_view(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                out = report_text(split_at(prefix, REDACTION_WINDOW_CHARS))
+                self.assertNotIn(TOKEN[:7], out)
+
+
 if __name__ == "__main__":
     unittest.main()

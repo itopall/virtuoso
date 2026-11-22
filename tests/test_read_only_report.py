@@ -417,6 +417,12 @@ class TelegramStatusReportTests(ReportFixture):
                 self.assertNotIn(TOKEN[:7], reply)
                 self.assertNotIn(KEY_BODY, reply)
 
+    def test_secret_cut_at_the_window_end_is_not_shown(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                reply, _, _ = self.status(split_at(prefix, REDACTION_WINDOW_CHARS))
+                self.assertNotIn(TOKEN[:7], reply)
+
 
 class TelegramReportBudgetTests(unittest.TestCase):
     def section(self, body, text):
@@ -524,6 +530,16 @@ class WebReportTests(ReportFixture):
         report = payload["read_only_report"]
         self.assertEqual(report["total_chars"], REDACTION_WINDOW_CHARS)
         self.assertEqual(report["shown_chars"], 20_000)
+
+
+    def test_secret_cut_at_the_window_end_is_not_shown(self):
+        for name, prefix in SHRINKING_PREFIXES.items():
+            with self.subTest(name):
+                payload, page = self.fetch(split_at(prefix, REDACTION_WINDOW_CHARS))
+                start = page.index('id="live-report"')
+                section = page[start:page.index("</section>", start)]
+                self.assertNotIn(TOKEN[:7], payload["read_only_report"]["text"])
+                self.assertNotIn(TOKEN[:7], section)
 
 
 if __name__ == "__main__":
