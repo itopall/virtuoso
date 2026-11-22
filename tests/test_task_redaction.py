@@ -8,12 +8,22 @@ from virtuoso.core.redaction import ContextRedactor
 from virtuoso.core.task_redaction import (
     TASK_REDACTION_FAILED,
     TASK_TEXT_FIELDS,
+    WORKSPACE_TEXT_FIELDS,
     redact_task_fields,
     redact_task_text,
+    redact_workspace_fields,
 )
 
 SECRET = "sk-ant-api03-unitsecretvalue0001"
 NOISY = f"ANTHROPIC_API_KEY={SECRET}\nagent finished"
+URL_SECRET = "ghp_UnitUrlSecretToken123456789"
+BEARER_SECRET = "eyJhbGciOiJIUzI1NiJ9.UnitBearerPayload.UnitSig999"
+WORKSPACE_NOISY = (
+    f"fatal: unable to access 'https://ci-bot:{URL_SECRET}@github.com/org/repo.git/': "
+    "The requested URL returned error: 403\n"
+    f"Authorization: Bearer {BEARER_SECRET}\n"
+    "git worktree add failed"
+)
 LOG_PATTERN = (
     r"\AWARNING:virtuoso\.core\.task_redaction:"
     r"Task text redaction failed; value withheld \(length=\d+\)\Z"
@@ -29,6 +39,18 @@ ARCHITECTURE_NOTE = (
 class RaisingRedactor(ContextRedactor):
     def redact_text(self, value, *, max_chars):
         raise RuntimeError(f"cannot redact {value}")
+
+    def redact_mapping(self, value, *, max_chars):
+        raise RuntimeError("unused")
+
+
+class RecordingRedactor(ContextRedactor):
+    def __init__(self):
+        self.calls = []
+
+    def redact_text(self, value, *, max_chars):
+        self.calls.append((value, max_chars))
+        return f"<custom-redacted:{len(value)}>"
 
     def redact_mapping(self, value, *, max_chars):
         raise RuntimeError("unused")
@@ -105,6 +127,76 @@ class TaskRedactionUnitTests(unittest.TestCase):
                 self.assertNotIn(SECRET, line)
                 self.assertNotIn("agent finished", line)
                 self.assertNotIn("cannot redact", line)
+
+    def test_workspace_fields_redaction(self):  # R0
+        self.assertEqual(WORKSPACE_TEXT_FIELDS, ("last_error",))
+        payload = {
+            "workspace_id": "ws_001",
+            "status": "invalid",
+            "branch": "virtuoso/task/abc/attempt-1",
+            "last_error": WORKSPACE_NOISY,
+            "extra": WORKSPACE_NOISY,
+        }
+        before = copy.deepcopy(payload)
+        output = redact_workspace_fields(payload)
+        self.assertEqual(payload, before)
+        self.assertIsNot(output, payload)
+        self.assertNotIn(URL_SECRET, output["last_error"])
+        self.assertNotIn(BEARER_SECRET, output["last_error"])
+        self.assertIn("https://[REDACTED]@github.com/org/repo.git/", output["last_error"])
+        self.assertIn("Authorization: Bearer [REDACTED]", output["last_error"])
+        self.assertIn("git worktree add failed", output["last_error"])
+        self.assertEqual(output["extra"], WORKSPACE_NOISY)
+        self.assertEqual(output["workspace_id"], "ws_001")
+
+        with self.subTest(case="none_and_empty"):
+            self.assertEqual(
+                redact_workspace_fields({"last_error": None, "status": "ready"}),
+                {"last_error": None, "status": "ready"},
+            )
+            self.assertEqual(
+                redact_workspace_fields({"last_error": "", "status": "ready"}),
+                {"last_error": "", "status": "ready"},
+            )
+
+        with self.subTest(case="long_text_not_truncated"):
+            prefix = "git stderr line\n" * 240
+            tail_secret = prefix + WORKSPACE_NOISY
+            self.assertGreater(len(tail_secret), 3800)
+            long_out = redact_workspace_fields({"last_error": tail_secret})
+            self.assertNotIn(URL_SECRET, long_out["last_error"])
+            self.assertNotIn(BEARER_SECRET, long_out["last_error"])
+            self.assertTrue(long_out["last_error"].startswith(prefix))
+            self.assertTrue(long_out["last_error"].endswith("git worktree add failed"))
+
+        with self.subTest(case="custom_redactor_forwarded"):
+            custom = RecordingRedactor()
+            custom_out = redact_workspace_fields(
+                {"last_error": "clean error", "status": "invalid"}, redactor=custom
+            )
+            self.assertEqual(custom.calls, [("clean error", len("clean error"))])
+            self.assertEqual(
+                custom_out["last_error"], f"<custom-redacted:{len('clean error')}>"
+            )
+
+        with self.subTest(case="fail_closed_logs_only_length"):
+            with self.assertLogs("virtuoso.core.task_redaction", "WARNING") as logs:
+                failed_out = redact_workspace_fields(
+                    {"last_error": WORKSPACE_NOISY, "status": "invalid"},
+                    redactor=RaisingRedactor(),
+                )
+            self.assertEqual(
+                failed_out,
+                {"last_error": TASK_REDACTION_FAILED, "status": "invalid"},
+            )
+            self.assertEqual(len(logs.output), 1)
+            line = logs.output[0]
+            self.assertRegex(line, LOG_PATTERN)
+            self.assertIn(f"(length={len(WORKSPACE_NOISY)})", line)
+            self.assertNotIn(URL_SECRET, line)
+            self.assertNotIn(BEARER_SECRET, line)
+            self.assertNotIn("git worktree add failed", line)
+            self.assertNotIn("cannot redact", line)
 
 
 if __name__ == "__main__":
