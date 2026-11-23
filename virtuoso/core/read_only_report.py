@@ -13,13 +13,14 @@ shortened the text. Another ``ContextRedactor`` must keep the same rule.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from virtuoso.agents.capabilities import requires_workspace_mutation
 from virtuoso.core.models import RunStatus, TaskStatus
 from virtuoso.core.redaction import ConservativeContextRedactor, ContextRedactor
 
 REDACTION_WINDOW_CHARS = 262_144
+PUBLISH_NOT_APPLICABLE_READ_ONLY = "publish_not_applicable_read_only"
 
 
 @dataclass(frozen=True)
@@ -30,27 +31,90 @@ class ReadOnlyReport:
     text: str
 
 
-def read_only_report_attempt(details: Any) -> Optional[int]:
-    """Attempt whose stdout may be shown, or None. Fail-closed: every check must hold."""
-    state = details.state
+def _succeeded_read_only_run(
+    state: Any,
+    runs: Sequence[Any],
+    requirement_resolutions: Sequence[Any],
+    *,
+    run_issues: Sequence[Any] = (),
+    requirement_issues: Sequence[Any] = (),
+    expected_attempt: Optional[int] = None,
+) -> Optional[Any]:
+    """Return the latest succeeded read-only run if all fail-closed checks hold."""
     if state.status != TaskStatus.SUCCEEDED:
         return None
-    latest = max(details.runs, key=lambda run: run.attempt, default=None)
+    if run_issues or requirement_issues:
+        return None
+    latest = max(runs, key=lambda run: run.attempt, default=None)
     if (
         latest is None
         or latest.attempt != state.attempt
         or latest.status != RunStatus.SUCCEEDED
     ):
         return None
+    if expected_attempt is not None and latest.attempt != expected_attempt:
+        return None
     evidence = latest.completion_evidence
     if not isinstance(evidence, Mapping) or evidence.get("mutation_required") is not False:
         return None
-    if not details.requirement_resolutions:
+    if not requirement_resolutions:
         return None
-    required = details.requirement_resolutions[-1].required_capabilities
+    required = requirement_resolutions[-1].required_capabilities
     if not required or requires_workspace_mutation(required):
         return None
-    return latest.attempt
+    return latest
+
+
+def read_only_report_attempt(details: Any) -> Optional[int]:
+    """Attempt whose stdout may be shown, or None. Fail-closed: every check must hold."""
+    run = _succeeded_read_only_run(
+        details.state,
+        details.runs,
+        details.requirement_resolutions,
+        run_issues=getattr(details, "run_issues", ()),
+        requirement_issues=getattr(details, "requirement_issues", ()),
+    )
+    return run.attempt if run is not None else None
+
+
+def is_read_only_no_changes(
+    state: Any,
+    runs: Sequence[Any],
+    requirement_resolutions: Sequence[Any],
+    workspace: Any,
+    *,
+    run_issues: Sequence[Any] = (),
+    requirement_issues: Sequence[Any] = (),
+) -> bool:
+    """True iff the task is definitively a succeeded read-only task with no workspace changes."""
+    if workspace is None:
+        return False
+    run = _succeeded_read_only_run(
+        state,
+        runs,
+        requirement_resolutions,
+        run_issues=run_issues,
+        requirement_issues=requirement_issues,
+        expected_attempt=workspace.attempt,
+    )
+    if run is None:
+        return False
+    evidence = run.completion_evidence
+    if (
+        not isinstance(evidence, Mapping)
+        or evidence.get("workspace_effect") != "no_changes"
+        or evidence.get("effective_outcome") != "completed"
+        or evidence.get("process_success") is not True
+    ):
+        return False
+    if (
+        not workspace.snapshot_commit
+        or workspace.snapshot_commit != workspace.base_revision
+    ):
+        return False
+    if workspace.changed_files or workspace.insertions != 0 or workspace.deletions != 0:
+        return False
+    return True
 
 
 def build_read_only_report(

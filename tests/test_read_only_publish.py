@@ -7,10 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+from virtuoso.configuration import Settings
 from virtuoso.core.authorization import Principal
 from virtuoso.core.models import ExecutionResult, PublishStatus
+from virtuoso.core.read_only_report import PUBLISH_NOT_APPLICABLE_READ_ONLY
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
 from virtuoso.storage.filesystem import atomic_write_json
@@ -18,6 +22,7 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import InvalidPublishTransition, PublishStore
 from virtuoso.vcs.publish import GitPublishManager
 from virtuoso.vcs.worktree import GitWorktreeManager
+from web_legacy_fixture import legacy_create_app as create_app
 
 READ_ONLY_CAPS = ("research.perform",)
 
@@ -380,3 +385,48 @@ class ReadOnlyPredicateFailClosedGuardTests(ReadOnlyPublishFixture):
             lambda data: data.__setitem__("deletions", 1),
         )
         self._assert_not_classified_read_only(task_id)
+
+
+class ReadOnlyPublishCoreTests(ReadOnlyPublishFixture):
+    """Core #67 behaviour: read-only accepted task rejects publish proposal and surfaces status."""
+
+    def _web_client(self) -> TestClient:
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        return TestClient(create_app(settings=settings, service=self.service))
+
+    def test_accepted_read_only_task_to_dict_marks_publish_not_applicable(self):
+        task_id = self.run_and_review(read_only=True, decision="accepted")
+        payload = self.service.get_task("demo", task_id).to_dict()
+        self.assertIsNone(payload["publish"])
+        self.assertEqual(payload["publish_status"], PUBLISH_NOT_APPLICABLE_READ_ONLY)
+        self.assertFalse(payload["publish_proposal_available"])
+        self.assertFalse(payload["publish_ready"])
+
+    def test_accepted_read_only_task_rejects_publish_proposal_with_zero_records(self):
+        task_id = self.run_and_review(read_only=True, decision="accepted")
+        with self.assertRaises(InvalidPublishTransition) as ctx:
+            self.service.create_publish_proposal(
+                "demo", task_id, principal=self.principal
+            )
+        self.assertEqual(str(ctx.exception), PUBLISH_NOT_APPLICABLE_READ_ONLY)
+        records, issues = PublishStore(self.project).scan(task_id)
+        self.assertEqual(records, [])
+        self.assertEqual(issues, [])
+        self.assertFalse((self._task_dir(task_id) / "publishes").exists())
+
+    def test_web_api_post_publishes_returns_409_for_read_only_task(self):
+        task_id = self.run_and_review(read_only=True, decision="accepted")
+        client = self._web_client()
+        response = client.post(f"/tasks/demo/{task_id}/publishes")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json(), {"detail": "publish_not_applicable_read_only"}
+        )
+        records, issues = PublishStore(self.project).scan(task_id)
+        self.assertEqual(records, [])
+        self.assertEqual(issues, [])
