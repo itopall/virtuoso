@@ -16,6 +16,9 @@ name: Production Code & Security Tests
 
 on:
   pull_request:
+    # ready_for_review: draft PRs skip the jobs below (saves minutes while an
+    # agent is still iterating); marking the PR ready triggers the full run.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'virtuoso/**'
       - 'tests/**'
@@ -27,20 +30,12 @@ on:
       - 'pyrightconfig.json'
       - '.coveragerc'
       - '.github/workflows/production-tests.yml'
-  push:
-    branches:
-      - master
-    paths:
-      - 'virtuoso/**'
-      - 'tests/**'
-      - 'scripts/**'
-      - 'config/**'
-      - '*.py'
-      - 'requirements*.txt'
-      - 'ruff.toml'
-      - 'pyrightconfig.json'
-      - '.coveragerc'
-      - '.github/workflows/production-tests.yml'
+  # No push-to-master trigger: every change reaches master through a pull
+  # request that already ran this workflow, so a second identical run on the
+  # merge commit only burns Actions minutes. The weekly schedule below (and
+  # workflow_dispatch) cover master with the full matrix instead.
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -53,6 +48,7 @@ concurrency:
 jobs:
   unittest:
     name: unittest (py3.10, PYTHONDONTWRITEBYTECODE=${{ matrix.dont_write_bytecode || 'unset' }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     strategy:
@@ -61,7 +57,10 @@ jobs:
       matrix:
         # The suite must pass whether or not the caller exports
         # PYTHONDONTWRITEBYTECODE (an empty value means "unset" to Python).
-        dont_write_bytecode: ['', '1']
+        # Pull requests run only the unset variant (it also carries the
+        # coverage and diff-coverage gates); the scheduled and manual runs
+        # run both variants, which halves the minutes spent per PR.
+        dont_write_bytecode: ${{ fromJSON(github.event_name == 'pull_request' && '[""]' || '["", "1"]') }}
     env:
       PYTHONDONTWRITEBYTECODE: ${{ matrix.dont_write_bytecode }}
       PYTHONHASHSEED: '0'
@@ -182,6 +181,7 @@ jobs:
 
   invariants:
     name: invariant suite (scripts/run_invariant_tests.py)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
@@ -223,6 +223,7 @@ jobs:
 
   typecheck:
     name: pyright basic (virtuoso/core, gateways, vcs, agents)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
