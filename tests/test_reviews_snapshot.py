@@ -34,6 +34,7 @@ from virtuoso.storage.outbox import OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import InvalidReviewTransition, ReviewStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.vcs.worktree import GitWorktreeManager
 
@@ -628,6 +629,31 @@ class ReviewSnapshotTests(unittest.TestCase):
         denied_client = TestClient(denied_app)
         res_denied = denied_client.get(f"/workspaces/demo/{workspace.workspace_id}/diff.json")
         self.assertEqual(res_denied.status_code, 403, res_denied.text)
+
+    def test_workspace_diff_json_error_branches_return_400(self):
+        submission, detail = self.execute()
+        workspace = detail.workspaces[0]
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        client = TestClient(create_app(settings=settings, service=self.service))
+
+        # ValueError path: unknown workspace id
+        missing = client.get("/workspaces/demo/ws_does_not_exist/diff.json")
+        self.assertEqual(missing.status_code, 400, missing.text)
+
+        # WorkspaceError path: workspace already cleaned up / removed
+        WorkspaceStore(self.project).update(
+            submission.task_id,
+            workspace.workspace_id,
+            cleanup_status="removed",
+        )
+        removed = client.get(f"/workspaces/demo/{workspace.workspace_id}/diff.json")
+        self.assertEqual(removed.status_code, 400, removed.text)
+        self.assertIn("workspace_removed", removed.json().get("detail", ""))
 
 
 if __name__ == "__main__":
