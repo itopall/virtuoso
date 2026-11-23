@@ -114,9 +114,15 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(res, {"publish_id": "pub-1"})
         mock_request.assert_called_with("POST", "/tasks/proj1/task-1/publishes", data={"target_branch": "master"})
 
-        mock_request.return_value = {"preflight_passed": True}
+        mock_request.return_value = {
+            "publish_id": "pub-1",
+            "status": "ready",
+            "preflight_result": {"changed_files": ["a.py"], "conflicted_files": []},
+            "failure_reason": None,
+        }
         res = client.preflight_publish("proj1", "task-1", "pub-1")
-        self.assertEqual(res, {"preflight_passed": True})
+        self.assertEqual(res["status"], "ready")
+        self.assertIn("preflight_result", res)
         mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/preflight", data={})
 
         mock_request.return_value = {"status": "published"}

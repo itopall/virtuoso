@@ -164,18 +164,27 @@ class PublishDialog(QDialog):
                 raise ValueError("Sunucu publish_id döndürmedi.")
 
             preflight_res = self.client.preflight_publish(self.project, self.task_id, candidate_id)
-            status = preflight_res.get("status", "unknown")
-            passed = bool(preflight_res.get("preflight_passed", False))
-            details = preflight_res.get("preflight_details", {})
+            raw_status = preflight_res.get("status") if isinstance(preflight_res, dict) else None
+            status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else "unknown"
+            # Fail-closed: only canonical PublishStatus.READY enables publish.
+            passed = status == "ready"
+            raw_details = preflight_res.get("preflight_result") if isinstance(preflight_res, dict) else None
+            details = raw_details if isinstance(raw_details, dict) else {}
+            failure_reason = preflight_res.get("failure_reason") if isinstance(preflight_res, dict) else None
+            validation_id = preflight_res.get("integration_validation_id") if isinstance(preflight_res, dict) else None
 
-            summary = (
-                f"Teklif ID: {candidate_id}\n"
-                f"Durum: {status}\n"
-                f"Preflight Başarılı: {'EVET' if passed else 'HAYIR'}\n"
-                f"Hedef Dal: {target_branch or 'default'}\n"
-                f"Detaylar: {details}\n"
-            )
-            self.preflight_status.setPlainText(summary)
+            summary_lines = [
+                f"Teklif ID: {candidate_id}",
+                f"Durum: {status}",
+                f"Preflight Başarılı: {'EVET' if passed else 'HAYIR'}",
+                f"Hedef Dal: {target_branch or 'default'}",
+            ]
+            if validation_id:
+                summary_lines.append(f"Doğrulama ID: {validation_id}")
+            if failure_reason:
+                summary_lines.append(f"Hata Sebebi: {failure_reason}")
+            summary_lines.append(f"Detaylar: {details}")
+            self.preflight_status.setPlainText("\n".join(summary_lines) + "\n")
 
             if passed:
                 self.publish_id = candidate_id
@@ -185,10 +194,29 @@ class PublishDialog(QDialog):
                 self.publish_id = None
                 self.preflight_passed = False
                 self.preflight_target_branch = None
+                status_messages = {
+                    "proposed": "Preflight henüz tamamlanmadı (proposed).",
+                    "preflight_running": "Preflight hâlâ çalışıyor (preflight_running).",
+                    "conflicted": "Hedef dal ile çakışma tespit edildi (conflicted).",
+                    "validation_failed": "Entegrasyon doğrulaması başarısız oldu (validation_failed).",
+                    "failed": "Preflight başarısız oldu (failed).",
+                    "authorized": "Bu publish teklifi zaten yetkilendirilmiş (authorized).",
+                    "published": "Bu publish teklifi zaten yayınlanmış (published).",
+                    "cancelled": "Bu publish teklifi iptal edilmiş (cancelled).",
+                }
+                reason_text = status_messages.get(
+                    status,
+                    f"Bilinmeyen veya eksik preflight durumu: {status}.",
+                )
+                warning_parts = [reason_text]
+                if failure_reason:
+                    warning_parts.append(f"Sebep: {failure_reason}")
+                if details:
+                    warning_parts.append(f"Detaylar: {details}")
                 QMessageBox.warning(
                     self,
                     "Preflight Başarısız",
-                    f"Ön kontrol geçilemedi ({status}). Yayınlama yapılamaz:\n{details}"
+                    "\n".join(warning_parts),
                 )
         except (ApiError, DaemonConnectionError, ValueError, Exception) as err:
             self.publish_id = None
@@ -233,12 +261,24 @@ class PublishDialog(QDialog):
 
         try:
             result = self.client.execute_publish(self.project, self.task_id, self.publish_id)
-            QMessageBox.information(
-                self,
-                "Yayınlama Başarılı",
-                f"Yayınlama başarıyla tamamlandı!\nSonuç: {result.get('status', 'succeeded')}"
-            )
-            self.accept()
+            result_status = result.get("status") if isinstance(result, dict) else None
+            if result_status == "published":
+                QMessageBox.information(
+                    self,
+                    "Yayınlama Başarılı",
+                    f"Yayınlama başarıyla tamamlandı!\nSonuç: {result_status}",
+                )
+                self.accept()
+            else:
+                failure_reason = result.get("failure_reason") if isinstance(result, dict) else None
+                detail = f"Durum: {result_status or 'unknown'}"
+                if failure_reason:
+                    detail += f"\nSebep: {failure_reason}"
+                QMessageBox.critical(
+                    self,
+                    "Yayınlama Başarısız",
+                    f"Yayınlama tamamlanamadı.\n{detail}",
+                )
         except (ApiError, DaemonConnectionError, Exception) as err:
             QMessageBox.critical(self, "Yayınlama Hatası", f"Yayınlama işlemi başarısız:\n{err}")
 

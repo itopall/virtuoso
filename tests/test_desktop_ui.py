@@ -191,11 +191,21 @@ class TestDesktopUI(unittest.TestCase):
         self.assertEqual(dialog.get_reason(), "Missing stock check")
 
     def test_publish_dialog_safety_guards(self):
-        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_101"}
+        self.mock_client.create_publish_proposal.return_value = {
+            "publish_id": "pub_101",
+            "status": "proposed",
+        }
         self.mock_client.preflight_publish.return_value = {
-            "status": "preflighted",
-            "preflight_passed": True,
-            "preflight_details": {"mergeable": True},
+            "publish_id": "pub_101",
+            "status": "ready",
+            "preflight_result": {
+                "changed_files": ["app.py"],
+                "conflicted_files": [],
+                "insertions": 2,
+                "deletions": 0,
+            },
+            "integration_validation_id": "val_101",
+            "failure_reason": None,
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
@@ -211,6 +221,7 @@ class TestDesktopUI(unittest.TestCase):
         dialog._run_preflight()
         self.assertEqual(dialog.publish_id, "pub_101")
         self.assertIn("EVET", dialog.preflight_status.toPlainText())
+        self.assertIn("app.py", dialog.preflight_status.toPlainText())
 
         # Now that preflight passed and checkbox is checked, Publish button is enabled
         self.assertTrue(dialog.publish_btn.isEnabled())
@@ -221,11 +232,15 @@ class TestDesktopUI(unittest.TestCase):
 
     @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
     def test_publish_dialog_preflight_failure_negative(self, mock_warning):
-        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_fail_1"}
+        self.mock_client.create_publish_proposal.return_value = {
+            "publish_id": "pub_fail_1",
+            "status": "proposed",
+        }
         self.mock_client.preflight_publish.return_value = {
-            "status": "conflict",
-            "preflight_passed": False,
-            "preflight_details": {"mergeable": False, "conflicts": ["file1.py"]},
+            "publish_id": "pub_fail_1",
+            "status": "conflicted",
+            "preflight_result": {"conflicted_files": ["file1.py"]},
+            "failure_reason": "publish_conflicted",
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
@@ -238,10 +253,14 @@ class TestDesktopUI(unittest.TestCase):
         # Publish button MUST remain disabled even when checkbox is checked
         self.assertFalse(dialog.publish_btn.isEnabled())
         mock_warning.assert_called_once()
+        self.assertIn("publish_conflicted", mock_warning.call_args.args[2])
 
     @patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical")
     def test_publish_dialog_preflight_exception_negative(self, mock_critical):
-        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_err_1"}
+        self.mock_client.create_publish_proposal.return_value = {
+            "publish_id": "pub_err_1",
+            "status": "proposed",
+        }
         self.mock_client.preflight_publish.side_effect = RuntimeError("Daemon network drop")
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
@@ -255,11 +274,15 @@ class TestDesktopUI(unittest.TestCase):
 
     @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
     def test_publish_dialog_target_branch_change_invalidates(self, mock_warning):
-        self.mock_client.create_publish_proposal.return_value = {"publish_id": "pub_ok_1"}
+        self.mock_client.create_publish_proposal.return_value = {
+            "publish_id": "pub_ok_1",
+            "status": "proposed",
+        }
         self.mock_client.preflight_publish.return_value = {
-            "status": "preflighted",
-            "preflight_passed": True,
-            "preflight_details": {"mergeable": True},
+            "publish_id": "pub_ok_1",
+            "status": "ready",
+            "preflight_result": {"changed_files": ["a.py"], "conflicted_files": []},
+            "failure_reason": None,
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
@@ -381,6 +404,274 @@ class TestDesktopUI(unittest.TestCase):
         self.assertIn("publish_not_applicable_read_only", dialog.preflight_status.toPlainText())
         mock_critical.assert_called_once()
         self.assertIn("publish_not_applicable_read_only", mock_critical.call_args.args[2])
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.question")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_publish_dialog_status_matrix_fail_closed(
+        self, mock_warning, mock_question, mock_info, mock_critical
+    ):
+        from PySide6.QtWidgets import QMessageBox
+
+        non_ready_payloads = [
+            {"publish_id": "pub_s1", "status": "proposed", "preflight_result": {}},
+            {"publish_id": "pub_s2", "status": "preflight_running", "preflight_result": {}},
+            {"publish_id": "pub_s3", "status": "conflicted", "failure_reason": "publish_conflicted"},
+            {"publish_id": "pub_s4", "status": "validation_failed", "failure_reason": "integration_validation_failed"},
+            {"publish_id": "pub_s5", "status": "failed", "failure_reason": "publish_no_changes"},
+            {"publish_id": "pub_s6", "status": "authorized", "preflight_result": {}},
+            {"publish_id": "pub_s7", "status": "published", "preflight_result": {}},
+            {"publish_id": "pub_s8", "status": "cancelled", "preflight_result": {}},
+            {"publish_id": "pub_s9", "status": "unexpected_future_state", "preflight_result": {}},
+            {"publish_id": "pub_s10", "status": None, "preflight_result": {}},
+            {"publish_id": "pub_s11", "preflight_result": {}},
+        ]
+        for payload in non_ready_payloads:
+            with self.subTest(status=payload.get("status", "<missing>")):
+                mock_warning.reset_mock()
+                self.mock_client.create_publish_proposal.return_value = {
+                    "publish_id": payload["publish_id"],
+                    "status": "proposed",
+                }
+                self.mock_client.preflight_publish.return_value = payload
+                dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+                try:
+                    dialog.confirm_checkbox.setChecked(True)
+                    dialog._run_preflight()
+                    self.assertIsNone(dialog.publish_id)
+                    self.assertFalse(dialog.preflight_passed)
+                    self.assertFalse(dialog.publish_btn.isEnabled())
+                    mock_warning.assert_called_once()
+                    self.assertTrue(bool(mock_warning.call_args.args[2].strip()))
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+
+        # _execute_publish must also fail closed when HTTP 200 returns status != "published"
+        self.mock_client.create_publish_proposal.return_value = {
+            "publish_id": "pub_exec_1",
+            "status": "proposed",
+        }
+        self.mock_client.preflight_publish.return_value = {
+            "publish_id": "pub_exec_1",
+            "status": "ready",
+            "preflight_result": {"changed_files": ["a.py"]},
+        }
+        self.mock_client.execute_publish.return_value = {
+            "publish_id": "pub_exec_1",
+            "status": "failed",
+            "failure_reason": "target_head_moved",
+        }
+        mock_question.return_value = QMessageBox.Yes
+        dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        try:
+            dialog.confirm_checkbox.setChecked(True)
+            dialog._run_preflight()
+            self.assertTrue(dialog.publish_btn.isEnabled())
+            dialog._execute_publish()
+            mock_info.assert_not_called()
+            mock_critical.assert_called_once()
+            self.assertIn("target_head_moved", mock_critical.call_args.args[2])
+            self.assertNotEqual(dialog.result(), PublishDialog.Accepted)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.question")
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_publish_dialog_real_backend_end_to_end_publish_and_read_only_409(
+        self, mock_warning, mock_question, mock_info, mock_critical
+    ):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from PySide6.QtWidgets import QMessageBox
+
+        from virtuoso.agents.capabilities import AgentTaskCapability
+        from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+        from virtuoso.configuration import Settings
+        from virtuoso.core.models import ExecutionResult
+        from virtuoso.core.task_service import CoordinationService
+        from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+        from virtuoso.storage.project_store import ProjectStore
+        from virtuoso.vcs.publish import GitPublishManager
+        from virtuoso.vcs.worktree import GitWorktreeManager
+        from web_legacy_fixture import legacy_create_app
+
+        def git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+            )
+            return res.stdout.strip()
+
+        class DualAdapter:
+            def __init__(self) -> None:
+                self.mode = "mutate"
+
+            def execute(self, task_path, project_path, *, control=None, execution_path=None):
+                if self.mode == "mutate":
+                    (Path(execution_path) / "feature.txt").write_text(
+                        "published via dialog\n", encoding="utf-8"
+                    )
+                return ExecutionResult(True, "writer", 0, stdout="done")
+
+        class HttpContractClient:
+            def __init__(self, test_client: TestClient) -> None:
+                self._tc = test_client
+
+            def _check(self, response):
+                if response.status_code >= 400:
+                    payload = response.json() if response.content else {}
+                    detail = payload.get("detail", response.text) if isinstance(payload, dict) else response.text
+                    raise ApiError(response.status_code, str(detail), payload if isinstance(payload, dict) else None)
+                return response.json()
+
+            def create_publish_proposal(self, project: str, task_id: str, target_branch=None):
+                data = {"target_branch": target_branch} if target_branch else {}
+                return self._check(self._tc.post(f"/tasks/{project}/{task_id}/publishes", data=data))
+
+            def preflight_publish(self, project: str, task_id: str, publish_id: str):
+                return self._check(self._tc.post(f"/publishes/{project}/{task_id}/{publish_id}/preflight"))
+
+            def execute_publish(self, project: str, task_id: str, publish_id: str):
+                return self._check(self._tc.post(f"/publishes/{project}/{task_id}/{publish_id}/publish"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            projects = root / "projects"
+            project = ProjectStore.from_name(projects, "demo")
+            (project.project_path / "file.txt").write_text("original\n", encoding="utf-8")
+            git(project.project_path, "init", "-b", "master")
+            git(project.project_path, "config", "user.name", "Virtuoso Test")
+            git(project.project_path, "config", "user.email", "test@example.invalid")
+            git(project.project_path, "add", "file.txt")
+            git(project.project_path, "commit", "-m", "initial")
+            head_before = git(project.project_path, "rev-parse", "HEAD")
+
+            val_path = root / "validation.json"
+            val_path.write_text(
+                json.dumps(
+                    {
+                        "profiles": {
+                            "default": {
+                                "checks": [
+                                    {
+                                        "name": "pass",
+                                        "command": [sys.executable, "-c", "print('ok')"],
+                                        "timeout_seconds": 5,
+                                        "required": True,
+                                        "working_directory": "task_workspace",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            worktrees = GitWorktreeManager(projects, projects / ".virtuoso" / "worktrees")
+            publisher = GitPublishManager(projects, projects / ".virtuoso" / "integration")
+            adapter = DualAdapter()
+            definition = AgentDefinition(
+                "writer",
+                "tests.fakes:FakeAdapter",
+                "Writer",
+                True,
+                "fake",
+                5,
+                capabilities=(
+                    AgentTaskCapability.CODE_MODIFY,
+                    AgentTaskCapability.RESEARCH_PERFORM,
+                ),
+            )
+            registry = AgentRegistry([definition], default_agent="writer")
+            registry.register_instance(definition, adapter)
+            service = CoordinationService(
+                repository_root=root,
+                projects_root=projects,
+                agent_registry=registry,
+                workspace_mode="worktree",
+                workspace_manager=worktrees,
+                validation_pipeline=ValidationPipeline(
+                    ValidationProfile.from_file(val_path), worktrees
+                ),
+                publish_vcs=publisher,
+                integration_root=projects / ".virtuoso" / "integration",
+                event_outbox_retry_seconds=0,
+            )
+            settings = Settings(
+                repository_root=root,
+                projects_root=projects,
+                agent_config=root / "agents.json",
+                plugin_root=root / "plugins",
+            )
+            tc = TestClient(legacy_create_app(settings=settings, service=service))
+            contract_client = HttpContractClient(tc)
+
+            # 1. End-to-end mutating task: proposal -> preflight (ready) -> execute (published)
+            sub = service.submit_task("add feature.txt", project_name="demo")
+            self.assertTrue(service.execute_task("demo", sub.task_id).success)
+            ws = service.get_task("demo", sub.task_id).workspaces[-1]
+            self.assertEqual(tc.post(f"/workspaces/demo/{ws.workspace_id}/snapshot").status_code, 200)
+            self.assertEqual(tc.post(f"/tasks/demo/{sub.task_id}/accept").status_code, 200)
+
+            mock_question.return_value = QMessageBox.Yes
+            dialog = PublishDialog(contract_client, "demo", sub.task_id)  # type: ignore[arg-type]
+            try:
+                dialog.confirm_checkbox.setChecked(True)
+                dialog._run_preflight()
+                mock_warning.assert_not_called()
+                mock_critical.assert_not_called()
+                self.assertIsNotNone(dialog.publish_id)
+                self.assertTrue(dialog.preflight_passed)
+                self.assertTrue(dialog.publish_btn.isEnabled())
+                self.assertIn("Durum: ready", dialog.preflight_status.toPlainText())
+
+                dialog._execute_publish()
+                mock_info.assert_called_once()
+                self.assertIn("published", mock_info.call_args.args[2])
+                self.assertEqual(dialog.result(), PublishDialog.Accepted)
+            finally:
+                dialog.close()
+                dialog.deleteLater()
+
+            head_after = git(project.project_path, "rev-parse", "HEAD")
+            self.assertNotEqual(head_after, head_before)
+            self.assertEqual(
+                (project.project_path / "feature.txt").read_text(encoding="utf-8"),
+                "published via dialog\n",
+            )
+
+            # 2. Read-only no-change task (#87): real 409 publish_not_applicable_read_only
+            adapter.mode = "read_only"
+            ro_sub = service.submit_task(
+                "inspect repository without edits",
+                project_name="demo",
+                required_capabilities=("research.perform",),
+            )
+            self.assertTrue(service.execute_task("demo", ro_sub.task_id).success)
+            ro_ws = service.get_task("demo", ro_sub.task_id).workspaces[-1]
+            self.assertEqual(tc.post(f"/workspaces/demo/{ro_ws.workspace_id}/snapshot").status_code, 200)
+            self.assertEqual(tc.post(f"/tasks/demo/{ro_sub.task_id}/accept").status_code, 200)
+
+            mock_critical.reset_mock()
+            ro_dialog = PublishDialog(contract_client, "demo", ro_sub.task_id)  # type: ignore[arg-type]
+            try:
+                ro_dialog.confirm_checkbox.setChecked(True)
+                ro_dialog._run_preflight()
+                self.assertIsNone(ro_dialog.publish_id)
+                self.assertFalse(ro_dialog.preflight_passed)
+                self.assertFalse(ro_dialog.publish_btn.isEnabled())
+                mock_critical.assert_called_once()
+                self.assertIn("publish_not_applicable_read_only", mock_critical.call_args.args[2])
+            finally:
+                ro_dialog.close()
+                ro_dialog.deleteLater()
 
 
 if __name__ == "__main__":
