@@ -24,6 +24,7 @@ from virtuoso.core.authorization import (
     Principal,
 )
 from virtuoso.core.read_only_report import ReadOnlyReport, bound_utf16, utf16_units
+from virtuoso.core.task_redaction import redact_task_text
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.storage.review_store import InvalidReviewTransition
@@ -842,6 +843,13 @@ def _format_read_only_report(
     )
 
 
+def _format_last_error(raw: object) -> str:
+    """Redact task error text whole before display slicing (#71)."""
+    if not raw:
+        return "-"
+    return (redact_task_text(raw) or "-")[:500]
+
+
 def _format_task(task) -> str:
     workspace = task.get("workspace") or {}
     changed = workspace.get("changed_files") or []
@@ -908,5 +916,5 @@ def _format_task(task) -> str:
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Publish: {publish.get('status') or 'not proposed'} → "
         f"{publish.get('target_branch') or '-'}\n"
-        f"Last error: {(task.get('last_error') or '-')[:500]}"
+        f"Last error: {_format_last_error(task.get('last_error'))}"
     )

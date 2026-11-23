@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from virtuoso.core import task_redaction
 from virtuoso.core.models import TaskState, TaskStatus
 from virtuoso.core.read_only_report import ReadOnlyReport, utf16_units
 from virtuoso.core.task_service import TaskDetails
@@ -252,6 +253,75 @@ class TelegramStatusGuardTests(TelegramStatusHarness):
             replies,
             ["📋 CONTEXT.md (`demo`):\n\nShort ASCII context\nline 2"],
         )
+
+
+class TelegramStatusRedactionTests(TelegramStatusHarness):
+    """R1-R4 and R7 (redaction): Last error is redacted whole before slicing."""
+
+    def test_r1_error_secret_redacted_in_status_and_format_task(self):
+        secret = "sk-ant-api03-FAKER1SECRET1234567890abcdef"
+        state = TaskState(
+            id="task_r1",
+            project="demo",
+            status=TaskStatus.FAILED,
+            error=f"boom ANTHROPIC_API_KEY={secret}",
+        )
+        details = TaskDetails(state=state, runs=[])
+        self.service.find_task.return_value = details
+
+        formatted = telegram._format_task(details.to_dict())
+        self.assertNotIn(secret, formatted)
+        self.assertIn("[REDACTED]", formatted)
+
+        replies = self.run_handler(telegram.status, "task_r1")
+        self.assertEqual(len(replies), 1)
+        self.assertNotIn(secret, replies[0])
+        self.assertIn("[REDACTED]", replies[0])
+
+    def test_r2_last_error_message_secret_redacted_in_status(self):
+        secret = "fake_r2_bearer_token_9876543210"
+        state = TaskState(
+            id="task_r2",
+            project="demo",
+            status=TaskStatus.FAILED,
+            last_error_message=f"failed Authorization: Bearer {secret}",
+        )
+        details = TaskDetails(state=state, runs=[])
+        self.service.find_task.return_value = details
+
+        replies = self.run_handler(telegram.status, "task_r2")
+        self.assertEqual(len(replies), 1)
+        self.assertNotIn(secret, replies[0])
+        self.assertIn("[REDACTED]", replies[0])
+
+    def test_r3_secret_crossing_500_char_boundary_redacted_whole(self):
+        raw = "x" * 480 + " token=sk-ant-api03-BOUNDARYSECRET9999999999"
+        detail = _make_task_detail(last_error=raw)
+        formatted = telegram._format_task(detail)
+        self.assertNotIn("BOUNDARYSECRET", formatted)
+        self.assertNotIn("sk-ant-api03-", formatted)
+        self.assertIn("[REDACTED]", formatted)
+
+    def test_r4_redaction_failure_is_fail_closed(self):
+        secret = "sk-ant-api03-FAILCLOSEDSECRET1234567890"
+        detail = _make_task_detail(last_error=f"ANTHROPIC_API_KEY={secret}")
+        with mock.patch.object(
+            task_redaction._DEFAULT_REDACTOR,
+            "redact_text",
+            side_effect=RuntimeError("redactor boom"),
+        ):
+            formatted = telegram._format_task(detail)
+        self.assertNotIn(secret, formatted)
+        self.assertIn("Last error: [REDACTED: redaction failed]", formatted)
+
+    def test_r7_review_redacts_last_error(self):
+        secret = "sk-ant-api03-FAKER7REVIEWSECRET1234567890"
+        detail = _make_task_detail(last_error=f"ANTHROPIC_API_KEY={secret}")
+        self.service.find_task.return_value = _task_record(detail)
+        replies = self.run_handler(telegram.review_task, "task_1")
+        self.assertEqual(len(replies), 1)
+        self.assertNotIn(secret, replies[0])
+        self.assertIn("[REDACTED]", replies[0])
 
 
 if __name__ == "__main__":
