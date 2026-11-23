@@ -114,15 +114,47 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(res, {"publish_id": "pub-1"})
         mock_request.assert_called_with("POST", "/tasks/proj1/task-1/publishes", data={"target_branch": "master"})
 
-        mock_request.return_value = {"preflight_passed": True}
+        mock_request.return_value = {
+            "publish_id": "pub-1",
+            "status": "ready",
+            "preflight_result": {"changed_files": ["a.py"], "conflicted_files": []},
+            "failure_reason": None,
+        }
         res = client.preflight_publish("proj1", "task-1", "pub-1")
-        self.assertEqual(res, {"preflight_passed": True})
+        self.assertEqual(res["status"], "ready")
+        self.assertIn("preflight_result", res)
         mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/preflight", data={})
 
         mock_request.return_value = {"status": "published"}
         res = client.execute_publish("proj1", "task-1", "pub-1")
         self.assertEqual(res, {"status": "published"})
         mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/publish", data={})
+
+    @patch.object(DesktopApiClient, "request")
+    def test_get_workspace_diff_uses_json_endpoint_without_html_scraping(self, mock_request):
+        client = DesktopApiClient("http://127.0.0.1:8000")
+        raw_patch = "diff --git a/a.html b/a.html\n+<pre>&amp;raw</pre>\n"
+        mock_request.return_value = {
+            "workspace_id": "ws_1",
+            "patch": raw_patch,
+            "changed_files": ["a.html"],
+            "truncated": False,
+            "byte_count": len(raw_patch),
+        }
+        diff = client.get_workspace_diff("proj1", "ws_1")
+        mock_request.assert_called_with("GET", "/workspaces/proj1/ws_1/diff.json")
+        # Patch containing <pre> and entities is preserved verbatim (no HTML scraping/unescaping)
+        self.assertEqual(diff, raw_patch)
+
+        mock_request.return_value = {
+            "workspace_id": "ws_1",
+            "patch": "partial diff",
+            "changed_files": ["a.html"],
+            "truncated": True,
+            "byte_count": 12,
+        }
+        trunc_diff = client.get_workspace_diff("proj1", "ws_1")
+        self.assertEqual(trunc_diff, "partial diff\n\n[DIFF TRUNCATED]")
 
 
 if __name__ == "__main__":

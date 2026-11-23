@@ -883,6 +883,26 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             f"<p>{diff.byte_count} bytes</p><pre>{html.escape(diff.patch + suffix)}</pre></body></html>"
         )
 
+    @application.get("/workspaces/{project}/{workspace_id}/diff.json")
+    def workspace_diff_json(project: str, workspace_id: str):
+        try:
+            _require(
+                coordination, principal, Capability.WORKSPACE_DIFF, project,
+                resource_type="workspace", resource_id=workspace_id,
+            )
+            diff = coordination.inspect_workspace_diff(project, workspace_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return {
+            "workspace_id": diff.workspace_id,
+            "patch": diff.patch,
+            "changed_files": list(diff.changed_files),
+            "truncated": diff.truncated,
+            "byte_count": diff.byte_count,
+        }
+
     @application.post("/workspaces/{project}/{workspace_id}/snapshot")
     def snapshot_workspace(
         project: str,
@@ -1127,6 +1147,27 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @application.post(
+        "/tasks/{project}/{task_id}/artifacts/{artifact_id}/handoffs"
+    )
+    def create_artifact_handoff(
+        project: str,
+        task_id: str,
+        artifact_id: str,
+        target_task_id: str = Form(...),
+    ):
+        try:
+            return coordination.handoff_artifact(
+                project, task_id, artifact_id, target_task_id,
+                principal=principal,
+            ).to_dict()
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ArtifactTransitionError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (TaskNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.post(
         "/tasks/{project}/{task_id}/artifacts/{artifact_id}/{decision}"
     )
     def decide_artifact(
@@ -1150,27 +1191,6 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
-    @application.post(
-        "/tasks/{project}/{task_id}/artifacts/{artifact_id}/handoffs"
-    )
-    def create_artifact_handoff(
-        project: str,
-        task_id: str,
-        artifact_id: str,
-        target_task_id: str = Form(...),
-    ):
-        try:
-            return coordination.handoff_artifact(
-                project, task_id, artifact_id, target_task_id,
-                principal=principal,
-            ).to_dict()
-        except AuthorizationDenied as error:
-            raise _forbidden(error) from error
-        except ArtifactTransitionError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except (TaskNotFoundError, ValueError) as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-
     @application.get("/tasks/{project}/{task_id}/delegations",response_class=HTMLResponse)
     def task_delegations(project:str,task_id:str):
         try:return _delegation_page(project,task_id,coordination.get_delegations(project,task_id,principal=principal),frozenset(x.value for x in Capability if coordination.can(principal,x,project)))
@@ -1184,17 +1204,6 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except StopIteration as error:raise HTTPException(status_code=404,detail="Delegation not found") from error
         except AuthorizationDenied as error:raise _forbidden(error) from error
 
-    @application.post("/tasks/{project}/{task_id}/delegations/{delegation_id}/{decision}")
-    def decide_delegation(project:str,task_id:str,delegation_id:str,decision:str,reason:str=Form(""),modified_output:str=Form(""),allow_parent_agent:bool=Form(False)):
-        if decision not in {"approved","rejected","modified"}:raise HTTPException(status_code=404,detail="Unknown delegation decision")
-        try:
-            modified=json.loads(modified_output) if decision=="modified" else None
-            record,link=coordination.decide_delegation(project,task_id,delegation_id,"approved" if decision=="modified" else decision,principal=principal,reason=reason,modified=modified,allow_parent_agent=allow_parent_agent)
-            return {"decision":record.to_dict(),"link":link.to_dict() if link else None}
-        except AuthorizationDenied as error:raise _forbidden(error) from error
-        except DelegationTransitionError as error:raise HTTPException(status_code=409,detail=str(error)) from error
-        except (ValueError,json.JSONDecodeError) as error:raise HTTPException(status_code=400,detail=str(error)) from error
-
     @application.post("/tasks/{project}/{task_id}/delegations/{delegation_id}/continuations")
     def continue_parent(project:str,task_id:str,delegation_id:str,artifact_ids:str=Form(...),instruction:Optional[str]=Form(None),carry_source_snapshot:Optional[str]=Form(None)):
         # An absent or empty form field keeps the legacy continuation; whitespace-only
@@ -1205,6 +1214,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except AuthorizationDenied as error:raise _forbidden(error) from error
         except DelegationTransitionError as error:raise HTTPException(status_code=409,detail=str(error)) from error
         except ValueError as error:raise HTTPException(status_code=400,detail=str(error)) from error
+
+    @application.post("/tasks/{project}/{task_id}/delegations/{delegation_id}/{decision}")
+    def decide_delegation(project:str,task_id:str,delegation_id:str,decision:str,reason:str=Form(""),modified_output:str=Form(""),allow_parent_agent:bool=Form(False)):
+        if decision not in {"approved","rejected","modified"}:raise HTTPException(status_code=404,detail="Unknown delegation decision")
+        try:
+            modified=json.loads(modified_output) if decision=="modified" else None
+            record,link=coordination.decide_delegation(project,task_id,delegation_id,"approved" if decision=="modified" else decision,principal=principal,reason=reason,modified=modified,allow_parent_agent=allow_parent_agent)
+            return {"decision":record.to_dict(),"link":link.to_dict() if link else None}
+        except AuthorizationDenied as error:raise _forbidden(error) from error
+        except DelegationTransitionError as error:raise HTTPException(status_code=409,detail=str(error)) from error
+        except (ValueError,json.JSONDecodeError) as error:raise HTTPException(status_code=400,detail=str(error)) from error
 
     @application.get("/issues/artifacts",response_class=HTMLResponse)
     def artifact_quarantine():

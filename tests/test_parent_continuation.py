@@ -27,7 +27,15 @@ from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.agents.roles import AgentRole
 from virtuoso.core.artifacts import ExecutionContextDelivery
-from virtuoso.core.authorization import AuthorizationDenied, Principal, PrincipalSource, PrincipalType
+from virtuoso.core.authorization import (
+    AuthorizationDenied,
+    AuthorizationService,
+    Capability,
+    Principal,
+    PrincipalSource,
+    PrincipalType,
+    StaticAuthorizationPolicy,
+)
 from virtuoso.core.delegation import (
     DelegationLimits,
     DelegationTransitionError,
@@ -38,11 +46,16 @@ from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.supervisor import TaskSupervisor
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+from virtuoso.storage.authorization_policy import bootstrap_authorization_policy
 from virtuoso.storage.delegation_store import DelegationStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.vcs.worktree import GitWorktreeManager
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+from virtuoso.configuration import Settings
+from web_legacy_fixture import legacy_create_app
 
 PARENT_DOC = "docs/stock-transfers.md"
 CONTRACT_DOC = "docs/stock-transfers-contract.md"
@@ -576,6 +589,265 @@ class ParentContinuationTests(unittest.TestCase):
         _, artifact, _ = self.run_t2(parent_id, delegation_id)
         self.continue_parent(parent_id, delegation_id, artifact, carry_source_snapshot=True)
         self._assert_blocked_without_spawn(parent_id, "continuation_snapshot_unsafe_path", 1)
+
+    def _http_client(self):
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        app = legacy_create_app(settings=settings, service=self.service)
+        return app, TestClient(app)
+
+    def test_http_continuations_not_shadowed_by_decision_wildcard(self):
+        parent_id, delegation_id, source, _, artifact, _ = self.prepare()
+        _, client = self._http_client()
+        response = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/continuations",
+            data={
+                "artifact_ids": artifact["artifact_id"],
+                "instruction": INSTRUCTION,
+                "carry_source_snapshot": "1",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["delegation_id"], delegation_id)
+        self.assertEqual(payload["instruction"], INSTRUCTION)
+        self.assertEqual(payload["source_snapshot"]["snapshot_commit"], source.snapshot_commit)
+        # Unknown delegation decision still returns 404.
+        unknown = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/bogus",
+            data={"reason": "invalid"},
+        )
+        self.assertEqual(unknown.status_code, 404)
+        self.assertEqual(unknown.json().get("detail"), "Unknown delegation decision")
+
+    def test_http_artifact_handoffs_not_shadowed_by_decision_wildcard(self):
+        _, _, _, specialist_id, artifact, _ = self.prepare()
+        target = self.service.submit_task("receive artifact handoff", project_name="demo")
+        _, client = self._http_client()
+        response = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact['artifact_id']}/handoffs",
+            data={"target_task_id": target.task_id},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["artifact_id"], artifact["artifact_id"])
+        self.assertEqual(payload["target_task_id"], target.task_id)
+        # Unknown artifact decision still returns 404.
+        unknown = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact['artifact_id']}/bogus",
+            data={"reason": "invalid"},
+        )
+        self.assertEqual(unknown.status_code, 404)
+        self.assertEqual(unknown.json().get("detail"), "Unknown artifact decision")
+
+    def test_web_route_table_has_no_param_shadowing_static_sibling(self):
+        app, _ = self._http_client()
+        routes = [r for r in app.routes if isinstance(r, APIRoute)]
+
+        def segs(path: str) -> list[str]:
+            return [s for s in path.strip("/").split("/") if s]
+
+        def is_param(seg: str) -> bool:
+            return seg.startswith("{") and seg.endswith("}")
+
+        shadowed = []
+        for i, r1 in enumerate(routes):
+            s1, m1 = segs(r1.path), r1.methods or set()
+            for r2 in routes[i + 1 :]:
+                s2, m2 = segs(r2.path), r2.methods or set()
+                shared = m1 & m2
+                if not shared or len(s1) != len(s2):
+                    continue
+                matches = True
+                param_over_static = False
+                for a, b in zip(s1, s2):
+                    if a == b or (is_param(a) and is_param(b)):
+                        continue
+                    if is_param(a) and not is_param(b):
+                        param_over_static = True
+                        continue
+                    matches = False
+                    break
+                if matches and param_over_static:
+                    shadowed.append((sorted(shared), r1.path, r2.path))
+        self.assertEqual(shadowed, [])
+
+    def _without_capability(self, cap: Capability):
+        base_policy = bootstrap_authorization_policy(web_principal_id="operator:local")
+        denied_policy = StaticAuthorizationPolicy(
+            schema_version=base_policy.schema_version,
+            roles={name: caps - {cap} for name, caps in base_policy.roles.items()},
+            grants=base_policy.grants,
+            policy_id=f"no-{cap.value}",
+        )
+        return AuthorizationService(denied_policy)
+
+    def test_http_artifact_handoffs_and_decide_artifact_branches(self):
+        parent_id, delegation_id = self.run_t1()
+        _, link = self.service.decide_delegation(
+            "demo", parent_id, delegation_id, "approved", principal=self.operator
+        )
+        self.assertEqual(self.turn(), 1)
+        specialist_id = link.delegated_task_id
+        self.snapshot(specialist_id)
+        self.service.review_task("demo", specialist_id, "accepted", principal=self.operator)
+        artifact = self.service.get_task_artifacts(
+            "demo", specialist_id, principal=self.operator
+        )["artifacts"][0]
+        artifact_id = artifact["artifact_id"]
+        target = self.service.submit_task("queued target for handoff", project_name="demo")
+        _, client = self._http_client()
+
+        # decide_artifact: unknown decision -> 404
+        unknown = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/bogus",
+            data={"reason": "invalid"},
+        )
+        self.assertEqual(unknown.status_code, 404, unknown.text)
+        self.assertEqual(unknown.json().get("detail"), "Unknown artifact decision")
+
+        # decide_artifact: AuthorizationDenied -> 403
+        orig_auth = self.service.authorization
+        self.service.authorization = self._without_capability(Capability.ARTIFACT_ACCEPT)
+        self.service.artifact_service.authorization = self.service.authorization
+        try:
+            denied = self._http_client()[1].post(
+                f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/accepted",
+                data={"reason": "no permission"},
+            )
+            self.assertEqual(denied.status_code, 403, denied.text)
+        finally:
+            self.service.authorization = orig_auth
+            self.service.artifact_service.authorization = orig_auth
+
+        # decide_artifact: ValueError (invalid artifact identity) -> 400
+        bad_id = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/bad!id/accepted",
+            data={"reason": "bad id"},
+        )
+        self.assertEqual(bad_id.status_code, 400, bad_id.text)
+
+        # decide_artifact: valid accepted -> 200
+        accepted = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/accepted",
+            data={"reason": "verified"},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["decision"], "accepted")
+
+        # decide_artifact: ArtifactTransitionError (conflicting decision) -> 409
+        conflict = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/rejected",
+            data={"reason": "too late"},
+        )
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertIn("artifact_already_decided", conflict.json().get("detail", ""))
+
+        # handoffs: AuthorizationDenied -> 403
+        self.service.authorization = self._without_capability(Capability.ARTIFACT_HANDOFF)
+        self.service.artifact_service.authorization = self.service.authorization
+        try:
+            handoff_denied = self._http_client()[1].post(
+                f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/handoffs",
+                data={"target_task_id": target.task_id},
+            )
+            self.assertEqual(handoff_denied.status_code, 403, handoff_denied.text)
+        finally:
+            self.service.authorization = orig_auth
+            self.service.artifact_service.authorization = orig_auth
+
+        # handoffs: ArtifactTransitionError (target task already SUCCEEDED) -> 409
+        handoff_conflict = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/handoffs",
+            data={"target_task_id": parent_id},
+        )
+        self.assertEqual(handoff_conflict.status_code, 409, handoff_conflict.text)
+        self.assertIn("handoff_target_already_claimed", handoff_conflict.json().get("detail", ""))
+
+        # handoffs: TaskNotFoundError -> 400
+        handoff_missing = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/{artifact_id}/handoffs",
+            data={"target_task_id": "task_missing_target"},
+        )
+        self.assertEqual(handoff_missing.status_code, 400, handoff_missing.text)
+
+        # handoffs: ValueError (invalid artifact identity) -> 400
+        handoff_bad = client.post(
+            f"/tasks/demo/{specialist_id}/artifacts/bad!id/handoffs",
+            data={"target_task_id": target.task_id},
+        )
+        self.assertEqual(handoff_bad.status_code, 400, handoff_bad.text)
+
+    def test_http_decide_delegation_modified_and_error_branches(self):
+        parent_id, delegation_id = self.run_t1()
+        _, client = self._http_client()
+
+        # Unknown decision -> 404
+        unknown = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/bogus",
+            data={"reason": "invalid"},
+        )
+        self.assertEqual(unknown.status_code, 404, unknown.text)
+        self.assertEqual(unknown.json().get("detail"), "Unknown delegation decision")
+
+        # AuthorizationDenied -> 403
+        orig_auth = self.service.authorization
+        self.service.authorization = self._without_capability(Capability.DELEGATION_DECIDE)
+        self.service.delegation_service.authorization = self.service.authorization
+        try:
+            denied = self._http_client()[1].post(
+                f"/tasks/demo/{parent_id}/delegations/{delegation_id}/approved",
+                data={"reason": "no permission"},
+            )
+            self.assertEqual(denied.status_code, 403, denied.text)
+        finally:
+            self.service.authorization = orig_auth
+            self.service.delegation_service.authorization = orig_auth
+
+        # JSONDecodeError on modified_output -> 400
+        bad_json = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/modified",
+            data={"reason": "bad json", "modified_output": "{not-valid-json"},
+        )
+        self.assertEqual(bad_json.status_code, 400, bad_json.text)
+
+        # ValueError on invalid capability inside modified_output -> 400
+        bad_val = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/modified",
+            data={
+                "reason": "bad cap",
+                "modified_output": json.dumps({"required_capabilities": ["no.such.cap"]}),
+            },
+        )
+        self.assertEqual(bad_val.status_code, 400, bad_val.text)
+
+        # Valid modified path -> 200 with approved decision and materialized link
+        modified = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/modified",
+            data={
+                "reason": "narrow scope",
+                "modified_output": json.dumps(
+                    {"title": "Refined stock contract", "reason": "Scoped to API"}
+                ),
+            },
+        )
+        self.assertEqual(modified.status_code, 200, modified.text)
+        payload = modified.json()
+        self.assertEqual(payload["decision"]["decision"], "approved")
+        self.assertIsNotNone(payload["link"])
+        self.assertEqual(payload["link"]["delegation_id"], delegation_id)
+
+        # DelegationTransitionError (already decided) -> 409
+        conflict = client.post(
+            f"/tasks/demo/{parent_id}/delegations/{delegation_id}/rejected",
+            data={"reason": "too late"},
+        )
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertIn("delegation_already_decided", conflict.json().get("detail", ""))
 
 
 if __name__ == "__main__":
