@@ -19,19 +19,34 @@ SECRET_ASSIGNMENT = re.compile(
     # leave its later words behind.
     r"[\"']?\s*[:=]\s*(?:\"[^\"\n]*|'[^'\n]*|([^\s,;\"']+))"
 )
-BEARER_TOKEN = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2}")
+# Catch word-boundary and non-letter-adjacent bearer tokens (case-insensitive),
+# plus letter-adjacent "Bearer"/"BEARER" (not all-caps compounds like NONBEARER).
+BEARER_TOKEN = re.compile(
+    r"((?<![A-Za-z])(?i:bearer)|(?<![A-Z])(?:Bearer|BEARER))"
+    r"\s+[A-Za-z0-9._~+/-]{8,}={0,2}"
+)
 # Any credential in an Authorization header (Basic, Digest, Token, bare value).
+# Preserves group(1) (header + separator) and group(2) (optional scheme).
 AUTHORIZATION_HEADER = re.compile(
-    r"(?im)\b((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)"
-    r"(?:(basic|bearer|digest|negotiate|token)\s+)?[^\s,;\"']+"
+    r"(?m)((?:(?<![A-Za-z])(?i:(?:proxy-)?authorization)"
+    r"|(?<![A-Z])(?:(?:Proxy-)?Authorization|(?:PROXY-)?AUTHORIZATION))"
+    r"[\"']?\s*[:=]\s*[\"']?)"
+    r"(?:(?i:(basic|bearer|digest|negotiate|token))\s+)?[^\s,;\"']+"
 )
 URL_USERINFO = re.compile(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]*)?@")
+# No trailing \b so underscore/Unicode-word tails still redact; letter-adjacent
+# GitHub tokens require mixed case + digit (avoiding lowercase prose like deghp_...);
+# letter-adjacent sk- stays closed to avoid kebab-case words like risk-assessment-...
 KNOWN_TOKEN = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|sk-[A-Za-z0-9_-]{16,})\b"
+    r"(?:(?<![A-Za-z])gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|gh[pousr]_(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z])github_pat_[A-Za-z0-9_]{20,}"
+    r"|github_pat_(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Z])[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z])sk-[A-Za-z0-9_-]{16,})"
 )
-# Telegram bot token "<bot id>:<secret>", bare or inside an API URL (".../bot<token>/").
-TELEGRAM_BOT_TOKEN = re.compile(r"(?:(?<=bot)|\b)\d{6,12}:[A-Za-z0-9_-]{30,}")
+# Telegram bot token "<bot id>:<secret>", bare, in a URL, or letter/underscore-adjacent;
+# (?<!\d) prevents matching inside longer 13+ digit numbers or hashes.
+TELEGRAM_BOT_TOKEN = re.compile(r"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{30,}")
 # PEM private key: a whole block, a block cut off by the length bound, or the
 # tail of a block whose BEGIN line fell outside a log tail.
 PEM_PRIVATE_KEY = re.compile(
