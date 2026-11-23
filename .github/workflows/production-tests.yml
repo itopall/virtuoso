@@ -16,6 +16,9 @@ name: Production Code & Security Tests
 
 on:
   pull_request:
+    # ready_for_review: draft PRs skip the jobs below (saves minutes while an
+    # agent is still iterating); marking the PR ready triggers the full run.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'virtuoso/**'
       - 'tests/**'
@@ -45,6 +48,7 @@ concurrency:
 jobs:
   unittest:
     name: unittest (py3.10, PYTHONDONTWRITEBYTECODE=${{ matrix.dont_write_bytecode || 'unset' }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     strategy:
@@ -177,6 +181,7 @@ jobs:
 
   invariants:
     name: invariant suite (scripts/run_invariant_tests.py)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
@@ -218,6 +223,7 @@ jobs:
 
   typecheck:
     name: pyright basic (virtuoso/core, gateways, vcs, agents)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
