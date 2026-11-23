@@ -34,8 +34,12 @@ from virtuoso.gateways.identity import TelegramPrincipalResolver
 # /analyze tasks use a capability outside MUTATION_REQUIRED_CAPABILITIES, so a
 # zero-diff run completes instead of failing with no_required_changes (#45).
 READ_ONLY_TASK_CAPABILITY = AgentTaskCapability.RESEARCH_PERFORM.value
-# /status read-only report (#68). Telegram counts message length in UTF-16 units.
+# /status read-only report (#68) and /status body bound (#71).
+# Telegram counts message length in UTF-16 units.
 TELEGRAM_MESSAGE_LIMIT = 4096
+TELEGRAM_STATUS_FIELD_LIMIT = 500
+TELEGRAM_TRUNCATED_FALLBACK = "\n… [truncated]"
+TELEGRAM_FIELD_ELLIPSIS = "…"
 READ_ONLY_REPORT_TELEGRAM_LIMIT = 2000
 READ_ONLY_REPORT_TELEGRAM_MINIMUM = 200
 
@@ -128,7 +132,10 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _deny(update)
         return
     text = service.read_context(project)
-    await _message(update).reply_text(f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}")
+    raw_reply = f"📋 CONTEXT.md (`{project}`):\n\n{text[:3500]}"
+    await _message(update).reply_text(
+        _bound_body_utf16(raw_reply, TELEGRAM_TRUNCATED_FALLBACK)
+    )
 
 
 async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -850,7 +857,61 @@ def _format_last_error(raw: object) -> str:
     return (redact_task_text(raw) or "-")[:500]
 
 
-def _format_task(task) -> str:
+def _body_truncation_marker(project: object, task_id: object) -> str:
+    return f"\n… [truncated. More: Web /tasks/{project}/{task_id}/live]"
+
+
+def _truncate_field_utf16(value: str, limit: int) -> str:
+    if utf16_units(value) <= limit:
+        return value
+    ellipsis = TELEGRAM_FIELD_ELLIPSIS
+    budget = limit - utf16_units(ellipsis)
+    if budget <= 0:
+        return bound_utf16(ellipsis, limit)
+    return bound_utf16(value, budget) + ellipsis
+
+
+def _truncate_changed_files_utf16(changed: list, limit: int) -> str:
+    if not changed:
+        return "-"
+    paths = [str(item) for item in changed]
+    joined = ", ".join(paths)
+    if utf16_units(joined) <= limit:
+        return joined
+    kept: list[str] = []
+    for index, path in enumerate(paths):
+        remaining = len(paths) - (index + 1)
+        parts = [*kept, path]
+        if remaining > 0:
+            parts.append(f"… (+{remaining} more)")
+        if utf16_units(", ".join(parts)) <= limit:
+            kept.append(path)
+        else:
+            break
+    if kept:
+        remaining = len(paths) - len(kept)
+        if remaining > 0:
+            return ", ".join([*kept, f"… (+{remaining} more)"])
+        return ", ".join(kept)
+    return _truncate_field_utf16(joined, limit)
+
+
+def _bound_body_utf16(
+    body: str,
+    marker: str,
+    *,
+    limit: int = TELEGRAM_MESSAGE_LIMIT,
+) -> str:
+    if utf16_units(body) <= limit:
+        return body
+    chosen = marker if utf16_units(marker) < limit else TELEGRAM_TRUNCATED_FALLBACK
+    budget = limit - utf16_units(chosen)
+    if budget <= 0:
+        return bound_utf16(chosen, limit)
+    return bound_utf16(body, budget) + chosen
+
+
+def _render_task_body(task, *, field_limit: Optional[int] = None) -> str:
     workspace = task.get("workspace") or {}
     changed = workspace.get("changed_files") or []
     validation = task.get("validation") or {}
@@ -867,6 +928,25 @@ def _format_task(task) -> str:
     advisory_reviews = task.get("advisory_reviews") or []
     latest_advisory = advisory_reviews[-1] if advisory_reviews else {}
     reviewer_routing = task.get("reviewer_routing") or {}
+
+    routing_reason = str(routing.get("reason") or "-")
+    product_files = ", ".join(changed) or "-"
+    validation_summary = str(validation.get("summary") or "-")
+    review_reason = str(review.get("reason") or "-")
+    reviewer_routing_reason = str(reviewer_routing.get("reason") or "-")
+    last_error = _format_last_error(task.get("last_error"))
+
+    if field_limit is not None:
+        routing_reason = _truncate_field_utf16(routing_reason, field_limit)
+        product_files = _truncate_changed_files_utf16(changed, field_limit)
+        validation_summary = _truncate_field_utf16(validation_summary, field_limit)
+        validation_checks = _truncate_field_utf16(validation_checks, field_limit)
+        review_reason = _truncate_field_utf16(review_reason, field_limit)
+        reviewer_routing_reason = _truncate_field_utf16(
+            reviewer_routing_reason, field_limit
+        )
+        last_error = _truncate_field_utf16(last_error, field_limit)
+
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -875,7 +955,7 @@ def _format_task(task) -> str:
         f"{task.get('requested_agent') or '-'}\n"
         f"Selected/Current: {task.get('selected_agent') or '-'} / "
         f"{task.get('current_agent') or '-'}\n"
-        f"Routing reason: {routing.get('reason') or '-'}\n"
+        f"Routing reason: {routing_reason}\n"
         f"Requirements: {', '.join(resolution.get('required_capabilities') or []) or 'code.modify (default)'}\n"
         f"Preferred: {', '.join(resolution.get('preferred_capabilities') or []) or '-'}\n"
         f"Policy: {resolution.get('policy_fingerprint') or 'none'}\n"
@@ -894,20 +974,20 @@ def _format_task(task) -> str:
         f"Workspace status: {workspace.get('status') or '-'}\n"
         f"Changes: {len(changed)} files, +{workspace.get('insertions', 0)} "
         f"-{workspace.get('deletions', 0)}\n"
-        f"Product files: {', '.join(changed) or '-'} "
+        f"Product files: {product_files} "
         "(generated runtime artifacts excluded)\n"
         f"Validation: {validation.get('status') or '-'} · "
-        f"{validation.get('summary') or '-'}\n"
+        f"{validation_summary}\n"
         f"Validation checks: {validation_checks}\n"
         f"Review: {review.get('status') or 'not reviewed'}\n"
-        f"Review reason: {review.get('reason') or '-'}\n"
+        f"Review reason: {review_reason}\n"
         f"AI review: {latest_advisory.get('effective_status') or 'none'} · "
         f"{latest_advisory.get('verdict') or '-'} · "
         f"{float(latest_advisory.get('confidence') or 0.0) * 100:.0f}% · "
         f"{len(latest_advisory.get('findings') or [])} findings\n"
         f"AI reviewer routing: {reviewer_routing.get('mode') or '-'} · "
         f"{reviewer_routing.get('selected_reviewer') or '-'} · "
-        f"{reviewer_routing.get('reason') or '-'}\n"
+        f"{reviewer_routing_reason}\n"
         f"Snapshot: {workspace.get('snapshot_commit') or '-'}\n"
         f"Artifacts: {int(task.get('artifact_count') or 0)} · incoming handoffs: "
         f"{int(task.get('incoming_artifact_count') or 0)}\n"
@@ -916,5 +996,18 @@ def _format_task(task) -> str:
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
         f"Publish: {publish.get('status') or 'not proposed'} → "
         f"{publish.get('target_branch') or '-'}\n"
-        f"Last error: {_format_last_error(task.get('last_error'))}"
+        f"Last error: {last_error}"
     )
+
+
+def _format_task(task) -> str:
+    body = _render_task_body(task)
+    if utf16_units(body) <= TELEGRAM_MESSAGE_LIMIT:
+        return body
+    bounded = _render_task_body(task, field_limit=TELEGRAM_STATUS_FIELD_LIMIT)
+    if utf16_units(bounded) <= TELEGRAM_MESSAGE_LIMIT:
+        return bounded
+    marker = _body_truncation_marker(
+        task.get("project") or "-", task.get("id") or "-"
+    )
+    return _bound_body_utf16(bounded, marker)

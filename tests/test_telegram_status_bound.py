@@ -295,7 +295,9 @@ class TelegramStatusRedactionTests(TelegramStatusHarness):
         self.assertIn("[REDACTED]", replies[0])
 
     def test_r3_secret_crossing_500_char_boundary_redacted_whole(self):
-        raw = "x" * 480 + " token=sk-ant-api03-BOUNDARYSECRET9999999999"
+        # Bare sk-ant-api03- token needs full suffix to match; slicing [:500]
+        # before redaction leaves an unredacted prefix ("sk-ant-api03-B").
+        raw = "x" * 485 + " sk-ant-api03-BOUNDARYSECRET9999999999"
         detail = _make_task_detail(last_error=raw)
         formatted = telegram._format_task(detail)
         self.assertNotIn("BOUNDARYSECRET", formatted)
@@ -322,6 +324,217 @@ class TelegramStatusRedactionTests(TelegramStatusHarness):
         self.assertEqual(len(replies), 1)
         self.assertNotIn(secret, replies[0])
         self.assertIn("[REDACTED]", replies[0])
+
+
+class TelegramStatusUtf16BoundTests(TelegramStatusHarness):
+    """R5-R8, exact 4096/4097 boundary tests, and exact marker pinning."""
+
+    def test_named_field_limit_constant(self):
+        self.assertEqual(telegram.TELEGRAM_STATUS_FIELD_LIMIT, 500)
+
+    def test_r5_long_changed_files_bounded_and_preserves_last_error(self):
+        files = [f"src/module_{i:03d}/handler.py" for i in range(150)]
+        detail = _make_task_detail(
+            changed_files=files,
+            last_error="visible_tail_error_r5",
+        )
+        self.service.find_task.return_value = _task_record(detail)
+        replies = self.run_handler(telegram.status, "task_1")
+        self.assertEqual(len(replies), 1)
+        reply = replies[0]
+        self.assertLessEqual(utf16_units(reply), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertIn("Last error: visible_tail_error_r5", reply)
+
+        product_line = next(
+            line for line in reply.splitlines() if line.startswith("Product files: ")
+        )
+        prefix = "Product files: "
+        suffix = " (generated runtime artifacts excluded)"
+        self.assertTrue(product_line.endswith(suffix))
+        value = product_line[len(prefix) : -len(suffix)]
+        self.assertLessEqual(utf16_units(value), telegram.TELEGRAM_STATUS_FIELD_LIMIT)
+        kept_paths = [part for part in value.split(", ") if not part.startswith("…")]
+        remaining = len(files) - len(kept_paths)
+        self.assertGreater(remaining, 0)
+        self.assertEqual(
+            value,
+            ", ".join([*kept_paths, f"… (+{remaining} more)"]),
+        )
+
+    def test_r5_single_overlong_changed_file_uses_ellipsis_within_budget(self):
+        long_path = "a/" + "x" * 4000 + ".py"
+        detail = _make_task_detail(
+            changed_files=[long_path],
+            last_error="tail_ok",
+        )
+        reply = telegram._format_task(detail)
+        self.assertLessEqual(utf16_units(reply), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertIn("Last error: tail_ok", reply)
+
+        product_line = next(
+            line for line in reply.splitlines() if line.startswith("Product files: ")
+        )
+        value = product_line[len("Product files: ") : -len(" (generated runtime artifacts excluded)")]
+        self.assertEqual(utf16_units(value), telegram.TELEGRAM_STATUS_FIELD_LIMIT)
+        self.assertTrue(value.endswith("…"))
+        self.assertNotIn("more)", value)
+
+    def test_r6_long_text_fields_and_emoji_bounded_without_splitting_surrogates(self):
+        detail = _make_task_detail(
+            routing_reason="😀" * 1500,
+            validation_summary="🚀" * 1200,
+            validation_checks=[
+                {"name": f"chk_{i}", "status": "passed"} for i in range(200)
+            ],
+            review_reason="🔥" * 1200,
+            reviewer_routing_reason="✨" * 1200,
+        )
+        self.service.find_task.return_value = _task_record(detail)
+        replies = self.run_handler(telegram.status, "task_1")
+        self.assertEqual(len(replies), 1)
+        reply = replies[0]
+        self.assertLessEqual(utf16_units(reply), telegram.TELEGRAM_MESSAGE_LIMIT)
+        reply.encode("utf-16-le")
+        reply.encode("utf-8")
+
+        routing_line = next(
+            line for line in reply.splitlines() if line.startswith("Routing reason: ")
+        )
+        routing_val = routing_line[len("Routing reason: ") :]
+        self.assertLessEqual(
+            utf16_units(routing_val), telegram.TELEGRAM_STATUS_FIELD_LIMIT
+        )
+        self.assertTrue(routing_val.endswith("…"))
+
+        review_line = next(
+            line for line in reply.splitlines() if line.startswith("Review reason: ")
+        )
+        review_val = review_line[len("Review reason: ") :]
+        self.assertLessEqual(
+            utf16_units(review_val), telegram.TELEGRAM_STATUS_FIELD_LIMIT
+        )
+        self.assertTrue(review_val.endswith("…"))
+
+        # len(raw) <= 4096 code points, but utf16_units(raw) > 4096 due to 2-unit emoji.
+        emoji_only_detail = _make_task_detail(routing_reason="😀" * 1800)
+        raw_emoji = telegram._render_task_body(emoji_only_detail)
+        self.assertLessEqual(len(raw_emoji), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertGreater(utf16_units(raw_emoji), telegram.TELEGRAM_MESSAGE_LIMIT)
+        bounded_emoji = telegram._format_task(emoji_only_detail)
+        self.assertLessEqual(
+            utf16_units(bounded_emoji), telegram.TELEGRAM_MESSAGE_LIMIT
+        )
+        bounded_emoji.encode("utf-16-le")
+
+    def test_r7_review_bounds_utf16_and_pins_body_marker(self):
+        secret = "sk-ant-api03-FAKER7BOUNDSECRET1234567890"
+        detail = _make_task_detail(
+            required_capabilities=["cap_" + "z" * 4000],
+            last_error=f"ANTHROPIC_API_KEY={secret}",
+        )
+        self.service.find_task.return_value = _task_record(detail)
+        replies = self.run_handler(telegram.review_task, "task_1")
+        self.assertEqual(len(replies), 1)
+        reply = replies[0]
+        self.assertNotIn(secret, reply)
+        self.assertLessEqual(utf16_units(reply), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertTrue(
+            reply.endswith("\n… [truncated. More: Web /tasks/demo/task_1/live]")
+        )
+
+    def test_r8_overflow_body_with_report_and_emoji_context_md_bounded(self):
+        files = [f"src/file_{i:03d}.py" for i in range(150)]
+        detail = _make_task_detail(changed_files=files)
+        self.service.find_task.return_value = _task_record(detail)
+        self.service.get_read_only_report.return_value = ReadOnlyReport(
+            attempt=1, text="R" * 2500
+        )
+        replies = self.run_handler(telegram.status, "task_1")
+        self.assertEqual(len(replies), 1)
+        self.assertLessEqual(utf16_units(replies[0]), telegram.TELEGRAM_MESSAGE_LIMIT)
+
+        self.bot_data["current_project"] = "demo"
+        self.service.read_context.return_value = "😀" * 3500
+        ctx_replies = self.run_handler(telegram.status)
+        self.assertEqual(len(ctx_replies), 1)
+        self.assertLessEqual(
+            utf16_units(ctx_replies[0]), telegram.TELEGRAM_MESSAGE_LIMIT
+        )
+        self.assertTrue(ctx_replies[0].endswith("\n… [truncated]"))
+        ctx_replies[0].encode("utf-16-le")
+
+    def test_exact_4096_unchanged_and_4097_bounded_tier2(self):
+        base = _make_task_detail(required_capabilities=["cap"])
+        base_len = utf16_units(telegram._format_task(base))
+        pad = telegram.TELEGRAM_MESSAGE_LIMIT - base_len
+
+        exact_4096 = _make_task_detail(required_capabilities=["cap" + "a" * pad])
+        out_4096 = telegram._format_task(exact_4096)
+        self.assertEqual(utf16_units(out_4096), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertEqual(out_4096, telegram._render_task_body(exact_4096))
+        self.assertNotIn("[truncated", out_4096)
+
+        exact_4097 = _make_task_detail(required_capabilities=["cap" + "a" * (pad + 1)])
+        out_4097 = telegram._format_task(exact_4097)
+        self.assertLessEqual(utf16_units(out_4097), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertTrue(
+            out_4097.endswith("\n… [truncated. More: Web /tasks/demo/task_1/live]")
+        )
+
+    def test_exact_4096_unchanged_and_4097_bounded_tier1(self):
+        base = _make_task_detail(routing_reason="r")
+        base_len = utf16_units(telegram._format_task(base))
+        pad = telegram.TELEGRAM_MESSAGE_LIMIT - base_len
+
+        exact_4096 = _make_task_detail(routing_reason="r" + "b" * pad)
+        out_4096 = telegram._format_task(exact_4096)
+        self.assertEqual(utf16_units(out_4096), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertEqual(out_4096, telegram._render_task_body(exact_4096))
+
+        exact_4097 = _make_task_detail(routing_reason="r" + "b" * (pad + 1))
+        out_4097 = telegram._format_task(exact_4097)
+        self.assertLessEqual(utf16_units(out_4097), telegram.TELEGRAM_MESSAGE_LIMIT)
+        routing_line = next(
+            line for line in out_4097.splitlines() if line.startswith("Routing reason: ")
+        )
+        routing_val = routing_line[len("Routing reason: ") :]
+        self.assertEqual(
+            utf16_units(routing_val), telegram.TELEGRAM_STATUS_FIELD_LIMIT
+        )
+        self.assertTrue(routing_val.endswith("…"))
+
+    def test_body_marker_fallback_when_marker_itself_does_not_fit(self):
+        huge_id = "t" * 4100
+        detail = _make_task_detail(task_id=huge_id, project="demo")
+        out = telegram._format_task(detail)
+        self.assertLessEqual(utf16_units(out), telegram.TELEGRAM_MESSAGE_LIMIT)
+        self.assertTrue(out.endswith("\n… [truncated]"))
+        self.assertNotIn("More: Web", out)
+
+    def test_context_md_exact_4096_unchanged_and_4097_bounded(self):
+        self.bot_data["current_project"] = "demo"
+        prefix = "📋 CONTEXT.md (`demo`):\n\n"
+        # Use 2-unit emoji + ASCII padding to reach exact 4096 and 4097 within 3500 chars.
+        remaining = telegram.TELEGRAM_MESSAGE_LIMIT - utf16_units(prefix)
+        # 2000 emojis = 4000 UTF-16 units (2000 chars); add ASCII to hit exact 4096.
+        ascii_needed = remaining - 4000
+        self.assertGreaterEqual(ascii_needed, 0)
+
+        text_4096 = "😀" * 2000 + "a" * ascii_needed
+        self.assertLessEqual(len(text_4096), 3500)
+        self.service.read_context.return_value = text_4096
+        replies_4096 = self.run_handler(telegram.status)
+        self.assertEqual(replies_4096, [prefix + text_4096])
+        self.assertEqual(utf16_units(replies_4096[0]), telegram.TELEGRAM_MESSAGE_LIMIT)
+
+        text_4097 = text_4096 + "a"
+        self.service.read_context.return_value = text_4097
+        replies_4097 = self.run_handler(telegram.status)
+        self.assertEqual(len(replies_4097), 1)
+        self.assertLessEqual(
+            utf16_units(replies_4097[0]), telegram.TELEGRAM_MESSAGE_LIMIT
+        )
+        self.assertTrue(replies_4097[0].endswith("\n… [truncated]"))
 
 
 if __name__ == "__main__":
