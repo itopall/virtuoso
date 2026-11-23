@@ -883,6 +883,26 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             f"<p>{diff.byte_count} bytes</p><pre>{html.escape(diff.patch + suffix)}</pre></body></html>"
         )
 
+    @application.get("/workspaces/{project}/{workspace_id}/diff.json")
+    def workspace_diff_json(project: str, workspace_id: str):
+        try:
+            _require(
+                coordination, principal, Capability.WORKSPACE_DIFF, project,
+                resource_type="workspace", resource_id=workspace_id,
+            )
+            diff = coordination.inspect_workspace_diff(project, workspace_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, WorkspaceError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return {
+            "workspace_id": diff.workspace_id,
+            "patch": diff.patch,
+            "changed_files": list(diff.changed_files),
+            "truncated": diff.truncated,
+            "byte_count": diff.byte_count,
+        }
+
     @application.post("/workspaces/{project}/{workspace_id}/snapshot")
     def snapshot_workspace(
         project: str,

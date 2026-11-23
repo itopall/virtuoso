@@ -1,9 +1,7 @@
 """HTTP and Unix Domain Socket (UDS) API Client for Virtuoso Desktop."""
 
-import html
 import http.client
 import json
-import re
 import socket
 import urllib.parse
 from typing import Any, Dict, List, Optional
@@ -196,15 +194,13 @@ class DesktopApiClient:
         return []
 
     def get_workspace_diff(self, project: str, workspace_id: str) -> str:
-        """Fetch unified git diff for a workspace."""
-        res = self.request("GET", f"/workspaces/{project}/{workspace_id}/diff")
-        if isinstance(res, str):
-            match = re.search(r"<pre>(.*?)</pre>", res, re.DOTALL)
-            if match:
-                return html.unescape(match.group(1))
-            return res
-        elif isinstance(res, dict):
-            return str(res.get("patch") or res.get("diff") or "")
+        """Fetch unified git diff for a workspace via the structured JSON endpoint."""
+        res = self.request("GET", f"/workspaces/{project}/{workspace_id}/diff.json")
+        if isinstance(res, dict):
+            patch = str(res.get("patch") or "")
+            if res.get("truncated"):
+                return f"{patch}\n\n[DIFF TRUNCATED]"
+            return patch
         return str(res)
 
     def get_project_prs_and_reviews(

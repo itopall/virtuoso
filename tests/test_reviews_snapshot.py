@@ -9,9 +9,16 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from fastapi.testclient import TestClient
+
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
-from virtuoso.core.authorization import AuthorizationService, Principal
+from virtuoso.core.authorization import (
+    AuthorizationService,
+    Capability,
+    Principal,
+    StaticAuthorizationPolicy,
+)
 from virtuoso.core.models import ExecutionResult, ReviewStatus, TaskStatus
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
@@ -562,6 +569,65 @@ class ReviewSnapshotTests(unittest.TestCase):
         )
         asyncio.run(telegram_review(unauthorized, context))
         self.assertEqual(len(replies), count)
+
+    def test_workspace_diff_json_contract_html_compat_truncation_and_authz(self):
+        _, detail = self.execute()
+        workspace = detail.workspaces[0]
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        app = create_app(settings=settings, service=self.service)
+        client = TestClient(app)
+
+        # 1. JSON endpoint returns canonical WorkspaceDiff schema
+        res_json = client.get(f"/workspaces/demo/{workspace.workspace_id}/diff.json")
+        self.assertEqual(res_json.status_code, 200, res_json.text)
+        payload = res_json.json()
+        self.assertEqual(payload["workspace_id"], workspace.workspace_id)
+        self.assertEqual(payload["changed_files"], ["attempt-1.txt"])
+        self.assertFalse(payload["truncated"])
+        self.assertGreater(payload["byte_count"], 0)
+        self.assertIn("attempt-1.txt", payload["patch"])
+
+        # 2. Existing HTML /diff route stays backward compatible
+        res_html = client.get(f"/workspaces/demo/{workspace.workspace_id}/diff")
+        self.assertEqual(res_html.status_code, 200)
+        self.assertIn("text/html", res_html.headers.get("content-type", ""))
+        self.assertTrue(res_html.text.startswith("<!doctype html>"))
+        self.assertIn("<pre>", res_html.text)
+
+        # 3. Truncation posture matches HTML /diff identically
+        orig_limit = self.service.max_diff_bytes
+        self.service.max_diff_bytes = 16
+        try:
+            res_trunc_json = client.get(f"/workspaces/demo/{workspace.workspace_id}/diff.json")
+            res_trunc_html = client.get(f"/workspaces/demo/{workspace.workspace_id}/diff")
+        finally:
+            self.service.max_diff_bytes = orig_limit
+        self.assertEqual(res_trunc_json.status_code, 200)
+        trunc_payload = res_trunc_json.json()
+        self.assertTrue(trunc_payload["truncated"])
+        self.assertIn("[DIFF TRUNCATED]", res_trunc_html.text)
+
+        # 4. Authorization enforces Capability.WORKSPACE_DIFF (403 when denied)
+        base_policy = bootstrap_authorization_policy(web_principal_id="operator:local")
+        denied_policy = StaticAuthorizationPolicy(
+            schema_version=base_policy.schema_version,
+            roles={
+                name: caps - {Capability.WORKSPACE_DIFF}
+                for name, caps in base_policy.roles.items()
+            },
+            grants=base_policy.grants,
+            policy_id="no-workspace-diff",
+        )
+        self.service.authorization = AuthorizationService(denied_policy)
+        denied_app = create_app(settings=settings, service=self.service)
+        denied_client = TestClient(denied_app)
+        res_denied = denied_client.get(f"/workspaces/demo/{workspace.workspace_id}/diff.json")
+        self.assertEqual(res_denied.status_code, 403, res_denied.text)
 
 
 if __name__ == "__main__":
