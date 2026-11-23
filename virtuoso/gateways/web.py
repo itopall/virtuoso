@@ -20,7 +20,10 @@ from virtuoso.configuration import Settings
 from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
 from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace_mutation
 from virtuoso.core.models import TaskStatus
-from virtuoso.core.read_only_report import ReadOnlyReport
+from virtuoso.core.read_only_report import (
+    PUBLISH_NOT_APPLICABLE_READ_ONLY,
+    ReadOnlyReport,
+)
 from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.task_redaction import redact_task_fields, redact_workspace_fields
 from virtuoso.core.plan_service import InvalidPlanTransition
@@ -2684,10 +2687,15 @@ def _task_row(task, permissions=None):
                 f'value="{html.escape(str((fresh_advisory or {}).get("summary") or ""))}">'
                 f'<button type="submit">{action.title()}</button></form>'
             )
+    publish_na = (
+        not publish
+        and task.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+    )
     if (
         review.get("status") == "accepted"
         # A cancelled proposal is terminal; the service accepts a new one.
         and (not publish or publish.get("status") == "cancelled")
+        and not publish_na
         and _has(permissions, Capability.PUBLISH_PROPOSE)
     ):
         buttons += (
@@ -2739,6 +2747,25 @@ def _task_row(task, permissions=None):
             f'{_BROWSER_FORM_FIELD}'
             '<button type="submit">Cancel Publish</button></form>'
         )
+    if publish_na:
+        publish_cell = (
+            f"<td>{html.escape(str(review.get('status') or 'not reviewed'))} · "
+            "publish not applicable (read-only task, nothing to publish)</td>"
+        )
+    else:
+        publish_cell = (
+            f"<td>{html.escape(str(review.get('status') or 'not reviewed'))} · publish "
+            f"{html.escape(str(publish.get('status') or 'not proposed'))}"
+            f"<br><code>{html.escape(str(publish.get('target_branch') or '-'))}</code> "
+            f"expected <code>{html.escape(str(publish.get('expected_target_head') or '-')[:12])}</code> "
+            f"merge <code>{html.escape(str(publish.get('merge_commit') or '-')[:12])}</code>"
+            f"<br>integration validation "
+            f"<code>{html.escape(str(publish.get('integration_validation_id') or '-'))}</code>"
+            f"<br>{html.escape(publish_summary)}"
+            f"<br>{html.escape(', '.join(str(item) for item in conflicts)[:500])} "
+            f"{html.escape(str(publish.get('failure_reason') or ''))}"
+            f"{_publish_stages(publish) if publish else ''}</td>"
+        )
     return (
         f'<tr id="task-{task_id}"><td><a href="/tasks/{project}/{task_id}"><code>{task_id}</code></a>'
         f'<br><a href="/tasks/{project}/{task_id}/live">Live view</a></td>'
@@ -2753,17 +2780,7 @@ def _task_row(task, permissions=None):
         f"<td>{html.escape(str(validation.get('status') or '-'))}<br>"
         f"<small>{html.escape(str(validation.get('summary') or '-'))}<br>"
         f"{html.escape(validation_checks)}</small></td>"
-        f"<td>{html.escape(str(review.get('status') or 'not reviewed'))} · publish "
-        f"{html.escape(str(publish.get('status') or 'not proposed'))}"
-        f"<br><code>{html.escape(str(publish.get('target_branch') or '-'))}</code> "
-        f"expected <code>{html.escape(str(publish.get('expected_target_head') or '-')[:12])}</code> "
-        f"merge <code>{html.escape(str(publish.get('merge_commit') or '-')[:12])}</code>"
-        f"<br>integration validation "
-        f"<code>{html.escape(str(publish.get('integration_validation_id') or '-'))}</code>"
-        f"<br>{html.escape(publish_summary)}"
-        f"<br>{html.escape(', '.join(str(item) for item in conflicts)[:500])} "
-        f"{html.escape(str(publish.get('failure_reason') or ''))}"
-        f"{_publish_stages(publish) if publish else ''}</td>"
+        f"{publish_cell}"
         f"<td><code>{html.escape(str(workspace.get('snapshot_commit') or '-')[:12])}</code>"
         f"<br><small>{html.escape(product_summary)}<br>"
         f"{html.escape(', '.join(str(item) for item in product_files) or '-')}<br>"
@@ -2889,7 +2906,16 @@ def _task_live_page(
             ("Validation", f"{_live_value(validation.get('status'))}<br><small>{_live_value(validation.get('summary'), 300)} · {html.escape(checks[:500])}</small>"),
             ("Review", f"{_live_value(review.get('status') or 'not reviewed')}<br><small>{_live_value(review.get('reason'), 300)}</small>"),
             ("Snapshot", f"<code>{_live_value(workspace.get('snapshot_commit'))}</code><br><small>{len(changed)} files · +{int(workspace.get('insertions') or 0)} -{int(workspace.get('deletions') or 0)} · {html.escape(', '.join(str(item) for item in changed)[:500] or '-')}</small>"),
-            ("Publish", _publish_stages(publish) if publish else "not proposed"),
+            (
+                "Publish",
+                _publish_stages(publish)
+                if publish
+                else (
+                    "not applicable (read-only task, nothing to publish)"
+                    if task.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+                    else "not proposed"
+                ),
+            ),
         )
     )
     if events is None:

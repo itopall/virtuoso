@@ -1,22 +1,27 @@
 """Issue #67: accepted read-only no-change tasks must not propose publish or fail preflight."""
 
+import asyncio
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.configuration import Settings
-from virtuoso.core.authorization import Principal
+from virtuoso.core.authorization import Capability, Principal
 from virtuoso.core.models import ExecutionResult, PublishStatus
 from virtuoso.core.read_only_report import PUBLISH_NOT_APPLICABLE_READ_ONLY
 from virtuoso.core.task_service import CoordinationService
 from virtuoso.core.validation import ValidationPipeline, ValidationProfile
+from virtuoso.gateways import telegram
+from virtuoso.gateways.web import _task_row
 from virtuoso.storage.filesystem import atomic_write_json
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import InvalidPublishTransition, PublishStore
@@ -430,3 +435,107 @@ class ReadOnlyPublishCoreTests(ReadOnlyPublishFixture):
         records, issues = PublishStore(self.project).scan(task_id)
         self.assertEqual(records, [])
         self.assertEqual(issues, [])
+
+
+class ReadOnlyPublishSurfaceTests(ReadOnlyPublishFixture):
+    """Exact-text surface tests for Web and Telegram (#67)."""
+
+    OPERATOR = 4242
+
+    def _web_client(self) -> TestClient:
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        return TestClient(create_app(settings=settings, service=self.service))
+
+    def _telegram(self, handler, *args) -> list[str]:
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=self.OPERATOR), message=message
+        )
+        context = SimpleNamespace(
+            args=list(args),
+            application=SimpleNamespace(
+                bot_data={
+                    "settings": SimpleNamespace(
+                        allowed_user_id=self.OPERATOR, telegram_default_agent=None
+                    ),
+                    "coordination": self.service,
+                }
+            ),
+        )
+        with mock.patch.object(telegram, "_principal", return_value=self.principal):
+            asyncio.run(handler(update, context))
+        return [call.args[0] for call in message.reply_text.await_args_list]
+
+    def test_web_dashboard_row_and_live_view_surface_exact_read_only_text(self):
+        task_id = self.run_and_review(read_only=True, decision="accepted")
+        payload = self.service.get_task("demo", task_id).to_dict()
+
+        row = _task_row(
+            payload,
+            permissions={
+                Capability.PUBLISH_PROPOSE,
+                Capability.PUBLISH_PREFLIGHT,
+                Capability.PUBLISH_EXECUTE,
+                Capability.PUBLISH_CANCEL,
+            },
+        )
+        expected_cell = (
+            "<td>accepted · publish not applicable "
+            "(read-only task, nothing to publish)</td>"
+        )
+        self.assertIn(expected_cell, row)
+        self.assertNotIn("Create Publish Proposal", row)
+        self.assertNotIn("not proposed", row)
+        self.assertNotIn("failed", row.lower())
+
+        client = self._web_client()
+        live_page = client.get(f"/tasks/demo/{task_id}/live").text
+        self.assertIn(
+            "<tr><th>Publish</th><td>not applicable (read-only task, nothing to publish)</td></tr>",
+            live_page,
+        )
+        self.assertNotIn("<tr><th>Publish</th><td>not proposed</td></tr>", live_page)
+        self.assertNotIn("publish_no_changes", live_page)
+
+    def test_telegram_status_and_publishstatus_surface_exact_read_only_text(self):
+        task_id = self.run_and_review(read_only=True, decision="accepted")
+
+        status_replies = self._telegram(telegram.status, task_id)
+        self.assertEqual(len(status_replies), 1)
+        status_lines = status_replies[0].splitlines()
+        self.assertIn("Publish-ready: no", status_lines)
+        self.assertIn(
+            "Publish: not applicable (read-only task, nothing to publish)",
+            status_lines,
+        )
+        self.assertFalse(any("not proposed" in line for line in status_lines))
+        self.assertFalse(any("publish_no_changes" in line for line in status_lines))
+
+        publish_replies = self._telegram(telegram.publish_status, task_id)
+        self.assertEqual(
+            publish_replies,
+            [
+                "Publish: publish_not_applicable_read_only\n"
+                "Note: read-only task, nothing to publish"
+            ],
+        )
+
+    def test_mutating_task_surfaces_remain_unchanged(self):
+        task_id = self.run_and_review(read_only=False, decision="accepted")
+        payload = self.service.get_task("demo", task_id).to_dict()
+
+        row = _task_row(payload, permissions={Capability.PUBLISH_PROPOSE})
+        self.assertIn("Create Publish Proposal", row)
+        self.assertIn("not proposed", row)
+        self.assertNotIn("not applicable (read-only task, nothing to publish)", row)
+
+        status_replies = self._telegram(telegram.status, task_id)
+        self.assertIn("Publish: not proposed → -", status_replies[0].splitlines())
+
+        publish_replies = self._telegram(telegram.publish_status, task_id)
+        self.assertIn("Publish: not proposed", publish_replies[0].splitlines())

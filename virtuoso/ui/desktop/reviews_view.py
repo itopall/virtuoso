@@ -1170,7 +1170,10 @@ class ReviewsView(QWidget):
         self.current_project = project
 
         is_review_pending = status == "review_pending" or status.endswith(".review_pending")
-        self.set_review_actions_enabled(is_review_pending, task_id)
+        publish_na = task_detail.get("publish_status") == "publish_not_applicable_read_only"
+        self.set_review_actions_enabled(
+            is_review_pending, task_id, publish_not_applicable=publish_na
+        )
 
         # Update studio panel
         self.studio_panel.set_data(task_detail, raw_patch)
@@ -1179,12 +1182,23 @@ class ReviewsView(QWidget):
         if hasattr(self.pr_panel, "filter_by_task"):
             self.pr_panel.filter_by_task(task_id)
 
-    def set_review_actions_enabled(self, is_review_pending: bool, task_id: Optional[str] = None) -> None:
+    def set_review_actions_enabled(
+        self,
+        is_review_pending: bool,
+        task_id: Optional[str] = None,
+        *,
+        publish_not_applicable: bool = False,
+    ) -> None:
         """Enable or disable canonical review decision buttons."""
         self.btn_accept.setEnabled(is_review_pending)
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
-        self.btn_publish.setEnabled(bool(task_id and task_id != "-"))
+        if publish_not_applicable:
+            self.btn_publish.setEnabled(False)
+            self.btn_publish.setToolTip("Read-only task: nothing to publish")
+        else:
+            self.btn_publish.setEnabled(bool(task_id and task_id != "-"))
+            self.btn_publish.setToolTip("")
         if task_id and task_id != "-":
             status_text = "REVIEW_PENDING (Onay Bekliyor)" if is_review_pending else "Tamamlandı / İncelendi"
             self.lbl_review_info.setText(f"Görev: <b>{task_id}</b> ({status_text})")

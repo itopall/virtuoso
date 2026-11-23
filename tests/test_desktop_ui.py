@@ -14,7 +14,7 @@ env_guards.require_pyside6_module()
 
 from PySide6.QtWidgets import QApplication
 
-from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import PublishDialog, ReworkDialog
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 
@@ -313,6 +313,74 @@ class TestDesktopUI(unittest.TestCase):
             if hasattr(window, "thread_pool") and window.thread_pool:
                 window.thread_pool.waitForDone(1000)
             self.app.processEvents()
+
+    def test_read_only_publish_not_applicable_disables_publish_buttons_with_exact_tooltip(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            read_only_detail = {
+                "id": "task_ro",
+                "project": "inventory-proj",
+                "status": "succeeded",
+                "agent": "codex",
+                "attempt": 1,
+                "created_at": "2026-11-23T12:00:00Z",
+                "publish": None,
+                "publish_status": "publish_not_applicable_read_only",
+                "publish_proposal_available": False,
+                "publish_ready": False,
+            }
+            window._handle_task_detail_loaded(
+                (read_only_detail, {"content": ""}, "inventory-proj", "task_ro", window._task_request_id, "")
+            )
+            self.assertFalse(window.btn_publish.isEnabled())
+            self.assertEqual(window.btn_publish.toolTip(), "Read-only task: nothing to publish")
+            self.assertFalse(window.reviews_view.btn_publish.isEnabled())
+            self.assertEqual(
+                window.reviews_view.btn_publish.toolTip(),
+                "Read-only task: nothing to publish",
+            )
+
+            mutating_detail = {
+                "id": "task_mut",
+                "project": "inventory-proj",
+                "status": "succeeded",
+                "agent": "codex",
+                "attempt": 1,
+                "created_at": "2026-11-23T12:05:00Z",
+                "publish": None,
+                "publish_status": None,
+                "publish_proposal_available": True,
+                "publish_ready": False,
+            }
+            window._handle_task_detail_loaded(
+                (mutating_detail, {"content": ""}, "inventory-proj", "task_mut", window._task_request_id, "")
+            )
+            self.assertTrue(window.btn_publish.isEnabled())
+            self.assertEqual(window.btn_publish.toolTip(), "Yayınlama (publish) penceresini aç")
+            self.assertTrue(window.reviews_view.btn_publish.isEnabled())
+            self.assertEqual(window.reviews_view.btn_publish.toolTip(), "")
+        finally:
+            window.close()
+            if hasattr(window, "thread_pool") and window.thread_pool:
+                window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical")
+    def test_publish_dialog_handles_409_read_only_api_error_cleanly(self, mock_critical):
+        self.mock_client.create_publish_proposal.side_effect = ApiError(
+            409, "publish_not_applicable_read_only", {"detail": "publish_not_applicable_read_only"}
+        )
+
+        dialog = PublishDialog(self.mock_client, "inventory-proj", "task_ro")
+        dialog.confirm_checkbox.setChecked(True)
+        dialog._run_preflight()
+
+        self.assertIsNone(dialog.publish_id)
+        self.assertFalse(dialog.preflight_passed)
+        self.assertFalse(dialog.publish_btn.isEnabled())
+        self.assertIn("publish_not_applicable_read_only", dialog.preflight_status.toPlainText())
+        mock_critical.assert_called_once()
+        self.assertIn("publish_not_applicable_read_only", mock_critical.call_args.args[2])
 
 
 if __name__ == "__main__":
