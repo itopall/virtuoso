@@ -98,5 +98,142 @@ class AdjacentSecretGuardTests(unittest.TestCase):
                 self.assertLess(elapsed, max_seconds)
 
 
+class AdjacentSecretLeakTests(unittest.TestCase):
+    """Adjacent-secret leak regressions that fail before #80 and pass after."""
+
+    def test_bearer_adjacent_secrets_are_redacted(self) -> None:
+        secret = "Zq7Xw9LmPk2Rt"
+        cases = (
+            (f"xBearer {secret}", "xBearer [REDACTED]"),
+            (f"1Bearer {secret}", "1Bearer [REDACTED]"),
+            (f"_Bearer {secret}", "_Bearer [REDACTED]"),
+            (f"xBEARER {secret}", "xBEARER [REDACTED]"),
+            (f"1bearer {secret}", "1bearer [REDACTED]"),
+            (f"_bearer {secret}", "_bearer [REDACTED]"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                out = redact(value)
+                self.assertNotIn(secret, out)
+                self.assertEqual(out, expected)
+
+    def test_authorization_header_adjacent_secrets_are_redacted(self) -> None:
+        cases = (
+            (
+                "xAuthorization: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                "xAuthorization: Basic [REDACTED]",
+            ),
+            (
+                "xAuthorization: rawvalue",
+                "rawvalue",
+                "xAuthorization: [REDACTED]",
+            ),
+            (
+                "1Authorization: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                "1Authorization: Basic [REDACTED]",
+            ),
+            (
+                "_authorization: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                "_authorization: Basic [REDACTED]",
+            ),
+            (
+                "xAUTHORIZATION: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                "xAUTHORIZATION: Basic [REDACTED]",
+            ),
+            (
+                "1authorization=Token secret123",
+                "secret123",
+                "1authorization=Token [REDACTED]",
+            ),
+            (
+                "xProxy-Authorization: Digest abcdef1234",
+                "abcdef1234",
+                "xProxy-Authorization: Digest [REDACTED]",
+            ),
+            (
+                "xPROXY-AUTHORIZATION: Negotiate YIIF",
+                "YIIF",
+                "xPROXY-AUTHORIZATION: Negotiate [REDACTED]",
+            ),
+        )
+        for value, secret, expected in cases:
+            with self.subTest(value=value):
+                out = redact(value)
+                self.assertNotIn(secret, out)
+                self.assertEqual(out, expected)
+
+    def test_known_token_adjacent_secrets_are_redacted(self) -> None:
+        cases = (
+            (
+                "xghp_A1b2C3d4E5f6G7h8I9j0K1L2",
+                "A1b2C3d4E5f6G7h8I9j0K1L2",
+                "x[REDACTED]",
+            ),
+            (
+                "ghp_A1b2C3d4E5f6G7h8I9j0K1L2x_",
+                "A1b2C3d4E5f6G7h8I9j0K1L2x",
+                "[REDACTED]_",
+            ),
+            (
+                "ghp_A1b2C3d4E5f6G7h8I9j0K1L2_",
+                "A1b2C3d4E5f6G7h8I9j0K1L2",
+                "[REDACTED]_",
+            ),
+            (
+                "1gho_A1b2C3d4E5f6G7h8I9j0K1L2",
+                "A1b2C3d4E5f6G7h8I9j0K1L2",
+                "1[REDACTED]",
+            ),
+            (
+                "xgithub_pat_A1b2C3d4E5f6G7h8I9j0K1L2",
+                "A1b2C3d4E5f6G7h8I9j0K1L2",
+                "x[REDACTED]",
+            ),
+            (
+                "github_pat_A1b2C3d4E5f6G7h8I9j0K1L2ş",
+                "A1b2C3d4E5f6G7h8I9j0K1L2",
+                "[REDACTED]ş",
+            ),
+            (
+                "1sk-proj-abcdefghijklmnop1234",
+                "abcdefghijklmnop1234",
+                "1[REDACTED]",
+            ),
+            (
+                "_sk-proj-abcdefghijklmnop1234",
+                "abcdefghijklmnop1234",
+                "_[REDACTED]",
+            ),
+            (
+                "sk-proj-abcdefghijklmnop1234ş",
+                "abcdefghijklmnop1234",
+                "[REDACTED]ş",
+            ),
+        )
+        for value, secret, expected in cases:
+            with self.subTest(value=value):
+                out = redact(value)
+                self.assertNotIn(secret, out)
+                self.assertEqual(out, expected)
+
+    def test_telegram_bot_token_adjacent_secrets_are_redacted(self) -> None:
+        secret = "A" * 35
+        bot = f"123456789:{secret}"
+        cases = (
+            (f"abc{bot}", "abc[REDACTED]"),
+            (f"BOT{bot}", "BOT[REDACTED]"),
+            (f"tg_{bot}", "tg_[REDACTED]"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                out = redact(value)
+                self.assertNotIn(secret, out)
+                self.assertEqual(out, expected)
+
+
 if __name__ == "__main__":
     unittest.main()
