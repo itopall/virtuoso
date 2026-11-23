@@ -1938,7 +1938,13 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_accept.setEnabled(is_review_pending)
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
-        self.btn_publish.setEnabled(True)
+        publish_na = detail.get("publish_status") == "publish_not_applicable_read_only"
+        self.btn_publish.setEnabled(not publish_na)
+        self.btn_publish.setToolTip(
+            "Read-only task: nothing to publish"
+            if publish_na
+            else "Yayınlama (publish) penceresini aç"
+        )
         self.reviews_view.load_task_review(detail, diff_text)
         if hasattr(self, "execution_view"):
             self.execution_view.load_task(detail, logs, project, task_id)

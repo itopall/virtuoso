@@ -19,8 +19,10 @@ from virtuoso.agents.capabilities import (
 )
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.read_only_report import (
+    PUBLISH_NOT_APPLICABLE_READ_ONLY,
     ReadOnlyReport,
     build_read_only_report,
+    is_read_only_no_changes,
     read_only_report_attempt,
 )
 from virtuoso.agents.roles import parse_agent_roles
@@ -308,6 +310,8 @@ class TaskDetails:
     delegations: list = field(default_factory=list)
     continuations: list = field(default_factory=list)
     delegation_issues: list = field(default_factory=list)
+    run_issues: list = field(default_factory=list)
+    requirement_issues: list = field(default_factory=list)
 
     def to_dict(self):
         payload = self.state.to_dict()
@@ -373,6 +377,40 @@ class TaskDetails:
                 suggestion.status.value if item["fresh"] else "stale"
             )
             advisory_views.append(item)
+        review_workspace = (
+            next(
+                (
+                    item
+                    for item in self.workspaces
+                    if item.workspace_id == latest_review.workspace_id
+                ),
+                None,
+            )
+            if latest_review is not None
+            else None
+        )
+        read_only_publish_na = bool(
+            latest_publish is None
+            and latest_review is not None
+            and latest_review.status == ReviewStatus.ACCEPTED
+            and is_read_only_no_changes(
+                self.state,
+                self.runs,
+                self.requirement_resolutions,
+                review_workspace,
+                run_issues=self.run_issues,
+                requirement_issues=self.requirement_issues,
+            )
+        )
+        publish_status = (
+            latest_publish.status.value
+            if latest_publish is not None
+            else (
+                PUBLISH_NOT_APPLICABLE_READ_ONLY
+                if read_only_publish_na
+                else None
+            )
+        )
         payload.update(
             {
                 "requested_agent": self.state.requested_agent,
@@ -435,10 +473,12 @@ class TaskDetails:
                 "reviews": [item.to_dict() for item in self.reviews],
                 "publish": latest_publish.to_dict() if latest_publish else None,
                 "publishes": [item.to_dict() for item in self.publishes],
+                "publish_status": publish_status,
                 "publish_proposal_available": bool(
                     latest_review
                     and latest_review.status == ReviewStatus.ACCEPTED
                     and latest_review.snapshot_commit
+                    and publish_status != PUBLISH_NOT_APPLICABLE_READ_ONLY
                 ),
                 "publish_ready": bool(
                     latest_publish
@@ -1795,6 +1835,8 @@ class CoordinationService:
             delegation_details["delegations"],
             delegation_details["continuations"],
             delegation_details["issues"],
+            run_issues=issues,
+            requirement_issues=requirement_issues,
         )
 
     def _record_advisory_link_issues(

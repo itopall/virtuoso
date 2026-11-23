@@ -10,6 +10,7 @@ from virtuoso.storage.audit import AuditLogger
 from virtuoso.storage.outbox import OutboxRecord, OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import InvalidPublishTransition, PublishStore
+from virtuoso.storage.requirement_store import RequirementStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.validation_store import ValidationStore
@@ -37,6 +38,10 @@ from .authorization import (
 from .models import Event
 from .models import PublishRecord, PublishStatus, ReviewStatus
 from .outbox import EventOutboxReconciler
+from .read_only_report import (
+    PUBLISH_NOT_APPLICABLE_READ_ONLY,
+    is_read_only_no_changes,
+)
 from .validation import ValidationPipeline
 from .workspaces import TaskWorkspaceManager
 
@@ -100,7 +105,8 @@ class PublishService:
             resource_type="task",
             resource_id=task_id,
         )
-        TaskStore(project).get_task(task_id)
+        task_store = TaskStore(project)
+        task_record = task_store.get_task(task_id)
         reviews, review_issues = ReviewStore(project).scan(task_id)
         if review_issues:
             raise InvalidPublishTransition("Publish review history is corrupt")
@@ -113,6 +119,17 @@ class PublishService:
         workspace = WorkspaceStore(project).get(task_id, review.workspace_id)
         if workspace.snapshot_commit != review.snapshot_commit:
             raise InvalidPublishTransition("publish_snapshot_mismatch")
+        run_records, run_issues = task_store.scan_runs(task_id)
+        resolutions, requirement_issues = RequirementStore(project).scan(task_id)
+        if is_read_only_no_changes(
+            task_record.state,
+            [item.state for item in run_records],
+            resolutions,
+            workspace,
+            run_issues=run_issues,
+            requirement_issues=requirement_issues,
+        ):
+            raise InvalidPublishTransition(PUBLISH_NOT_APPLICABLE_READ_ONLY)
         validation_id = review.validation_id or workspace.validation_id
         if not validation_id:
             raise InvalidPublishTransition("publish_validation_missing")

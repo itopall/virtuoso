@@ -23,7 +23,12 @@ from virtuoso.core.authorization import (
     Capability,
     Principal,
 )
-from virtuoso.core.read_only_report import ReadOnlyReport, bound_utf16, utf16_units
+from virtuoso.core.read_only_report import (
+    PUBLISH_NOT_APPLICABLE_READ_ONLY,
+    ReadOnlyReport,
+    bound_utf16,
+    utf16_units,
+)
 from virtuoso.core.task_redaction import redact_task_text
 from virtuoso.core.task_service import CoordinationService, generate_project_slug
 from virtuoso.core.workspaces import WorkspaceError
@@ -371,6 +376,15 @@ async def publish_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _message(update).reply_text("❌ Task bulunamadı.")
         return
     publish = detail.get("publish") or {}
+    if (
+        not publish
+        and detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+    ):
+        await _message(update).reply_text(
+            f"Publish: {PUBLISH_NOT_APPLICABLE_READ_ONLY}\n"
+            "Note: read-only task, nothing to publish"
+        )
+        return
     preflight = publish.get("preflight_result") or {}
     conflicts = preflight.get("conflicted_files") or []
     await _message(update).reply_text(
@@ -947,6 +961,15 @@ def _render_task_body(task, *, field_limit: Optional[int] = None) -> str:
         )
         last_error = _truncate_field_utf16(last_error, field_limit)
 
+    publish_line = (
+        "Publish: not applicable (read-only task, nothing to publish)\n"
+        if not publish
+        and task.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+        else (
+            f"Publish: {publish.get('status') or 'not proposed'} → "
+            f"{publish.get('target_branch') or '-'}\n"
+        )
+    )
     return (
         f"Task: {task['id']}\n"
         f"Project: {task['project']}\n"
@@ -994,8 +1017,7 @@ def _render_task_body(task, *, field_limit: Optional[int] = None) -> str:
         f"Delegations: {int(task.get('delegation_proposal_count') or 0)} · active specialists: "
         f"{int(task.get('active_specialist_count') or 0)}\n"
         f"Publish-ready: {'yes' if task.get('publish_ready') else 'no'}\n"
-        f"Publish: {publish.get('status') or 'not proposed'} → "
-        f"{publish.get('target_branch') or '-'}\n"
+        f"{publish_line}"
         f"Last error: {last_error}"
     )
 
