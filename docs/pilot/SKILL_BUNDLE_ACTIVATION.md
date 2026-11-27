@@ -56,10 +56,17 @@ prints the bundle id (64 hex characters).
 
 ## 2. Write the skill configuration (changes state)
 
-Start from `config/skills.example.json`, keep only Codex-supported routes,
-and place it outside the repository, owned by the service user, mode `0600`,
-in a directory others cannot write, for example
-`~/.config/virtuoso/skills.json`:
+Do **not** copy `config/skills.example.json` as it is: it also routes
+`architecture.analyze`, which Codex does not support. In Codex-only mode a
+route may name only a capability Codex supports (list above). Never route
+`architecture.analyze` or `research.perform`: Claude refuses the skill run
+and Codex cannot take the task, so every such task fails. Nothing checks
+this for you (no preflight rule); review the routes against
+`config/agents.json` before activation.
+
+Write the configuration outside the repository, owned by the service user,
+mode `0600`, in a directory others cannot write, for example
+`~/.config/virtuoso/skills.json`. A Codex-only example:
 
 ```json
 {
@@ -75,13 +82,15 @@ in a directory others cannot write, for example
 ```bash
 python3 scripts/skill_bundle_admin.py activate \
   --config ~/.config/virtuoso/skills.json --store "$STORE" \
-  --bundle <bundle id> --label "codex-only initial"
+  --bundle <bundle id> --label codex-only-initial
 python3 scripts/skill_bundle_admin.py status --config ~/.config/virtuoso/skills.json --store "$STORE"
 python3 scripts/skill_bundle_admin.py journal --store "$STORE"
 ```
 
 Activation verifies the bundle and rewrites the configuration atomically;
-the running service is not affected until it restarts.
+the running service is not affected until it restarts. A label is one short
+lowercase word (`[a-z0-9][a-z0-9_-]{0,39}`, no spaces); any other label is
+refused with `config_invalid`.
 
 ## 4. Preflight before the switch
 
@@ -132,7 +141,7 @@ preflight warning.
 
 | Level | When | Steps |
 |---|---|---|
-| A — previous bundle | A new bundle misbehaves | `skill_bundle_admin.py rollback --config … --store … --label "<why>"` (re-verifies the previous bundle and journals it), then restart in maintenance |
+| A — previous bundle | A new bundle misbehaves | `skill_bundle_admin.py rollback --config … --store … --label <reason>`, for example `--label bad-bundle` (re-verifies the previous bundle and journals it), then restart in maintenance |
 | B — bundle off | Any violation or doubt | Remove `VIRTUOSO_AGENT_SKILL_BUNDLE` (or set it to `off`) in `virtuoso.env`, restart in maintenance, run `pilot_preflight.py` (`skill_bundle` reports off) and confirm new runs carry no `skill_bundle` evidence |
 | C — release | Code-level problem | The release rollback in [UPDATE_ROLLBACK.md](UPDATE_ROLLBACK.md); set the bundle off first (level B) |
 
