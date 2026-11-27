@@ -62,14 +62,36 @@ Default behaviour is unchanged.
   journal does not record; the service refuses to start with a required
   bundle that fails its preflight.
 
-## Runtime compatibility (Phase 24D.2 live run, 24D.3 fixes)
+## Runtime compatibility (Phase 24D.2/24D.4 live runs, 24D.3/24D.5 fixes)
 
 - Claude Code 2.1.332 keeps skills of its built-in plugins (`cc-plugin-*`:
   `design`, `doctor`, `plugin-authoring`) available; `disableBundledSkills`
-  does not remove them. Skill runs therefore pre-approve only the routed
-  skills: `--allowedTools` carries `Skill(<name>)` per delivered skill instead
-  of a bare `Skill`, so any other skill call needs an approval nobody can give
-  in `--print` mode. The live confirmation of the denial is pending.
+  does not remove them. Pre-approving only the routed skills
+  (`Skill(<name>)` in `--allowedTools`) does **not** deny the others: the
+  24D.4 live run loaded `plugin-authoring` with no rule. The CLI's Skill
+  permission check (installed binary's strings) auto-allows a prompt skill
+  that declares nothing beyond its text; deny rules are checked before that
+  and before allow rules, so "deny all but the routed skills" cannot be
+  written as rules.
+- Claude enforcement (Phase 24D.5), evaluated in two parts:
+  - *Prevention* (known names only): `--disallowedTools` denies every name
+    in `CLAUDE_DENIED_SKILLS` that was not delivered, and the run home
+    switches off `cc-plugin-plugin-authoring@builtin` (`enabledPlugins`).
+    Security and privacy plugins (`sec-default`, `privacy`,
+    `hipaa-default`, `telemetry`) are never switched off. A skill the next
+    CLI version adds is not covered. Not verified live.
+  - *Detection*: any run whose observed use shows a call to an undelivered
+    skill (`skill_use.unexpected > 0`, Claude or Codex) is rejected: output
+    dropped, `error_type=skill_policy_violation`, which the orchestrator never
+    falls back on whatever `fallback_on` lists, and which no quota match can
+    replace.
+  - *Gate*: without a strict, verified permission policy Claude skill runs
+    stay fail-closed: `ClaudeAdapter.skill_enforcement_verified = False`
+    refuses a Claude run that would receive skills before its process starts
+    (`skill_bundle_unavailable`, reason `enforcement_unverified`). Zero-skill
+    and bundle-`off` Claude runs are unchanged. Lifting the gate needs a live
+    run showing the deny rules hold (the 24D.4 L2 scenario) and a review of
+    this ADR.
 - Codex 0.172.0 discovers the bound skills (its rendered prompt input lists
   only the routed skill; checked offline with `codex debug prompt-input` in
   the box). Its own Linux sandbox refuses to set up its helper when its home
@@ -92,8 +114,8 @@ Default behaviour is unchanged.
 | Id | Severity | State |
 |---|---|---|
 | O2 | Medium (residual) | A process with the service's own UID can change bundle files in place after verification: mode bits do not stop an owner, and binding the verified descriptor stops path swaps, not in-place writes. On this host the service and interactive agents share the operator UID. Remedy: a dedicated service user owning the store (operator read-only), or a per-run sealed copy outside agent view; both are deployment changes for a later ADR 0029/0030 revision. |
-| O5 | Closed offline | Codex lists the bound skill and reads it through its sandbox outside `/tmp`; runs under `/tmp` refuse. Live confirmation of a skill read pending. |
-| E1 | Medium | Claude built-in plugin skills stay listed; only routed skills are pre-approved. Live confirmation of the denial pending. |
+| O5 | Closed (live, 24D.5) | Codex, root under `/var/tmp`: read the delivered `SKILL.md` (exit 0, canary in its output and in the answer), `skill_use` observed via `codex-json`, no other skill read; the zero-skill run saw no skill. Runs under `/tmp` refuse. |
+| E1 | Medium, contained | Claude built-in plugin skills are reachable (24D.4 live: `plugin-authoring` loaded). Contained by the gate: Claude skill runs are refused (`enforcement_unverified`); a violation that still occurs is rejected without fallback. Prevention by deny rules and plugin switch not yet verified live. |
 | — | Low | With the bundle off, Codex still sees workspace `.agents/skills` and `.system` skills (unchanged default). |
 | D2 | Low | Build-time race between `stat` and `open` of a source file; sources are operator-controlled. |
 | D3 | Closed | Run-home skill roots are read-only tmpfs; the agent cannot add skills there. |

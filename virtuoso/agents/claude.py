@@ -5,7 +5,7 @@ import re
 from typing import List, Sequence
 
 from virtuoso.core.models import WorkspaceAccessPolicy
-from virtuoso.skill_bundle import observe_claude_stream
+from virtuoso.skill_bundle import CLAUDE_DENIED_SKILLS, observe_claude_stream
 
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -22,6 +22,13 @@ class ClaudeAdapter(BaseAgentAdapter):
     credential_kind = "claude"
     home_profile = "claude"
     skill_tool_supported = True
+    # Claude Code auto-allows a plain prompt skill with no permission rule,
+    # so --allowedTools does not keep other skills out (Phase 24D.4, L2).
+    # Deny rules for the known built-in skills and the plugin switch are
+    # prevention for known names only; a run that still calls another skill
+    # is rejected (skill_policy_violation). Until a live run proves the
+    # prevention holds, Claude skill runs stay refused (Phase 24D.5).
+    skill_enforcement_verified = False
 
     def _build_execution_command(
         self,
@@ -62,6 +69,7 @@ class ClaudeAdapter(BaseAgentAdapter):
         # is reduced to the final result text afterwards (observe_skill_use).
         output_format = "text"
         allowed = tools
+        denied: List[str] = []
         if skills_enabled:
             tools += ",Skill"
             output_format = "stream-json"
@@ -72,6 +80,9 @@ class ClaudeAdapter(BaseAgentAdapter):
             names = [name for name in skill_names if _SKILL_NAME.match(name)]
             if names:
                 allowed += "," + ",".join(f"Skill({name})" for name in names)
+            # Deny rules are checked before Claude's auto-allow: every known
+            # built-in skill that was not delivered is denied by name.
+            denied = [name for name in CLAUDE_DENIED_SKILLS if name not in names]
         return [
             executable,
             "--print",
@@ -85,6 +96,7 @@ class ClaudeAdapter(BaseAgentAdapter):
             tools,
             "--allowedTools",
             allowed,
+            *(("--disallowedTools", ",".join(f"Skill({name})" for name in denied)) if denied else ()),
             "--",
             prompt,
         ]

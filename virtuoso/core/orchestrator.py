@@ -12,6 +12,7 @@ from virtuoso.agents.capabilities import (
     requires_workspace_mutation,
 )
 from virtuoso.agents.registry import AgentRegistry
+from virtuoso.skill_bundle import SKILL_POLICY_VIOLATION
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 
@@ -412,7 +413,12 @@ class Orchestrator:
                     True, requested_agent, agent_key, result, attempts
                 )
 
-            if result.error_type in definition.fallback_on:
+            # A skill policy violation is never retried elsewhere, whatever
+            # fallback_on lists: the run broke policy, it did not fail over.
+            if (
+                result.error_type in definition.fallback_on
+                and result.error_type != SKILL_POLICY_VIOLATION
+            ):
                 for fallback_key in definition.fallback:
                     try:
                         if not self.registry.supports(

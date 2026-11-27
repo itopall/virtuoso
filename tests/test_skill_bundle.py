@@ -633,7 +633,6 @@ if "stream-json" in sys.argv:
     print(json.dumps({{"type": "system", "subtype": "init"}}))
     print(json.dumps({{"type": "assistant", "message": {{"content": [
         {{"type": "tool_use", "name": "Skill", "input": {{"skill": "diagnosing-bugs"}}}},
-        {{"type": "tool_use", "name": "Skill", "input": {{"skill": "planted-elsewhere"}}}},
         {{"type": "text", "text": "SECRET-TRANSCRIPT-TEXT"}}]}}}}))
     print(json.dumps({{"type": "result", "subtype": "success", "result": report}}))
 else:
@@ -642,8 +641,17 @@ else:
 
 
 class AdapterLayout(TempCase):
+    # The delivery mechanics are tested as if Claude's skill enforcement were
+    # verified; production Claude refuses skill runs until it is (Phase
+    # 24D.5, tests/test_skill_enforcement.py). False runs the real gate.
+    claude_enforcement_verified = True
+
     def setUp(self):
         super().setUp()
+        if self.claude_enforcement_verified:
+            patcher = mock.patch.object(ClaudeAdapter, "skill_enforcement_verified", True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.host_home = self.root / "host-home"
         self.bin = self.host_home / ".local" / "bin"
         self.bin.mkdir(parents=True)
@@ -935,7 +943,8 @@ class RealBoxSkillTests(AdapterLayout):
         # Delivery and observed use are recorded apart; the stream is not kept.
         self.assertEqual(result.box_evidence.skill_use["status"], "observed")
         self.assertEqual(result.box_evidence.skill_use["invoked"], ["diagnosing-bugs"])
-        self.assertEqual(result.box_evidence.skill_use["unexpected"], 1)
+        # An undelivered skill call is rejected (tests/test_skill_enforcement.py).
+        self.assertEqual(result.box_evidence.skill_use["unexpected"], 0)
         self.assertNotIn("SECRET-TRANSCRIPT-TEXT", json.dumps(result.to_dict()))
 
 

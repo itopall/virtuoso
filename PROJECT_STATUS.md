@@ -16,7 +16,7 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Yol haritası
 
 <!-- Planlanan somut hedefler gerekiyorsa: - [ ] Kısa hedef -->
-- [ ] ADR 0030: Skill Bundle uygulandı (varsayılan `off`; preflight, aktivasyon günlüğü/rollback ve gözlenen kullanım kaydı dahil; yalnız sentetik testler). Kabul için canlı kutulu Claude/Codex doğrulaması eksik; O2 (aynı UID ile yerinde değişiklik) için ayrı servis kullanıcısı değerlendirilmeli
+- [ ] ADR 0030: Skill Bundle uygulandı (varsayılan `off`). Codex canlı doğrulandı (Phase 24D.5: L3/L4). Claude Skill modu fail-closed (`enforcement_unverified`): paket dışı yerleşik Skill'ler engellenemediği için (24D.4 L2) ret kuralları ve eklenti kısıtı canlı doğrulanana kadar Claude Skill çalıştırmaları reddediliyor. O2 (aynı UID ile yerinde değişiklik) için ayrı servis kullanıcısı değerlendirilmeli
 - [ ] Yeni Claude Code oturumunda `CLAUDE.md` → `AGENTS.md` yüklemesinin doğrulanması
 - [x] M4: Web görev ve review formları için opt-in Post/Redirect/Get (`response_mode=html`)
 - [x] M4: Publish formlarına (proposal/preflight/authorize/publish/cancel) Post/Redirect/Get ve aşama gösterimi

@@ -27,9 +27,11 @@ from virtuoso.agent_home import AgentHomeError, RunHome, home_profile, write_hom
 from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
 from virtuoso.skill_bundle import (
+    SKILL_POLICY_VIOLATION,
     CLAUDE_SKILL_SETTINGS,
     REASON_BOX_REQUIRED,
     REASON_BOX_UNAVAILABLE,
+    REASON_ENFORCEMENT_UNVERIFIED,
     REASON_HOME_UNAVAILABLE,
     REASON_MOUNT_POINT_FAILED,
     REASON_RUNTIME_UNSUPPORTED,
@@ -71,6 +73,11 @@ class BaseAgentAdapter(ABC):
     # Whether the CLI needs a tool switched on to use delivered skills
     # (Claude's ``Skill`` tool); CLIs that read skills from their home do not.
     skill_tool_supported = False
+    # Whether this CLI is known to use only the delivered skills (no other
+    # skill reachable in a skill run). False keeps its skill runs refused
+    # before the process starts (fail closed, ADR 0030); only a live
+    # validation of the CLI's enforcement may turn it on.
+    skill_enforcement_verified = True
 
     def __init__(
         self,
@@ -461,7 +468,26 @@ class BaseAgentAdapter(ABC):
         if any(marker in combined for marker in self.quota_error_markers):
             result.success = False
             result.error_type = "quota"
+        self._reject_skill_violation(result)
         return result
+
+    @staticmethod
+    def _reject_skill_violation(result: ExecutionResult) -> None:
+        """A run that used a skill it was not given is rejected: its output
+        is dropped and it fails as ``skill_policy_violation``, a type the
+        orchestrator never falls back on (Phase 24D.5). Checked last, so no
+        other classification (quota) can replace it."""
+        evidence = result.box_evidence
+        observed = evidence.skill_use if evidence is not None else None
+        if not observed or not observed.get("unexpected"):
+            return
+        result.success = False
+        result.error_type = SKILL_POLICY_VIOLATION
+        result.stdout = ""
+        result.stderr = (
+            f"Skill policy violation: {int(observed['unexpected'])} call(s) to a skill "
+            "that was not delivered; the result was rejected"
+        )
 
     def _skill_runtime_refusal(self, run_home: RunHome) -> Optional[str]:
         """Why this CLI could not use delivered skills in ``run_home``, or
@@ -507,6 +533,11 @@ class BaseAgentAdapter(ABC):
                     (json.dumps(CLAUDE_SKILL_SETTINGS, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 ):
                     raise SkillBundleError("cannot write the run home settings", REASON_MOUNT_POINT_FAILED)
+            if delivery.skills and not self.skill_enforcement_verified:
+                raise SkillBundleError(
+                    "this CLI cannot yet be held to the delivered skills only",
+                    REASON_ENFORCEMENT_UNVERIFIED,
+                )
             if delivery.skills:
                 refusal = self._skill_runtime_refusal(run_home)
                 if refusal is not None:

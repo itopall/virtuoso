@@ -88,8 +88,12 @@ REASON_MOUNT_POINT_FAILED = "mount_point_failed"
 REASON_HOME_UNAVAILABLE = "home_unavailable"
 REASON_BOX_UNAVAILABLE = "box_unavailable"
 REASON_RUNTIME_UNSUPPORTED = "runtime_unsupported"
+REASON_ENFORCEMENT_UNVERIFIED = "enforcement_unverified"
+# Error type of a run that called a skill it was not given: rejected, and
+# never a fallback trigger whatever the agent's fallback_on lists.
+SKILL_POLICY_VIOLATION = "skill_policy_violation"
 REASON_CODES = (
-    REASON_RUNTIME_UNSUPPORTED,
+    REASON_RUNTIME_UNSUPPORTED, REASON_ENFORCEMENT_UNVERIFIED,
     REASON_CONFIG_INVALID, REASON_BUNDLE_MISSING, REASON_BUNDLE_INVALID,
     REASON_CONTENT_REJECTED, REASON_SKILL_NOT_IN_BUNDLE, REASON_PROFILE_UNSUPPORTED,
     REASON_BOX_REQUIRED, REASON_MOUNT_POINT_FAILED, REASON_HOME_UNAVAILABLE,
@@ -100,10 +104,26 @@ REASON_CODES = (
 # bundle is required: no shell from skill content, none of Claude's own
 # bundled or MCP-provided skills, so only the delivered skills exist. These
 # keys are restrictive in Claude Code: a project setting cannot loosen them.
+# Built-in plugins switched off in skill runs (Phase 24D.5): only plugins
+# that provide skills and carry no security or privacy duty. The protected
+# ones are never listed here (a test keeps the two sets apart).
+CLAUDE_DISABLED_PLUGINS = ("cc-plugin-plugin-authoring@builtin",)
+CLAUDE_PROTECTED_PLUGINS = (
+    "cc-plugin-sec-default@builtin", "cc-plugin-privacy@builtin",
+    "cc-plugin-hipaa-default@builtin", "cc-plugin-telemetry@builtin",
+)
+# Skills Claude Code 2.1.332 offers from its built-in plugins
+# (Phase 24D.2/24D.4 init lists). Claude auto-allows a prompt skill that
+# declares nothing beyond its text, with no rule, so --allowedTools alone
+# does not stop them; deny rules are checked first. The list is per CLI
+# version: an unknown skill is caught only afterwards (skill_use.unexpected).
+CLAUDE_DENIED_SKILLS = ("design", "doctor", "plugin-authoring")
+
 CLAUDE_SKILL_SETTINGS = {
     "disableSkillShellExecution": True,
     "disableBundledSkills": True,
     "disableDirectMcpSkills": True,
+    "enabledPlugins": {plugin: False for plugin in CLAUDE_DISABLED_PLUGINS},
 }
 
 # Skill directories a CLI also reads from its working directory; inside the
@@ -1100,7 +1120,7 @@ def off() -> SkillBundlePolicy:
 
 
 __all__ = [
-    "BundleManifest", "CLAUDE_SKILL_SETTINGS", "DENIED_SKILLS", "REASON_CODES", "OVERLAPPING_SKILLS", "SKILL_BUNDLE_MODES",
+    "BundleManifest", "CLAUDE_DENIED_SKILLS", "CLAUDE_DISABLED_PLUGINS", "CLAUDE_PROTECTED_PLUGINS", "CLAUDE_SKILL_SETTINGS", "DENIED_SKILLS", "REASON_CODES", "OVERLAPPING_SKILLS", "SKILL_POLICY_VIOLATION", "SKILL_BUNDLE_MODES",
     "SKILL_BUNDLE_OFF", "SKILL_BUNDLE_REQUIRED", "SKILL_TARGETS", "SkillBundleError",
     "SkillBind", "SkillBundlePolicy", "SkillConfig", "SkillDelivery", "SkillRoute",
     "WORKSPACE_SKILL_DIRS", "build_bundle", "check_skill_text",
