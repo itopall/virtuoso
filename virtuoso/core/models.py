@@ -1,5 +1,6 @@
 """Typed domain models shared across Virtuoso boundaries."""
 
+import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -740,6 +741,9 @@ class BoxEvidence:
     run_home_isolated: bool
     codex_boxed_network: Optional[bool] = None
     schema_version: int = BOX_EVIDENCE_SCHEMA_VERSION
+    # Skill bundle decision for this execution (ADR 0030); None when the
+    # skill bundle is off. Path-free: bundle id, route and skill names only.
+    skill_bundle: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if (
@@ -764,6 +768,8 @@ class BoxEvidence:
             raise ValueError(
                 "box_evidence.codex_boxed_network must be a boolean or None"
             )
+        if self.skill_bundle is not None:
+            object.__setattr__(self, "skill_bundle", _validated_skill_evidence(self.skill_bundle))
         if self.boxed:
             if self.box_runtime not in BOX_EVIDENCE_RUNTIMES:
                 raise ValueError(
@@ -792,6 +798,7 @@ class BoxEvidence:
             "box_network": self.box_network,
             "run_home_isolated": self.run_home_isolated,
             "codex_boxed_network": self.codex_boxed_network,
+            **({"skill_bundle": dict(self.skill_bundle)} if self.skill_bundle is not None else {}),
         }
 
     @classmethod
@@ -824,7 +831,47 @@ class BoxEvidence:
             run_home_isolated=payload["run_home_isolated"],
             codex_boxed_network=payload.get("codex_boxed_network"),
             schema_version=payload.get("schema_version", BOX_EVIDENCE_SCHEMA_VERSION),
+            skill_bundle=payload.get("skill_bundle"),
         )
+
+
+SKILL_EVIDENCE_FIELDS = (
+    "schema_version", "mode", "status", "bundle_id", "route", "primary", "helper",
+    "delivered", "skill_tool", "reason",
+)
+SKILL_EVIDENCE_STATUSES = ("delivered", "none_selected", "refused")
+_SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _validated_skill_evidence(value: Any) -> Dict[str, Any]:
+    """Shape check of ``box_evidence.skill_bundle``; no path can enter it."""
+    if not isinstance(value, Mapping) or set(value) != set(SKILL_EVIDENCE_FIELDS):
+        raise ValueError("box_evidence.skill_bundle has an unexpected shape")
+    if value["schema_version"] != 1 or value["mode"] != "required":
+        raise ValueError("box_evidence.skill_bundle schema_version/mode is invalid")
+    if value["status"] not in SKILL_EVIDENCE_STATUSES:
+        raise ValueError("box_evidence.skill_bundle.status is invalid")
+    bundle = value["bundle_id"]
+    if bundle is not None and (not isinstance(bundle, str) or not re.fullmatch(r"[0-9a-f]{64}", bundle)):
+        raise ValueError("box_evidence.skill_bundle.bundle_id is invalid")
+    for key in ("primary", "helper"):
+        if value[key] is not None and (not isinstance(value[key], str) or not _SKILL_NAME.match(value[key])):
+            raise ValueError(f"box_evidence.skill_bundle.{key} is invalid")
+    delivered = value["delivered"]
+    if (
+        not isinstance(delivered, list) or len(delivered) > 2
+        or any(not isinstance(item, str) or not _SKILL_NAME.match(item) for item in delivered)
+    ):
+        raise ValueError("box_evidence.skill_bundle.delivered is invalid")
+    if value["route"] is not None and (not isinstance(value["route"], str) or len(value["route"]) > 64):
+        raise ValueError("box_evidence.skill_bundle.route is invalid")
+    if not isinstance(value["skill_tool"], bool):
+        raise ValueError("box_evidence.skill_bundle.skill_tool must be a boolean")
+    if value["reason"] is not None and (not isinstance(value["reason"], str) or len(value["reason"]) > 300):
+        raise ValueError("box_evidence.skill_bundle.reason is invalid")
+    if value["status"] != "delivered" and delivered:
+        raise ValueError("box_evidence.skill_bundle delivers skills only with status delivered")
+    return {key: (list(value[key]) if key == "delivered" else value[key]) for key in SKILL_EVIDENCE_FIELDS}
 
 
 def normalize_box_evidence(

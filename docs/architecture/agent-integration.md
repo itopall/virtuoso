@@ -75,8 +75,10 @@ workflow that creates a branch or worktree (for example
 Interactive sessions use the machine's global Primary/Helper routing (at most
 one Primary and one Helper skill per complex task, zero for routine edits).
 This repository does not copy those rules, so the global source stays the
-single source of truth. Virtuoso runs have no skills today; ADR 0030 proposes
-a read-only, version-pinned skill bundle that keeps the same routing limits.
+single source of truth. Virtuoso runs receive no skills unless
+`VIRTUOSO_AGENT_SKILL_BUNDLE=required` (default `off`): ADR 0030's read-only,
+hash-verified bundle then delivers at most one Primary and one Helper skill per
+task, chosen by task capability, and zero for a task no route matches.
 
 ## Status documents
 

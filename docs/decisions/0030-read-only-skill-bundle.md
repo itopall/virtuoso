@@ -1,7 +1,34 @@
 # ADR 0030: Read-only, version-pinned skill bundle for agent runs
 
-Status: Proposed — design only, not implemented. Default behaviour is
-unchanged until a later change implements and accepts it.
+Status: Proposed — implemented behind `VIRTUOSO_AGENT_SKILL_BUNDLE=off`
+(default) in `virtuoso/skill_bundle.py`; verified with synthetic tests only
+(`tests/test_skill_bundle.py`, including a real bubblewrap box without a
+network). It moves to Accepted after one live boxed run (step 6 below).
+Default behaviour is unchanged.
+
+## Implementation notes
+
+- Builder: `build_bundle(store, {name: dir}, provenance)`; operator CLI
+  `scripts/build_skill_bundle.py`. Verifier: `verify_bundle` (descriptor
+  walk without following links; owner, no write/exec bits, exact file set,
+  per-file SHA-256, manifest hash = directory name).
+- Configuration: `VIRTUOSO_AGENT_SKILL_CONFIG` (absolute path; shape in
+  `config/skills.example.json`), store `VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT`
+  (default `<projects root>/.virtuoso/skill-bundles`). `required` needs
+  `VIRTUOSO_AGENT_BOX=required`. Routes are keyed by task capability
+  (ADR 0014/0015): the first route whose capability the task requires
+  applies; no match = zero skills.
+- Only the routed Primary/Helper directories are bound (`--ro-bind`) at
+  `.claude/skills/<name>` (Claude) or `.codex/skills/<name>` and
+  `.agents/skills/<name>` (Codex) inside the run home. `agy` has no skill
+  path and is refused when a route selects skills.
+- Evidence: `box_evidence.skill_bundle` (`status` delivered / none_selected /
+  refused, bundle id, route, primary, helper, delivered names, whether the
+  `Skill` tool was enabled). Whether the agent actually invoked a skill is
+  not observable from `claude --print --output-format text`; the record is
+  of delivery, not of use.
+- Not yet: host preflight check in `pilot_operations.py`; activation journal
+  for `active_bundle` changes (today: edit the config, restart the service).
 
 ## Context
 

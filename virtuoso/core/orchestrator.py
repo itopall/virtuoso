@@ -237,6 +237,10 @@ class Orchestrator:
             )
             if self._accepts_workspace_access(adapter):
                 execution_options["workspace_access"] = workspace_access
+            if self._accepts_option(adapter, "task_capabilities"):
+                execution_options["task_capabilities"] = tuple(
+                    str(getattr(item, "value", item)) for item in required_capabilities
+                )
             result = adapter.execute(
                 task_path, project.project_path, **execution_options
             )
@@ -609,6 +613,13 @@ class Orchestrator:
             or item.kind == inspect.Parameter.VAR_KEYWORD
             for item in parameters
         )
+
+    @staticmethod
+    def _accepts_option(adapter: Any, name: str) -> bool:
+        """Only a named parameter: a fake adapter taking ``**kwargs`` keeps
+        receiving exactly the options it did before."""
+        parameters = inspect.signature(adapter.execute).parameters.values()
+        return any(item.name == name for item in parameters)
 
     @staticmethod
     def _accepts_workspace_access(adapter: Any) -> bool:

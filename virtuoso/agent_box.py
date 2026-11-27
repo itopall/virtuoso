@@ -107,6 +107,11 @@ class BoxSpec:
     # Variables bwrap sets inside the box (--setenv) after the caller's
     # environment: the box's own Git object directory.
     box_environment: Tuple[Tuple[str, str], ...] = ()
+    # (host source, path in the box) bound read-only at a different place:
+    # skill directories of a verified bundle (virtuoso/skill_bundle.py) at
+    # the CLI's skill path. The target must lie strictly inside ``home``; the
+    # source passes the same protected/sealed checks as every other bind.
+    mapped_read_only: Tuple[Tuple[Path, Path], ...] = ()
 
 
 def host_system_layout(paths: Sequence[str] = SYSTEM_PATHS) -> Tuple[SystemEntry, ...]:
@@ -165,6 +170,39 @@ def _mounts(spec: BoxSpec) -> list:
                   key=lambda item: (len(item[1].parts), str(item[1])))
 
 
+def _mapped_mounts(spec: BoxSpec) -> list:
+    """(source, target) of every mapped read-only bind, checked: the source
+    like any other bind, the target strictly inside the box's own home and
+    not over another mapped target."""
+    if not spec.mapped_read_only:
+        return []
+    if spec.home is None:
+        raise BoxSpecError("mapped read-only binds need a home of the box's own")
+    home = _absolute(spec.home)
+    protected = [_absolute(path) for path in (*_always_protected(spec), *spec.sealed)]
+    sealed = [_absolute(path) for path in spec.sealed]
+    openings = [_absolute(path) for path in spec.openings]
+    result, targets = [], set()
+    for source, target in spec.mapped_read_only:
+        source, target = _absolute(source), _absolute(target)
+        if target == home or home not in target.parents:
+            raise BoxSpecError(f"mapped bind target {target} is not inside the box home")
+        if target in targets:
+            raise BoxSpecError(f"mapped bind target bound twice: {target}")
+        targets.add(target)
+        for guarded in protected:
+            if _within(guarded, source):
+                raise BoxSpecError(f"{source} would expose {guarded} to the box")
+        for directory in sealed:
+            if _within(source, directory) and not any(
+                _within(source, opening) and _within(opening, directory) and opening != directory
+                for opening in openings
+            ):
+                raise BoxSpecError(f"{source} is inside {directory} but in none of its openings")
+        result.append((source, target))
+    return sorted(result, key=lambda item: (len(item[1].parts), str(item[1])))
+
+
 def bwrap_argv(
     spec: BoxSpec,
     argv: Sequence[str],
@@ -220,6 +258,8 @@ def bwrap_argv(
         command += ["--setenv", name, value]
     for kind, path in _mounts(spec):
         command += ["--ro-bind" if kind == READ_ONLY else "--bind", str(path), str(path)]
+    for source, target in _mapped_mounts(spec):
+        command += ["--ro-bind", str(source), str(target)]
     home = EPHEMERAL_HOME if spec.home is None else str(_absolute(spec.home))
     workdir = str(_absolute(spec.workdir)) if spec.workdir else home
     command += ["--chdir", workdir, "--", *argv]
@@ -368,6 +408,7 @@ class AgentBoxPolicy:
         home: Optional[Path] = None,
         extra_read_only: Sequence[Path] = (),
         git_writable: bool = False,
+        mapped_read_only: Sequence[Tuple[Path, Path]] = (),
     ) -> Optional[BoxSpec]:
         """``workspace`` is bound (writable unless ``read_only``) and is the
         working directory; without one (an advisory CLI that gets all its
@@ -398,9 +439,17 @@ class AgentBoxPolicy:
             protected = (Path(self.control_socket).parent,)
         sealed = (Path(os.path.realpath(self.projects_root)),) if self.projects_root else ()
         extra = tuple(Path(os.path.realpath(path)) for path in extra_read_only)
+        # Sources resolved here; targets stay as given (the run home's own
+        # paths, created by the caller and checked against ``home``).
+        mapped = tuple(
+            (Path(os.path.realpath(source)), Path(os.path.realpath(home)) / Path(target).relative_to(home))
+            if home is not None and Path(target).is_absolute() and Path(home) in Path(target).parents
+            else (Path(os.path.realpath(source)), Path(target))
+            for source, target in mapped_read_only
+        )
         openings = (
             *workspace_binds[:1], *(() if home is None else (Path(os.path.realpath(home)),)),
-            *git.read_only, *git.writable, *extra,
+            *git.read_only, *git.writable, *extra, *(source for source, _ in mapped),
         )
         try:
             spec = BoxSpec(
@@ -415,6 +464,7 @@ class AgentBoxPolicy:
                 workdir=workspace,
                 box_dirs=git.box_dirs,
                 box_environment=git.environment,
+                mapped_read_only=mapped,
                 network=self.network,
                 protected=protected,
                 sealed=sealed,

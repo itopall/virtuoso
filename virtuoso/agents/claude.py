@@ -17,6 +17,22 @@ class ClaudeAdapter(BaseAgentAdapter):
     workspace_access_contract = "claude:sandbox+permission-mode"
     credential_kind = "claude"
     home_profile = "claude"
+    skill_tool_supported = True
+
+    def _build_execution_command(
+        self,
+        executable: str,
+        prompt: str,
+        project_path: Path,
+        workspace_access: WorkspaceAccessPolicy,
+        *,
+        boxed: bool = False,
+        skills_enabled: bool = False,
+    ) -> List[str]:
+        del boxed
+        return self.build_command(
+            executable, prompt, project_path, workspace_access, skills_enabled=skills_enabled
+        )
 
     def build_command(
         self,
@@ -24,6 +40,8 @@ class ClaudeAdapter(BaseAgentAdapter):
         prompt: str,
         project_path: Path,
         workspace_access: WorkspaceAccessPolicy,
+        *,
+        skills_enabled: bool = False,
     ) -> List[str]:
         mode = "acceptEdits" if workspace_access.mutation_required else "plan"
         tools = (
@@ -31,6 +49,10 @@ class ClaudeAdapter(BaseAgentAdapter):
             if workspace_access.mutation_required
             else "Read,Glob,Grep"
         )
+        # The Skill tool only when a verified bundle delivered skills to this
+        # run (ADR 0030); it reads them, nothing else is added.
+        if skills_enabled:
+            tools += ",Skill"
         return [
             executable,
             "--print",

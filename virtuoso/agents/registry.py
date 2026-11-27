@@ -74,6 +74,7 @@ class AgentRegistry:
         self._process_runner: Optional[ProcessRunner] = None
         self._environment_policy: Optional[AgentEnvironmentPolicy] = None
         self._box_policy = None
+        self._skill_policy = None
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
@@ -214,6 +215,24 @@ class AgentRegistry:
             raise AgentConfigError("Agent box policy must be set before adapters are created")
         self._box_policy = policy
 
+    def use_skill_policy(self, policy) -> None:
+        """Deliver skills to every configured agent under ``policy``
+        (VIRTUOSO_AGENT_SKILL_BUNDLE); must be called before any adapter is
+        created."""
+        from virtuoso.skill_bundle import SkillBundlePolicy
+
+        if not isinstance(policy, SkillBundlePolicy):
+            raise AgentConfigError("Skill bundle policy is invalid")
+        if self._adapters:
+            raise AgentConfigError("Skill bundle policy must be set before adapters are created")
+        self._skill_policy = policy
+
+    @property
+    def skill_policy(self):
+        from virtuoso.skill_bundle import off
+
+        return self._skill_policy or off()
+
     @property
     def box_policy(self):
         from virtuoso.agent_box import unboxed
@@ -235,6 +254,8 @@ class AgentRegistry:
                 options["environment_policy"] = self._environment_policy
             if self._box_policy is not None:
                 options["box_policy"] = self._box_policy
+            if self._skill_policy is not None:
+                options["skill_policy"] = self._skill_policy
             self._adapters[key] = adapter_class(
                 key=definition.key,
                 display_name=definition.display_name,

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "active_bundle": "0000000000000000000000000000000000000000000000000000000000000000",
+  "allow": [
+    "diagnosing-bugs",
+    "codebase-design",
+    "sensor-fusion",
+    "academic-experiment-design",
+    "project-evidence-management"
+  ],
+  "routes": [
+    {"capability": "code.debug", "primary": "diagnosing-bugs", "helper": null},
+    {"capability": "architecture.analyze", "primary": "codebase-design", "helper": null}
+  ]
+}

@@ -146,6 +146,22 @@ class Settings:
     # VIRTUOSO_AGENT_POLICY_BASELINE: "pilot" (default, fail-closed against
     # config/agents.pilot.example.json) or "desktop" (against config/agents.json).
     agent_policy_baseline: str = "pilot"
+    # VIRTUOSO_AGENT_SKILL_BUNDLE (ADR 0030): "off" (default) gives runs no
+    # skills; "required" delivers the routed skills of the verified active
+    # bundle read-only into the box and refuses to run otherwise.
+    agent_skill_bundle: str = "off"
+    # VIRTUOSO_AGENT_SKILL_CONFIG: absolute path of the skill configuration
+    # (see config/skills.example.json); required with agent_skill_bundle.
+    agent_skill_config: Optional[Path] = None
+    # VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT: the bundle store; defaults to
+    # <projects root>/.virtuoso/skill-bundles.
+    agent_skill_bundle_store: Optional[Path] = None
+
+    @property
+    def agent_skill_bundle_root(self) -> Path:
+        if self.agent_skill_bundle_store is not None:
+            return Path(self.agent_skill_bundle_store)
+        return Path(self.projects_root) / ".virtuoso" / "skill-bundles"
 
     @property
     def agent_run_homes_root(self) -> Optional[Path]:
@@ -326,6 +342,19 @@ class Settings:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_ENV_MODE=allowlist")
         if self.agent_box == "required" and not self.agent_run_homes:
             raise ConfigurationError("VIRTUOSO_AGENT_BOX=required needs VIRTUOSO_AGENT_RUN_HOMES=on")
+        if self.agent_skill_bundle not in {"required", "off"}:
+            raise ConfigurationError("VIRTUOSO_AGENT_SKILL_BUNDLE must be required or off")
+        if self.agent_skill_bundle == "required":
+            if self.agent_box != "required":
+                raise ConfigurationError(
+                    "VIRTUOSO_AGENT_SKILL_BUNDLE=required needs VIRTUOSO_AGENT_BOX=required"
+                )
+            if self.agent_skill_config is None or not Path(self.agent_skill_config).is_absolute():
+                raise ConfigurationError(
+                    "VIRTUOSO_AGENT_SKILL_BUNDLE=required needs an absolute VIRTUOSO_AGENT_SKILL_CONFIG"
+                )
+            if not self.agent_skill_bundle_root.is_absolute():
+                raise ConfigurationError("VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT must be absolute")
         if self.agent_policy_baseline not in {"pilot", "desktop"}:
             raise ConfigurationError(
                 "VIRTUOSO_AGENT_POLICY_BASELINE must be pilot or desktop"
@@ -502,6 +531,19 @@ class Settings:
                 values.get("VIRTUOSO_CODEX_BOXED_NETWORK", "off").strip().lower() or "off"
             ),
             agent_run_homes=_boolean(values.get("VIRTUOSO_AGENT_RUN_HOMES", "true")),
+            agent_skill_bundle=(
+                values.get("VIRTUOSO_AGENT_SKILL_BUNDLE", "off").strip().lower() or "off"
+            ),
+            agent_skill_config=(
+                Path(values["VIRTUOSO_AGENT_SKILL_CONFIG"])
+                if values.get("VIRTUOSO_AGENT_SKILL_CONFIG", "").strip()
+                else None
+            ),
+            agent_skill_bundle_store=(
+                Path(values["VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT"])
+                if values.get("VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT", "").strip()
+                else None
+            ),
             agent_policy_baseline=(
                 values.get("VIRTUOSO_AGENT_POLICY_BASELINE", "pilot").strip().lower()
                 or "pilot"

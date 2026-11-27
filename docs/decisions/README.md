@@ -36,7 +36,7 @@ older decisions.
 | [0028](0028-pilot-release-activation.md) | Pilot release activation | Activate immutable releases through an atomic pointer and exact recovery journal. | release manager, systemd, pilot operations |
 | [0029](0029-agent-box.md) | Agent execution containment (agent-box) | Run agents and tools inside a bubblewrap box with fail-closed semantics and user-mode networking. | agent-box, sandbox, bubblewrap, slirp4netns |
 
-## Proposed (not implemented)
+## Proposed (implemented behind a default-off switch, not yet accepted)
 
 | ADR | Decision | One-line outcome | Related components |
 |---|---|---|---|

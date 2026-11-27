@@ -183,7 +183,10 @@ class CodexAdapter(BaseAgentAdapter):
         workspace_access: WorkspaceAccessPolicy,
         *,
         boxed: bool = False,
+        skills_enabled: bool = False,
     ) -> List[str]:
+        # Codex reads delivered skills from its home; no switch is needed.
+        del skills_enabled
         return self.build_command(
             executable, prompt, project_path, workspace_access, boxed=boxed
         )

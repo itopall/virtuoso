@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 from .agent_box import AgentBoxPolicy
+from .skill_bundle import SkillBundlePolicy
 from .agents.environment import agent_process_runner
 from .agents.policy import (
     load_compatible_agent_registry,
@@ -212,4 +213,5 @@ def _with_agent_environment(registry, settings: Settings):
     registry.use_environment_policy(policy)
     registry.use_process_runner(agent_process_runner(policy))
     registry.use_box_policy(AgentBoxPolicy.from_settings(settings))
+    registry.use_skill_policy(SkillBundlePolicy.from_settings(settings))
     return registry
