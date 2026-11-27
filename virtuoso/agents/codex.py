@@ -1,10 +1,13 @@
 """Codex CLI adapter."""
 
+import os
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from virtuoso.core.models import WorkspaceAccessPolicy
+
+from virtuoso.skill_bundle import observe_codex_json
 
 from .base import AgentCapability, BaseAgentAdapter
 from .environment import AgentEnvironmentError
@@ -61,11 +64,13 @@ class CodexAdapter(BaseAgentAdapter):
 
         root_help = self._probe(executable, "--help")
         exec_help = self._probe(executable, "exec", "--help")
+        # With the skill bundle required, skill runs use `exec --json`.
+        json_contract = ("--json",) if self.skill_policy.required else ()
         if (
             not root_help.success
             or not exec_help.success
             or not all(token in root_help.stdout for token in self._root_help_contract)
-            or not all(token in exec_help.stdout for token in self._exec_help_contract)
+            or not all(token in exec_help.stdout for token in (*self._exec_help_contract, *json_contract))
         ):
             return self._unsupported(
                 executable, version, "Codex non-interactive sandbox contract is unsupported"
@@ -183,9 +188,17 @@ class CodexAdapter(BaseAgentAdapter):
         workspace_access: WorkspaceAccessPolicy,
         *,
         boxed: bool = False,
+        skills_enabled: bool = False,
+        skill_names: Sequence[str] = (),
     ) -> List[str]:
+        # Codex reads delivered skills from its home; no tool switch. With
+        # skills delivered it emits JSONL events so skill reads can be
+        # observed (observe_codex_json); the events are reduced to the final
+        # message afterwards.
+        del skills_enabled
         return self.build_command(
-            executable, prompt, project_path, workspace_access, boxed=boxed
+            executable, prompt, project_path, workspace_access, boxed=boxed,
+            json_events=bool(skill_names),
         )
 
     def build_command(
@@ -196,6 +209,7 @@ class CodexAdapter(BaseAgentAdapter):
         workspace_access: WorkspaceAccessPolicy,
         *,
         boxed: bool = False,
+        json_events: bool = False,
     ) -> List[str]:
         sandbox = (
             "workspace-write" if workspace_access.mutation_required else "read-only"
@@ -218,7 +232,28 @@ class CodexAdapter(BaseAgentAdapter):
                 "--ignore-user-config",
                 "--color",
                 "never",
+                *(("--json",) if json_events else ()),
                 prompt,
             ]
         )
         return argv
+
+    # Codex's own Linux sandbox refuses to set up its helper under the
+    # temporary directory (``/tmp`` in the box), and then runs no command at
+    # all: a skill it lists could never be read (Phase 24D.3, C5).
+    sandbox_unusable_roots = ("/tmp",)
+
+    def _skill_runtime_refusal(self, run_home) -> Optional[str]:
+        home = Path(os.path.realpath(run_home.path))
+        for root in self.sandbox_unusable_roots:
+            root_path = Path(root)
+            if home == root_path or root_path in home.parents:
+                return "Codex cannot run commands with its home under the temporary directory"
+        return None
+
+    def _observe_skill_use(self, result, delivered, *, skill_tool: bool):
+        if not delivered:
+            return super()._observe_skill_use(result, delivered, skill_tool=skill_tool)
+        text, observation = observe_codex_json(result.stdout or "", delivered)
+        result.stdout = text
+        return observation

@@ -33,5 +33,5 @@ Ayrıntı ve gerekçe: `docs/architecture/agent-integration.md` — sınırlarda
 - **Hafıza:** Kapalı. Bağlamı depo belgelerinden ve issue/PR kayıtlarından al. Hafıza araçlarının açılması, kullanıcının o iş için verdiği ayrı onayla olur.
 - **Cihaz erişimi:** Ajan kutusu LAN'a ve host loopback'ine erişemez. Kamera, Jetson veya başka bir cihaza bağlanan kodu kayıtlı fixture ve mock'larla geliştir ve test et; gerçek cihaz testini operatör kutu dışında yürütür.
 - **Worktree:** Virtuoso görevinde sana verilen worktree'de çalış. Dal, worktree, commit ve publish Virtuoso'nun review/publish akışına aittir.
-- **Skill yönlendirmesi:** Etkileşimli oturumlarda makinenin global Primary/Helper kuralları geçerlidir; bu depo onları kopyalamaz. Virtuoso görevlerine Skill sağlama tasarımı ADR 0030'dadır (önerildi, uygulanmadı).
+- **Skill yönlendirmesi:** Etkileşimli oturumlarda makinenin global Primary/Helper kuralları geçerlidir; bu depo onları kopyalamaz. Virtuoso görevlerine Skill yalnızca `VIRTUOSO_AGENT_SKILL_BUNDLE=required` iken, ADR 0030'daki doğrulanmış salt okunur paketten ve görev başına en fazla 1 Primary + 1 Helper olarak verilir; varsayılan `off`.
 - **Durum belgeleri:** Güncel durum `PROJECT_STATUS.md` ve GitHub issue/PR'larıdır. `PROJECT_STATE.md` 2026-09-14 tarihli tarihsel anlık görüntüdür.

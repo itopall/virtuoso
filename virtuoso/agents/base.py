@@ -1,10 +1,12 @@
 """Vendor-neutral agent adapter contract."""
 
+import json
+import os
 import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from virtuoso.core.models import (
     BOX_RUNTIME_BWRAP,
@@ -14,10 +16,36 @@ from virtuoso.core.models import (
     WorkspaceAccessPolicy,
 )
 from virtuoso.core.artifacts import ExecutionContextDelivery
-from virtuoso.agent_box import AgentBoxPolicy, AgentBoxUnavailable, box_environment, unboxed
-from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
+from virtuoso.agent_box import (
+    AgentBoxPolicy,
+    AgentBoxUnavailable,
+    MappedBind,
+    box_environment,
+    unboxed,
+)
+from virtuoso.agent_home import AgentHomeError, RunHome, home_profile, write_home_file
 from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
+from virtuoso.skill_bundle import (
+    SKILL_AGENT_REASONS,
+    SKILL_AGENT_UNVERIFIED,
+    SKILL_POLICY_VIOLATION,
+    CLAUDE_SKILL_SETTINGS,
+    REASON_BOX_REQUIRED,
+    REASON_BOX_UNAVAILABLE,
+    REASON_ENFORCEMENT_UNVERIFIED,
+    REASON_HOME_UNAVAILABLE,
+    REASON_MOUNT_POINT_FAILED,
+    REASON_RUNTIME_UNSUPPORTED,
+    SKILL_BUNDLE_REQUIRED,
+    WORKSPACE_SKILL_DIRS,
+    SkillBundleError,
+    SkillBundlePolicy,
+    SkillDelivery,
+    off as skills_off,
+    skill_evidence,
+    skill_use,
+)
 
 from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
 
@@ -44,6 +72,14 @@ class BaseAgentAdapter(ABC):
     # The CLI's home profile (virtuoso.agent_home.PROFILES): with run homes
     # enabled, each execution gets a fresh home holding only its login.
     home_profile: Optional[str] = None
+    # Whether the CLI needs a tool switched on to use delivered skills
+    # (Claude's ``Skill`` tool); CLIs that read skills from their home do not.
+    skill_tool_supported = False
+    # Whether this CLI is known to use only the delivered skills (no other
+    # skill reachable in a skill run). False keeps its skill runs refused
+    # before the process starts (fail closed, ADR 0030); only a live
+    # validation of the CLI's enforcement may turn it on.
+    skill_enforcement_verified = True
 
     def __init__(
         self,
@@ -54,6 +90,7 @@ class BaseAgentAdapter(ABC):
         process_runner: Optional[ProcessRunner] = None,
         environment_policy: Optional[AgentEnvironmentPolicy] = None,
         box_policy: Optional[AgentBoxPolicy] = None,
+        skill_policy: Optional[SkillBundlePolicy] = None,
     ) -> None:
         self.key = key
         self.display_name = display_name
@@ -69,6 +106,11 @@ class BaseAgentAdapter(ABC):
         self.environment_policy = environment_policy or AgentEnvironmentPolicy()
         # VIRTUOSO_AGENT_BOX: required runs the agent only in the box.
         self.box_policy = box_policy or unboxed()
+        # VIRTUOSO_AGENT_SKILL_BUNDLE: required delivers routed skills
+        # read-only into the box and refuses to run otherwise (ADR 0030).
+        if skill_policy is not None and not isinstance(skill_policy, SkillBundlePolicy):
+            raise TypeError("skill_policy must be a SkillBundlePolicy")
+        self.skill_policy = skill_policy or skills_off()
 
     def agent_environment(self, *, include_credentials: bool) -> Tuple[Optional[dict], bool]:
         """``(environment, inherit_environment)`` for one agent spawn.
@@ -142,6 +184,7 @@ class BaseAgentAdapter(ABC):
         execution_path: Optional[Path] = None,
         execution_context: Optional[ExecutionContextDelivery] = None,
         workspace_access: Optional[WorkspaceAccessPolicy] = None,
+        task_capabilities: Optional[Sequence[str]] = None,
     ) -> ExecutionResult:
         project = Path(project_path).resolve()
         execution = Path(execution_path).resolve() if execution_path else project
@@ -277,19 +320,80 @@ class BaseAgentAdapter(ABC):
                     codex_boxed_network=self._codex_boxed_network_evidence(
                         access_policy, boxed=False
                     ),
+                    skill_bundle=self._skill_refusal(REASON_HOME_UNAVAILABLE),
                 ),
             )
+        skills: Optional[SkillDelivery] = None
         try:
             if run_home is not None and environment is not None:
                 environment = {**environment, **run_home.environment_overrides()}
+            try:
+                skills = self._prepare_skills(task_capabilities, run_home)
+                if skills is not None and skills.skills:
+                    version_refusal = self._skill_version_refusal(capability.version)
+                    if version_refusal is not None:
+                        raise SkillBundleError(
+                            "this CLI version was not tested with delivered skills", version_refusal
+                        )
+            except (SkillBundleError, OSError) as error:
+                # Required and not deliverable: the agent does not run, and
+                # never runs without its verified skills instead. Evidence
+                # gets a fixed reason code; an OSError's file name is dropped.
+                if isinstance(error, SkillBundleError):
+                    reason, detail = error.code, str(error)
+                else:
+                    reason, detail = REASON_MOUNT_POINT_FAILED, error.strerror or error.__class__.__name__
+                return ExecutionResult(
+                    success=False,
+                    agent=self.key,
+                    exit_code=None,
+                    stderr=f"Skill bundle unavailable ({reason}): {detail[:300]}",
+                    # The agent, not the bundle, cannot take skills: a type a
+                    # configuration may route to a verified agent.
+                    error_type=(
+                        SKILL_AGENT_UNVERIFIED if reason in SKILL_AGENT_REASONS
+                        else "skill_bundle_unavailable"
+                    ),
+                    workspace_access=access_evidence,
+                    box_evidence=BoxEvidence(
+                        box_mode=self.box_policy.mode,
+                        boxed=False,
+                        box_runtime=None,
+                        box_network=None,
+                        run_home_isolated=run_home is not None,
+                        codex_boxed_network=self._codex_boxed_network_evidence(
+                            access_policy, boxed=False
+                        ),
+                        skill_bundle=self._skill_refusal(reason),
+                    ),
+                )
+            skill_tool = bool(skills and skills.skills and self.skill_tool_supported)
+            if skills is not None:
+                prompt += skills.prompt_instruction()
             options = {}
+            box_options = {}
+            if skills is not None and run_home is not None:
+                box_options["mapped_read_only"] = tuple(
+                    MappedBind(bind.source, run_home.path / bind.target, bind.fd)
+                    for bind in skills.binds
+                )
+                box_options["readonly_tmpfs"] = tuple(
+                    run_home.path / root for root in skills.roots
+                ) + tuple(
+                    execution / relative
+                    for relative in WORKSPACE_SKILL_DIRS
+                    if os.path.lexists(execution / relative)
+                )
             try:
                 box = self.box_policy.box_for(
                     capability.executable, execution,
                     read_only=not access_policy.mutation_required,
                     home=run_home.path if run_home is not None else None,
                     git_writable=True,
+                    **box_options,
                 )
+                if box_options and box is None:
+                    raise AgentBoxUnavailable("skills are delivered only into the agent box")
                 boxed = box is not None
                 if box is not None:
                     if environment is None:
@@ -302,12 +406,20 @@ class BaseAgentAdapter(ABC):
                     access_accepted,
                     self._workspace_access_contract(access_policy, boxed=boxed),
                 )
+                # Passed only when set, so adapters (and test doubles) that do
+                # not know these options keep their exact call.
+                skill_options: Dict[str, Any] = {}
+                if skill_tool:
+                    skill_options["skills_enabled"] = True
+                if skills is not None and skills.skills:
+                    skill_options["skill_names"] = skills.skills
                 argv = self._build_execution_command(
                     capability.executable,
                     prompt,
                     execution,
                     access_policy,
                     boxed=boxed,
+                    **skill_options,
                 )
                 result = self.process_runner.run(
                     argv,
@@ -320,6 +432,10 @@ class BaseAgentAdapter(ABC):
                     **options,
                 )
                 result.argv = self._recordable_argv(argv, prompt)
+                observed = (
+                    self._observe_skill_use(result, skills.skills, skill_tool=skill_tool)
+                    if skills is not None and skills.skills else None
+                )
                 result.box_evidence = BoxEvidence(
                     box_mode=self.box_policy.mode,
                     boxed=boxed,
@@ -329,6 +445,8 @@ class BaseAgentAdapter(ABC):
                     codex_boxed_network=self._codex_boxed_network_evidence(
                         access_policy, boxed=boxed
                     ),
+                    skill_bundle=skills.evidence(skill_tool=skill_tool) if skills else None,
+                    skill_use=observed,
                 )
             except AgentBoxUnavailable as error:
                 # Required and not buildable: the agent does not run, and
@@ -349,9 +467,12 @@ class BaseAgentAdapter(ABC):
                         codex_boxed_network=self._codex_boxed_network_evidence(
                             access_policy, boxed=False
                         ),
+                        skill_bundle=self._skill_refusal(REASON_BOX_UNAVAILABLE),
                     ),
                 )
         finally:
+            if skills is not None:
+                skills.close()
             if run_home is not None:
                 run_home.finish()
         result.process_success = result.success
@@ -360,7 +481,94 @@ class BaseAgentAdapter(ABC):
         if any(marker in combined for marker in self.quota_error_markers):
             result.success = False
             result.error_type = "quota"
+        self._reject_skill_violation(result)
         return result
+
+    @staticmethod
+    def _reject_skill_violation(result: ExecutionResult) -> None:
+        """A run that used a skill it was not given is rejected: its output
+        is dropped and it fails as ``skill_policy_violation``, a type the
+        orchestrator never falls back on (Phase 24D.5). Checked last, so no
+        other classification (quota) can replace it."""
+        evidence = result.box_evidence
+        observed = evidence.skill_use if evidence is not None else None
+        if not observed or not observed.get("unexpected"):
+            return
+        result.success = False
+        result.error_type = SKILL_POLICY_VIOLATION
+        result.stdout = ""
+        result.stderr = (
+            f"Skill policy violation: {int(observed['unexpected'])} call(s) to a skill "
+            "that was not delivered; the result was rejected"
+        )
+
+    def _skill_version_refusal(self, version: Optional[str]) -> Optional[str]:
+        """A reason code when this CLI version must not receive skills, or
+        None. Checked only when skills are delivered."""
+        del version
+        return None
+
+    def _skill_runtime_refusal(self, run_home: RunHome) -> Optional[str]:
+        """Why this CLI could not use delivered skills in ``run_home``, or
+        None. A run that cannot use them is refused (fail closed) rather
+        than recorded as delivered."""
+        del run_home
+        return None
+
+    def _observe_skill_use(self, result, delivered, *, skill_tool: bool) -> Optional[dict]:
+        """What the agent's output shows of skill use, kept apart from the
+        delivery record. A CLI whose output does not show it records
+        ``not_observable``; nothing of the output is stored here."""
+        del result, delivered, skill_tool
+        return skill_use("not_observable")
+
+    def _skill_refusal(self, reason: str) -> Optional[dict]:
+        """Refusal evidence with a fixed, path-free reason code."""
+        if not self.skill_policy.required:
+            return None
+        return skill_evidence(SKILL_BUNDLE_REQUIRED, "refused", reason=reason)
+
+    def _prepare_skills(
+        self, task_capabilities: Optional[Sequence[str]], run_home: Optional[RunHome]
+    ) -> Optional[SkillDelivery]:
+        """The verified skill delivery for this run, None with the bundle off.
+        Raises SkillBundleError when it is required and cannot be delivered
+        read-only (no box, no run home, bad bundle or configuration)."""
+        if not self.skill_policy.required:
+            return None
+        if not self.box_policy.required or run_home is None:
+            raise SkillBundleError("the skill bundle needs the agent box and a run home", REASON_BOX_REQUIRED)
+        # Without the task's capabilities no route matches: zero skills.
+        capabilities = tuple(str(getattr(item, "value", item)) for item in (task_capabilities or ()))
+        delivery = self.skill_policy.prepare(capabilities, self.home_profile)
+        if delivery is None:
+            raise SkillBundleError("skill bundle policy returned no decision", REASON_BOX_REQUIRED)
+        try:
+            if self.home_profile == "claude":
+                # No shell from skill text, no bundled or MCP skills: only
+                # the delivered skills exist for this run.
+                if not write_home_file(
+                    run_home.path, ".claude/settings.json",
+                    (json.dumps(CLAUDE_SKILL_SETTINGS, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                ):
+                    raise SkillBundleError("cannot write the run home settings", REASON_MOUNT_POINT_FAILED)
+            if delivery.skills and not self.skill_enforcement_verified:
+                raise SkillBundleError(
+                    "this CLI cannot yet be held to the delivered skills only",
+                    REASON_ENFORCEMENT_UNVERIFIED,
+                )
+            if delivery.skills:
+                refusal = self._skill_runtime_refusal(run_home)
+                if refusal is not None:
+                    raise SkillBundleError(refusal, REASON_RUNTIME_UNSUPPORTED)
+            for root in delivery.roots:
+                # Mount points in the fresh run home; the box mounts an empty
+                # read-only tmpfs over each and binds the skills inside.
+                (run_home.path / root).mkdir(mode=0o700, parents=True, exist_ok=True)
+        except BaseException:
+            delivery.close()
+            raise
+        return delivery
 
     def _open_run_home(self, environment: Optional[dict], workspace: Path) -> Optional[RunHome]:
         """A fresh home for one execution, or None (run homes off, legacy
@@ -403,8 +611,10 @@ class BaseAgentAdapter(ABC):
         workspace_access: WorkspaceAccessPolicy,
         *,
         boxed: bool = False,
+        skills_enabled: bool = False,
+        skill_names: Sequence[str] = (),
     ) -> List[str]:
-        del boxed
+        del boxed, skills_enabled, skill_names
         return self.build_command(executable, prompt, project_path, workspace_access)
 
     def build_prompt(

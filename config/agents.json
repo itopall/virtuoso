@@ -24,7 +24,7 @@
       "priority": 60,
       "roles": ["architect", "researcher", "reviewer", "generalist"],
       "fallback": ["codex"],
-      "fallback_on": ["quota", "unavailable"]
+      "fallback_on": ["quota", "unavailable", "skill_agent_unverified"]
     },
     "antigravity": {
       "adapter": "virtuoso.agents.antigravity:AntigravityAdapter",

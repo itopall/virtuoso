@@ -253,8 +253,12 @@ def start_boxed(spec: BoxSpec, argv: Sequence[str], **popen_options) -> BoxedPro
     ``popen_options`` go to Popen (pass_fds is the box's own)."""
     if "pass_fds" in popen_options:
         raise ValueError("pass_fds is set by start_boxed")
+    # Descriptors of verified directories bound with --ro-bind-fd.
+    bound_fds = tuple(entry.fd for entry in spec.mapped_read_only if entry.fd is not None)
     if spec.network != NETWORK_SLIRP:
-        return BoxedProcess(subprocess.Popen(bwrap_argv(spec, argv), **popen_options), None)
+        return BoxedProcess(
+            subprocess.Popen(bwrap_argv(spec, argv), pass_fds=bound_fds, **popen_options), None,
+        )
     spec, dns_directory = _with_slirp_dns(spec)
     info_read, info_write = os.pipe()
     block_read, block_write = os.pipe()
@@ -262,7 +266,7 @@ def start_boxed(spec: BoxSpec, argv: Sequence[str], **popen_options) -> BoxedPro
     try:
         process = subprocess.Popen(
             bwrap_argv(spec, argv, info_fd=info_write, block_fd=block_read),
-            pass_fds=(info_write, block_read), **popen_options,
+            pass_fds=(info_write, block_read, *bound_fds), **popen_options,
         )
     except BaseException:
         for descriptor in (info_read, info_write, block_read, block_write):

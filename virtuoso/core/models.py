@@ -1,5 +1,6 @@
 """Typed domain models shared across Virtuoso boundaries."""
 
+import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -740,6 +741,13 @@ class BoxEvidence:
     run_home_isolated: bool
     codex_boxed_network: Optional[bool] = None
     schema_version: int = BOX_EVIDENCE_SCHEMA_VERSION
+    # Skill bundle decision for this execution (ADR 0030); None when the
+    # skill bundle is off. Path-free: bundle id, route and skill names only.
+    skill_bundle: Optional[Dict[str, Any]] = None
+    # What the agent's own output shows of skill use (ADR 0030), kept apart
+    # from the delivery record: agent output is untrusted, so this is an
+    # observation, never a decision input. None when nothing was delivered.
+    skill_use: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if (
@@ -763,6 +771,12 @@ class BoxEvidence:
         ):
             raise ValueError(
                 "box_evidence.codex_boxed_network must be a boolean or None"
+            )
+        if self.skill_bundle is not None:
+            object.__setattr__(self, "skill_bundle", _validated_skill_evidence(self.skill_bundle))
+        if self.skill_use is not None:
+            object.__setattr__(
+                self, "skill_use", _validated_skill_use(self.skill_use, self.skill_bundle)
             )
         if self.boxed:
             if self.box_runtime not in BOX_EVIDENCE_RUNTIMES:
@@ -792,6 +806,8 @@ class BoxEvidence:
             "box_network": self.box_network,
             "run_home_isolated": self.run_home_isolated,
             "codex_boxed_network": self.codex_boxed_network,
+            **({"skill_bundle": dict(self.skill_bundle)} if self.skill_bundle is not None else {}),
+            **({"skill_use": dict(self.skill_use)} if self.skill_use is not None else {}),
         }
 
     @classmethod
@@ -824,7 +840,83 @@ class BoxEvidence:
             run_home_isolated=payload["run_home_isolated"],
             codex_boxed_network=payload.get("codex_boxed_network"),
             schema_version=payload.get("schema_version", BOX_EVIDENCE_SCHEMA_VERSION),
+            skill_bundle=payload.get("skill_bundle"),
+            skill_use=payload.get("skill_use"),
         )
+
+
+SKILL_EVIDENCE_FIELDS = (
+    "schema_version", "mode", "status", "bundle_id", "route", "primary", "helper",
+    "delivered", "skill_tool", "reason",
+)
+SKILL_EVIDENCE_STATUSES = ("delivered", "none_selected", "refused")
+_SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _validated_skill_evidence(value: Any) -> Dict[str, Any]:
+    """Shape check of ``box_evidence.skill_bundle``; no path can enter it."""
+    if not isinstance(value, Mapping) or set(value) != set(SKILL_EVIDENCE_FIELDS):
+        raise ValueError("box_evidence.skill_bundle has an unexpected shape")
+    if value["schema_version"] != 1 or value["mode"] != "required":
+        raise ValueError("box_evidence.skill_bundle schema_version/mode is invalid")
+    if value["status"] not in SKILL_EVIDENCE_STATUSES:
+        raise ValueError("box_evidence.skill_bundle.status is invalid")
+    bundle = value["bundle_id"]
+    if bundle is not None and (not isinstance(bundle, str) or not re.fullmatch(r"[0-9a-f]{64}", bundle)):
+        raise ValueError("box_evidence.skill_bundle.bundle_id is invalid")
+    for key in ("primary", "helper"):
+        if value[key] is not None and (not isinstance(value[key], str) or not _SKILL_NAME.match(value[key])):
+            raise ValueError(f"box_evidence.skill_bundle.{key} is invalid")
+    delivered = value["delivered"]
+    if (
+        not isinstance(delivered, list) or len(delivered) > 2
+        or any(not isinstance(item, str) or not _SKILL_NAME.match(item) for item in delivered)
+    ):
+        raise ValueError("box_evidence.skill_bundle.delivered is invalid")
+    if value["route"] is not None and (not isinstance(value["route"], str) or len(value["route"]) > 64):
+        raise ValueError("box_evidence.skill_bundle.route is invalid")
+    if not isinstance(value["skill_tool"], bool):
+        raise ValueError("box_evidence.skill_bundle.skill_tool must be a boolean")
+    # A fixed reason code (virtuoso.skill_bundle.REASON_CODES), never free
+    # text: an error message could carry a host path.
+    if value["reason"] is not None and (
+        not isinstance(value["reason"], str) or not re.fullmatch(r"[a-z_]{1,40}", value["reason"])
+    ):
+        raise ValueError("box_evidence.skill_bundle.reason must be a reason code")
+    if value["status"] != "delivered" and delivered:
+        raise ValueError("box_evidence.skill_bundle delivers skills only with status delivered")
+    return {key: (list(value[key]) if key == "delivered" else value[key]) for key in SKILL_EVIDENCE_FIELDS}
+
+
+SKILL_USE_FIELDS = ("schema_version", "trust", "source", "status", "invoked", "unexpected")
+SKILL_USE_STATUSES = ("observed", "not_observed", "not_observable", "unparsed")
+SKILL_USE_SOURCES = (None, "claude-stream-json", "codex-json")
+
+
+def _validated_skill_use(value: Any, delivery: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Shape check of ``box_evidence.skill_use``: counts and names of
+    delivered skills only, no transcript text."""
+    if not isinstance(value, Mapping) or set(value) != set(SKILL_USE_FIELDS):
+        raise ValueError("box_evidence.skill_use has an unexpected shape")
+    if value["schema_version"] != 1 or value["trust"] != "agent_output":
+        raise ValueError("box_evidence.skill_use schema_version/trust is invalid")
+    if value["source"] not in SKILL_USE_SOURCES or value["status"] not in SKILL_USE_STATUSES:
+        raise ValueError("box_evidence.skill_use source/status is invalid")
+    invoked = value["invoked"]
+    if (
+        not isinstance(invoked, list) or len(invoked) > 2
+        or any(not isinstance(item, str) or not _SKILL_NAME.match(item) for item in invoked)
+    ):
+        raise ValueError("box_evidence.skill_use.invoked is invalid")
+    delivered = list(delivery.get("delivered", [])) if delivery is not None else []
+    if any(item not in delivered for item in invoked):
+        raise ValueError("box_evidence.skill_use names a skill that was not delivered")
+    unexpected = value["unexpected"]
+    if isinstance(unexpected, bool) or not isinstance(unexpected, int) or not 0 <= unexpected <= 100000:
+        raise ValueError("box_evidence.skill_use.unexpected is invalid")
+    if value["status"] == "observed" and not invoked:
+        raise ValueError("box_evidence.skill_use observed needs an invoked skill")
+    return {key: (list(value[key]) if key == "invoked" else value[key]) for key in SKILL_USE_FIELDS}
 
 
 def normalize_box_evidence(

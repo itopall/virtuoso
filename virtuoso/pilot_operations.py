@@ -145,6 +145,27 @@ def _agent_box_check(settings: Settings, probe: Callable[[str], BoxAvailability]
     )
 
 
+def _skill_bundle_check(settings: Settings) -> PilotCheck:
+    """VIRTUOSO_AGENT_SKILL_BUNDLE (ADR 0030): required must pass its
+    preflight (FAIL: no agent would start); a bundle activated outside the
+    journal is a WARN; off is only reported."""
+    from .skill_bundle import SkillBundlePolicy
+
+    report = SkillBundlePolicy.preflight_for(settings)
+    if report["mode"] != "required":
+        return PilotCheck("skill_bundle", PilotCheckStatus.PASS,
+                          "Skill bundle off: agents receive no skills.", {"mode": report["mode"]})
+    failed = [f"{item['check']}:{item['reason']}" for item in report["checks"] if not item["ok"]]
+    if failed:
+        status, message = PilotCheckStatus.FAIL, "The skill bundle is required but fails its preflight; no agent will start."
+    elif report["warnings"]:
+        status, message = PilotCheckStatus.WARN, "The active skill bundle was not activated through the journal."
+    else:
+        status, message = PilotCheckStatus.PASS, "The active skill bundle verifies."
+    return PilotCheck("skill_bundle", status, message,
+                      {"mode": "required", "failed": failed, "warnings": list(report["warnings"])})
+
+
 def run_host_preflight(
     settings: Settings,
     *,
@@ -307,6 +328,7 @@ def run_host_preflight(
         {"current_user": current_user, "expected_user": expected_user},
     ))
     checks.append(_agent_box_check(settings, box_probe))
+    checks.append(_skill_bundle_check(settings))
     remote_safe = not settings.remote_delivery_enabled and not settings.github_pr_enabled
     checks.append(PilotCheck(
         "remote_disabled_first",

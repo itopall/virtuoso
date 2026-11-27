@@ -12,6 +12,7 @@ from virtuoso.agents.capabilities import (
     requires_workspace_mutation,
 )
 from virtuoso.agents.registry import AgentRegistry
+from virtuoso.skill_bundle import SKILL_POLICY_VIOLATION
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.task_store import TaskStore
 
@@ -237,6 +238,10 @@ class Orchestrator:
             )
             if self._accepts_workspace_access(adapter):
                 execution_options["workspace_access"] = workspace_access
+            if self._accepts_option(adapter, "task_capabilities"):
+                execution_options["task_capabilities"] = tuple(
+                    str(getattr(item, "value", item)) for item in required_capabilities
+                )
             result = adapter.execute(
                 task_path, project.project_path, **execution_options
             )
@@ -408,7 +413,12 @@ class Orchestrator:
                     True, requested_agent, agent_key, result, attempts
                 )
 
-            if result.error_type in definition.fallback_on:
+            # A skill policy violation is never retried elsewhere, whatever
+            # fallback_on lists: the run broke policy, it did not fail over.
+            if (
+                result.error_type in definition.fallback_on
+                and result.error_type != SKILL_POLICY_VIOLATION
+            ):
                 for fallback_key in definition.fallback:
                     try:
                         if not self.registry.supports(
@@ -609,6 +619,13 @@ class Orchestrator:
             or item.kind == inspect.Parameter.VAR_KEYWORD
             for item in parameters
         )
+
+    @staticmethod
+    def _accepts_option(adapter: Any, name: str) -> bool:
+        """Only a named parameter: a fake adapter taking ``**kwargs`` keeps
+        receiving exactly the options it did before."""
+        parameters = inspect.signature(adapter.execute).parameters.values()
+        return any(item.name == name for item in parameters)
 
     @staticmethod
     def _accepts_workspace_access(adapter: Any) -> bool:

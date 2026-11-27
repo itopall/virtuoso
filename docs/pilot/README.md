@@ -17,6 +17,8 @@ Start with a disposable repository. Follow [INSTALL.md](INSTALL.md),
 [ACCEPTANCE_CHECKLIST.md](ACCEPTANCE_CHECKLIST.md).
 Backup is not accepted until the restore drill in [BACKUP_RESTORE.md](BACKUP_RESTORE.md)
 passes.
+The optional skill bundle (ADR 0030, default off) is switched on only through
+[SKILL_BUNDLE_ACTIVATION.md](SKILL_BUNDLE_ACTIVATION.md) (Codex-only).
 
 Production-readiness status remains **PILOT READY**. Passing local fake smokes
 can establish **READY FOR CONTROLLED PILOT**, never `PILOT VALIDATED`.
