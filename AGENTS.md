@@ -26,3 +26,12 @@ Depo private; Actions ücretsiz kotası (aylık 2.000 dk) sınırlıdır. Tek bi
 - PR'ı önce **taslak (draft)** aç. Taslak PR'da `production-tests.yml` atlanır. Yerel doğrulama bitince "ready for review" yap; CI o anda tam olarak çalışır.
 - Master'a doğrudan push atma; master için tam matrix haftalık `schedule` ile koşar.
 - Workflow değiştirirken tetikleyicileri (`on:`) ve matrix boyutunu genişletme. Gerekçesiz yeni tetikleyici veya yeni varyant ekleme.
+
+## Ajan çalışma sınırları
+Ayrıntı ve gerekçe: `docs/architecture/agent-integration.md` — sınırlardan birine dokunan bir değişiklik veya kararda önce onu oku.
+- **İzole ajan:** Virtuoso görevinde ajan yalnızca görev worktree'sini ve kendi run home'unu görür; bağlam bu depodaki belgeler, issue/PR'lar ve görev istemidir. Global kurallar, Skill'ler, hook'lar ve MCP sunucuları bu çalıştırmalara bilerek taşınmaz (ADR 0029).
+- **Hafıza:** Kapalı. Bağlamı depo belgelerinden ve issue/PR kayıtlarından al. Hafıza araçlarının açılması, kullanıcının o iş için verdiği ayrı onayla olur.
+- **Cihaz erişimi:** Ajan kutusu LAN'a ve host loopback'ine erişemez. Kamera, Jetson veya başka bir cihaza bağlanan kodu kayıtlı fixture ve mock'larla geliştir ve test et; gerçek cihaz testini operatör kutu dışında yürütür.
+- **Worktree:** Virtuoso görevinde sana verilen worktree'de çalış. Dal, worktree, commit ve publish Virtuoso'nun review/publish akışına aittir.
+- **Skill yönlendirmesi:** Etkileşimli oturumlarda makinenin global Primary/Helper kuralları geçerlidir; bu depo onları kopyalamaz. Virtuoso görevlerine Skill sağlama tasarımı ADR 0030'dadır (önerildi, uygulanmadı).
+- **Durum belgeleri:** Güncel durum `PROJECT_STATUS.md` ve GitHub issue/PR'larıdır. `PROJECT_STATE.md` 2026-09-14 tarihli tarihsel anlık görüntüdür.
