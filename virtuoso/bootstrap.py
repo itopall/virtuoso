@@ -16,7 +16,7 @@ from .analyzers.registry import AnalyzerRegistry
 from .reviewers.registry import ReviewerRegistry
 from .planners.registry import PlannerRegistry
 from .critics.registry import CriticRegistry
-from .configuration import Settings
+from .configuration import ConfigurationError, Settings
 from .core.task_service import CoordinationService
 from .core.supervisor import TaskSupervisor
 from .core.validation import ValidationPipeline, ValidationProfile
@@ -213,5 +213,15 @@ def _with_agent_environment(registry, settings: Settings):
     registry.use_environment_policy(policy)
     registry.use_process_runner(agent_process_runner(policy))
     registry.use_box_policy(AgentBoxPolicy.from_settings(settings))
-    registry.use_skill_policy(SkillBundlePolicy.from_settings(settings))
+    skill_policy = SkillBundlePolicy.from_settings(settings)
+    if skill_policy.required:
+        # Fail at start, not at every run: a required bundle that does not
+        # pass its preflight would refuse every agent anyway.
+        report = SkillBundlePolicy.preflight_for(settings)
+        if not report["ok"]:
+            failed = [f"{item['check']}:{item['reason']}" for item in report["checks"] if not item["ok"]]
+            raise ConfigurationError(
+                "VIRTUOSO_AGENT_SKILL_BUNDLE=required failed its preflight: " + ", ".join(failed)
+            )
+    registry.use_skill_policy(skill_policy)
     return registry

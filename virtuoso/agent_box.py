@@ -76,6 +76,18 @@ class SystemEntry:
 
 
 @dataclass(frozen=True)
+class MappedBind:
+    """``source`` bound read-only at ``target`` (a different place). With
+    ``fd`` (an open descriptor of the checked source directory) bwrap binds
+    that descriptor (``--ro-bind-fd``), so a path swapped after the check is
+    never what the box sees; ``source`` is then only checked, not opened."""
+
+    source: Path
+    target: Path
+    fd: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class BoxSpec:
     # The agent's home, bound writable; None gives the box EPHEMERAL_HOME.
     home: Optional[Path] = None
@@ -107,11 +119,17 @@ class BoxSpec:
     # Variables bwrap sets inside the box (--setenv) after the caller's
     # environment: the box's own Git object directory.
     box_environment: Tuple[Tuple[str, str], ...] = ()
-    # (host source, path in the box) bound read-only at a different place:
-    # skill directories of a verified bundle (virtuoso/skill_bundle.py) at
-    # the CLI's skill path. The target must lie strictly inside ``home``; the
-    # source passes the same protected/sealed checks as every other bind.
-    mapped_read_only: Tuple[Tuple[Path, Path], ...] = ()
+    # Read-only binds at a different place: skill directories of a verified
+    # bundle (virtuoso/skill_bundle.py) at the CLI's skill path. The target
+    # must lie strictly inside ``home``; the source passes the same
+    # protected/sealed checks as every other bind and must not be a link.
+    mapped_read_only: Tuple[MappedBind, ...] = ()
+    # Empty read-only tmpfs mounts (``--tmpfs`` then ``--remount-ro`` after
+    # the mapped binds inside them): the CLI skill roots in the home, which
+    # then hold only the mapped skills, and the workspace's own skill
+    # directories, which are hidden. Each lies strictly inside ``home`` or a
+    # writable bind.
+    readonly_tmpfs: Tuple[Path, ...] = ()
 
 
 def host_system_layout(paths: Sequence[str] = SYSTEM_PATHS) -> Tuple[SystemEntry, ...]:
@@ -171,9 +189,9 @@ def _mounts(spec: BoxSpec) -> list:
 
 
 def _mapped_mounts(spec: BoxSpec) -> list:
-    """(source, target) of every mapped read-only bind, checked: the source
-    like any other bind, the target strictly inside the box's own home and
-    not over another mapped target."""
+    """Every mapped read-only bind, checked: the source like any other bind,
+    the target strictly inside the box's own home and not over another
+    mapped target; sorted parents first."""
     if not spec.mapped_read_only:
         return []
     if spec.home is None:
@@ -183,8 +201,12 @@ def _mapped_mounts(spec: BoxSpec) -> list:
     sealed = [_absolute(path) for path in spec.sealed]
     openings = [_absolute(path) for path in spec.openings]
     result, targets = [], set()
-    for source, target in spec.mapped_read_only:
-        source, target = _absolute(source), _absolute(target)
+    for entry in spec.mapped_read_only:
+        if not isinstance(entry, MappedBind):
+            raise BoxSpecError("mapped binds must be MappedBind entries")
+        source, target = _absolute(entry.source), _absolute(entry.target)
+        if entry.fd is not None and (isinstance(entry.fd, bool) or not isinstance(entry.fd, int) or entry.fd < 0):
+            raise BoxSpecError(f"invalid descriptor for {target}")
         if target == home or home not in target.parents:
             raise BoxSpecError(f"mapped bind target {target} is not inside the box home")
         if target in targets:
@@ -199,8 +221,31 @@ def _mapped_mounts(spec: BoxSpec) -> list:
                 for opening in openings
             ):
                 raise BoxSpecError(f"{source} is inside {directory} but in none of its openings")
-        result.append((source, target))
-    return sorted(result, key=lambda item: (len(item[1].parts), str(item[1])))
+        result.append(MappedBind(source, target, entry.fd))
+    return sorted(result, key=lambda item: (len(item.target.parts), str(item.target)))
+
+
+def _readonly_tmpfs(spec: BoxSpec) -> list:
+    """The read-only tmpfs paths, each strictly inside the home or a
+    writable bind and never at or above a protected path."""
+    if not spec.readonly_tmpfs:
+        return []
+    containers = [
+        _absolute(path)
+        for path in (*(() if spec.home is None else (spec.home,)), *spec.writable, *spec.read_only)
+    ]
+    protected = [_absolute(path) for path in _always_protected(spec)]
+    result = []
+    for path in spec.readonly_tmpfs:
+        path = _absolute(path)
+        if not any(container in path.parents for container in containers):
+            raise BoxSpecError(f"read-only tmpfs {path} is not inside the home or a bind")
+        if any(_within(guarded, path) for guarded in protected):
+            raise BoxSpecError(f"read-only tmpfs {path} would cover {path}")
+        if path in result:
+            raise BoxSpecError(f"read-only tmpfs given twice: {path}")
+        result.append(path)
+    return sorted(result, key=lambda item: (len(item.parts), str(item)))
 
 
 def bwrap_argv(
@@ -258,8 +303,16 @@ def bwrap_argv(
         command += ["--setenv", name, value]
     for kind, path in _mounts(spec):
         command += ["--ro-bind" if kind == READ_ONLY else "--bind", str(path), str(path)]
-    for source, target in _mapped_mounts(spec):
-        command += ["--ro-bind", str(source), str(target)]
+    tmpfs = _readonly_tmpfs(spec)
+    for path in tmpfs:
+        command += ["--tmpfs", str(path)]
+    for bind in _mapped_mounts(spec):
+        if bind.fd is not None:
+            command += ["--ro-bind-fd", str(bind.fd), str(bind.target)]
+        else:
+            command += ["--ro-bind", str(bind.source), str(bind.target)]
+    for path in tmpfs:
+        command += ["--remount-ro", str(path)]
     home = EPHEMERAL_HOME if spec.home is None else str(_absolute(spec.home))
     workdir = str(_absolute(spec.workdir)) if spec.workdir else home
     command += ["--chdir", workdir, "--", *argv]
@@ -408,7 +461,8 @@ class AgentBoxPolicy:
         home: Optional[Path] = None,
         extra_read_only: Sequence[Path] = (),
         git_writable: bool = False,
-        mapped_read_only: Sequence[Tuple[Path, Path]] = (),
+        mapped_read_only: Sequence[MappedBind] = (),
+        readonly_tmpfs: Sequence[Path] = (),
     ) -> Optional[BoxSpec]:
         """``workspace`` is bound (writable unless ``read_only``) and is the
         working directory; without one (an advisory CLI that gets all its
@@ -439,17 +493,35 @@ class AgentBoxPolicy:
             protected = (Path(self.control_socket).parent,)
         sealed = (Path(os.path.realpath(self.projects_root)),) if self.projects_root else ()
         extra = tuple(Path(os.path.realpath(path)) for path in extra_read_only)
-        # Sources resolved here; targets stay as given (the run home's own
-        # paths, created by the caller and checked against ``home``).
-        mapped = tuple(
-            (Path(os.path.realpath(source)), Path(os.path.realpath(home)) / Path(target).relative_to(home))
-            if home is not None and Path(target).is_absolute() and Path(home) in Path(target).parents
-            else (Path(os.path.realpath(source)), Path(target))
-            for source, target in mapped_read_only
-        )
+        # A mapped source that is a link (or lies below one) is refused, not
+        # resolved: the check and the bind must name the same directory.
+        # Targets in the home and tmpfs paths are rebased onto the home's
+        # resolved path, as the home itself is.
+        resolved_home = None if home is None else Path(os.path.realpath(home))
+
+        def rebase(path: Path) -> Path:
+            path = Path(path)
+            if home is not None and resolved_home is not None and Path(home) in path.parents:
+                return resolved_home / path.relative_to(home)
+            return path
+
+        mapped = []
+        for entry in mapped_read_only:
+            source = Path(os.path.normpath(entry.source))
+            if Path(os.path.realpath(source)) != source:
+                raise AgentBoxUnavailable(f"mapped bind source is or lies below a link: {source.name}")
+            mapped.append(MappedBind(source, rebase(entry.target), entry.fd))
+        tmpfs = []
+        for path in readonly_tmpfs:
+            path = rebase(Path(path))
+            if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
+                raise AgentBoxUnavailable(f"{path.name} to be hidden is a link or not a directory")
+            if Path(os.path.realpath(path.parent)) != path.parent:
+                raise AgentBoxUnavailable(f"{path.name} to be hidden lies below a link")
+            tmpfs.append(path)
         openings = (
             *workspace_binds[:1], *(() if home is None else (Path(os.path.realpath(home)),)),
-            *git.read_only, *git.writable, *extra, *(source for source, _ in mapped),
+            *git.read_only, *git.writable, *extra, *(entry.source for entry in mapped),
         )
         try:
             spec = BoxSpec(
@@ -464,7 +536,8 @@ class AgentBoxPolicy:
                 workdir=workspace,
                 box_dirs=git.box_dirs,
                 box_environment=git.environment,
-                mapped_read_only=mapped,
+                mapped_read_only=tuple(mapped),
+                readonly_tmpfs=tuple(tmpfs),
                 network=self.network,
                 protected=protected,
                 sealed=sealed,
@@ -565,7 +638,7 @@ def unboxed() -> AgentBoxPolicy:
 
 __all__ = [
     "AGENT_BOX_MODES", "AGENT_BOX_OFF", "AGENT_BOX_REQUIRED", "AgentBoxPolicy",
-    "AgentBoxUnavailable", "BoxAvailability", "BoxSpec", "BoxSpecError",
+    "AgentBoxUnavailable", "BoxAvailability", "BoxSpec", "BoxSpecError", "MappedBind",
     "EPHEMERAL_HOME", "NETWORK_NONE", "NETWORK_SLIRP", "SystemEntry",
     "box_available", "box_environment", "bwrap_argv", "git_metadata_binds",
     "host_system_layout", "toolchain_paths", "unboxed",

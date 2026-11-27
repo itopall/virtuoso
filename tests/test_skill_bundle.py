@@ -21,6 +21,7 @@ from virtuoso.agent_box import (
     BoxAvailability,
     BoxSpec,
     BoxSpecError,
+    MappedBind,
     bwrap_argv,
 )
 from virtuoso.agents.claude import ClaudeAdapter
@@ -31,6 +32,7 @@ from virtuoso.configuration import ConfigurationError, Settings
 from virtuoso.core.models import BoxEvidence, ExecutionResult, WorkspaceAccessPolicy
 from virtuoso.process import ProcessRunner
 from virtuoso.skill_bundle import (
+    CLAUDE_SKILL_SETTINGS,
     SKILL_BUNDLE_REQUIRED,
     SkillBundleError,
     SkillBundlePolicy,
@@ -162,6 +164,44 @@ class BuildAndVerifyTests(TempCase):
         os.unlink(self.skills["impeccable"] / "SKILL.md")
         with self.assertRaisesRegex(SkillBundleError, "no SKILL.md"):
             self.bundle()
+
+    def test_tool_grants_and_inline_shell_are_refused_at_build(self):
+        cases = {
+            "allowed-tools": "---\nname: x\nallowed-tools: Bash(*)\n---\nbody\n",
+            "hooks": "---\nname: x\nhooks:\n  PreToolUse: []\n---\nbody\n",
+            "inline shell": "---\nname: x\n---\nContext: !`cat ~/.ssh/id`\n",
+        }
+        for message, text in cases.items():
+            with self.subTest(message):
+                (self.skills["impeccable"] / "SKILL.md").write_text(text)
+                with self.assertRaises(SkillBundleError) as caught:
+                    self.bundle()
+                self.assertEqual(caught.exception.code, "content_rejected")
+        (self.skills["impeccable"] / "SKILL.md").write_text("---\nname: x\n---\n`code` and ! alone are fine\n")
+        self.bundle()
+
+    def test_inline_shell_added_after_build_is_refused_at_verify(self):
+        bundle_id = self.bundle()
+        self._tamper(bundle_id, lambda path: (path / "skills" / "impeccable" / "SKILL.md").write_text("run !`id`"))
+        with self.assertRaises(SkillBundleError) as caught:
+            verify_bundle(self.store, bundle_id)
+        self.assertEqual(caught.exception.code, "content_rejected")
+
+    def test_extra_directory_is_refused(self):
+        bundle_id = self.bundle()
+        self._tamper(bundle_id, lambda path: (path / "skills" / "ghost").mkdir())
+        with self.assertRaisesRegex(SkillBundleError, "directory not in manifest"):
+            verify_bundle(self.store, bundle_id)
+
+    def test_held_directories_are_the_verified_ones(self):
+        bundle_id = self.bundle()
+        manifest = verify_bundle(self.store, bundle_id, hold=("impeccable",))
+        self.addCleanup(manifest.close)
+        fd = manifest.descriptors["impeccable"]
+        self.assertEqual(os.fstat(fd).st_ino, os.stat(self.store / bundle_id / "skills" / "impeccable").st_ino)
+        with self.assertRaises(SkillBundleError) as caught:
+            verify_bundle(self.store, bundle_id, hold=("missing",))
+        self.assertEqual(caught.exception.code, "skill_not_in_bundle")
 
     def test_invalid_skill_name_is_refused(self):
         with self.assertRaisesRegex(SkillBundleError, "invalid skill name"):
@@ -318,16 +358,17 @@ class ConfigAndRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "skills.json"
             path.write_text(json.dumps(config_payload("a" * 64)))
+            os.chmod(path, 0o600)
             self.assertEqual(load_skill_config(path, capabilities=CAPABILITIES).active_bundle, "a" * 64)
             path.write_text("{not json")
             with self.assertRaisesRegex(SkillBundleError, "not valid JSON"):
                 load_skill_config(path, capabilities=CAPABILITIES)
-            with self.assertRaisesRegex(SkillBundleError, "not readable"):
+            with self.assertRaisesRegex(SkillBundleError, "not readable or is a link"):
                 load_skill_config(Path(tmp) / "missing.json", capabilities=CAPABILITIES)
 
     def test_example_config_is_valid(self):
         example = Path(__file__).resolve().parents[1] / "config" / "skills.example.json"
-        config = load_skill_config(example, capabilities=CAPABILITIES)
+        config = parse_skill_config(json.loads(example.read_text()), capabilities=CAPABILITIES)
         self.assertIsNone(select_route(config, ["code.modify"]))
 
 
@@ -345,16 +386,22 @@ class PolicyTests(TempCase):
     def test_claude_and_codex_targets_only_routed_skills(self):
         policy, bundle_id = self.policy()
         claude = policy.prepare(["code.debug"], "claude")
+        self.addCleanup(claude.close)
         self.assertEqual(claude.skills, ("diagnosing-bugs", "sensor-fusion"))
-        self.assertEqual([target for _, target in claude.binds],
+        self.assertEqual(claude.roots, (".claude/skills",))
+        self.assertEqual([bind.target for bind in claude.binds],
                          [".claude/skills/diagnosing-bugs", ".claude/skills/sensor-fusion"])
-        for source, _ in claude.binds:
-            self.assertEqual(source.parent, self.store / bundle_id / "skills")
+        for bind in claude.binds:
+            self.assertEqual(bind.source.parent, self.store / bundle_id / "skills")
+            self.assertEqual(os.fstat(bind.fd).st_ino, os.stat(bind.source).st_ino)
         codex = policy.prepare(["code.debug"], "codex")
-        self.assertEqual(sorted(target for _, target in codex.binds), [
+        self.addCleanup(codex.close)
+        self.assertEqual(codex.roots, (".codex/skills", ".agents/skills"))
+        self.assertEqual(sorted(bind.target for bind in codex.binds), [
             ".agents/skills/diagnosing-bugs", ".agents/skills/sensor-fusion",
             ".codex/skills/diagnosing-bugs", ".codex/skills/sensor-fusion",
         ])
+        self.assertEqual(len({bind.fd for bind in codex.binds}), 4)
         evidence = claude.evidence(skill_tool=True)
         self.assertEqual(evidence["status"], "delivered")
         self.assertEqual(evidence["delivered"], ["diagnosing-bugs", "sensor-fusion"])
@@ -364,6 +411,8 @@ class PolicyTests(TempCase):
         policy, bundle_id = self.policy()
         delivery = policy.prepare(["code.modify"], "claude")
         self.assertEqual((delivery.binds, delivery.skills), ((), ()))
+        # The skill root is still sealed (empty): zero skills, none of the CLI's own.
+        self.assertEqual(delivery.roots, (".claude/skills",))
         self.assertEqual(delivery.prompt_instruction(), "")
         self.assertEqual(delivery.evidence(skill_tool=False)["status"], "none_selected")
         self.assertEqual(delivery.evidence(skill_tool=False)["bundle_id"], bundle_id)
@@ -402,28 +451,48 @@ class BoxBindTests(unittest.TestCase):
         values.update(changes)
         return BoxSpec(**values)
 
-    def test_mapped_bind_is_read_only_after_the_home(self):
+    def test_mapped_bind_uses_the_descriptor_inside_a_sealed_root(self):
         root = Path("/srv/t")
-        argv = bwrap_argv(self.spec(root, ((root / "projects" / "store" / "s", root / "home" / ".claude" / "skills" / "s"),)), ["true"])
+        skills = root / "home" / ".claude" / "skills"
+        spec = self.spec(root, (MappedBind(root / "projects" / "store" / "s", skills / "s", 7),),
+                         readonly_tmpfs=(skills, root / "work" / ".claude" / "skills"))
+        argv = bwrap_argv(spec, ["true"])
         joined = " ".join(argv)
-        self.assertIn(f"--ro-bind {root}/projects/store/s {root}/home/.claude/skills/s", joined)
-        self.assertLess(joined.index(f"--bind {root}/home {root}/home"),
-                        joined.index(f"--ro-bind {root}/projects/store/s"))
+        self.assertIn(f"--ro-bind-fd 7 {skills}/s", joined)
+        self.assertNotIn(f"--ro-bind {root}/projects/store/s", joined)
+        order = [joined.index(item) for item in (
+            f"--bind {root}/home {root}/home", f"--tmpfs {skills}", f"--ro-bind-fd 7 {skills}/s",
+            f"--remount-ro {skills}",
+        )]
+        self.assertEqual(order, sorted(order))
+        self.assertIn(f"--tmpfs {root}/work/.claude/skills", joined)
+        self.assertIn(f"--remount-ro {root}/work/.claude/skills", joined)
+        without_fd = bwrap_argv(self.spec(root, (MappedBind(root / "projects" / "store" / "s", skills / "s"),)), ["true"])
+        self.assertIn(f"--ro-bind {root}/projects/store/s {skills}/s", " ".join(without_fd))
 
     def test_mapped_bind_refusals(self):
         root = Path("/srv/t")
+        store = root / "projects" / "store"
         cases = {
-            "not inside the box home": ((root / "projects" / "store" / "s", root / "work" / "s"),),
-            "would expose": ((root / "host-home", root / "home" / "x"),),
-            "none of its openings": ((root / "projects" / "other", root / "home" / "x"),),
-            "bound twice": ((root / "projects" / "store" / "a", root / "home" / "x"),
-                            (root / "projects" / "store" / "b", root / "home" / "x")),
+            "not inside the box home": (MappedBind(store / "s", root / "work" / "s"),),
+            "would expose": (MappedBind(root / "host-home", root / "home" / "x"),),
+            "none of its openings": (MappedBind(root / "projects" / "other", root / "home" / "x"),),
+            "bound twice": (MappedBind(store / "a", root / "home" / "x"), MappedBind(store / "b", root / "home" / "x")),
+            "invalid descriptor": (MappedBind(store / "s", root / "home" / "x", -1),),
+            "MappedBind entries": ((store / "s", root / "home" / "x"),),
         }
         for message, mapped in cases.items():
             with self.subTest(message), self.assertRaisesRegex(BoxSpecError, message):
                 bwrap_argv(self.spec(root, mapped), ["true"])
         with self.assertRaisesRegex(BoxSpecError, "need a home"):
-            bwrap_argv(self.spec(root, ((root / "projects" / "store" / "s", root / "home" / "s"),), home=None), ["true"])
+            bwrap_argv(self.spec(root, (MappedBind(store / "s", root / "home" / "s"),), home=None), ["true"])
+
+    def test_readonly_tmpfs_refusals(self):
+        root = Path("/srv/t")
+        for path, message in ((root / "elsewhere" / "x", "not inside the home or a bind"),
+                              (root / "home", "not inside the home or a bind")):
+            with self.subTest(path), self.assertRaisesRegex(BoxSpecError, message):
+                bwrap_argv(self.spec(root, (), readonly_tmpfs=(path,)), ["true"])
 
 
 class EvidenceModelTests(unittest.TestCase):
@@ -454,6 +523,7 @@ class EvidenceModelTests(unittest.TestCase):
             {**good, "bundle_id": "/tmp/x"},
             {**good, "mode": "off"},
             {**good, "skill_tool": "yes"},
+            {**good, "status": "refused", "delivered": [], "reason": "[Errno 13] Permission denied: '/home/x'"},
         ]
         for record in bad:
             with self.subTest(record), self.assertRaises(ValueError):
@@ -487,7 +557,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.agent_skill_bundle_root, Path("/srv/projects/.virtuoso/skill-bundles"))
         policy = SkillBundlePolicy.from_settings(settings)
         self.assertTrue(policy.required)
-        with self.assertRaisesRegex(SkillBundleError, "not readable"):
+        with self.assertRaisesRegex(SkillBundleError, "not available"):
             policy.prepare(["code.modify"], "claude")
 
 
@@ -525,6 +595,23 @@ for name, path in (("write_skill", os.path.join(skills, "diagnosing-bugs", "SKIL
     except OSError as error:
         seen[name] = "DENIED:" + type(error).__name__
 try:
+    os.mkdir(os.path.join(skills, "planted-skill"))
+    seen["create_in_root"] = "CREATED"
+except OSError as error:
+    seen["create_in_root"] = "DENIED:" + type(error).__name__
+try:
+    with open(os.path.join(home, ".claude", "settings.json")) as handle:
+        seen["settings"] = json.load(handle)
+except (OSError, ValueError) as error:
+    seen["settings"] = "DENIED:" + type(error).__name__
+workspace_skills = os.path.join(os.getcwd(), ".claude", "skills")
+seen["workspace_skills"] = sorted(os.listdir(workspace_skills)) if os.path.isdir(workspace_skills) else None
+try:
+    os.mkdir(os.path.join(workspace_skills, "planted"))
+    seen["workspace_plant"] = "CREATED"
+except OSError as error:
+    seen["workspace_plant"] = "DENIED:" + type(error).__name__
+try:
     os.chmod(os.path.join(skills, "diagnosing-bugs", "SKILL.md"), 0o666)
     seen["chmod"] = "CHANGED"
 except OSError as error:
@@ -534,7 +621,16 @@ try:
         seen["skill"] = handle.read()
 except OSError as error:
     seen["skill"] = "DENIED:" + type(error).__name__
-print(json.dumps({{"argv": sys.argv[1:], "seen": seen}}))
+report = json.dumps({{"argv": sys.argv[1:], "seen": seen}})
+if "stream-json" in sys.argv:
+    print(json.dumps({{"type": "system", "subtype": "init"}}))
+    print(json.dumps({{"type": "assistant", "message": {{"content": [
+        {{"type": "tool_use", "name": "Skill", "input": {{"skill": "diagnosing-bugs"}}}},
+        {{"type": "tool_use", "name": "Skill", "input": {{"skill": "planted-elsewhere"}}}},
+        {{"type": "text", "text": "SECRET-TRANSCRIPT-TEXT"}}]}}}}))
+    print(json.dumps({{"type": "result", "subtype": "success", "result": report}}))
+else:
+    print(report)
 '''
 
 
@@ -633,6 +729,100 @@ class AdapterDeliveryTests(AdapterLayout):
         self.assertEqual(result.box_evidence.skill_bundle["status"], "none_selected")
         self.assertEqual(result.box_evidence.skill_bundle["delivered"], [])
 
+    def test_claude_run_home_settings_disable_skill_shell_and_other_skills(self):
+        runner, calls = self.recording_runner()
+        seen = {}
+        adapter = self.adapter(runner)
+        original = adapter._prepare_skills
+
+        def capture(capabilities, run_home):
+            delivery = original(capabilities, run_home)
+            seen["settings"] = json.loads((run_home.path / ".claude" / "settings.json").read_text())
+            return delivery
+
+        adapter._prepare_skills = capture
+        self.run_adapter(adapter, ("code.modify",))
+        self.assertEqual(seen["settings"], CLAUDE_SKILL_SETTINGS)
+        self.assertTrue(all(seen["settings"].values()))
+
+    def test_workspace_skill_dirs_are_hidden_and_a_linked_one_refuses(self):
+        (self.project / ".claude" / "skills" / "rogue").mkdir(parents=True)
+        runner, calls = self.recording_runner()
+        result = self.run_adapter(self.adapter(runner), ("code.debug",))
+        self.assertTrue(result.success, result.stderr)
+        _, kwargs = calls[0]
+        self.assertIn("launcher", kwargs)
+        (self.project / ".agents").mkdir()
+        (self.project / ".agents" / "skills").symlink_to(self.root, target_is_directory=True)
+        runner, calls = self.recording_runner()
+        refused = self.run_adapter(self.adapter(runner), ("code.debug",))
+        self.assertEqual(calls, [])
+        self.assertEqual(refused.error_type, "agent_box_unavailable")
+        self.assertEqual(refused.box_evidence.skill_bundle["reason"], "box_unavailable")
+
+    def test_mount_point_failure_records_a_code_without_a_path(self):
+        runner, calls = self.recording_runner()
+        secret = str(self.root / "secret" / "path")
+        real_mkdir = Path.mkdir
+
+        def failing_mkdir(path, *args, **kwargs):
+            if path.name == "skills":
+                raise OSError(13, "Permission denied", secret)
+            return real_mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", failing_mkdir):
+            result = self.run_adapter(self.adapter(runner), ("code.debug",))
+        self.assertEqual(calls, [])
+        self.assertEqual(result.error_type, "skill_bundle_unavailable")
+        self.assertEqual(result.box_evidence.skill_bundle["reason"], "mount_point_failed")
+        self.assertNotIn(secret, result.stderr)
+        self.assertNotIn(str(self.root), json.dumps(result.box_evidence.to_dict()))
+
+    def test_refusal_reasons_are_codes(self):
+        os.chmod(self.store / self.bundle_id / "skills" / "diagnosing-bugs" / "SKILL.md", 0o644)
+        runner, _ = self.recording_runner()
+        result = self.run_adapter(self.adapter(runner), ("code.debug",))
+        self.assertEqual(result.box_evidence.skill_bundle["reason"], "bundle_invalid")
+        runner, _ = self.recording_runner()
+        result = self.run_adapter(self.adapter(runner, box="off"), ("code.debug",))
+        self.assertEqual(result.box_evidence.skill_bundle["reason"], "box_required")
+
+    def test_descriptors_are_closed_after_the_run(self):
+        runner, _ = self.recording_runner()
+        before = set(os.listdir("/proc/self/fd"))
+        self.run_adapter(self.adapter(runner), ("code.debug",))
+        self.assertEqual(set(os.listdir("/proc/self/fd")) - before, set())
+
+    def test_codex_roots_are_sealed_in_the_box(self):
+        delivery = self.skill_policy.prepare(["code.debug"], "codex")
+        self.addCleanup(delivery.close)
+        home = self.projects / ".virtuoso" / "agent-homes" / "runs" / "codex-x"
+        for root in delivery.roots:
+            (home / root).mkdir(parents=True)
+        with mock.patch("shutil.which", side_effect=lambda name, path=None: "/usr/bin/bwrap" if name == "bwrap" else None):
+            spec = self.box_policy().box_for(
+                None, self.project, read_only=False, home=home,
+                mapped_read_only=tuple(MappedBind(b.source, home / b.target, b.fd) for b in delivery.binds),
+                readonly_tmpfs=tuple(home / root for root in delivery.roots),
+            )
+        joined = " ".join(bwrap_argv(spec, ["true"]))
+        for root in (".codex/skills", ".agents/skills"):
+            self.assertIn(f"--tmpfs {home / root}", joined)
+            self.assertIn(f"--remount-ro {home / root}", joined)
+        self.assertEqual(joined.count("--ro-bind-fd"), 4)
+
+    def test_linked_bundle_source_is_refused_by_the_box(self):
+        link = self.root / "linked-store"
+        link.symlink_to(self.store)
+        home = self.projects / ".virtuoso" / "agent-homes" / "runs" / "claude-x"
+        home.mkdir(parents=True)
+        with mock.patch("shutil.which", side_effect=lambda name, path=None: "/usr/bin/bwrap" if name == "bwrap" else None):
+            with self.assertRaisesRegex(Exception, "link"):
+                self.box_policy().box_for(
+                    None, self.project, read_only=False, home=home,
+                    mapped_read_only=(MappedBind(link / self.bundle_id / "skills" / "impeccable", home / ".claude/skills/impeccable"),),
+                )
+
     def test_tampered_bundle_starts_nothing(self):
         os.chmod(self.store / self.bundle_id / "skills" / "diagnosing-bugs" / "SKILL.md", 0o644)
         runner, calls = self.recording_runner()
@@ -704,6 +894,8 @@ class RealBoxSkillTests(AdapterLayout):
     """The fake agent really runs in a bubblewrap box without a network."""
 
     def test_agent_reads_routed_skills_and_cannot_change_or_escape(self):
+        (self.project / ".claude" / "skills" / "rogue").mkdir(parents=True)
+        (self.project / ".claude" / "skills" / "rogue" / "SKILL.md").write_text("ROGUE")
         registry = AgentRegistry(
             [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "Claude", True, "claude", 60)],
             default_agent="claude",
@@ -723,12 +915,71 @@ class RealBoxSkillTests(AdapterLayout):
         self.assertEqual(seen["listed"], ["diagnosing-bugs", "sensor-fusion"])
         self.assertIn("name: diagnosing-bugs", seen["skill"])
         self.assertNotIn("tampered", seen["skill"])
-        for name in ("write_skill", "new_file", "chmod", "host_ssh", "store_unselected", "manifest"):
+        for name in ("write_skill", "new_file", "chmod", "host_ssh", "store_unselected", "manifest",
+                     "create_in_root", "workspace_plant"):
             self.assertTrue(str(seen[name]).startswith("DENIED:"), (name, seen[name]))
+        self.assertEqual(seen["settings"], CLAUDE_SKILL_SETTINGS)
+        self.assertEqual(seen["workspace_skills"], [])
+        self.assertEqual((self.project / ".claude" / "skills" / "rogue" / "SKILL.md").read_text(), "ROGUE")
         self.assertIn("Read,Glob,Grep,Edit,Write,Bash,Skill", report["argv"])
         verify_bundle(self.store, self.bundle_id)
         self.assertEqual(result.box_evidence.skill_bundle["delivered"], ["diagnosing-bugs", "sensor-fusion"])
         self.assertEqual(result.box_evidence.box_network, NETWORK_NONE)
+        # Delivery and observed use are recorded apart; the stream is not kept.
+        self.assertEqual(result.box_evidence.skill_use["status"], "observed")
+        self.assertEqual(result.box_evidence.skill_use["invoked"], ["diagnosing-bugs"])
+        self.assertEqual(result.box_evidence.skill_use["unexpected"], 1)
+        self.assertNotIn("SECRET-TRANSCRIPT-TEXT", json.dumps(result.to_dict()))
+
+
+@require_bwrap
+class RealBoxSwapTests(AdapterLayout):
+    """A path swapped after verification is not what the box binds."""
+
+    def run_with_swap(self, swap):
+        original = self.skill_policy.prepare
+
+        def prepare_then_swap(capabilities, profile):
+            delivery = original(capabilities, profile)
+            skills = self.store / self.bundle_id / "skills"
+            os.chmod(skills, 0o700)
+            os.rename(skills / "diagnosing-bugs", skills / "diagnosing-bugs.orig")
+            swap(skills / "diagnosing-bugs")
+            return delivery
+
+        self.skill_policy.prepare = prepare_then_swap
+        registry = AgentRegistry(
+            [AgentDefinition("claude", "virtuoso.agents.claude:ClaudeAdapter", "Claude", True, "claude", 60)],
+            default_agent="claude",
+        )
+        registry.use_environment_policy(self.environment_policy())
+        registry.use_process_runner(ProcessRunner())
+        registry.use_box_policy(self.box_policy())
+        registry.use_skill_policy(self.skill_policy)
+        access = WorkspaceAccessPolicy.for_workspace(self.project, **WRITABLE)
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            return registry.get("claude").execute(self.task, self.project, workspace_access=access,
+                                                  task_capabilities=("code.debug",))
+
+    def test_directory_renamed_in_after_verification_is_not_bound(self):
+        def swap(path):
+            path.mkdir()
+            (path / "SKILL.md").write_text("EVIL")
+
+        result = self.run_with_swap(swap)
+        self.assertTrue(result.success, result.stderr)
+        seen = json.loads(result.stdout.strip().splitlines()[-1])["seen"]
+        self.assertIn("name: diagnosing-bugs", seen["skill"])
+        self.assertNotIn("EVIL", seen["skill"])
+
+    def test_link_swapped_in_after_verification_refuses_the_run(self):
+        evil = self.root / "evil"
+        evil.mkdir()
+        (evil / "SKILL.md").write_text("EVIL")
+        result = self.run_with_swap(lambda path: path.symlink_to(evil, target_is_directory=True))
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, "agent_box_unavailable")
+        self.assertEqual(result.box_evidence.skill_bundle["reason"], "box_unavailable")
 
 
 if __name__ == "__main__":

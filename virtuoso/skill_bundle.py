@@ -76,9 +76,70 @@ SKILL_TARGETS: Mapping[str, Tuple[str, ...]] = {
 }
 
 
+# Path-free reason codes recorded in evidence (never free text).
+REASON_CONFIG_INVALID = "config_invalid"
+REASON_BUNDLE_MISSING = "bundle_missing"
+REASON_BUNDLE_INVALID = "bundle_invalid"
+REASON_CONTENT_REJECTED = "content_rejected"
+REASON_SKILL_NOT_IN_BUNDLE = "skill_not_in_bundle"
+REASON_PROFILE_UNSUPPORTED = "profile_unsupported"
+REASON_BOX_REQUIRED = "box_required"
+REASON_MOUNT_POINT_FAILED = "mount_point_failed"
+REASON_HOME_UNAVAILABLE = "home_unavailable"
+REASON_BOX_UNAVAILABLE = "box_unavailable"
+REASON_CODES = (
+    REASON_CONFIG_INVALID, REASON_BUNDLE_MISSING, REASON_BUNDLE_INVALID,
+    REASON_CONTENT_REJECTED, REASON_SKILL_NOT_IN_BUNDLE, REASON_PROFILE_UNSUPPORTED,
+    REASON_BOX_REQUIRED, REASON_MOUNT_POINT_FAILED, REASON_HOME_UNAVAILABLE,
+    REASON_BOX_UNAVAILABLE,
+)
+
+# Written over the run home's .claude/settings.json whenever the skill
+# bundle is required: no shell from skill content, none of Claude's own
+# bundled or MCP-provided skills, so only the delivered skills exist. These
+# keys are restrictive in Claude Code: a project setting cannot loosen them.
+CLAUDE_SKILL_SETTINGS = {
+    "disableSkillShellExecution": True,
+    "disableBundledSkills": True,
+    "disableDirectMcpSkills": True,
+}
+
+# Skill directories a CLI also reads from its working directory; inside the
+# box they are covered by an empty read-only tmpfs when the bundle is required.
+WORKSPACE_SKILL_DIRS = (".claude/skills", ".agents/skills", ".codex/skills")
+
+# Frontmatter keys that would widen what a loaded skill may do.
+FORBIDDEN_FRONTMATTER = ("allowed-tools", "hooks")
+# Inline shell in skill text (Claude's ``!`command` `` dynamic context).
+_INLINE_SHELL = re.compile(rb"!`")
+_FRONTMATTER_KEY = re.compile(rb"^([A-Za-z0-9_-]+)\s*:", re.MULTILINE)
+
+
 class SkillBundleError(RuntimeError):
     """A bundle or skill configuration cannot be used; with ``required`` the
-    agent must not start."""
+    agent must not start. ``code`` is the path-free reason for evidence."""
+
+    def __init__(self, message: str, code: str = REASON_BUNDLE_INVALID) -> None:
+        super().__init__(message)
+        self.code = code if code in REASON_CODES else REASON_BUNDLE_INVALID
+
+
+def check_skill_text(relative: str, data: bytes) -> None:
+    """Refuse markdown that grants tools or runs shell when loaded: the
+    frontmatter keys ``allowed-tools``/``hooks`` and inline ``!`cmd` ``."""
+    if not relative.lower().endswith(".md"):
+        return
+    if _INLINE_SHELL.search(data):
+        raise SkillBundleError(f"inline shell in {relative}", REASON_CONTENT_REJECTED)
+    if data.startswith(b"---"):
+        end = data.find(b"\n---", 3)
+        header = data[3:end] if end >= 0 else data
+        for match in _FRONTMATTER_KEY.finditer(header):
+            if match.group(1).decode("ascii").lower() in FORBIDDEN_FRONTMATTER:
+                raise SkillBundleError(
+                    f"forbidden frontmatter key {match.group(1).decode()} in {relative}",
+                    REASON_CONTENT_REJECTED,
+                )
 
 
 # --- hashing and manifest ---------------------------------------------------
@@ -150,7 +211,9 @@ def _collect_skill(root: Path) -> Dict[str, bytes]:
             if total > MAX_BUNDLE_BYTES:
                 raise SkillBundleError(f"skill {root.name} is larger than a bundle allows")
             with open(path, "rb") as handle:
-                files[_check_relative(relative)] = handle.read(MAX_FILE_BYTES + 1)
+                content = handle.read(MAX_FILE_BYTES + 1)
+            check_skill_text(_check_relative(relative), content)
+            files[relative] = content
             if len(files) > MAX_FILES_PER_SKILL:
                 raise SkillBundleError(f"skill {root.name} has too many files")
     if SKILL_ENTRY not in files:
@@ -236,6 +299,12 @@ class BundleManifest:
     bundle_id: str
     path: Path
     skills: Mapping[str, Mapping[str, str]]  # name -> relative file -> sha256
+    # Open, verified skill directories (verify_bundle ``hold``); the caller
+    # closes them.
+    descriptors: Mapping[str, int] = field(default_factory=dict)
+
+    def close(self) -> None:
+        _close_all(self.descriptors.values())
 
     def skill_path(self, name: str) -> Path:
         return self.path / SKILLS / name
@@ -309,62 +378,126 @@ def _parse_manifest(data: bytes, bundle_id: str) -> Dict[str, Dict[str, str]]:
     return result
 
 
-def verify_bundle(store: Path, bundle_id: str) -> BundleManifest:
+def _hash_tree(root_fd: int, *, skip: Tuple[str, ...] = ()) -> Tuple[Dict[str, str], List[str]]:
+    """(relative file -> sha256, relative directories) below ``root_fd``,
+    walked by descriptor without following a link; every entry must be a
+    sealed directory or regular file owned by this user, markdown must pass
+    ``check_skill_text``. ``skip`` names top-level files left out."""
+    files: Dict[str, str] = {}
+    directories: List[str] = []
+    total = 0
+    for directory, dirnames, filenames, fd in os.fwalk(".", dir_fd=root_fd, follow_symlinks=False):
+        base = PurePosixPath(directory)
+        _check_sealed(os.fstat(fd), f"{directory}/")
+        for name in dirnames:
+            status = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISDIR(status.st_mode):
+                raise SkillBundleError(f"unexpected entry in bundle: {base / name}")
+            directories.append(str(base / name))
+        for name in filenames:
+            relative = str(base / name)
+            if relative in skip:
+                continue
+            status = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(status.st_mode):
+                raise SkillBundleError(f"link or special file in bundle: {relative}")
+            data = _read_regular(fd, name, MAX_FILE_BYTES)
+            total += len(data)
+            if total > MAX_BUNDLE_BYTES:
+                raise SkillBundleError("bundle is larger than allowed")
+            check_skill_text(relative, data)
+            files[relative] = _sha256(data)
+    return files, directories
+
+
+def _compare(expected: Mapping[str, str], files: Mapping[str, str], directories: Sequence[str]) -> None:
+    extra = sorted(set(files) - set(expected))
+    if extra:
+        raise SkillBundleError(f"file not in manifest: {extra[:3]}")
+    missing = sorted(set(expected) - set(files))
+    if missing:
+        raise SkillBundleError(f"bundle is missing files: {missing[:3]}")
+    changed = sorted(k for k, digest in expected.items() if files[k] != digest)
+    if changed:
+        raise SkillBundleError(f"bundle file hash mismatch: {changed[:3]}")
+    needed = {str(parent) for key in expected for parent in PurePosixPath(key).parents if str(parent) != "."}
+    unexpected = sorted(set(directories) - needed)
+    if unexpected:
+        raise SkillBundleError(f"directory not in manifest: {unexpected[:3]}")
+
+
+def _open_dir(name: str, dir_fd: int) -> int:
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as error:
+        raise SkillBundleError(f"{name} is missing or is a link", REASON_BUNDLE_MISSING) from error
+
+
+def _close_all(descriptors: Iterable[int]) -> None:
+    for descriptor in descriptors:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def verify_bundle(
+    store: Path, bundle_id: str, *, hold: Sequence[str] = (),
+) -> BundleManifest:
     """Re-hash bundle ``bundle_id`` in ``store``: the manifest must hash to
-    the id, the tree must hold exactly the listed files (no link, no special
-    file, no extra entry), each with its listed digest, every entry owned by
-    this user and not writable. Raises SkillBundleError otherwise."""
+    the id, the tree must hold exactly the listed files and their directories
+    (no link, no special file, no extra entry), each with its listed digest,
+    every entry owned by this user and not writable, markdown free of tool
+    grants and inline shell. Raises SkillBundleError otherwise.
+
+    ``hold`` names skills whose directories stay open: each is verified again
+    through its own descriptor, which is what the box then binds
+    (``--ro-bind-fd``), so a path swapped after this check is never bound.
+    The caller closes ``BundleManifest.descriptors``."""
     if not isinstance(bundle_id, str) or not _HEX64.match(bundle_id):
-        raise SkillBundleError("bundle id must be 64 lowercase hex characters")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        raise SkillBundleError("bundle id must be 64 lowercase hex characters", REASON_BUNDLE_MISSING)
     try:
         store_fd = os.open(os.fspath(store), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as error:
-        raise SkillBundleError("skill bundle store is not available") from error
+        raise SkillBundleError("skill bundle store is not available", REASON_BUNDLE_MISSING) from error
     try:
         try:
-            bundle_fd = os.open(bundle_id, directory_flags, dir_fd=store_fd)
+            bundle_fd = os.open(
+                bundle_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=store_fd,
+            )
         except OSError as error:
-            raise SkillBundleError("active skill bundle is missing or is a link") from error
+            raise SkillBundleError("active skill bundle is missing or is a link", REASON_BUNDLE_MISSING) from error
     finally:
         os.close(store_fd)
+    held: Dict[str, int] = {}
     try:
         _check_sealed(os.fstat(bundle_fd), "bundle directory")
         skills = _parse_manifest(_read_regular(bundle_fd, MANIFEST, MAX_MANIFEST_BYTES), bundle_id)
-        expected = {f"{SKILLS}/{name}/{rel}": digest for name, files in skills.items() for rel, digest in files.items()}
-        seen: Dict[str, str] = {}
-        total = 0
-        for directory, dirnames, filenames, fd in os.fwalk(".", dir_fd=bundle_fd, follow_symlinks=False):
-            base = PurePosixPath(directory)
-            _check_sealed(os.fstat(fd), f"{directory}/")
-            for name in dirnames:
-                status = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISDIR(status.st_mode):
-                    raise SkillBundleError(f"unexpected entry in bundle: {base / name}")
-            for name in filenames:
-                relative = str(base / name)
-                relative = relative[2:] if relative.startswith("./") else relative
-                if relative == MANIFEST:
-                    continue
-                status = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(status.st_mode):
-                    raise SkillBundleError(f"link or special file in bundle: {relative}")
-                if relative not in expected:
-                    raise SkillBundleError(f"file not in manifest: {relative}")
-                data = _read_regular(fd, name, MAX_FILE_BYTES)
-                total += len(data)
-                if total > MAX_BUNDLE_BYTES:
-                    raise SkillBundleError("bundle is larger than allowed")
-                seen[relative] = _sha256(data)
-        missing = sorted(set(expected) - set(seen))
-        if missing:
-            raise SkillBundleError(f"bundle is missing files: {missing[:3]}")
-        changed = sorted(k for k, digest in expected.items() if seen[k] != digest)
-        if changed:
-            raise SkillBundleError(f"bundle file hash mismatch: {changed[:3]}")
+        unknown = sorted(set(hold) - set(skills))
+        if unknown:
+            raise SkillBundleError(f"skills not in the bundle: {unknown}", REASON_SKILL_NOT_IN_BUNDLE)
+        # Held directories are opened before the walk: what is hashed below
+        # through them is exactly what gets bound.
+        skills_fd = _open_dir(SKILLS, bundle_fd)
+        try:
+            for name in hold:
+                held[name] = _open_dir(name, skills_fd)
+        finally:
+            os.close(skills_fd)
+        expected = {
+            f"{SKILLS}/{name}/{rel}": digest for name, files in skills.items() for rel, digest in files.items()
+        }
+        files, directories = _hash_tree(bundle_fd, skip=(MANIFEST,))
+        _compare(expected, files, directories)
+        for name, fd in held.items():
+            own_files, own_directories = _hash_tree(fd)
+            _compare(skills[name], own_files, own_directories)
+    except BaseException:
+        _close_all(held.values())
+        raise
     finally:
         os.close(bundle_fd)
-    return BundleManifest(bundle_id, Path(store) / bundle_id, skills)
+    return BundleManifest(bundle_id, Path(store) / bundle_id, skills, dict(held))
 
 
 # --- configuration and routing -------------------------------------------------
@@ -432,19 +565,68 @@ def parse_skill_config(payload: object, *, capabilities: Iterable[str]) -> Skill
     return SkillConfig(active, allow, tuple(routes))
 
 
-def load_skill_config(path: Path, *, capabilities: Iterable[str]) -> SkillConfig:
+def _read_owned_file(path: Path, limit: int, what: str, code: str) -> bytes:
+    """``path`` when it is a regular file reached without following a link
+    in its last component, owned by this user, not writable by group or
+    others, in a directory owned by this user or root that others cannot
+    write; at most ``limit`` bytes."""
+    path = Path(path)
     try:
-        with open(path, "rb") as handle:
-            data = handle.read(MAX_CONFIG_BYTES + 1)
+        parent = os.stat(path.parent)
     except OSError as error:
-        raise SkillBundleError("skill config is not readable") from error
-    if len(data) > MAX_CONFIG_BYTES:
-        raise SkillBundleError("skill config is too large")
+        raise SkillBundleError(f"{what} directory is not available", code) from error
+    if parent.st_uid not in (os.geteuid(), 0) or stat.S_IMODE(parent.st_mode) & 0o002:
+        raise SkillBundleError(f"{what} directory is writable by others or foreign-owned", code)
+    try:
+        descriptor = os.open(os.fspath(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise SkillBundleError(f"{what} is not readable or is a link", code) from error
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise SkillBundleError(f"{what} is not a regular file", code)
+        if status.st_uid != os.geteuid():
+            raise SkillBundleError(f"{what} is not owned by the Virtuoso user", code)
+        if stat.S_IMODE(status.st_mode) & 0o022:
+            raise SkillBundleError(f"{what} is writable by group or others", code)
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(descriptor, limit + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(descriptor)
+    if len(data) > limit:
+        raise SkillBundleError(f"{what} is too large", code)
+    return data
+
+
+def load_skill_config(path: Path, *, capabilities: Iterable[str]) -> SkillConfig:
+    """Read and validate the skill configuration. The file must be the
+    operator's own (see ``_read_owned_file``): whoever can write it chooses
+    the active bundle and the routes."""
+    data = _read_owned_file(Path(path), MAX_CONFIG_BYTES, "skill config", REASON_CONFIG_INVALID)
     try:
         payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
-        raise SkillBundleError("skill config is not valid JSON") from error
-    return parse_skill_config(payload, capabilities=capabilities)
+        raise SkillBundleError("skill config is not valid JSON", REASON_CONFIG_INVALID) from error
+    try:
+        return parse_skill_config(payload, capabilities=capabilities)
+    except SkillBundleError as error:
+        raise SkillBundleError(str(error), REASON_CONFIG_INVALID) from error
+
+
+def config_payload(config: SkillConfig) -> Dict[str, object]:
+    return {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "active_bundle": config.active_bundle,
+        "allow": list(config.allow),
+        "routes": [
+            {"capability": route.capability, "primary": route.primary, "helper": route.helper}
+            for route in config.routes
+        ],
+    }
 
 
 def select_route(config: SkillConfig, task_capabilities: Sequence[str]) -> Optional[SkillRoute]:
@@ -457,22 +639,280 @@ def select_route(config: SkillConfig, task_capabilities: Sequence[str]) -> Optio
     return None
 
 
+# --- activation journal and rollback ------------------------------------------
+
+ACTIVATION_JOURNAL = "activations.jsonl"
+MAX_JOURNAL_BYTES = 1024 * 1024
+_LABEL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+
+def read_journal(store: Path) -> List[Dict[str, object]]:
+    """The activation journal of ``store`` (oldest first); empty when none
+    has been written. A journal that is a link, foreign-owned, writable by
+    others or malformed raises SkillBundleError."""
+    path = Path(store) / ACTIVATION_JOURNAL
+    if not os.path.lexists(path):
+        return []
+    data = _read_owned_file(path, MAX_JOURNAL_BYTES, "activation journal", REASON_CONFIG_INVALID)
+    entries = []
+    for line in data.decode("utf-8", "strict").splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as error:
+            raise SkillBundleError("activation journal is malformed", REASON_CONFIG_INVALID) from error
+        if not isinstance(entry, dict) or entry.get("schema_version") != 1:
+            raise SkillBundleError("activation journal entry is malformed", REASON_CONFIG_INVALID)
+        entries.append(entry)
+    return entries
+
+
+def _append_journal(store: Path, entry: Mapping[str, object]) -> None:
+    path = Path(store) / ACTIVATION_JOURNAL
+    descriptor = os.open(
+        os.fspath(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+    )
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or stat.S_IMODE(status.st_mode) & 0o022:
+            raise SkillBundleError("activation journal is not a private regular file", REASON_CONFIG_INVALID)
+        os.write(descriptor, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_config_atomically(path: Path, payload: Mapping[str, object]) -> None:
+    path = Path(path)
+    if os.path.islink(path):
+        raise SkillBundleError("skill config is a link", REASON_CONFIG_INVALID)
+    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    descriptor = os.open(
+        os.fspath(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def activate_bundle(
+    config_path: Path, store: Path, bundle_id: str, *, capabilities: Iterable[str],
+    label: str = "operator", action: str = "activate", now: Optional[str] = None,
+) -> Dict[str, object]:
+    """Point the skill configuration at ``bundle_id`` after verifying the
+    bundle and that it holds every allowed skill; rewrite the configuration
+    atomically (0600) and append a journal entry. Takes effect when the
+    service next reads its configuration (restart). Returns the entry."""
+    if action not in ("activate", "rollback"):
+        raise ValueError("action must be activate or rollback")
+    if not _LABEL.match(label):
+        raise SkillBundleError("activation label must be a short lowercase word", REASON_CONFIG_INVALID)
+    known = tuple(capabilities)
+    current = load_skill_config(config_path, capabilities=known)
+    manifest = verify_bundle(store, bundle_id)
+    missing = sorted(set(current.allow) - set(manifest.skills))
+    if missing:
+        raise SkillBundleError(f"allowed skills are not in bundle {bundle_id[:12]}: {missing}", REASON_SKILL_NOT_IN_BUNDLE)
+    updated = SkillConfig(bundle_id, current.allow, current.routes)
+    parse_skill_config(config_payload(updated), capabilities=known)
+    from datetime import datetime, timezone
+
+    entry = {
+        "schema_version": 1,
+        "at": now or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "action": action,
+        "previous": current.active_bundle,
+        "active": bundle_id,
+        "uid": os.geteuid(),
+        "label": label,
+    }
+    _write_config_atomically(Path(config_path), config_payload(updated))
+    _append_journal(store, entry)
+    return entry
+
+
+def rollback_bundle(
+    config_path: Path, store: Path, *, capabilities: Iterable[str], label: str = "rollback",
+    now: Optional[str] = None,
+) -> Dict[str, object]:
+    """Re-activate the bundle that was active before the current one, as the
+    journal records it; the previous bundle is verified again first."""
+    known = tuple(capabilities)
+    current = load_skill_config(config_path, capabilities=known)
+    for entry in reversed(read_journal(store)):
+        if entry.get("active") == current.active_bundle and isinstance(entry.get("previous"), str):
+            previous = str(entry["previous"])
+            if previous == current.active_bundle:
+                continue
+            return activate_bundle(
+                config_path, store, previous, capabilities=known, label=label, action="rollback", now=now,
+            )
+    raise SkillBundleError("the journal records no earlier bundle for the active one", REASON_CONFIG_INVALID)
+
+
+def preflight(
+    mode: str, *, box_required: bool, config_path: Optional[Path], store: Optional[Path],
+    capabilities: Iterable[str],
+) -> Dict[str, object]:
+    """Host preflight of the skill bundle: ``ok`` and a list of checks with
+    reason codes (no paths). ``off`` is always ok. Journal drift (the active
+    bundle not being the last journalled activation) is a warning."""
+    checks: List[Dict[str, object]] = []
+    warnings: List[str] = []
+    if mode != SKILL_BUNDLE_REQUIRED:
+        return {"ok": True, "mode": mode, "checks": checks, "warnings": warnings}
+
+    def record(name: str, failure: Optional[str]) -> bool:
+        checks.append({"check": name, "ok": failure is None, "reason": failure})
+        return failure is None
+
+    record("box_required", None if box_required else REASON_BOX_REQUIRED)
+    config = None
+    try:
+        config = load_skill_config(Path(config_path or ""), capabilities=capabilities)
+        record("config", None)
+    except SkillBundleError as error:
+        record("config", error.code)
+    if store is not None and config is not None:
+        try:
+            status = os.stat(store)
+            safe = status.st_uid == os.geteuid() and not stat.S_IMODE(status.st_mode) & 0o022
+            record("store", None if safe else REASON_BUNDLE_INVALID)
+        except OSError:
+            record("store", REASON_BUNDLE_MISSING)
+        try:
+            manifest = verify_bundle(store, config.active_bundle)
+            record("bundle", None)
+            missing = set(config.allow) - set(manifest.skills)
+            record("allow_in_bundle", REASON_SKILL_NOT_IN_BUNDLE if missing else None)
+        except SkillBundleError as error:
+            record("bundle", error.code)
+        try:
+            journal = read_journal(store)
+            if not journal or journal[-1].get("active") != config.active_bundle:
+                warnings.append("activation_unjournaled")
+        except SkillBundleError as error:
+            record("journal", error.code)
+    return {"ok": all(item["ok"] for item in checks), "mode": mode, "checks": checks, "warnings": warnings}
+
+
+# --- observed use ------------------------------------------------------------
+
+MAX_OBSERVED_LINES = 20000
+MAX_OBSERVED_LINE_BYTES = 1024 * 1024
+
+
+def skill_use(status: str, *, source: Optional[str] = None, invoked: Sequence[str] = (), unexpected: int = 0) -> Dict[str, object]:
+    return {
+        "schema_version": 1, "trust": "agent_output", "source": source, "status": status,
+        "invoked": list(invoked), "unexpected": unexpected,
+    }
+
+
+def observe_claude_stream(stdout: str, delivered: Sequence[str]) -> Tuple[str, Dict[str, object]]:
+    """(the final result text, observed skill use) from ``claude
+    --output-format stream-json`` output. Only ``Skill`` tool calls are
+    counted: names of delivered skills are kept, anything else only counted
+    (``unexpected``). The stream itself is not kept: the caller stores the
+    final result text in place of it. Output that holds no stream event is
+    returned unchanged with status ``unparsed``."""
+    invoked: List[str] = []
+    unexpected = 0
+    result_text: Optional[str] = None
+    last_text: Optional[str] = None
+    parsed = 0
+    for index, line in enumerate(stdout.splitlines()):
+        if index >= MAX_OBSERVED_LINES:
+            break
+        if len(line) > MAX_OBSERVED_LINE_BYTES or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        parsed += 1
+        kind = event.get("type")
+        if kind == "result" and isinstance(event.get("result"), str):
+            result_text = event["result"]
+        if kind != "assistant":
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        texts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            if block.get("type") == "tool_use" and block.get("name") == "Skill":
+                arguments = block.get("input") if isinstance(block.get("input"), dict) else {}
+                name = next(
+                    (arguments[key] for key in ("skill", "command", "name") if isinstance(arguments.get(key), str)),
+                    None,
+                )
+                name = name.lstrip("/").strip() if name else None
+                if name in delivered:
+                    if name not in invoked:
+                        invoked.append(name)
+                else:
+                    unexpected += 1
+        if texts:
+            last_text = "\n".join(texts)
+    if parsed == 0:
+        return stdout, skill_use("unparsed", source="claude-stream-json")
+    status = "observed" if invoked else "not_observed"
+    final = result_text if result_text is not None else (last_text or "")
+    return final, skill_use(status, source="claude-stream-json", invoked=invoked, unexpected=unexpected)
+
+
 # --- delivery ----------------------------------------------------------------
 
 @dataclass(frozen=True)
+class SkillBind:
+    """One skill directory bound read-only at ``target`` (relative to the run
+    home) through ``fd``, an open descriptor of the verified directory."""
+
+    name: str
+    source: Path
+    target: str
+    fd: int
+
+
+@dataclass(frozen=True)
 class SkillDelivery:
-    """What one run receives: read-only binds (bundle skill directory ->
-    path relative to the run home) and the matching evidence."""
+    """What one run receives and the matching evidence.
+
+    ``roots`` (relative to the run home) become empty read-only tmpfs mounts
+    in the box; ``binds`` are the only entries inside them. The run owns the
+    descriptors of ``binds`` and calls ``close`` when it ends."""
 
     bundle_id: str
     route: Optional[SkillRoute]
-    binds: Tuple[Tuple[Path, str], ...] = ()
+    binds: Tuple[SkillBind, ...] = ()
+    roots: Tuple[str, ...] = ()
 
     @property
     def skills(self) -> Tuple[str, ...]:
         if self.route is None:
             return ()
         return (self.route.primary,) + ((self.route.helper,) if self.route.helper else ())
+
+    def close(self) -> None:
+        _close_all(bind.fd for bind in self.binds)
 
     def prompt_instruction(self) -> str:
         if self.route is None:
@@ -558,28 +998,49 @@ class SkillBundlePolicy:
     def required(self) -> bool:
         return self.mode == SKILL_BUNDLE_REQUIRED
 
+    @staticmethod
+    def preflight_for(settings) -> Dict[str, object]:
+        from virtuoso.agents.capabilities import AgentTaskCapability
+
+        mode = getattr(settings, "agent_skill_bundle", SKILL_BUNDLE_OFF)
+        return preflight(
+            mode,
+            box_required=getattr(settings, "agent_box", "off") == "required",
+            config_path=getattr(settings, "agent_skill_config", None),
+            store=Path(settings.agent_skill_bundle_root) if mode == SKILL_BUNDLE_REQUIRED else None,
+            capabilities=[item.value for item in AgentTaskCapability],
+        )
+
     def prepare(self, task_capabilities: Sequence[str], profile: Optional[str]) -> Optional[SkillDelivery]:
         if not self.required:
             return None
         if self.config is None or self.store is None:
-            raise SkillBundleError(self.config_error or "skill bundle configuration is missing")
-        manifest = verify_bundle(self.store, self.config.active_bundle)
-        missing = sorted(set(self.config.allow) - set(manifest.skills))
-        if missing:
-            raise SkillBundleError(f"allowed skills are not in the active bundle: {missing}")
+            raise SkillBundleError(
+                self.config_error or "skill bundle configuration is missing", REASON_CONFIG_INVALID,
+            )
         route = select_route(self.config, task_capabilities)
-        if route is None:
-            return SkillDelivery(manifest.bundle_id, None)
-        targets = self.targets.get(profile or "", ())
-        if not targets:
-            raise SkillBundleError(f"agent profile {profile!r} cannot receive skills")
-        delivery = SkillDelivery(manifest.bundle_id, route)
-        binds = tuple(
-            (manifest.skill_path(name), f"{target}/{name}")
-            for name in delivery.skills
-            for target in targets
-        )
-        return SkillDelivery(manifest.bundle_id, route, binds)
+        roots = tuple(self.targets.get(profile or "", ()))
+        if route is not None and not roots:
+            raise SkillBundleError(f"agent profile {profile!r} cannot receive skills", REASON_PROFILE_UNSUPPORTED)
+        names = () if route is None else (route.primary,) + ((route.helper,) if route.helper else ())
+        manifest = verify_bundle(self.store, self.config.active_bundle, hold=names)
+        binds: List[SkillBind] = []
+        try:
+            missing = sorted(set(self.config.allow) - set(manifest.skills))
+            if missing:
+                raise SkillBundleError(
+                    f"allowed skills are not in the active bundle: {missing}", REASON_SKILL_NOT_IN_BUNDLE,
+                )
+            for name in names:
+                for index, root in enumerate(roots):
+                    # One descriptor per mount; bwrap may close what it used.
+                    fd = manifest.descriptors[name] if index == 0 else os.dup(manifest.descriptors[name])
+                    binds.append(SkillBind(name, manifest.skill_path(name), f"{root}/{name}", fd))
+        except BaseException:
+            manifest.close()
+            _close_all(bind.fd for bind in binds if bind.fd not in manifest.descriptors.values())
+            raise
+        return SkillDelivery(manifest.bundle_id, route, tuple(binds), roots)
 
 
 def off() -> SkillBundlePolicy:
@@ -587,9 +1048,11 @@ def off() -> SkillBundlePolicy:
 
 
 __all__ = [
-    "BundleManifest", "DENIED_SKILLS", "OVERLAPPING_SKILLS", "SKILL_BUNDLE_MODES",
+    "BundleManifest", "CLAUDE_SKILL_SETTINGS", "DENIED_SKILLS", "REASON_CODES", "OVERLAPPING_SKILLS", "SKILL_BUNDLE_MODES",
     "SKILL_BUNDLE_OFF", "SKILL_BUNDLE_REQUIRED", "SKILL_TARGETS", "SkillBundleError",
-    "SkillBundlePolicy", "SkillConfig", "SkillDelivery", "SkillRoute", "build_bundle",
-    "bundle_id_for", "load_skill_config", "off", "parse_skill_config", "select_route",
+    "SkillBind", "SkillBundlePolicy", "SkillConfig", "SkillDelivery", "SkillRoute",
+    "WORKSPACE_SKILL_DIRS", "build_bundle", "check_skill_text",
+    "ACTIVATION_JOURNAL", "activate_bundle", "bundle_id_for", "config_payload", "load_skill_config",
+    "observe_claude_stream", "preflight", "read_journal", "rollback_bundle", "skill_use", "off", "parse_skill_config", "select_route",
     "skill_evidence", "verify_bundle",
 ]

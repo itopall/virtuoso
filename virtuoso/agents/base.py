@@ -1,5 +1,7 @@
 """Vendor-neutral agent adapter contract."""
 
+import json
+import os
 import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -14,17 +16,30 @@ from virtuoso.core.models import (
     WorkspaceAccessPolicy,
 )
 from virtuoso.core.artifacts import ExecutionContextDelivery
-from virtuoso.agent_box import AgentBoxPolicy, AgentBoxUnavailable, box_environment, unboxed
-from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
+from virtuoso.agent_box import (
+    AgentBoxPolicy,
+    AgentBoxUnavailable,
+    MappedBind,
+    box_environment,
+    unboxed,
+)
+from virtuoso.agent_home import AgentHomeError, RunHome, home_profile, write_home_file
 from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
 from virtuoso.skill_bundle import (
+    CLAUDE_SKILL_SETTINGS,
+    REASON_BOX_REQUIRED,
+    REASON_BOX_UNAVAILABLE,
+    REASON_HOME_UNAVAILABLE,
+    REASON_MOUNT_POINT_FAILED,
     SKILL_BUNDLE_REQUIRED,
+    WORKSPACE_SKILL_DIRS,
     SkillBundleError,
     SkillBundlePolicy,
     SkillDelivery,
     off as skills_off,
     skill_evidence,
+    skill_use,
 )
 
 from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
@@ -295,9 +310,10 @@ class BaseAgentAdapter(ABC):
                     codex_boxed_network=self._codex_boxed_network_evidence(
                         access_policy, boxed=False
                     ),
-                    skill_bundle=self._skill_refusal("agent run home unavailable"),
+                    skill_bundle=self._skill_refusal(REASON_HOME_UNAVAILABLE),
                 ),
             )
+        skills: Optional[SkillDelivery] = None
         try:
             if run_home is not None and environment is not None:
                 environment = {**environment, **run_home.environment_overrides()}
@@ -305,13 +321,17 @@ class BaseAgentAdapter(ABC):
                 skills = self._prepare_skills(task_capabilities, run_home)
             except (SkillBundleError, OSError) as error:
                 # Required and not deliverable: the agent does not run, and
-                # never runs without its verified skills instead.
-                reason = (str(error) or error.__class__.__name__)[:300]
+                # never runs without its verified skills instead. Evidence
+                # gets a fixed reason code; an OSError's file name is dropped.
+                if isinstance(error, SkillBundleError):
+                    reason, detail = error.code, str(error)
+                else:
+                    reason, detail = REASON_MOUNT_POINT_FAILED, error.strerror or error.__class__.__name__
                 return ExecutionResult(
                     success=False,
                     agent=self.key,
                     exit_code=None,
-                    stderr=f"Skill bundle unavailable: {reason}",
+                    stderr=f"Skill bundle unavailable ({reason}): {detail[:300]}",
                     error_type="skill_bundle_unavailable",
                     workspace_access=access_evidence,
                     box_evidence=BoxEvidence(
@@ -331,9 +351,17 @@ class BaseAgentAdapter(ABC):
                 prompt += skills.prompt_instruction()
             options = {}
             box_options = {}
-            if skills is not None and skills.binds and run_home is not None:
+            if skills is not None and run_home is not None:
                 box_options["mapped_read_only"] = tuple(
-                    (source, run_home.path / target) for source, target in skills.binds
+                    MappedBind(bind.source, run_home.path / bind.target, bind.fd)
+                    for bind in skills.binds
+                )
+                box_options["readonly_tmpfs"] = tuple(
+                    run_home.path / root for root in skills.roots
+                ) + tuple(
+                    execution / relative
+                    for relative in WORKSPACE_SKILL_DIRS
+                    if os.path.lexists(execution / relative)
                 )
             try:
                 box = self.box_policy.box_for(
@@ -376,6 +404,10 @@ class BaseAgentAdapter(ABC):
                     **options,
                 )
                 result.argv = self._recordable_argv(argv, prompt)
+                observed = (
+                    self._observe_skill_use(result, skills.skills, skill_tool=skill_tool)
+                    if skills is not None and skills.skills else None
+                )
                 result.box_evidence = BoxEvidence(
                     box_mode=self.box_policy.mode,
                     boxed=boxed,
@@ -386,6 +418,7 @@ class BaseAgentAdapter(ABC):
                         access_policy, boxed=boxed
                     ),
                     skill_bundle=skills.evidence(skill_tool=skill_tool) if skills else None,
+                    skill_use=observed,
                 )
             except AgentBoxUnavailable as error:
                 # Required and not buildable: the agent does not run, and
@@ -406,10 +439,12 @@ class BaseAgentAdapter(ABC):
                         codex_boxed_network=self._codex_boxed_network_evidence(
                             access_policy, boxed=False
                         ),
-                        skill_bundle=self._skill_refusal("agent box unavailable"),
+                        skill_bundle=self._skill_refusal(REASON_BOX_UNAVAILABLE),
                     ),
                 )
         finally:
+            if skills is not None:
+                skills.close()
             if run_home is not None:
                 run_home.finish()
         result.process_success = result.success
@@ -420,10 +455,18 @@ class BaseAgentAdapter(ABC):
             result.error_type = "quota"
         return result
 
+    def _observe_skill_use(self, result, delivered, *, skill_tool: bool) -> Optional[dict]:
+        """What the agent's output shows of skill use, kept apart from the
+        delivery record. A CLI whose output does not show it records
+        ``not_observable``; nothing of the output is stored here."""
+        del result, delivered, skill_tool
+        return skill_use("not_observable")
+
     def _skill_refusal(self, reason: str) -> Optional[dict]:
+        """Refusal evidence with a fixed, path-free reason code."""
         if not self.skill_policy.required:
             return None
-        return skill_evidence(SKILL_BUNDLE_REQUIRED, "refused", reason=reason[:300])
+        return skill_evidence(SKILL_BUNDLE_REQUIRED, "refused", reason=reason)
 
     def _prepare_skills(
         self, task_capabilities: Optional[Sequence[str]], run_home: Optional[RunHome]
@@ -434,15 +477,28 @@ class BaseAgentAdapter(ABC):
         if not self.skill_policy.required:
             return None
         if not self.box_policy.required or run_home is None:
-            raise SkillBundleError("the skill bundle needs the agent box and a run home")
+            raise SkillBundleError("the skill bundle needs the agent box and a run home", REASON_BOX_REQUIRED)
         # Without the task's capabilities no route matches: zero skills.
         capabilities = tuple(str(getattr(item, "value", item)) for item in (task_capabilities or ()))
         delivery = self.skill_policy.prepare(capabilities, self.home_profile)
         if delivery is None:
-            raise SkillBundleError("skill bundle policy returned no decision")
-        for _, target in delivery.binds:
-            # Mount points in the fresh run home; the box binds over them.
-            (run_home.path / target).mkdir(mode=0o700, parents=True, exist_ok=True)
+            raise SkillBundleError("skill bundle policy returned no decision", REASON_BOX_REQUIRED)
+        try:
+            if self.home_profile == "claude":
+                # No shell from skill text, no bundled or MCP skills: only
+                # the delivered skills exist for this run.
+                if not write_home_file(
+                    run_home.path, ".claude/settings.json",
+                    (json.dumps(CLAUDE_SKILL_SETTINGS, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                ):
+                    raise SkillBundleError("cannot write the run home settings", REASON_MOUNT_POINT_FAILED)
+            for root in delivery.roots:
+                # Mount points in the fresh run home; the box mounts an empty
+                # read-only tmpfs over each and binds the skills inside.
+                (run_home.path / root).mkdir(mode=0o700, parents=True, exist_ok=True)
+        except BaseException:
+            delivery.close()
+            raise
         return delivery
 
     def _open_run_home(self, environment: Optional[dict], workspace: Path) -> Optional[RunHome]:

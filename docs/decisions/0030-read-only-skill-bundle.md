@@ -18,10 +18,62 @@ Default behaviour is unchanged.
   `VIRTUOSO_AGENT_BOX=required`. Routes are keyed by task capability
   (ADR 0014/0015): the first route whose capability the task requires
   applies; no match = zero skills.
-- Only the routed Primary/Helper directories are bound (`--ro-bind`) at
-  `.claude/skills/<name>` (Claude) or `.codex/skills/<name>` and
-  `.agents/skills/<name>` (Codex) inside the run home. `agy` has no skill
-  path and is refused when a route selects skills.
+- Each CLI skill root in the run home (`.claude/skills` for Claude;
+  `.codex/skills` and `.agents/skills` for Codex) is an empty read-only tmpfs
+  in the box, and only the routed Primary/Helper directories are bound inside
+  it. A task with no route gets the sealed, empty roots: zero skills, and
+  nothing the CLI would install there itself (Codex `.system`). `agy` has no
+  skill path and is refused when a route selects skills.
+- The bound directories are the verified ones: `verify_bundle(hold=…)` opens
+  them before hashing them through their own descriptors, and the box binds
+  those descriptors (`--ro-bind-fd`, bwrap ≥ 0.5). A directory renamed into
+  place afterwards is not what the box sees; a mapped source that is or lies
+  below a link refuses the run.
+- Claude runs with the bundle required get a run-home `settings.json` with
+  `disableSkillShellExecution`, `disableBundledSkills` and
+  `disableDirectMcpSkills` set. Bundle markdown is refused at build and at
+  every verification if it carries `allowed-tools`/`hooks` frontmatter or
+  inline shell (`` !`…` ``).
+- The workspace's own `.claude/skills`, `.agents/skills` and `.codex/skills`,
+  when present, are hidden under an empty read-only tmpfs; a link there
+  refuses the run.
+- Refusal evidence carries a fixed reason code (`skill_bundle.REASON_CODES`),
+  never an error message.
+- Observed use is recorded apart from delivery: `box_evidence.skill_use`
+  (`trust: agent_output`). Claude runs that received skills stream JSON
+  (`--output-format stream-json --verbose`); only `Skill` tool calls are
+  counted (names of delivered skills, others as a number) and the stream is
+  replaced by its final result text, so no transcript is stored. Codex
+  records `not_observable`. The observation is untrusted agent output and is
+  never a decision input.
+- Activation and rollback: `scripts/skill_bundle_admin.py`
+  (`status | activate | rollback | journal`). Activation verifies the bundle
+  and that it holds every allowed skill, rewrites the configuration
+  atomically (0600) and appends to `<store>/activations.jsonl` (time,
+  action, previous, active, uid, label; no paths). Rollback re-activates the
+  journal's previous bundle after verifying it again. The service reads the
+  configuration at start; a change takes effect on the next restart, which
+  stays an operator step.
+- Configuration safety: the configuration and journal must be regular files
+  reached without a link, owned by the service user, not writable by group or
+  others, in a directory others cannot write (refused with `config_invalid`).
+- Preflight: `pilot_operations._skill_bundle_check` (host preflight) FAILs a
+  required bundle that does not verify and WARNs on an active bundle that the
+  journal does not record; the service refuses to start with a required
+  bundle that fails its preflight.
+
+## Residual risks and open findings (Phase 24D)
+
+| Id | Severity | State |
+|---|---|---|
+| O2 | Medium (residual) | A process with the service's own UID can change bundle files in place after verification: mode bits do not stop an owner, and binding the verified descriptor stops path swaps, not in-place writes. On this host the service and interactive agents share the operator UID. Remedy: a dedicated service user owning the store (operator read-only), or a per-run sealed copy outside agent view; both are deployment changes for a later ADR 0029/0030 revision. |
+| O5 | Medium | Codex skill discovery under `--ignore-user-config --ephemeral`, and how Codex reacts to a read-only `.codex/skills` (no `.system` install), are unverified until a live boxed run. |
+| D2 | Low | Build-time race between `stat` and `open` of a source file; sources are operator-controlled. |
+| D3 | Closed | Run-home skill roots are read-only tmpfs; the agent cannot add skills there. |
+| D5 | Low | `DENIED_SKILLS` is a name list; the allowlist, content check, pinning and review are the controls. |
+| D6 | Low (inherent) | Skill text is a prompt-injection surface and the box keeps internet through slirp (ADR 0029). |
+| — | Low | The Claude settings keys and stream-json event shape come from the installed CLI's strings, not from a live run. |
+| — | Low | Activation needs a service restart; nothing restarts the service automatically. |
 - Evidence: `box_evidence.skill_bundle` (`status` delivered / none_selected /
   refused, bundle id, route, primary, helper, delivered names, whether the
   `Skill` tool was enabled). Whether the agent actually invoked a skill is

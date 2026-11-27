@@ -16,7 +16,7 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Yol haritası
 
 <!-- Planlanan somut hedefler gerekiyorsa: - [ ] Kısa hedef -->
-- [ ] ADR 0030: Skill Bundle uygulandı (varsayılan `off`, yalnız sentetik testler); kabul için canlı kutulu bir çalıştırma, host preflight kontrolü ve `active_bundle` aktivasyon kaydı eksik
+- [ ] ADR 0030: Skill Bundle uygulandı (varsayılan `off`; preflight, aktivasyon günlüğü/rollback ve gözlenen kullanım kaydı dahil; yalnız sentetik testler). Kabul için canlı kutulu Claude/Codex doğrulaması eksik; O2 (aynı UID ile yerinde değişiklik) için ayrı servis kullanıcısı değerlendirilmeli
 - [ ] Yeni Claude Code oturumunda `CLAUDE.md` → `AGENTS.md` yüklemesinin doğrulanması
 - [x] M4: Web görev ve review formları için opt-in Post/Redirect/Get (`response_mode=html`)
 - [x] M4: Publish formlarına (proposal/preflight/authorize/publish/cancel) Post/Redirect/Get ve aşama gösterimi
