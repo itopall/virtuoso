@@ -62,12 +62,39 @@ Default behaviour is unchanged.
   journal does not record; the service refuses to start with a required
   bundle that fails its preflight.
 
+## Runtime compatibility (Phase 24D.2 live run, 24D.3 fixes)
+
+- Claude Code 2.1.332 keeps skills of its built-in plugins (`cc-plugin-*`:
+  `design`, `doctor`, `plugin-authoring`) available; `disableBundledSkills`
+  does not remove them. Skill runs therefore pre-approve only the routed
+  skills: `--allowedTools` carries `Skill(<name>)` per delivered skill instead
+  of a bare `Skill`, so any other skill call needs an approval nobody can give
+  in `--print` mode. The live confirmation of the denial is pending.
+- Codex 0.172.0 discovers the bound skills (its rendered prompt input lists
+  only the routed skill; checked offline with `codex debug prompt-input` in
+  the box). Its own Linux sandbox refuses to set up its helper when its home
+  lies under the temporary directory (`/tmp`) and then runs no command, so a
+  listed skill can never be read: the 24D.2 live run failed for that reason
+  (its project root was under `/tmp`). A Codex run that receives skills with
+  its run home under `/tmp` is refused (`runtime_unsupported`); the
+  preflight warns (`codex_runtime_tmp`). Elsewhere Codex reads the
+  read-only, descriptor-bound `SKILL.md` through its own sandbox.
+- Codex observed use: skill runs add `exec --json`; a completed
+  `command_execution` naming `skills/<delivered>/SKILL.md` counts as use,
+  any other `skills/<name>/SKILL.md` as unexpected; events are reduced to
+  the final agent message (commands, output and reasoning are not kept).
+  With the bundle required, the detect contract also requires `--json`.
+- Bundle `off` is unchanged: a Codex run then still sees the workspace's
+  `.agents/skills` and its own `.system` skills (pre-existing behaviour).
+
 ## Residual risks and open findings (Phase 24D)
 
 | Id | Severity | State |
 |---|---|---|
 | O2 | Medium (residual) | A process with the service's own UID can change bundle files in place after verification: mode bits do not stop an owner, and binding the verified descriptor stops path swaps, not in-place writes. On this host the service and interactive agents share the operator UID. Remedy: a dedicated service user owning the store (operator read-only), or a per-run sealed copy outside agent view; both are deployment changes for a later ADR 0029/0030 revision. |
-| O5 | Medium | Codex skill discovery under `--ignore-user-config --ephemeral`, and how Codex reacts to a read-only `.codex/skills` (no `.system` install), are unverified until a live boxed run. |
+| O5 | Closed offline | Codex lists the bound skill and reads it through its sandbox outside `/tmp`; runs under `/tmp` refuse. Live confirmation of a skill read pending. |
+| E1 | Medium | Claude built-in plugin skills stay listed; only routed skills are pre-approved. Live confirmation of the denial pending. |
+| — | Low | With the bundle off, Codex still sees workspace `.agents/skills` and `.system` skills (unchanged default). |
 | D2 | Low | Build-time race between `stat` and `open` of a source file; sources are operator-controlled. |
 | D3 | Closed | Run-home skill roots are read-only tmpfs; the agent cannot add skills there. |
 | D5 | Low | `DENIED_SKILLS` is a name list; the allowlist, content check, pinning and review are the controls. |

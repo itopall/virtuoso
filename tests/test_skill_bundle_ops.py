@@ -176,10 +176,11 @@ class PreflightTests(OpsCase):
     def test_ok_journalled_and_unjournalled(self):
         report = self.run_preflight()
         self.assertTrue(report["ok"])
-        self.assertEqual(report["warnings"], ["activation_unjournaled"])
+        # The test store lies under /tmp: Codex could not use skills there.
+        self.assertEqual(report["warnings"], ["codex_runtime_tmp", "activation_unjournaled"])
         activate_bundle(self.config, self.store, self.bundle_b, capabilities=CAPABILITIES)
         report = self.run_preflight()
-        self.assertEqual((report["ok"], report["warnings"]), (True, []))
+        self.assertEqual((report["ok"], report["warnings"]), (True, ["codex_runtime_tmp"]))
         self.assertNotIn(str(self.root), json.dumps(report))
 
     def test_failures_carry_codes(self):
@@ -220,7 +221,11 @@ class PreflightTests(OpsCase):
         built = _with_agent_environment(registry(), self.settings())
         self.assertTrue(built.skill_policy.required)
         activate_bundle(self.config, self.store, self.bundle_b, capabilities=CAPABILITIES)
-        self.assertEqual(_skill_bundle_check(self.settings()).status, PilotCheckStatus.PASS)
+        journalled = _skill_bundle_check(self.settings())
+        self.assertEqual(journalled.status, PilotCheckStatus.WARN)
+        self.assertEqual(journalled.details["warnings"], ["codex_runtime_tmp"])
+        with mock.patch("virtuoso.skill_bundle.preflight", return_value={"ok": True, "mode": "required", "checks": [], "warnings": []}):
+            self.assertEqual(_skill_bundle_check(self.settings()).status, PilotCheckStatus.PASS)
         os.chmod(self.config, 0o666)
         check = _skill_bundle_check(self.settings())
         self.assertEqual(check.status, PilotCheckStatus.FAIL)
@@ -241,7 +246,7 @@ class AdminCliTests(OpsCase):
         common = ["--config", str(self.config), "--store", str(self.store)]
         status = self.admin("status", *common)
         self.assertEqual(status.returncode, 0, status.stderr)
-        self.assertEqual(json.loads(status.stdout)["warnings"], ["activation_unjournaled"])
+        self.assertEqual(json.loads(status.stdout)["warnings"], ["codex_runtime_tmp", "activation_unjournaled"])
         done = self.admin("activate", *common, "--bundle", self.bundle_b, "--label", "cli")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)["active"], self.bundle_b)
@@ -384,14 +389,20 @@ class FallbackAndRecordTests(AdapterLayout):
                     return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.172.0")
                 if name == "codex" and "--help" in argv:
                     return ExecutionResult(True, "codex", 0, stdout=(
-                        "Run Codex non-interactively --cd --ephemeral --ignore-user-config --color "
+                        "Run Codex non-interactively --cd --ephemeral --ignore-user-config --color --json "
                         "--sandbox read-only workspace-write --ask-for-approval never"))
                 if "FROZEN EXECUTION CONTEXT" in argv[-1]:
                     seen_argv.append(argv)  # the agent runs, not codex's own probes
                 if name == "claude":
                     return ExecutionResult(True, "claude", 0, stdout=stream(
                         {"type": "result", "subtype": "error", "result": "You've hit your session limit"}))
-                return ExecutionResult(True, "codex", 0, stdout="codex done")
+                return ExecutionResult(True, "codex", 0, stdout=stream(
+                    {"type": "thread.started", "thread_id": "t"},
+                    {"type": "item.completed", "item": {"type": "command_execution",
+                     "command": "bash -lc 'cat /h/.codex/skills/diagnosing-bugs/SKILL.md'",
+                     "aggregated_output": "SECRET-COMMAND-OUTPUT", "exit_code": 0}},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "codex done"}},
+                    {"type": "turn.completed", "usage": {}}))
 
         debug = (AgentTaskCapability.CODE_DEBUG, AgentTaskCapability.CODE_MODIFY)
         registry = AgentRegistry([
@@ -418,7 +429,12 @@ class FallbackAndRecordTests(AdapterLayout):
                                             "sha256:test", "sha256:delivery", "# task\n")
 
         which = lambda name, path=None: "/usr/bin/bwrap" if name == "bwrap" else (str(self.bin / name) if name in ("claude", "codex") else None)  # noqa: E731
-        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", side_effect=which):
+        from virtuoso.agents.codex import CodexAdapter
+
+        # The test tree lies under /tmp, where real Codex could not use
+        # skills (covered by CodexRuntimeTests); the fake one can.
+        with mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", side_effect=which), \
+                mock.patch.object(CodexAdapter, "sandbox_unusable_roots", ()):
             outcome = orchestrator.execute_task(
                 task_store, task.state.id, "claude",
                 required_capabilities=("code.debug",), execution_context_factory=context_factory,
@@ -428,7 +444,11 @@ class FallbackAndRecordTests(AdapterLayout):
         self.assertEqual([Path(argv[0]).name for argv in seen_argv], ["claude", "codex"])
         first, second = task_store.get_attempt(task.state.id, 1), task_store.get_attempt(task.state.id, 2)
         self.assertEqual(first["error_type"], "quota")
-        for attempt, use_status in ((first, "not_observed"), (second, "not_observable")):
+        self.assertIn("--json", seen_argv[1])
+        self.assertEqual(second["stdout"], "codex done")
+        self.assertEqual(second["box_evidence"]["skill_use"]["invoked"], ["diagnosing-bugs"])
+        self.assertEqual(second["box_evidence"]["skill_use"]["source"], "codex-json")
+        for attempt, use_status in ((first, "not_observed"), (second, "observed")):
             delivery = attempt["box_evidence"]["skill_bundle"]
             self.assertEqual((delivery["status"], delivery["primary"], delivery["helper"]),
                              ("delivered", "diagnosing-bugs", "sensor-fusion"))
@@ -447,8 +467,110 @@ class FallbackAndRecordTests(AdapterLayout):
         evidence = [first["box_evidence"], second["box_evidence"], [run.state.box_evidence for run in runs],
                     [e["payload"].get("box_evidence") for e in events]]
         encoded = json.dumps(evidence)
+        self.assertNotIn("SECRET-COMMAND-OUTPUT", json.dumps([first, second]))
         for forbidden in (str(self.root), "sk-ant", "SECRET", "session limit"):
             self.assertNotIn(forbidden, encoded)
+
+
+class CodexRuntimeTests(AdapterLayout):
+    """Codex with skills: fail closed where its own sandbox cannot run
+    commands (home under /tmp), JSON events otherwise, detect contract."""
+
+    def setUp(self):
+        super().setUp()
+        codex = self.bin / "codex"
+        codex.write_text("#!/bin/sh\nexit 0\n")
+        codex.chmod(0o755)
+
+    def codex_runner(self, *, json_help=True):
+        calls = []
+
+        class Runner:
+            def run(self, argv, **kwargs):
+                argv = list(argv)
+                if argv[1:] == ["--version"]:
+                    return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.172.0")
+                if "--help" in argv:
+                    return ExecutionResult(True, "codex", 0, stdout=(
+                        "Run Codex non-interactively --cd --ephemeral --ignore-user-config --color "
+                        + ("--json " if json_help else "")
+                        + "--sandbox read-only workspace-write --ask-for-approval never"))
+                if "task.md" in argv[-1]:
+                    calls.append(argv)
+                return ExecutionResult(True, "codex", 0, stdout=stream(
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))
+
+        return Runner(), calls
+
+    def run_codex(self, runner, capabilities, *, skill_policy=None, roots=None):
+        from virtuoso.agents.codex import CodexAdapter
+
+        adapter = CodexAdapter("codex", "Codex", "codex", 20, process_runner=runner,
+                               environment_policy=self.environment_policy(), box_policy=self.box_policy(),
+                               skill_policy=skill_policy or self.skill_policy)
+        access = WorkspaceAccessPolicy.for_workspace(self.project, mutation_required=False)
+        which = lambda name, path=None: "/usr/bin/bwrap" if name == "bwrap" else (str(self.bin / name) if name == "codex" else None)  # noqa: E731
+        patches = [mock.patch.dict(os.environ, DAEMON, clear=True), mock.patch("shutil.which", side_effect=which)]
+        if roots is not None:
+            patches.append(mock.patch.object(CodexAdapter, "sandbox_unusable_roots", roots))
+        with patches[0], patches[1], (patches[2] if len(patches) > 2 else mock.patch.dict({})):
+            return adapter.execute(self.task, self.project, workspace_access=access, task_capabilities=capabilities)
+
+    def test_skill_run_under_tmp_is_refused_before_start(self):
+        runner, calls = self.codex_runner()
+        result = self.run_codex(runner, ("code.debug",))
+        self.assertEqual(calls, [])
+        self.assertEqual(result.error_type, "skill_bundle_unavailable")
+        self.assertEqual(result.box_evidence.skill_bundle["reason"], "runtime_unsupported")
+
+    def test_zero_skill_and_off_runs_are_not_refused_or_changed(self):
+        runner, calls = self.codex_runner()
+        result = self.run_codex(runner, ("code.modify",))
+        self.assertTrue(result.success, result.stderr)
+        self.assertNotIn("--json", calls[0])
+        runner, calls = self.codex_runner(json_help=False)
+        result = self.run_codex(runner, ("code.debug",), skill_policy=SkillBundlePolicy())
+        self.assertTrue(result.success, result.stderr)
+        self.assertNotIn("--json", calls[0])
+        self.assertIsNone(result.box_evidence.skill_bundle)
+
+    def test_skill_run_outside_tmp_uses_json_events(self):
+        runner, calls = self.codex_runner()
+        result = self.run_codex(runner, ("code.debug",), roots=())
+        self.assertTrue(result.success, result.stderr)
+        self.assertIn("--json", calls[0])
+        self.assertEqual(result.stdout, "ok")
+        self.assertEqual(result.box_evidence.skill_use["status"], "not_observed")
+
+    def test_required_bundle_needs_the_json_contract(self):
+        runner, calls = self.codex_runner(json_help=False)
+        result = self.run_codex(runner, ("code.modify",), roots=())
+        self.assertEqual(result.error_type, "unsupported")
+        self.assertEqual(calls, [])
+
+
+class CodexObservationTests(unittest.TestCase):
+    def test_skill_reads_are_counted_and_nothing_else_is_kept(self):
+        from virtuoso.skill_bundle import observe_codex_json
+
+        output = stream(
+            {"type": "thread.started", "thread_id": "t"},
+            {"type": "item.completed", "item": {"type": "reasoning", "text": "PRIVATE REASONING"}},
+            {"type": "item.completed", "item": {"type": "command_execution",
+             "command": "sed -n 1,200p /home/run/.codex/skills/diagnosing-bugs/SKILL.md", "aggregated_output": "SKILL BODY"}},
+            {"type": "item.completed", "item": {"type": "command_execution",
+             "command": "cat .agents/skills/diagnosing-bugs/SKILL.md && cat /x/skills/rogue-skill/SKILL.md"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "final"}},
+        )
+        text, observed = observe_codex_json(output, ("diagnosing-bugs",))
+        self.assertEqual(text, "final")
+        self.assertEqual(observed, skill_use("observed", source="codex-json", invoked=["diagnosing-bugs"], unexpected=1))
+        for private in ("PRIVATE", "SKILL BODY", "sed -n"):
+            self.assertNotIn(private, json.dumps(observed))
+        text, observed = observe_codex_json("plain error\n", ("diagnosing-bugs",))
+        self.assertEqual((text, observed["status"]), ("plain error\n", "unparsed"))
+        text, observed = observe_codex_json(stream({"type": "turn.completed"}), ("diagnosing-bugs",))
+        self.assertEqual((text, observed["status"]), ("", "not_observed"))
 
 
 if __name__ == "__main__":

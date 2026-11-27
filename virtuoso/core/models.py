@@ -890,7 +890,7 @@ def _validated_skill_evidence(value: Any) -> Dict[str, Any]:
 
 SKILL_USE_FIELDS = ("schema_version", "trust", "source", "status", "invoked", "unexpected")
 SKILL_USE_STATUSES = ("observed", "not_observed", "not_observable", "unparsed")
-SKILL_USE_SOURCES = (None, "claude-stream-json")
+SKILL_USE_SOURCES = (None, "claude-stream-json", "codex-json")
 
 
 def _validated_skill_use(value: Any, delivery: Optional[Mapping[str, Any]]) -> Dict[str, Any]:

@@ -6,7 +6,7 @@ import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from virtuoso.core.models import (
     BOX_RUNTIME_BWRAP,
@@ -32,6 +32,7 @@ from virtuoso.skill_bundle import (
     REASON_BOX_UNAVAILABLE,
     REASON_HOME_UNAVAILABLE,
     REASON_MOUNT_POINT_FAILED,
+    REASON_RUNTIME_UNSUPPORTED,
     SKILL_BUNDLE_REQUIRED,
     WORKSPACE_SKILL_DIRS,
     SkillBundleError,
@@ -385,13 +386,20 @@ class BaseAgentAdapter(ABC):
                     access_accepted,
                     self._workspace_access_contract(access_policy, boxed=boxed),
                 )
+                # Passed only when set, so adapters (and test doubles) that do
+                # not know these options keep their exact call.
+                skill_options: Dict[str, Any] = {}
+                if skill_tool:
+                    skill_options["skills_enabled"] = True
+                if skills is not None and skills.skills:
+                    skill_options["skill_names"] = skills.skills
                 argv = self._build_execution_command(
                     capability.executable,
                     prompt,
                     execution,
                     access_policy,
                     boxed=boxed,
-                    **({"skills_enabled": True} if skill_tool else {}),
+                    **skill_options,
                 )
                 result = self.process_runner.run(
                     argv,
@@ -455,6 +463,13 @@ class BaseAgentAdapter(ABC):
             result.error_type = "quota"
         return result
 
+    def _skill_runtime_refusal(self, run_home: RunHome) -> Optional[str]:
+        """Why this CLI could not use delivered skills in ``run_home``, or
+        None. A run that cannot use them is refused (fail closed) rather
+        than recorded as delivered."""
+        del run_home
+        return None
+
     def _observe_skill_use(self, result, delivered, *, skill_tool: bool) -> Optional[dict]:
         """What the agent's output shows of skill use, kept apart from the
         delivery record. A CLI whose output does not show it records
@@ -492,6 +507,10 @@ class BaseAgentAdapter(ABC):
                     (json.dumps(CLAUDE_SKILL_SETTINGS, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 ):
                     raise SkillBundleError("cannot write the run home settings", REASON_MOUNT_POINT_FAILED)
+            if delivery.skills:
+                refusal = self._skill_runtime_refusal(run_home)
+                if refusal is not None:
+                    raise SkillBundleError(refusal, REASON_RUNTIME_UNSUPPORTED)
             for root in delivery.roots:
                 # Mount points in the fresh run home; the box mounts an empty
                 # read-only tmpfs over each and binds the skills inside.
@@ -543,8 +562,9 @@ class BaseAgentAdapter(ABC):
         *,
         boxed: bool = False,
         skills_enabled: bool = False,
+        skill_names: Sequence[str] = (),
     ) -> List[str]:
-        del boxed, skills_enabled
+        del boxed, skills_enabled, skill_names
         return self.build_command(executable, prompt, project_path, workspace_access)
 
     def build_prompt(

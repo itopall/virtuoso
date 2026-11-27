@@ -1,10 +1,13 @@
 """Claude Code CLI adapter."""
 
 from pathlib import Path
-from typing import List
+import re
+from typing import List, Sequence
 
 from virtuoso.core.models import WorkspaceAccessPolicy
 from virtuoso.skill_bundle import observe_claude_stream
+
+_SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 from .base import BaseAgentAdapter
 
@@ -29,10 +32,12 @@ class ClaudeAdapter(BaseAgentAdapter):
         *,
         boxed: bool = False,
         skills_enabled: bool = False,
+        skill_names: Sequence[str] = (),
     ) -> List[str]:
         del boxed
         return self.build_command(
-            executable, prompt, project_path, workspace_access, skills_enabled=skills_enabled
+            executable, prompt, project_path, workspace_access,
+            skills_enabled=skills_enabled, skill_names=skill_names,
         )
 
     def build_command(
@@ -43,6 +48,7 @@ class ClaudeAdapter(BaseAgentAdapter):
         workspace_access: WorkspaceAccessPolicy,
         *,
         skills_enabled: bool = False,
+        skill_names: Sequence[str] = (),
     ) -> List[str]:
         mode = "acceptEdits" if workspace_access.mutation_required else "plan"
         tools = (
@@ -55,9 +61,17 @@ class ClaudeAdapter(BaseAgentAdapter):
         # streams JSON events so its Skill calls can be observed; the stream
         # is reduced to the final result text afterwards (observe_skill_use).
         output_format = "text"
+        allowed = tools
         if skills_enabled:
             tools += ",Skill"
             output_format = "stream-json"
+            # Only the routed skills are pre-approved: Skill(<name>) per
+            # delivered skill. Any other skill the CLI knows (its built-in
+            # plugins') would need an approval no one can give in --print
+            # mode, so its call is denied (Phase 24D.2, E1).
+            names = [name for name in skill_names if _SKILL_NAME.match(name)]
+            if names:
+                allowed += "," + ",".join(f"Skill({name})" for name in names)
         return [
             executable,
             "--print",
@@ -70,7 +84,7 @@ class ClaudeAdapter(BaseAgentAdapter):
             "--tools",
             tools,
             "--allowedTools",
-            tools,
+            allowed,
             "--",
             prompt,
         ]

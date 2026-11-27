@@ -87,7 +87,9 @@ REASON_BOX_REQUIRED = "box_required"
 REASON_MOUNT_POINT_FAILED = "mount_point_failed"
 REASON_HOME_UNAVAILABLE = "home_unavailable"
 REASON_BOX_UNAVAILABLE = "box_unavailable"
+REASON_RUNTIME_UNSUPPORTED = "runtime_unsupported"
 REASON_CODES = (
+    REASON_RUNTIME_UNSUPPORTED,
     REASON_CONFIG_INVALID, REASON_BUNDLE_MISSING, REASON_BUNDLE_INVALID,
     REASON_CONTENT_REJECTED, REASON_SKILL_NOT_IN_BUNDLE, REASON_PROFILE_UNSUPPORTED,
     REASON_BOX_REQUIRED, REASON_MOUNT_POINT_FAILED, REASON_HOME_UNAVAILABLE,
@@ -797,6 +799,10 @@ def preflight(
             record("allow_in_bundle", REASON_SKILL_NOT_IN_BUNDLE if missing else None)
         except SkillBundleError as error:
             record("bundle", error.code)
+        if Path(os.path.realpath(store)) == Path("/tmp") or Path("/tmp") in Path(os.path.realpath(store)).parents:
+            # Run homes live beside the store under the projects root; Codex
+            # cannot run commands there (skill runs refuse: runtime_unsupported).
+            warnings.append("codex_runtime_tmp")
         try:
             journal = read_journal(store)
             if not journal or journal[-1].get("active") != config.active_bundle:
@@ -877,6 +883,52 @@ def observe_claude_stream(stdout: str, delivered: Sequence[str]) -> Tuple[str, D
     status = "observed" if invoked else "not_observed"
     final = result_text if result_text is not None else (last_text or "")
     return final, skill_use(status, source="claude-stream-json", invoked=invoked, unexpected=unexpected)
+
+
+_SKILL_PATH = re.compile(r"(?:^|/)skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md")
+
+
+def observe_codex_json(stdout: str, delivered: Sequence[str]) -> Tuple[str, Dict[str, object]]:
+    """(the final agent message, observed skill use) from ``codex exec
+    --json`` JSONL. Codex lists skills in its catalog and reads a skill's
+    ``SKILL.md`` with a command: a completed ``command_execution`` whose
+    command names ``skills/<delivered>/SKILL.md`` counts as use of that
+    skill, one naming any other ``skills/<name>/SKILL.md`` as unexpected.
+    Commands, their output and the reasoning are not kept. Output with no
+    event is returned unchanged with status ``unparsed``."""
+    invoked: List[str] = []
+    unexpected = 0
+    final: Optional[str] = None
+    parsed = 0
+    for index, line in enumerate(stdout.splitlines()):
+        if index >= MAX_OBSERVED_LINES:
+            break
+        if len(line) > MAX_OBSERVED_LINE_BYTES or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            continue
+        parsed += 1
+        if event["type"] != "item.completed" or not isinstance(event.get("item"), dict):
+            continue
+        item = event["item"]
+        kind = item.get("type")
+        if kind == "agent_message" and isinstance(item.get("text"), str):
+            final = item["text"]
+        if kind == "command_execution" and isinstance(item.get("command"), str):
+            for name in _SKILL_PATH.findall(item["command"]):
+                if name in delivered:
+                    if name not in invoked:
+                        invoked.append(name)
+                else:
+                    unexpected += 1
+    if parsed == 0:
+        return stdout, skill_use("unparsed", source="codex-json")
+    status = "observed" if invoked else "not_observed"
+    return final or "", skill_use(status, source="codex-json", invoked=invoked, unexpected=unexpected)
 
 
 # --- delivery ----------------------------------------------------------------
@@ -1053,6 +1105,6 @@ __all__ = [
     "SkillBind", "SkillBundlePolicy", "SkillConfig", "SkillDelivery", "SkillRoute",
     "WORKSPACE_SKILL_DIRS", "build_bundle", "check_skill_text",
     "ACTIVATION_JOURNAL", "activate_bundle", "bundle_id_for", "config_payload", "load_skill_config",
-    "observe_claude_stream", "preflight", "read_journal", "rollback_bundle", "skill_use", "off", "parse_skill_config", "select_route",
+    "observe_claude_stream", "observe_codex_json", "preflight", "read_journal", "rollback_bundle", "skill_use", "off", "parse_skill_config", "select_route",
     "skill_evidence", "verify_bundle",
 ]

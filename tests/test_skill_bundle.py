@@ -568,9 +568,16 @@ class ClaudeCommandTests(unittest.TestCase):
         plain = adapter._build_execution_command("claude", "p", Path("/w"), access)
         self.assertIn("Read,Glob,Grep,Edit,Write,Bash", plain)
         self.assertNotIn("Skill", " ".join(plain))
-        enabled = adapter._build_execution_command("claude", "p", Path("/w"), access, skills_enabled=True)
+        enabled = adapter._build_execution_command("claude", "p", Path("/w"), access, skills_enabled=True,
+                                                   skill_names=("diagnosing-bugs", "sensor-fusion"))
         self.assertEqual(enabled[enabled.index("--tools") + 1], "Read,Glob,Grep,Edit,Write,Bash,Skill")
-        self.assertEqual(enabled[enabled.index("--allowedTools") + 1], "Read,Glob,Grep,Edit,Write,Bash,Skill")
+        # Only the routed skills are pre-approved; a bare "Skill" would approve
+        # every skill the CLI knows, its built-in plugins' included (E1).
+        self.assertEqual(enabled[enabled.index("--allowedTools") + 1],
+                         "Read,Glob,Grep,Edit,Write,Bash,Skill(diagnosing-bugs),Skill(sensor-fusion)")
+        unnamed = adapter._build_execution_command("claude", "p", Path("/w"), access, skills_enabled=True,
+                                                   skill_names=("Bad Name", "../x"))
+        self.assertEqual(unnamed[unnamed.index("--allowedTools") + 1], "Read,Glob,Grep,Edit,Write,Bash")
 
 
 FAKE_AGENT = r'''#!{python} -I
