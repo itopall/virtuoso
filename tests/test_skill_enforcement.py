@@ -34,6 +34,7 @@ from virtuoso.skill_bundle import (
     CLAUDE_SKILL_SETTINGS,
     REASON_CODES,
     REASON_ENFORCEMENT_UNVERIFIED,
+    SKILL_AGENT_UNVERIFIED,
     SKILL_POLICY_VIOLATION,
     SkillBundlePolicy,
     skill_use,
@@ -165,7 +166,7 @@ class GateTests(AdapterLayout):
         result, calls = self.run_adapter(("code.debug",))
         self.assertEqual(calls, [])
         self.assertFalse(result.success)
-        self.assertEqual(result.error_type, "skill_bundle_unavailable")
+        self.assertEqual(result.error_type, SKILL_AGENT_UNVERIFIED)
         evidence = result.box_evidence.to_dict()["skill_bundle"]
         self.assertEqual((evidence["status"], evidence["reason"]), ("refused", REASON_ENFORCEMENT_UNVERIFIED))
         self.assertFalse(result.box_evidence.boxed)

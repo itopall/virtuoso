@@ -79,6 +79,12 @@ single source of truth. Virtuoso runs receive no skills unless
 `VIRTUOSO_AGENT_SKILL_BUNDLE=required` (default `off`): ADR 0030's read-only,
 hash-verified bundle then delivers at most one Primary and one Helper skill per
 task, chosen by task capability, and zero for a task no route matches.
+ADR 0030 is accepted on conditions: Codex skill runs may be switched on by an
+operator ([Codex-only activation](../pilot/SKILL_BUNDLE_ACTIVATION.md)); a
+Claude run that would receive skills is refused before it starts
+(`skill_agent_unverified`) and, with the shipped agent configuration, the task
+continues on Codex. A run that uses a skill it was not given is rejected
+(`skill_policy_violation`) and never retried on another agent.
 
 ## Status documents
 

@@ -27,6 +27,8 @@ from virtuoso.agent_home import AgentHomeError, RunHome, home_profile, write_hom
 from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
 from virtuoso.skill_bundle import (
+    SKILL_AGENT_REASONS,
+    SKILL_AGENT_UNVERIFIED,
     SKILL_POLICY_VIOLATION,
     CLAUDE_SKILL_SETTINGS,
     REASON_BOX_REQUIRED,
@@ -327,6 +329,12 @@ class BaseAgentAdapter(ABC):
                 environment = {**environment, **run_home.environment_overrides()}
             try:
                 skills = self._prepare_skills(task_capabilities, run_home)
+                if skills is not None and skills.skills:
+                    version_refusal = self._skill_version_refusal(capability.version)
+                    if version_refusal is not None:
+                        raise SkillBundleError(
+                            "this CLI version was not tested with delivered skills", version_refusal
+                        )
             except (SkillBundleError, OSError) as error:
                 # Required and not deliverable: the agent does not run, and
                 # never runs without its verified skills instead. Evidence
@@ -340,7 +348,12 @@ class BaseAgentAdapter(ABC):
                     agent=self.key,
                     exit_code=None,
                     stderr=f"Skill bundle unavailable ({reason}): {detail[:300]}",
-                    error_type="skill_bundle_unavailable",
+                    # The agent, not the bundle, cannot take skills: a type a
+                    # configuration may route to a verified agent.
+                    error_type=(
+                        SKILL_AGENT_UNVERIFIED if reason in SKILL_AGENT_REASONS
+                        else "skill_bundle_unavailable"
+                    ),
                     workspace_access=access_evidence,
                     box_evidence=BoxEvidence(
                         box_mode=self.box_policy.mode,
@@ -488,6 +501,12 @@ class BaseAgentAdapter(ABC):
             f"Skill policy violation: {int(observed['unexpected'])} call(s) to a skill "
             "that was not delivered; the result was rejected"
         )
+
+    def _skill_version_refusal(self, version: Optional[str]) -> Optional[str]:
+        """A reason code when this CLI version must not receive skills, or
+        None. Checked only when skills are delivered."""
+        del version
+        return None
 
     def _skill_runtime_refusal(self, run_home: RunHome) -> Optional[str]:
         """Why this CLI could not use delivered skills in ``run_home``, or

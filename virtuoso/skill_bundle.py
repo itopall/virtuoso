@@ -89,11 +89,18 @@ REASON_HOME_UNAVAILABLE = "home_unavailable"
 REASON_BOX_UNAVAILABLE = "box_unavailable"
 REASON_RUNTIME_UNSUPPORTED = "runtime_unsupported"
 REASON_ENFORCEMENT_UNVERIFIED = "enforcement_unverified"
+REASON_CLI_VERSION_UNTESTED = "cli_version_untested"
+# Refusals that mean "this agent cannot be given skills safely", decided
+# before its process starts; they fail as SKILL_AGENT_UNVERIFIED, which a
+# configuration may route to a verified agent (fallback_on). Any other
+# refusal is the bundle's own and stays skill_bundle_unavailable.
+SKILL_AGENT_REASONS = (REASON_ENFORCEMENT_UNVERIFIED, REASON_CLI_VERSION_UNTESTED)
+SKILL_AGENT_UNVERIFIED = "skill_agent_unverified"
 # Error type of a run that called a skill it was not given: rejected, and
 # never a fallback trigger whatever the agent's fallback_on lists.
 SKILL_POLICY_VIOLATION = "skill_policy_violation"
 REASON_CODES = (
-    REASON_RUNTIME_UNSUPPORTED, REASON_ENFORCEMENT_UNVERIFIED,
+    REASON_RUNTIME_UNSUPPORTED, REASON_ENFORCEMENT_UNVERIFIED, REASON_CLI_VERSION_UNTESTED,
     REASON_CONFIG_INVALID, REASON_BUNDLE_MISSING, REASON_BUNDLE_INVALID,
     REASON_CONTENT_REJECTED, REASON_SKILL_NOT_IN_BUNDLE, REASON_PROFILE_UNSUPPORTED,
     REASON_BOX_REQUIRED, REASON_MOUNT_POINT_FAILED, REASON_HOME_UNAVAILABLE,
@@ -118,6 +125,18 @@ CLAUDE_PROTECTED_PLUGINS = (
 # does not stop them; deny rules are checked first. The list is per CLI
 # version: an unknown skill is caught only afterwards (skill_use.unexpected).
 CLAUDE_DENIED_SKILLS = ("design", "doctor", "plugin-authoring")
+# Claude Code versions whose built-in skills and permission order were
+# checked live (Phase 24D.4/24D.6). Any other version gets no skills: its
+# built-in skill list may differ from CLAUDE_DENIED_SKILLS (Phase 24E).
+CLAUDE_SKILL_TESTED_VERSIONS = ("2.1.332",)
+_CLAUDE_VERSION = re.compile(r"^(\d+\.\d+\.\d+) \(Claude Code\)$")
+
+
+def claude_version_tested(version_line: Optional[str]) -> bool:
+    """Whether the ``claude --version`` line names a tested version; an
+    unparsable or missing line is untested."""
+    match = _CLAUDE_VERSION.fullmatch((version_line or "").strip())
+    return bool(match) and match.group(1) in CLAUDE_SKILL_TESTED_VERSIONS
 
 CLAUDE_SKILL_SETTINGS = {
     "disableSkillShellExecution": True,
@@ -845,15 +864,22 @@ def skill_use(status: str, *, source: Optional[str] = None, invoked: Sequence[st
     }
 
 
-def observe_claude_stream(stdout: str, delivered: Sequence[str]) -> Tuple[str, Dict[str, object]]:
+def observe_claude_stream(
+    stdout: str, delivered: Sequence[str], *, offered_allowed: Optional[Sequence[str]] = None
+) -> Tuple[str, Dict[str, object]]:
     """(the final result text, observed skill use) from ``claude
     --output-format stream-json`` output. Only ``Skill`` tool calls are
     counted: names of delivered skills are kept, anything else only counted
-    (``unexpected``). The stream itself is not kept: the caller stores the
-    final result text in place of it. Output that holds no stream event is
-    returned unchanged with status ``unparsed``."""
+    (``unexpected``). With ``offered_allowed`` the init event's skill list is
+    checked too (Phase 24E): each offered skill that is neither delivered
+    nor in ``offered_allowed`` (the denied built-ins) counts as unexpected,
+    whether or not it was called. A stream without an init skill list adds
+    nothing (calls are still counted). The stream itself is not kept: the
+    caller stores the final result text in place of it. Output that holds no
+    stream event is returned unchanged with status ``unparsed``."""
     invoked: List[str] = []
     unexpected = 0
+    tolerated = set(delivered) | set(offered_allowed or ())
     result_text: Optional[str] = None
     last_text: Optional[str] = None
     parsed = 0
@@ -872,6 +898,14 @@ def observe_claude_stream(stdout: str, delivered: Sequence[str]) -> Tuple[str, D
         kind = event.get("type")
         if kind == "result" and isinstance(event.get("result"), str):
             result_text = event["result"]
+        if (
+            offered_allowed is not None and kind == "system"
+            and event.get("subtype") == "init" and isinstance(event.get("skills"), list)
+        ):
+            for item in event["skills"]:
+                name = item.get("name") if isinstance(item, dict) else item
+                if not isinstance(name, str) or name.lstrip("/").strip() not in tolerated:
+                    unexpected += 1
         if kind != "assistant":
             continue
         message = event.get("message")
@@ -1120,7 +1154,8 @@ def off() -> SkillBundlePolicy:
 
 
 __all__ = [
-    "BundleManifest", "CLAUDE_DENIED_SKILLS", "CLAUDE_DISABLED_PLUGINS", "CLAUDE_PROTECTED_PLUGINS", "CLAUDE_SKILL_SETTINGS", "DENIED_SKILLS", "REASON_CODES", "OVERLAPPING_SKILLS", "SKILL_POLICY_VIOLATION", "SKILL_BUNDLE_MODES",
+    "BundleManifest", "CLAUDE_DENIED_SKILLS", "CLAUDE_DISABLED_PLUGINS", "CLAUDE_PROTECTED_PLUGINS", "CLAUDE_SKILL_SETTINGS", "DENIED_SKILLS", "REASON_CODES", "OVERLAPPING_SKILLS", "SKILL_POLICY_VIOLATION",
+    "CLAUDE_SKILL_TESTED_VERSIONS", "SKILL_AGENT_REASONS", "SKILL_AGENT_UNVERIFIED", "claude_version_tested", "SKILL_BUNDLE_MODES",
     "SKILL_BUNDLE_OFF", "SKILL_BUNDLE_REQUIRED", "SKILL_TARGETS", "SkillBundleError",
     "SkillBind", "SkillBundlePolicy", "SkillConfig", "SkillDelivery", "SkillRoute",
     "WORKSPACE_SKILL_DIRS", "build_bundle", "check_skill_text",

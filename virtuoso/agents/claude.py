@@ -2,10 +2,15 @@
 
 from pathlib import Path
 import re
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 from virtuoso.core.models import WorkspaceAccessPolicy
-from virtuoso.skill_bundle import CLAUDE_DENIED_SKILLS, observe_claude_stream
+from virtuoso.skill_bundle import (
+    CLAUDE_DENIED_SKILLS,
+    REASON_CLI_VERSION_UNTESTED,
+    claude_version_tested,
+    observe_claude_stream,
+)
 
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -102,10 +107,19 @@ class ClaudeAdapter(BaseAgentAdapter):
         ]
 
 
+    def _skill_version_refusal(self, version: Optional[str]) -> Optional[str]:
+        # The deny list is per CLI version: an untested Claude gets no
+        # skills (fail closed, Phase 24E).
+        if claude_version_tested(version):
+            return None
+        return REASON_CLI_VERSION_UNTESTED
+
     def _observe_skill_use(self, result, delivered, *, skill_tool: bool):
         if not skill_tool:
             return super()._observe_skill_use(result, delivered, skill_tool=skill_tool)
-        text, observation = observe_claude_stream(result.stdout or "", delivered)
+        text, observation = observe_claude_stream(
+            result.stdout or "", delivered, offered_allowed=CLAUDE_DENIED_SKILLS
+        )
         result.stdout = text
         return observation
 

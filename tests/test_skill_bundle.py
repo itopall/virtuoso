@@ -649,9 +649,13 @@ class AdapterLayout(TempCase):
     def setUp(self):
         super().setUp()
         if self.claude_enforcement_verified:
-            patcher = mock.patch.object(ClaudeAdapter, "skill_enforcement_verified", True)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            # ... and as if the fake CLI's version ("2.0.0") had been tested.
+            for patcher in (
+                mock.patch.object(ClaudeAdapter, "skill_enforcement_verified", True),
+                mock.patch("virtuoso.skill_bundle.CLAUDE_SKILL_TESTED_VERSIONS", ("2.0.0",)),
+            ):
+                patcher.start()
+                self.addCleanup(patcher.stop)
         self.host_home = self.root / "host-home"
         self.bin = self.host_home / ".local" / "bin"
         self.bin.mkdir(parents=True)
