@@ -16,6 +16,8 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Yol haritası
 
 <!-- Planlanan somut hedefler gerekiyorsa: - [ ] Kısa hedef -->
+- [ ] ADR 0030: Virtuoso çalıştırmaları için salt okunur, sürüm-sabit Skill Bundle (önerildi; uygulanmadı, varsayılan `off`)
+- [ ] Yeni Claude Code oturumunda `CLAUDE.md` → `AGENTS.md` yüklemesinin doğrulanması
 - [x] M4: Web görev ve review formları için opt-in Post/Redirect/Get (`response_mode=html`)
 - [x] M4: Publish formlarına (proposal/preflight/authorize/publish/cancel) Post/Redirect/Get ve aşama gösterimi
 - [x] M4: Canlı görev sayfası `/tasks/{p}/{id}/live` (run, olaylar, redakte log, validation/review/snapshot; aktifken otomatik yenileme)

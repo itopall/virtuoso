@@ -1,5 +1,7 @@
 # Virtuoso Project State
 
+> Tarihsel anlık görüntü (son doğrulama 2026-09-14). Güncel durum: `PROJECT_STATUS.md` ve GitHub issue/PR'ları. Ayrışma: `docs/architecture/agent-integration.md`, issue #69.
+
 Last verified: 2026-09-14 (Europe/Istanbul)
 
 ## 1. Project Purpose

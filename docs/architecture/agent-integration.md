@@ -1,0 +1,99 @@
+# Agent instructions and shared AI infrastructure
+
+How agent instructions, skills, memory, devices and worktrees reach two kinds
+of agent: an **interactive** session a developer opens on this repository, and
+a **Virtuoso run** — an agent the Virtuoso service starts inside a task
+worktree. The boundaries below describe the deployed configuration
+(`VIRTUOSO_WORKSPACE_MODE=worktree`, `VIRTUOSO_AGENT_BOX=required`,
+`VIRTUOSO_AGENT_RUN_HOMES=on`). Source audit: Phase 24A (2026-11-27).
+
+## Instruction loading
+
+| File | Interactive session | Virtuoso run |
+|---|---|---|
+| `AGENTS.md` | Codex reads it natively; Claude Code via `CLAUDE.md`; Antigravity via `GEMINI.md` | Read from the task worktree when the target project carries one |
+| `CLAUDE.md` | Claude Code entry; imports `AGENTS.md` | Same, from the task worktree |
+| `GEMINI.md` | Antigravity entry; points at `AGENTS.md` | Same; Antigravity is disabled in `config/agents.json` |
+| Machine global rules (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/ai-rules/AGENTS.md`) | Loaded | Absent: the run home has no global instruction file |
+
+`AGENTS.md` is the single source of project rules. `CLAUDE.md` and
+`GEMINI.md` carry no rules of their own, so a rule changes in one place.
+
+A Virtuoso run reads the **target project's** files, not this repository's.
+These files govern Virtuoso runs only when Virtuoso works on itself; other
+projects need their own `AGENTS.md` plus entry files (the project-bootstrap
+`create-if-absent` templates provide them).
+
+## Boundaries of a Virtuoso run
+
+| Boundary | Mechanism | Consequence |
+|---|---|---|
+| Isolated home | `virtuoso/agent_home.py`: fresh run home per run; only the CLI login is copied in and written back. Claude gets `.claude/settings.json = {}` and a `.claude.json` reduced to `CLAUDE_STATE_KEYS`; Codex runs `--ignore-user-config --ephemeral` | No global rules, skills, hooks, plugins, MCP servers or history reach the run |
+| Tool allowlist | `virtuoso/agents/claude.py` passes `--tools Read,Glob,Grep,Edit,Write,Bash` (read-only tasks: `Read,Glob,Grep`) | The `Skill` and `Agent` tools are unavailable |
+| Filesystem | `virtuoso/agent_box.py` (bubblewrap): binds only the task worktree and the run home | Symlinks into the operator home (for example installed skills) resolve to nothing inside the box |
+| Network | slirp4netns user-mode network; no host loopback, no LAN | Cameras (ISAPI/RTSP), Jetson (SSH) and the Virtuoso API are unreachable |
+| Git | Worktree index/stage allowed; refs, repository config, hooks and commit objects are not writable (ADR 0029) | Branch, worktree and commit creation belong to Virtuoso's review/publish flow |
+| Memory | Run home carries no memory plugin or database | Memory stays off by construction |
+
+These are security properties of ADR 0029, not gaps. Any change that widens
+one of them needs its own ADR.
+
+## Memory
+
+Memory is off for this repository in both modes. Interactive sessions take
+context from repository documents and GitHub issues/PRs. Turning memory on
+for a piece of work is a separate, user-approved procedure outside this
+repository; nothing here activates it.
+
+## Device development
+
+For code that talks to hardware (Hikvision cameras, Jetson devices, IoT
+panels):
+
+1. Virtuoso runs build and test against recorded fixtures and mocks: captured
+   ISAPI responses, short recorded streams, synthetic telemetry.
+2. The operator runs hardware tests outside the box as a separate, approved
+   step and records the evidence in the issue or PR.
+3. Device credentials and stream URLs stay out of repositories and out of the
+   agent environment; Virtuoso redaction is a second line, not the first.
+
+The network boundary stays as it is; device access is an operator step.
+
+## Worktrees
+
+| Layer | Location | Owner |
+|---|---|---|
+| Virtuoso task worktrees | `<projects root>/.virtuoso/worktrees`, one branch per attempt (ADR 0009) | Virtuoso |
+| Claude Code desktop worktrees | `<repo>/.claude/worktrees` | Interactive developer |
+
+Inside a Virtuoso run the agent works in the worktree it was given. A skill or
+workflow that creates a branch or worktree (for example
+`using-git-worktrees`) belongs to interactive sessions only.
+
+## Skill routing
+
+Interactive sessions use the machine's global Primary/Helper routing (at most
+one Primary and one Helper skill per complex task, zero for routine edits).
+This repository does not copy those rules, so the global source stays the
+single source of truth. Virtuoso runs have no skills today; ADR 0030 proposes
+a read-only, version-pinned skill bundle that keeps the same routing limits.
+
+## Status documents
+
+| File | Role | State |
+|---|---|---|
+| `PROJECT_STATUS.md` | Canonical open-work list read by the Proje Pusulası panel, together with GitHub issues/PRs, milestones and recent commits | Current |
+| `PROJECT_STATE.md` | Detailed verified snapshot (HEAD, test counts, diff hashes) | Historical: last verified 2026-09-14 at `f58eaa5`; its test command names a file that is no longer in the repository (issue #69) |
+| `ARCHITECTURE.md`, `docs/architecture/`, `docs/decisions/` | Design and rationale | Current per ADR index |
+| Root `*_REPORT.md` | Phase reports | Historical evidence |
+
+Current state comes from `PROJECT_STATUS.md` and GitHub. Resolving
+`PROJECT_STATE.md` (refresh it as a dated snapshot, or retire it in favour of
+`PROJECT_STATUS.md`) is tracked in issue #69; no new status file is added.
+
+## Verification status
+
+- Loading of `CLAUDE.md` → `AGENTS.md` in a fresh Claude Code session: not yet
+  verified (file presence is not proof of loading).
+- Boundaries above: read from source on master `8d875d9`; the live two-agent
+  boxed run of issue #47 is the existing runtime evidence.
