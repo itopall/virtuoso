@@ -169,9 +169,13 @@ recorded as the delivery's failure reason (for example
 
 To also run the shared pre-push dispatcher on delivery pushes, install it outside
 every repository and outside the agent box: a directory holding exactly
-`pre-push` and `git-guard/pre_push_guard.py`, owned by the service user or root,
-not writable by group or others, with no symlinks. The shared guard reads the
-local `refs/remotes/<remote>/HEAD`; set it with `git remote set-head <remote> -a`.
+`pre-push` and `git-guard/pre_push_guard.py`. Its files and directories must be
+owned by the service user or root, not writable by group or others, with no
+symlinks and no hard links. Every directory above it must be owned by root or the
+service user. A parent may be group-writable only for the user's own private
+group, and world-writable only with the sticky bit (for example `/tmp`, but not a
+plain shared directory). The shared guard reads the local
+`refs/remotes/<remote>/HEAD`; set it with `git remote set-head <remote> -a`.
 Then set:
 
 ```sh
@@ -181,7 +185,16 @@ VIRTUOSO_PREPUSH_HOOKS_SHA256=pre-push=<sha256>,git-guard/pre_push_guard.py=<sha
 ```
 
 The directory is verified on every push. A missing setting or file, an extra
-file, a SHA-256 mismatch or an unsafe permission refuses the push
-(`prepush_hook_*`); a refusal by the hook itself is `prepush_hook_refused`.
-Repository hooks never run, in either mode. Set `VIRTUOSO_PREPUSH_HOOKS=off`
+file, a SHA-256 mismatch or an unsafe permission, here or in a parent directory,
+refuses the push (`prepush_hook*_…`); a refusal by the hook itself is
+`prepush_hook_refused`. Git never runs that directory directly. For each push,
+Virtuoso copies the verified bytes into a new private temporary directory (under
+`VIRTUOSO_PREPUSH_STAGE_ROOT`, default the system temporary directory), runs the
+hook from there and removes the copy afterwards. Later edits to the operator's
+directory therefore do not reach a push already in progress.
+
+This protects against other local users and accidental changes, not against
+code that runs as the service user itself. Repository hooks never run, in either
+mode. If a remote's fetch or push URL changes while a push runs, the delivery is
+reported as `remote_url_changed_during_push`. Set `VIRTUOSO_PREPUSH_HOOKS=off`
 (the default) to return to the in-process policy alone.

@@ -168,8 +168,17 @@ class GitRemoteDeliveryProvider:
         problem = push_policy.check_push_arguments(arguments, remote_name, remote_branch, source_commit)
         if problem:
             return self._refused(problem, started)
-        result = self._git(repository, arguments, timeout_seconds=max(self.timeout_seconds, 60),
-                           hooks_path=hooks.path or os.devnull)
+        # 25F.3D.1: the verified hooks are staged into a private copy right before the
+        # push (after the network checks above) and removed when it returns, fails or raises.
+        try:
+            with prepush_hooks.hooks_path_for(hooks) as hooks_path:
+                result = self._git(repository, arguments, timeout_seconds=max(self.timeout_seconds, 60),
+                                   hooks_path=hooks_path)
+        except prepush_hooks.HookStageError as error:
+            return self._refused(error.reason, started)
+        if result.success and self._remote_urls_changed(repository, remote_name, decision.remote_url):
+            # the push may have gone elsewhere than the URL the policy checked: report, never trust
+            return self._refused("remote_url_changed_during_push", started)
         return RemotePushResult(
             result.success,
             source_commit if result.success else None,
@@ -181,6 +190,20 @@ class GitRemoteDeliveryProvider:
     @staticmethod
     def _refused(reason, started):
         return RemotePushResult(False, None, False, reason, int((monotonic() - started) * 1000))
+
+    def _remote_urls_changed(self, repository, remote_name, expected_url):
+        """True unless the remote still has exactly one fetch and one push URL, both the
+        URL the policy decided on (fail closed: an unreadable answer counts as changed)."""
+        if not expected_url:
+            return True
+        urls = []
+        for arguments in (["remote", "get-url", remote_name], ["remote", "get-url", "--push", "--all", remote_name]):
+            result = self._git(repository, arguments)
+            lines = [line for line in (result.stdout or "").splitlines() if line.strip()] if result.success else None
+            if lines is None or len(lines) != 1:
+                return True
+            urls.append(lines[0])
+        return urls != [expected_url, expected_url]
 
     def _divergence(self, repository, remote_target, local_target):
         if remote_target == local_target:

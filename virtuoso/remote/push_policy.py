@@ -42,6 +42,7 @@ class PushPolicyDecision:
     default_branch: Optional[str] = None
     protected: Tuple[str, ...] = ()
     remote_head: Optional[str] = None
+    remote_url: Optional[str] = None  # the single fetch = push URL the decision was made for
 
 
 def _refuse(reason, **details) -> PushPolicyDecision:
@@ -132,7 +133,8 @@ def evaluate(
                 if current is not None or not COMMIT_PATTERN.fullmatch(sha):
                     return _refuse("remote_state_unreadable", default_branch=default, protected=protected)
                 current = sha
-        details = {"default_branch": default, "protected": protected, "remote_head": current}
+        details = {"default_branch": default, "protected": protected, "remote_head": current,
+                   "remote_url": fetch[0]}
         if current is None or current == source_commit:
             return PushPolicyDecision(True, None, **details)
         ancestor = git(["merge-base", "--is-ancestor", current, source_commit])

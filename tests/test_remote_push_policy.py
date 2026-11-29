@@ -85,7 +85,7 @@ class BareRemote:
         self.environment.start()
         for name in ("VIRTUOSO_PREPUSH_HOOKS", "VIRTUOSO_PREPUSH_HOOKS_DIR",
                      "VIRTUOSO_PREPUSH_HOOKS_SHA256", "VIRTUOSO_REMOTE_PROTECTED_BRANCHES",
-                     "P25F3C_HOOK_RC"):
+                     "P25F3C_HOOK_RC", "VIRTUOSO_PREPUSH_STAGE_ROOT"):
             os.environ.pop(name, None)
 
     def cleanup(self):
@@ -244,6 +244,28 @@ class VerifiedHookLayerTests(BareRemote, unittest.TestCase):
         extra.chmod(0o755)
         self.assertEqual(self.deliver().reason, "prepush_hooks_unexpected_entry")
         self.assertNotIn("refs/heads/virtuoso/task-1", self.heads())
+
+    def test_private_copy_runs_and_is_removed(self):
+        # 25F.3D.1: git runs the staged private copy, never the operator's directory
+        stage_root = self.root / "stage"
+        stage_root.mkdir(mode=0o700)
+        os.environ["VIRTUOSO_PREPUSH_STAGE_ROOT"] = str(stage_root)
+        self.assertTrue(self.deliver().success)
+        self.assertIn("pre-push origin", self.marks())
+        self.assertEqual(list(stage_root.iterdir()), [])
+
+    def test_world_writable_parent_refuses(self):
+        # 25F.3D.1 F1: an ancestor another user can write would let them swap the directory
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        moved = shared / "hooks"
+        self.hooks.rename(moved)
+        os.environ["VIRTUOSO_PREPUSH_HOOKS_DIR"] = str(moved)
+        before = self.heads()
+        self.assertEqual(self.deliver().reason, "prepush_hooks_parent_unsafe")
+        self.assertEqual(self.heads(), before)
+        self.assertEqual(self.marks(), "")
 
     def test_off_mode_runs_no_hook_at_all(self):
         os.environ["VIRTUOSO_PREPUSH_HOOKS"] = "off"
