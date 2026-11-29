@@ -32,7 +32,7 @@ projects need their own `AGENTS.md` plus entry files (the project-bootstrap
 | Tool allowlist | `virtuoso/agents/claude.py` passes `--tools Read,Glob,Grep,Edit,Write,Bash` (read-only tasks: `Read,Glob,Grep`) | The `Skill` and `Agent` tools are unavailable |
 | Filesystem | `virtuoso/agent_box.py` (bubblewrap): binds only the task worktree and the run home | Symlinks into the operator home (for example installed skills) resolve to nothing inside the box |
 | Network | slirp4netns user-mode network; no host loopback, no LAN | Cameras (ISAPI/RTSP), Jetson (SSH) and the Virtuoso API are unreachable |
-| Git | Worktree index/stage allowed; refs, repository config, hooks and commit objects are not writable (ADR 0029) | Branch, worktree and commit creation belong to Virtuoso's review/publish flow |
+| Git | Worktree index/stage allowed; refs, repository config, hooks and commit objects are not writable (ADR 0029) | Branch, worktree and commit creation belong to Virtuoso's review/publish flow. Virtuoso's own git never runs repository hooks; its remote delivery push applies the shared pre-push rules in process (ADR 0031) |
 | Memory | Run home carries no memory plugin or database | Memory stays off by construction |
 
 These are security properties of ADR 0029, not gaps. Any change that widens

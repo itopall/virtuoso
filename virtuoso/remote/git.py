@@ -1,7 +1,14 @@
-"""No-force Git transport for dedicated remote delivery branches."""
+"""No-force Git transport for dedicated remote delivery branches.
 
+25F.3C: every push first passes virtuoso/remote/push_policy.py (the shared
+pre-push rules, applied in process) and, when the operator turned it on, runs
+with the verified pre-push directory of virtuoso/remote/prepush_hooks.py.
+"""
+
+import os
 import re
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 from virtuoso.core.remote_delivery import (
@@ -15,6 +22,7 @@ from virtuoso.core.remote_delivery import (
 )
 from virtuoso.git_command import DEFAULT_PROTOCOLS, git_executable, run_git
 from virtuoso.process import ProcessRunner
+from virtuoso.remote import prepush_hooks, push_policy
 
 
 GITHUB_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -46,12 +54,18 @@ def github_repository_identity(remote_url: str):
 
 
 class GitRemoteDeliveryProvider:
-    def __init__(self, *, process_runner=None, timeout_seconds=30, protocols=DEFAULT_PROTOCOLS):
+    def __init__(self, *, process_runner=None, timeout_seconds=30, protocols=DEFAULT_PROTOCOLS,
+                 protected_branches=None):
         self.process_runner = process_runner or ProcessRunner()
         self.timeout_seconds = timeout_seconds
         self.executable = git_executable()
         # git transports remote delivery may use (virtuoso/git_command.py).
         self.protocols = tuple(protocols)
+        # 25F.3C: extra protected branch names on top of the remote default, main, master.
+        self.protected_branches = tuple(
+            protected_branches if protected_branches is not None
+            else push_policy.extra_protected_from_environment(os.environ)
+        )
 
     def discover_remotes(self, repository: Path):
         result = self._git(repository, ["remote"])
@@ -135,10 +149,27 @@ class GitRemoteDeliveryProvider:
         validate_remote_name(remote_name)
         validate_branch(remote_branch, dedicated=True)
         validate_commit(source_commit)
-        result = self._git(repository, [
+        started = monotonic()
+        # 25F.3C: shared pre-push rules in process; every refusal is fail closed.
+        hooks = prepush_hooks.resolve()
+        if hooks.reason:
+            return self._refused(hooks.reason, started)
+        decision = push_policy.evaluate(
+            lambda arguments: self._git(repository, arguments),
+            remote_name, remote_branch, source_commit,
+            extra_protected=self.protected_branches,
+        )
+        if not decision.allowed:
+            return self._refused(decision.reason or "push_policy_refused", started)
+        arguments = [
             "push", "--porcelain", remote_name,
             f"{source_commit}:refs/heads/{remote_branch}",
-        ], timeout_seconds=max(self.timeout_seconds, 60))
+        ]
+        problem = push_policy.check_push_arguments(arguments, remote_name, remote_branch, source_commit)
+        if problem:
+            return self._refused(problem, started)
+        result = self._git(repository, arguments, timeout_seconds=max(self.timeout_seconds, 60),
+                           hooks_path=hooks.path or os.devnull)
         return RemotePushResult(
             result.success,
             source_commit if result.success else None,
@@ -146,6 +177,10 @@ class GitRemoteDeliveryProvider:
             None if result.success else self._normalize_error(result),
             int(result.duration_seconds * 1000),
         )
+
+    @staticmethod
+    def _refused(reason, started):
+        return RemotePushResult(False, None, False, reason, int((monotonic() - started) * 1000))
 
     def _divergence(self, repository, remote_target, local_target):
         if remote_target == local_target:
@@ -181,6 +216,10 @@ class GitRemoteDeliveryProvider:
         text = f"{result.error_type or ''} {result.stderr or ''}".lower()
         if result.error_type in {"timeout", "unavailable"}:
             return "remote_unavailable"
+        # 25F.3C: the verified local hook signs its refusals; a remote's
+        # "pre-receive hook declined" is not ours and keeps the mappings below.
+        if "git-guard pre-push" in text:
+            return "prepush_hook_refused"
         if "authentication" in text or "could not read username" in text:
             return "remote_auth_unavailable"
         if "permission" in text or "denied" in text or "403" in text:
@@ -189,9 +228,9 @@ class GitRemoteDeliveryProvider:
             return "remote_rate_limited"
         return "remote_unavailable"
 
-    def _git(self, repository, arguments, *, timeout_seconds=None):
+    def _git(self, repository, arguments, *, timeout_seconds=None, hooks_path=os.devnull):
         return run_git(
-            self.process_runner, arguments, executable=self.executable,
+            self.process_runner, arguments, executable=self.executable, hooks_path=hooks_path,
             credentials=True, protocols=self.protocols, actor="git-remote-delivery",
             cwd=Path(repository).resolve(),
             timeout_seconds=timeout_seconds or self.timeout_seconds,

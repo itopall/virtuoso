@@ -322,6 +322,30 @@ class RemoteDeliveryTests(unittest.TestCase):
         self.assertEqual(failed.failure_reason, "remote_state_stale")
         self.assertEqual(self.pr.create_calls, 0)
 
+    def pr_base_delivery(self, remote_branch, target_branch):
+        proposal = self.service.create_delivery(
+            "demo", "task_publish", self.publish.publish_id, self.operator,
+            remote_branch=remote_branch, target_branch=target_branch,
+        )
+        ready = self.service.preflight_delivery("demo", proposal.delivery_id, self.operator)
+        return self.service.push("demo", ready.delivery_id, self.operator)
+
+    def test_pull_request_base_is_never_a_push_destination(self):
+        # 25F.3C: refused before the provider is called.
+        result = self.pr_base_delivery("virtuoso/base", "virtuoso/base")
+        self.assertEqual(result.failure_reason, "remote_branch_protected")
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_pull_request_base_compared_case_insensitively(self):
+        result = self.pr_base_delivery("virtuoso/Base", "virtuoso/base")
+        self.assertEqual(result.failure_reason, "remote_branch_protected")
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_other_dedicated_branch_with_dedicated_base_is_pushed(self):
+        result = self.pr_base_delivery("virtuoso/feature", "virtuoso/base")
+        self.assertEqual(result.status.value, "pushed")
+        self.assertEqual(len(self.git.push_calls), 1)
+
     def test_git_provider_has_no_force_or_target_push_path(self):
         source = inspect.getsource(GitRemoteDeliveryProvider.push_branch)
         self.assertNotIn("--force", source)

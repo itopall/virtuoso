@@ -157,3 +157,31 @@ enabling them verify a recent restore-tested backup, healthy readiness, exact
 remote and target allowlists, a dedicated branch, external credential helper or
 SSH agent, known host keys, project policy, and `gh` provider status if PRs are
 needed. Never set `safe.directory=*`; correct ownership instead.
+
+Every delivery push passes the pre-push policy of ADR 0031. Nothing needs to be
+configured for it. The remote's default branch (read from the remote), `main`,
+`master` and any names in `VIRTUOSO_REMOTE_PROTECTED_BRANCHES` (comma-separated)
+are never push destinations, and neither is the delivery's pull request base. The
+remote must have exactly one push URL, equal to its fetch URL (no `pushurl` or
+`pushInsteadOf`). Only creations and fast-forwards are pushed. A refusal is
+recorded as the delivery's failure reason (for example
+`remote_branch_protected` or `remote_push_url_mismatch`).
+
+To also run the shared pre-push dispatcher on delivery pushes, install it outside
+every repository and outside the agent box: a directory holding exactly
+`pre-push` and `git-guard/pre_push_guard.py`, owned by the service user or root,
+not writable by group or others, with no symlinks. The shared guard reads the
+local `refs/remotes/<remote>/HEAD`; set it with `git remote set-head <remote> -a`.
+Then set:
+
+```sh
+VIRTUOSO_PREPUSH_HOOKS=required
+VIRTUOSO_PREPUSH_HOOKS_DIR=/absolute/path/to/that/directory
+VIRTUOSO_PREPUSH_HOOKS_SHA256=pre-push=<sha256>,git-guard/pre_push_guard.py=<sha256>
+```
+
+The directory is verified on every push. A missing setting or file, an extra
+file, a SHA-256 mismatch or an unsafe permission refuses the push
+(`prepush_hook_*`); a refusal by the hook itself is `prepush_hook_refused`.
+Repository hooks never run, in either mode. Set `VIRTUOSO_PREPUSH_HOOKS=off`
+(the default) to return to the in-process policy alone.
