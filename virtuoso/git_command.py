@@ -8,7 +8,11 @@ environment from ``git_environment`` (``run_git`` does both for a
 What a git started here never does, whatever the repository says:
 
 * run a hook (``core.hooksPath=/dev/null``) or an fsmonitor
-  (``core.fsmonitor=false``);
+  (``core.fsmonitor=false``). Repository hooks never run. The one exception
+  (25F.3C) is remote delivery's push when the operator turned on
+  ``VIRTUOSO_PREPUSH_HOOKS=required``: that push alone runs with an
+  operator-installed, SHA-pinned directory outside every repository
+  (virtuoso/remote/prepush_hooks.py), verified before each push;
 * run a textconv or external diff driver (``diff``, ``show`` and ``log`` get
   ``--no-textconv --no-ext-diff``; ``GIT_EXTERNAL_DIFF`` is not inherited);
 * run a credential helper, ssh command or askpass program from a config file
@@ -186,10 +190,23 @@ def protocol_config(allowed: Sequence[str] = DEFAULT_PROTOCOLS) -> List[Tuple[st
     return config
 
 
+def _checked_hooks_path(hooks_path: str) -> str:
+    """os.devnull, or an absolute directory a caller verified (25F.3C: remote
+    delivery's operator-pinned pre-push directory). Never a relative path."""
+    if hooks_path == os.devnull:
+        return hooks_path
+    if (not isinstance(hooks_path, str) or not os.path.isabs(hooks_path)
+            or os.path.normpath(hooks_path) != hooks_path):
+        raise ValueError("hooks_path must be os.devnull or a normalized absolute directory")
+    return hooks_path
+
+
 def hardening_config(
-    *, protocols: Sequence[str] = DEFAULT_PROTOCOLS, credentials: bool = False
+    *, protocols: Sequence[str] = DEFAULT_PROTOCOLS, credentials: bool = False,
+    hooks_path: str = os.devnull,
 ) -> List[Tuple[str, str]]:
-    config = list(BASE_CONFIG)
+    hooks_path = _checked_hooks_path(hooks_path)
+    config = [(key, hooks_path if key == "core.hooksPath" else value) for key, value in BASE_CONFIG]
     if credentials:
         helper = credential_helper()
         if helper:
@@ -203,6 +220,7 @@ def git_environment(
     *,
     protocols: Sequence[str] = DEFAULT_PROTOCOLS,
     credentials: bool = False,
+    hooks_path: str = os.devnull,
 ) -> Dict[str, str]:
     """The whole environment of a git process (pass with
     ``inherit_environment=False``)."""
@@ -214,7 +232,7 @@ def git_environment(
     }
     environment.update(FORCED_ENVIRONMENT)
     environment["GIT_CONFIG_GLOBAL"] = global_config_path()
-    config = hardening_config(protocols=protocols, credentials=credentials)
+    config = hardening_config(protocols=protocols, credentials=credentials, hooks_path=hooks_path)
     environment["GIT_CONFIG_COUNT"] = str(len(config))
     for index, (key, value) in enumerate(config):
         environment[f"GIT_CONFIG_KEY_{index}"] = key
@@ -412,11 +430,14 @@ def run_git(
     executable: Optional[str] = None,
     protocols: Sequence[str] = DEFAULT_PROTOCOLS,
     credentials: bool = False,
+    hooks_path: str = os.devnull,
     **kwargs,
 ):
     """Run git through ``process_runner`` with Virtuoso's hardening; a
     refused repository config gives a failed ExecutionResult
-    (``error_type="git_config_refused"``) without starting git."""
+    (``error_type="git_config_refused"``) without starting git.
+    ``hooks_path`` stays ``os.devnull`` except for remote delivery's push
+    when the operator turned on its verified pre-push directory (25F.3C)."""
     from .core.models import ExecutionResult
 
     argv = git_argv(arguments, executable=executable)
@@ -427,7 +448,7 @@ def run_git(
             False, actor, None, stderr=f"{refusal.code}: {refusal.path}",
             error_type="git_config_refused",
         )
-    environment = git_environment(protocols=protocols, credentials=credentials)
+    environment = git_environment(protocols=protocols, credentials=credentials, hooks_path=hooks_path)
     return process_runner.run(
         argv, actor=actor, cwd=cwd, environment=environment,
         inherit_environment=False, **kwargs,

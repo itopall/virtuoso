@@ -215,6 +215,9 @@ class RemoteDeliveryService:
                 or inspected.target_head != record.expected_remote_target_head
             ):
                 return self._fail_delivery(project, store, record, principal, "remote_state_stale", locked=True)
+            # 25F.3C: the pull request's base is never a push destination.
+            if record.remote_branch.lower() == record.target_branch.lower():
+                return self._fail_delivery(project, store, record, principal, "remote_branch_protected", locked=True)
             pushed = self._git().push_branch(
                 project.project_path, record.remote_name, record.remote_branch,
                 record.source_commit,
