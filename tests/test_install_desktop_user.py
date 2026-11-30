@@ -196,6 +196,49 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.layout.env_file.read_text(), before)
         self.assertFalse((self.root / "elsewhere").exists())
 
+    def test_desktop_profile_is_set_in_new_env_file_and_unit(self):
+        self.assertEqual(self.install("--projects-root", str(self.projects)), 0, self.output)
+        values = installer.parse_env_file(self.layout.env_file)
+        self.assertEqual(values["VIRTUOSO_DEPLOYMENT_PROFILE"], "desktop")
+        unit = self.layout.unit_file.read_text()
+        self.assertIn("Environment=VIRTUOSO_DEPLOYMENT_PROFILE=desktop", unit)
+        self.assertLess(
+            unit.index("Environment=VIRTUOSO_DEPLOYMENT_PROFILE=desktop"),
+            unit.index(f"EnvironmentFile={self.layout.env_file}"),
+        )
+
+    def test_older_env_file_gets_missing_desktop_keys_appended_only(self):
+        self.assertEqual(self.install("--projects-root", str(self.projects)), 0, self.output)
+        lines = [
+            line for line in self.layout.env_file.read_text().splitlines()
+            if not line.startswith(("VIRTUOSO_AGENT_POLICY_BASELINE=", "VIRTUOSO_DEPLOYMENT_PROFILE="))
+        ]
+        older = "\n".join(lines) + "\n"
+        self.layout.env_file.write_text(older)
+        self.assertEqual(self.install(), 0, self.output)
+        after = self.layout.env_file.read_text()
+        self.assertTrue(after.startswith(older))
+        values = installer.parse_env_file(self.layout.env_file)
+        self.assertEqual(values["VIRTUOSO_AGENT_POLICY_BASELINE"], "desktop")
+        self.assertEqual(values["VIRTUOSO_DEPLOYMENT_PROFILE"], "desktop")
+        self.assertEqual(stat.S_IMODE(self.layout.env_file.stat().st_mode), 0o600)
+        self.assertEqual(self.install(), 0, self.output)
+        self.assertEqual(self.layout.env_file.read_text(), after)
+
+    def test_explicit_env_values_are_never_overwritten(self):
+        self.assertEqual(self.install("--projects-root", str(self.projects)), 0, self.output)
+        lines = [
+            "VIRTUOSO_AGENT_POLICY_BASELINE=pilot"
+            if line.startswith("VIRTUOSO_AGENT_POLICY_BASELINE=") else line
+            for line in self.layout.env_file.read_text().splitlines()
+            if not line.startswith("VIRTUOSO_DEPLOYMENT_PROFILE=")
+        ]
+        self.layout.env_file.write_text("\n".join(lines) + "\n")
+        self.assertEqual(self.install(), 0, self.output)
+        values = installer.parse_env_file(self.layout.env_file)
+        self.assertEqual(values["VIRTUOSO_AGENT_POLICY_BASELINE"], "pilot")
+        self.assertEqual(values["VIRTUOSO_DEPLOYMENT_PROFILE"], "desktop")
+
     def test_foreign_unit_file_is_never_overwritten(self):
         self.layout.unit_dir.mkdir(parents=True)
         self.layout.unit_file.write_text("[Service]\nExecStart=/bin/true\n")

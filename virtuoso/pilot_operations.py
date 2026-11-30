@@ -430,15 +430,26 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.PASS, "Agent configuration schema is valid.", {}))
     except (OSError, ValueError) as error:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.FAIL, "Agent configuration is invalid.", {"error": str(error)[:200]}))
+    if settings.agent_policy_baseline == "pilot":
+        baseline_status = PilotCheckStatus.PASS
+        baseline_message = "Pilot agent policy baseline is configured."
+    elif settings.deployment_profile == "desktop":
+        # The desktop installer sets both values on purpose (ADR 0032).
+        baseline_status = PilotCheckStatus.WARN
+        baseline_message = (
+            "Desktop install uses the desktop agent policy baseline (ADR 0032)."
+        )
+    else:
+        baseline_status = PilotCheckStatus.FAIL
+        baseline_message = "Pilot deployments must use VIRTUOSO_AGENT_POLICY_BASELINE=pilot."
     checks.append(PilotCheck(
         "agent_policy_baseline",
-        PilotCheckStatus.PASS if settings.agent_policy_baseline == "pilot" else PilotCheckStatus.FAIL,
-        (
-            "Pilot agent policy baseline is configured."
-            if settings.agent_policy_baseline == "pilot"
-            else "Pilot deployments must use VIRTUOSO_AGENT_POLICY_BASELINE=pilot."
-        ),
-        {"agent_policy_baseline": settings.agent_policy_baseline},
+        baseline_status,
+        baseline_message,
+        {
+            "agent_policy_baseline": settings.agent_policy_baseline,
+            "deployment_profile": settings.deployment_profile,
+        },
     ))
     release_local_agent_config = default_agent_config_path().resolve()
     compatibility, _ = inspect_agent_policy_compatibility(

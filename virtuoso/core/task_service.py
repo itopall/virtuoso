@@ -2299,6 +2299,39 @@ class CoordinationService:
         if issue is None:raise ValueError("Artifact quarantine issue not found")
         return self.runtime.append_event("artifact.quarantine_acknowledged",owner_id=principal.principal_id,payload={"issue_id":issue_id,"reason":str(reason)[:2000]})
 
+    def resolve_runtime_issue(self, issue_id, *, principal, reason):
+        """Operator resolve for a non-artifact runtime issue (ADR 0033).
+
+        The record is kept, marked resolved and audited; it reopens if it recurs.
+        """
+        self.require_capability(
+            principal, Capability.QUARANTINE_ACKNOWLEDGE,
+            resource_type="runtime_issue", resource_id=issue_id,
+        )
+        reason = str(reason or "").strip()
+        if not reason:
+            raise ValueError("A resolution reason is required")
+        issue = next((x for x in self.runtime.read_issues() if x.get("issue_id") == issue_id), None)
+        if issue is None:
+            raise ValueError("Runtime issue not found")
+        if str(issue.get("record_type") or "").startswith("artifact_"):
+            raise ValueError("Artifact quarantine uses its own acknowledge flow")
+        resolved = self.runtime.resolve_issue(
+            issue_id, resolved_by=principal.principal_id, reason=reason,
+        )
+        self.runtime.append_event(
+            "runtime.issue_resolved",
+            owner_id=principal.principal_id,
+            payload={
+                "issue_id": issue_id,
+                "record_type": resolved.get("record_type"),
+                "project": resolved.get("project"),
+                "last_seen_at": resolved.get("last_seen_at"),
+                "reason": reason[:2000],
+            },
+        )
+        return resolved
+
     def export_artifact_quarantine(self,issue_id,*,principal):
         self.require_capability(principal,Capability.QUARANTINE_EXPORT,resource_type="artifact_quarantine",resource_id=issue_id)
         issue=next((x for x in self.list_artifact_quarantine(principal=principal) if x.get("issue_id")==issue_id),None)

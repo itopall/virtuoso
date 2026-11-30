@@ -11,6 +11,8 @@ from .audit import append_jsonl
 from .filesystem import atomic_write_json
 from .locking import FileLock
 
+RESOLUTION_FIELDS = ("resolved_at", "resolved_by", "resolution_reason")
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -135,11 +137,44 @@ class RuntimeStore:
             else:
                 existing["error"] = error[:1000]
                 existing["last_seen_at"] = now
+                # A recurrence reopens a resolved issue (ADR 0033).
+                for field in RESOLUTION_FIELDS:
+                    existing.pop(field, None)
+            atomic_write_json(self.issues_path, issues)
+            return dict(existing)
+
+    def resolve_issue(
+        self,
+        issue_id: str,
+        *,
+        resolved_by: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Mark an issue resolved; the record is kept and reopens if it recurs."""
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("A resolution reason is required")
+        with FileLock(
+            self.issues_lock_path,
+            owner="runtime-issues",
+            timeout_seconds=5,
+            stale_after_seconds=300,
+        ):
+            issues = self._read_issues_unlocked()
+            existing = next((item for item in issues if item.get("issue_id") == issue_id), None)
+            if existing is None:
+                raise KeyError(issue_id)
+            existing["resolved_at"] = utc_now()
+            existing["resolved_by"] = resolved_by
+            existing["resolution_reason"] = reason[:2000]
             atomic_write_json(self.issues_path, issues)
             return dict(existing)
 
     def read_issues(self) -> List[Dict[str, Any]]:
         return self._read_issues_unlocked()
+
+    def read_open_issues(self) -> List[Dict[str, Any]]:
+        return [item for item in self._read_issues_unlocked() if not item.get("resolved_at")]
 
     def _read_issues_unlocked(self) -> List[Dict[str, Any]]:
         try:

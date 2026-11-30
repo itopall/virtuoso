@@ -146,6 +146,10 @@ class Settings:
     # VIRTUOSO_AGENT_POLICY_BASELINE: "pilot" (default, fail-closed against
     # config/agents.pilot.example.json) or "desktop" (against config/agents.json).
     agent_policy_baseline: str = "pilot"
+    # VIRTUOSO_DEPLOYMENT_PROFILE: "pilot" (default) or "desktop". Set by the
+    # desktop installer; lets the pilot contract accept the desktop baseline
+    # with a warning instead of failing (ADR 0032). Pilot stays fail-closed.
+    deployment_profile: str = "pilot"
     # VIRTUOSO_AGENT_SKILL_BUNDLE (ADR 0030): "off" (default) gives runs no
     # skills; "required" delivers the routed skills of the verified active
     # bundle read-only into the box and refuses to run otherwise.
@@ -228,6 +232,7 @@ class Settings:
             "codex_boxed_network": self.codex_boxed_network,
             "agent_run_homes": self.agent_run_homes_root is not None,
             "agent_policy_baseline": self.agent_policy_baseline,
+            "deployment_profile": self.deployment_profile,
             # Names only, never values.
             "agent_credential_names": {
                 kind: list(names) for kind, names in self.agent_credentials
@@ -355,6 +360,10 @@ class Settings:
                 )
             if not self.agent_skill_bundle_root.is_absolute():
                 raise ConfigurationError("VIRTUOSO_AGENT_SKILL_BUNDLE_ROOT must be absolute")
+        if self.deployment_profile not in {"pilot", "desktop"}:
+            raise ConfigurationError(
+                "VIRTUOSO_DEPLOYMENT_PROFILE must be pilot or desktop"
+            )
         if self.agent_policy_baseline not in {"pilot", "desktop"}:
             raise ConfigurationError(
                 "VIRTUOSO_AGENT_POLICY_BASELINE must be pilot or desktop"
@@ -546,6 +555,10 @@ class Settings:
             ),
             agent_policy_baseline=(
                 values.get("VIRTUOSO_AGENT_POLICY_BASELINE", "pilot").strip().lower()
+                or "pilot"
+            ),
+            deployment_profile=(
+                values.get("VIRTUOSO_DEPLOYMENT_PROFILE", "pilot").strip().lower()
                 or "pilot"
             ),
             allowed_remotes=tuple(

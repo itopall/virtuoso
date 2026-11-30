@@ -1237,6 +1237,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except AuthorizationDenied as error:raise _forbidden(error) from error
         except ValueError as error:raise HTTPException(status_code=404,detail=str(error)) from error
 
+    @application.post("/issues/{issue_id}/resolve")
+    def resolve_runtime_issue(issue_id: str, reason: str = Form("")):
+        # Operator resolve for stale non-artifact runtime issues (ADR 0033).
+        try:
+            return coordination.resolve_runtime_issue(issue_id, principal=principal, reason=reason)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            status = 404 if "not found" in str(error) else 400
+            raise HTTPException(status_code=status, detail=str(error)) from error
+
     @application.get("/issues/artifacts/{issue_id}/export")
     def export_artifact_issue(issue_id:str):
         try:return coordination.export_artifact_quarantine(issue_id,principal=principal)

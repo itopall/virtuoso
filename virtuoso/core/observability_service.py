@@ -170,7 +170,7 @@ class ObservabilityService:
                 publishes, _ = plans.publishes(goal.goal_id)
                 cards["pending_publish"] += sum(item.status.value in {"proposed", "checking", "ready", "authorized"} for item in publishes)
             projects.append({"project": root.name, "tasks": len(tasks), "goals": len(goals),"workflow_profile":policy.profile.value if policy else "legacy","policy_version":policy.version if policy else None,"policy_fingerprint":policy.fingerprint if policy else None,"policy_stale_plans":policy_stale_plans})
-        cards["quarantine_issues"] = len(self.runtime.read_issues())
+        cards["quarantine_issues"] = len(self.runtime.read_open_issues())
         return {"cards": {key: int(cards[key]) for key in ("active_tasks","queued","blocked","review_pending","plan_blocked","pending_publish","quarantine_issues")}, "projects": projects}
 
     def system_health(self, *, principal):
@@ -215,8 +215,9 @@ class ObservabilityService:
             },
         ))
 
+        # Resolved issues stay on record but no longer count (ADR 0033).
         issues = [
-            item for item in self.runtime.read_issues()
+            item for item in self.runtime.read_open_issues()
             if item.get("project") in visible
         ]
         checks.append(HealthCheck(
