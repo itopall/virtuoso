@@ -54,6 +54,11 @@ DESKTOP_NAME = "virtuoso-desktop.desktop"
 AGENT_EXECUTABLES = ("claude", "codex", "agy", "git")
 SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 DEFAULT_PORT = 8000
+# Desktop values the installer guarantees in the env file (ADR 0032).
+DESKTOP_ENV_DEFAULTS = {
+    "VIRTUOSO_AGENT_POLICY_BASELINE": "desktop",
+    "VIRTUOSO_DEPLOYMENT_PROFILE": "desktop",
+}
 RUNTIME_IMPORTS = "import fastapi, uvicorn, multipart, PySide6.QtCore"
 
 
@@ -187,6 +192,19 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
             )
         if port is not None and str(port) != values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT)):
             raise InstallError(f"--port {port} differs from {layout.env_file}; edit it deliberately")
+        missing = {key: value for key, value in DESKTOP_ENV_DEFAULTS.items() if key not in values}
+        if missing:
+            # Older env files predate these keys; the service still got them from the
+            # unit, but preflight read the default. Append only, never overwrite (ADR 0032).
+            ends_with_newline = layout.env_file.read_bytes().endswith(b"\n")
+            text = ("" if ends_with_newline else "\n") + "".join(
+                f"{key}={value}\n" for key, value in missing.items()
+            )
+            descriptor = os.open(layout.env_file, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            values.update(missing)
+            log(f"added missing {', '.join(missing)} to {layout.env_file}")
         log(f"keeping existing {layout.env_file}")
         return values
     root = (projects_root or layout.default_projects_root).expanduser().resolve()
@@ -200,7 +218,7 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
         "PATH": path_value,
         "VIRTUOSO_AGENT_PATH": path_value,
         "VIRTUOSO_WORKSPACE_MODE": "worktree",
-        "VIRTUOSO_AGENT_POLICY_BASELINE": "desktop",
+        **DESKTOP_ENV_DEFAULTS,
     }
     for key, value in values.items():
         if "\n" in value or value != value.strip():
@@ -404,6 +422,7 @@ StartLimitBurst=3
 [Service]
 Type=simple
 Environment=VIRTUOSO_AGENT_POLICY_BASELINE=desktop
+Environment=VIRTUOSO_DEPLOYMENT_PROFILE=desktop
 EnvironmentFile={_unit_quote(layout.env_file)}
 WorkingDirectory={_unit_quote(app)}
 ExecStart={_unit_quote(python)} {_unit_quote(app / "scripts" / "run_pilot_service.py")}
