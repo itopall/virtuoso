@@ -47,7 +47,7 @@ from .detail_widgets import (
     WrapAnywhereLabel,
     status_color,
 )
-from .dialogs import CreateTaskDialog, PublishDialog, ReworkDialog
+from .dialogs import AcceptDialog, CreateTaskDialog, PublishDialog, ReworkDialog
 from .execution_view import ExecutionStudioView, task_error_text
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
@@ -2017,18 +2017,14 @@ class VirtuosoMainWindow(QMainWindow):
     def _accept_task(self) -> None:
         if not self.selected_project or not self.selected_task_id:
             return
-        confirm = QMessageBox.question(
-            self,
-            "Görevi Kabul Et",
-            f"Görev '{self.selected_task_id}' kabul edilsin mi?\n\nNot: Bu işlem ASLA otomatik yayınlama yapmaz.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
-        )
-        if confirm != QMessageBox.Yes:
+        project, task_id = self.selected_project, self.selected_task_id
+        dialog = AcceptDialog(task_id, self)
+        if dialog.exec() != QDialog.Accepted:
             return
+        reason = dialog.get_reason()
 
         def do_accept():
-            return self.client.accept_task(self.selected_project, self.selected_task_id)
+            return self.client.accept_task(project, task_id, reason)
 
         worker = AsyncWorker(do_accept)
         worker.signals.result.connect(lambda res: self._on_action_success("Görev başarıyla kabul edildi."))

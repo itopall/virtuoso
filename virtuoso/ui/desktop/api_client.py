@@ -230,9 +230,16 @@ class DesktopApiClient:
             "reviews": [],
         }
 
-    def accept_task(self, project: str, task_id: str) -> Dict[str, Any]:
-        """Canonical review action: accept task."""
-        return self.request("POST", f"/tasks/{project}/{task_id}/accept", data={})
+    def accept_task(self, project: str, task_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
+        """Canonical review action: accept task with an optional human reason.
+
+        Only a non-blank reason is sent. The daemon strips it, stores a blank
+        one as ``None`` and rejects one over 2000 characters with HTTP 400.
+        """
+        data: Dict[str, Any] = {}
+        if reason is not None and reason.strip():
+            data["reason"] = reason.strip()
+        return self.request("POST", f"/tasks/{project}/{task_id}/accept", data=data)
 
     def rework_task(self, project: str, task_id: str, reason: str) -> Dict[str, Any]:
         """Canonical review action: request rework with mandatory reason."""
