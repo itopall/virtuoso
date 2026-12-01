@@ -12,6 +12,7 @@ Provides single-pane monitoring and control for Claude Code, Codex, and Antigrav
 - Filterable active and past session history per agent.
 """
 
+import html
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +42,7 @@ from PySide6.QtWidgets import (
 from .worker import AsyncWorker
 
 AGENT_KEYS = ("claude-code", "codex", "antigravity")
+NO_QUOTA_HISTORY = "Geçmiş kota hatası kaydı yok"
 
 
 def _current_timestamp_str() -> str:
@@ -209,7 +211,7 @@ class AgentFleetCard(QFrame):
         add_info_row("Güncel Kota:", self.lbl_live_quota)
 
         # 4. Geçmiş Kota Kaydı (Past Quota Record)
-        self.lbl_past_quota = QLabel("Geçmiş kota hatası kaydı yok", self)
+        self.lbl_past_quota = QLabel(NO_QUOTA_HISTORY, self)
         self.lbl_past_quota.setStyleSheet("color: #94a3b8; font-size: 11px;")
         add_info_row("Geçmiş Kota:", self.lbl_past_quota)
 
@@ -319,7 +321,7 @@ class AgentFleetCard(QFrame):
             self.lbl_model.setText(str(model))
 
         # Distinct past quota event record (explicitly marked as historical)
-        past_record = past_quota_str or stats.get("past_quota_event") or "Geçmiş kota hatası kaydı yok"
+        past_record = past_quota_str or stats.get("past_quota_event") or NO_QUOTA_HISTORY
         self.lbl_past_quota.setText(past_record)
 
 
@@ -848,14 +850,18 @@ class UsageQuotaTelemetryPanel(QWidget):
             act_item.setForeground(QColor("#10b981"))
             self.quota_table.setItem(row, 6, act_item)
 
-        # Populate verifiable quota statement
+        # Populate verifiable quota statement from telemetry only (#104).
+        history_lines = "".join(
+            f"• <b>{label} Geçmiş Kaydı:</b> <i>"
+            f"{html.escape(str((agent_stats.get(agent) or {}).get('past_quota_event') or NO_QUOTA_HISTORY))}"
+            "</i><br>"
+            for agent, label in (("claude-code", "Claude Code"), ("codex", "Codex"), ("antigravity", "Antigravity"))
+        )
         verif_text = (
             "<b>Doğrulanabilir Kota Bilgisi ve Şeffaflık İlkeleri:</b><br>"
             "• <b>Güncel Canlı Kota Durumu:</b> <b>Bilinmiyor</b> (Maliyet ve güvenlik kuralları gereğince arka planda canlı ücretli API sorgusu yapılmaz; kota ancak gerçek bir görev çalıştırıldığında sağlayıcı yanıtıyla anlaşılır).<br>"
-            "• <b>Claude Code Geçmiş Kaydı:</b> Oturum Sınırı hatası (Pro Plan). <i>Geçmiş kayıt: 12:10am (Europe/Istanbul) reset (task_ad83acb453da attempt_001 log & `claude auth status`)</i>.<br>"
-            "• <b>Codex Geçmiş Kaydı:</b> Kullanım Limiti hatası (ChatGPT Pro). <i>Geçmiş kayıt: Nov 5th, 2026 12:13 AM reset (task_ad83acb453da attempt_002 stderr & `codex login status`)</i>.<br>"
-            "• <b>Antigravity:</b> <b>Bilinmiyor</b> — <i>Mevcut çalıştırma kayıtlarında kota verisi bulunmamaktadır.</i><br>"
-            "<span style='color:#94a3b8;'>Not: Virtuoso Desktop kuralları gereği sahte kota yüzdeleri (örn: %74) üretilmez ve sağlayıcı kullanım döndürmediğinde '0' yerine 'Veri yok' gösterilir.</span>"
+            + history_lines
+            + "<span style='color:#94a3b8;'>Not: Virtuoso Desktop kuralları gereği sahte kota yüzdeleri (örn: %74) üretilmez ve sağlayıcı kullanım döndürmediğinde '0' yerine 'Veri yok' gösterilir.</span>"
         )
         self.verif_label.setText(verif_text)
 
@@ -1090,15 +1096,11 @@ class AgentsView(QWidget):
         self.fallback_events = fallbacks
         self.routing_decisions = routings
 
-        # Update fleet cards with telemetry and historical quota records
-        claude_past = stats.get("claude-code", {}).get("past_quota_event") or "Geçmiş kayıt: 12:10am reset (task_ad83acb453da attempt 1)"
-        self.card_claude.set_telemetry(stats.get("claude-code", {}), claude_past)
-
-        codex_past = stats.get("codex", {}).get("past_quota_event") or "Geçmiş kayıt: Nov 5th 12:13 AM reset (task_ad83acb453da attempt 2)"
-        self.card_codex.set_telemetry(stats.get("codex", {}), codex_past)
-
-        antigravity_past = stats.get("antigravity", {}).get("past_quota_event") or "Geçmiş kota hatası kaydı yok"
-        self.card_antigravity.set_telemetry(stats.get("antigravity", {}), antigravity_past)
+        # Update fleet cards; a card shows a past quota event only when the
+        # daemon telemetry holds one (#104).
+        self.card_claude.set_telemetry(stats.get("claude-code", {}))
+        self.card_codex.set_telemetry(stats.get("codex", {}))
+        self.card_antigravity.set_telemetry(stats.get("antigravity", {}))
 
         self.routing_panel.set_decisions(self.routing_decisions)
         self.telemetry_panel.set_data(self.agent_stats, self.quota_events)
