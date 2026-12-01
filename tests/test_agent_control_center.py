@@ -416,8 +416,41 @@ class TestAgentControlCenter(unittest.TestCase):
         # Verifiable quota explanation
         self.assertIn("Güncel Canlı Kota Durumu:", panel.verif_label.text())
         self.assertIn("Bilinmiyor", panel.verif_label.text())
-        self.assertIn("Geçmiş kayıt", panel.verif_label.text())
+        # No agent carries a past_quota_event: nothing historical is invented (#104).
+        self.assertNotIn("Geçmiş kayıt", panel.verif_label.text())
+        self.assertEqual(panel.verif_label.text().count("Geçmiş kota hatası kaydı yok"), 3)
         self.assertIn("Veri yok", panel.verif_label.text())
+
+    def test_usage_quota_panel_shows_only_recorded_history_escaped(self):
+        panel = UsageQuotaTelemetryPanel()
+        panel.set_data(
+            {"codex": {"past_quota_event": "Geçmiş kayıt (2026-11-04): usage <b>limit</b>"}},
+            [],
+        )
+        text = panel.verif_label.text()
+        self.assertIn("Geçmiş kayıt (2026-11-04): usage &lt;b&gt;limit&lt;/b&gt;", text)
+        self.assertEqual(text.count("Geçmiş kota hatası kaydı yok"), 2)
+        for fabricated in ("task_ad83acb453da", "12:10am", "Nov 5th"):
+            self.assertNotIn(fabricated, text)
+
+    def test_agent_cards_do_not_invent_quota_history(self):
+        view = AgentsView(sessions_panel=SessionsPanel(), auto_probe=False)
+        cards = (view.card_claude, view.card_codex, view.card_antigravity)
+        view.apply_snapshot({"telemetry": {
+            "agent_stats": {"claude-code": {}, "codex": {}, "antigravity": {}},
+            "quota_events": [], "fallback_events": [], "routing_decisions": [],
+        }})
+        for card in cards:
+            self.assertEqual(card.lbl_past_quota.text(), "Geçmiş kota hatası kaydı yok")
+
+        recorded = "Geçmiş kayıt (2026-11-04): usage limit"
+        view.apply_snapshot({"telemetry": {
+            "agent_stats": {"claude-code": {}, "codex": {"past_quota_event": recorded}, "antigravity": {}},
+            "quota_events": [], "fallback_events": [], "routing_decisions": [],
+        }})
+        self.assertEqual(view.card_codex.lbl_past_quota.text(), recorded)
+        self.assertEqual(view.card_claude.lbl_past_quota.text(), "Geçmiş kota hatası kaydı yok")
+        view.deleteLater()
 
     def test_simulated_isolated_fallback_flow_without_paid_calls(self):
         """Simulate Claude Code -> Codex -> Operator fallback transitions in an isolated harness."""
