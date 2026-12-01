@@ -72,6 +72,16 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(res, {"status": "accepted"})
         mock_request.assert_called_with("POST", "/tasks/proj1/task-1/accept", data={})
 
+        # accept_task with an optional reason (#61): sent stripped, blank omitted
+        client.accept_task("proj1", "task-1", "  Looks good  ")
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/accept", data={"reason": "Looks good"}
+        )
+        client.accept_task("proj1", "task-1", "   ")
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/accept", data={})
+        client.accept_task("proj1", "task-1", None)
+        mock_request.assert_called_with("POST", "/tasks/proj1/task-1/accept", data={})
+
         # rework_task
         mock_request.return_value = {"status": "rework_requested"}
         res = client.rework_task("proj1", "task-1", "Fix tests")

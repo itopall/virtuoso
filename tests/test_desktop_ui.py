@@ -16,7 +16,12 @@ env_guards.require_pyside6_module()
 from PySide6.QtWidgets import QApplication
 
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
-from virtuoso.ui.desktop.dialogs import PublishDialog, ReworkDialog
+from virtuoso.ui.desktop.dialogs import (
+    ACCEPT_REASON_MAX_CHARS,
+    AcceptDialog,
+    PublishDialog,
+    ReworkDialog,
+)
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 
 
@@ -342,6 +347,85 @@ class TestDesktopUI(unittest.TestCase):
             if hasattr(window, "thread_pool") and window.thread_pool:
                 window.thread_pool.waitForDone(1000)
             self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_accept_dialog_reason_is_optional_and_bounded(self, mock_warning):
+        """#61: blank reason accepts as None, filled reason is stripped, >2000 is refused."""
+        dialog = AcceptDialog("task_1")
+        self.addCleanup(dispose_widget, dialog)
+        # Never pre-filled (e.g. with an advisory summary).
+        self.assertEqual(dialog.reason_text.toPlainText(), "")
+
+        dialog.reason_text.setPlainText("   \n ")
+        dialog._validate_and_accept()
+        mock_warning.assert_not_called()
+        self.assertEqual(dialog.result(), AcceptDialog.Accepted)
+        self.assertIsNone(dialog.get_reason())
+
+        dialog.setResult(0)
+        dialog.reason_text.setPlainText("x" * (ACCEPT_REASON_MAX_CHARS + 1))
+        dialog._validate_and_accept()
+        mock_warning.assert_called_once()
+        self.assertNotEqual(dialog.result(), AcceptDialog.Accepted)
+
+        dialog.reason_text.setPlainText("  " + "x" * ACCEPT_REASON_MAX_CHARS + "  ")
+        dialog._validate_and_accept()
+        self.assertEqual(dialog.result(), AcceptDialog.Accepted)
+        self.assertEqual(dialog.get_reason(), "x" * ACCEPT_REASON_MAX_CHARS)
+
+        dialog.setResult(0)
+        dialog.reason_text.setPlainText("  Looks good  ")
+        dialog._validate_and_accept()
+        self.assertEqual(dialog.result(), AcceptDialog.Accepted)
+        self.assertEqual(dialog.get_reason(), "Looks good")
+
+    def test_accept_dialog_cancel_rejects(self):
+        dialog = AcceptDialog("task_1")
+        self.addCleanup(dispose_widget, dialog)
+        dialog.reason_text.setPlainText("typed but cancelled")
+        dialog.reject()
+        self.assertEqual(dialog.result(), AcceptDialog.Rejected)
+
+    def _run_main_window_accept(self, exec_result, reason):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
+        window.selected_project = "inventory-proj"
+        window.selected_task_id = "task_1"
+        with patch("virtuoso.ui.desktop.main_window.AcceptDialog.exec", return_value=exec_result), \
+                patch("virtuoso.ui.desktop.main_window.AcceptDialog.get_reason", return_value=reason):
+            window._accept_task()
+        window.thread_pool.waitForDone(5000)
+        self.app.processEvents()
+        return window
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    def test_main_window_accept_sends_reason(self, mock_info, mock_critical):
+        self._run_main_window_accept(AcceptDialog.Accepted, "Looks good")
+        self.mock_client.accept_task.assert_called_once_with("inventory-proj", "task_1", "Looks good")
+        mock_critical.assert_not_called()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    def test_main_window_accept_without_reason(self, mock_info, mock_critical):
+        self._run_main_window_accept(AcceptDialog.Accepted, None)
+        self.mock_client.accept_task.assert_called_once_with("inventory-proj", "task_1", None)
+        mock_critical.assert_not_called()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    def test_main_window_accept_cancel_sends_nothing(self, mock_critical):
+        self._run_main_window_accept(AcceptDialog.Rejected, "ignored")
+        self.mock_client.accept_task.assert_not_called()
+        mock_critical.assert_not_called()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    def test_main_window_accept_shows_daemon_400(self, mock_critical):
+        self.mock_client.accept_task.side_effect = ApiError(400, "Review reason exceeds 2000 characters")
+        self._run_main_window_accept(AcceptDialog.Accepted, "too long")
+        mock_critical.assert_called_once()
+        title, message = mock_critical.call_args.args[1:3]
+        self.assertEqual(title, "Kabul Hatası")
+        self.assertIn("Review reason exceeds 2000 characters", message)
 
     def test_read_only_publish_not_applicable_disables_publish_buttons_with_exact_tooltip(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)

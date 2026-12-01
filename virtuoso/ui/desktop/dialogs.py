@@ -1,5 +1,6 @@
 """Dialogs for Virtuoso Desktop: Rework and Protected Publish."""
 
+import html
 from typing import Optional
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -61,6 +62,64 @@ class ReworkDialog(QDialog):
 
     def get_reason(self) -> str:
         return self.reason_text.toPlainText().strip()
+
+
+ACCEPT_REASON_MAX_CHARS = 2000
+"""Same limit the daemon enforces on review reasons (HTTP 400 above it)."""
+
+
+class AcceptDialog(QDialog):
+    """Confirmation dialog for accepting a task with an optional human reason (#61).
+
+    The reason may be left empty. It is never pre-filled (for example with an
+    advisory summary), so an operator who accepts without typing records no
+    reason rather than someone else's words.
+    """
+
+    def __init__(self, task_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self.task_id = task_id
+        self.setWindowTitle(f"Görevi Kabul Et - {task_id}")
+        self.setMinimumWidth(450)
+        self.setMinimumHeight(250)
+
+        layout = QVBoxLayout(self)
+
+        info_label = QLabel(
+            f"<b>Görev:</b> {html.escape(task_id)}<br>"
+            "Görev kabul edilsin mi? İsterseniz kararın gerekçesini yazabilirsiniz (isteğe bağlı).<br>"
+            "<i>Not: Bu işlem ASLA otomatik yayınlama yapmaz.</i>"
+        )
+        layout.addWidget(info_label)
+
+        self.reason_text = QPlainTextEdit(self)
+        self.reason_text.setPlaceholderText(
+            f"Gerekçe (isteğe bağlı, en fazla {ACCEPT_REASON_MAX_CHARS} karakter)"
+        )
+        layout.addWidget(self.reason_text)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Kabul Et")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _validate_and_accept(self) -> None:
+        reason = self.reason_text.toPlainText().strip()
+        if len(reason) > ACCEPT_REASON_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Gerekçe Çok Uzun",
+                f"Gerekçe en fazla {ACCEPT_REASON_MAX_CHARS} karakter olabilir "
+                f"(şu an {len(reason)}).",
+            )
+            return
+        self.accept()
+
+    def get_reason(self) -> Optional[str]:
+        """Return the stripped reason, or ``None`` when left blank."""
+        return self.reason_text.toPlainText().strip() or None
 
 
 class PublishDialog(QDialog):
