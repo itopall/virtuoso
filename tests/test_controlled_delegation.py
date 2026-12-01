@@ -3,6 +3,8 @@ from dataclasses import replace
 from pathlib import Path
 import test_planner_dag as dag
 from virtuoso.agents.base import AgentCapability
+from virtuoso.agents.claude import ClaudeAdapter
+from virtuoso.core.artifacts import ARTIFACT_TITLE_MAX_CHARS,SCHEMAS,ArtifactLimits,ArtifactTransitionError,ArtifactValidationError,ArtifactValidator,ExecutionContextDelivery,artifact_manifest_instructions,canonical_fingerprint
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition
 from virtuoso.agents.roles import AgentRole
@@ -132,5 +134,58 @@ class ControlledDelegationTests(unittest.TestCase):
         settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1);app=create_app(settings=settings,service=self.service);page=self.endpoint(app,"/tasks/{project}/{task_id}/delegations")("demo",parent.task_id);self.assertIn("&lt;research&gt;",page);self.assertNotIn("<research>",page)
         q=self.endpoint(app,"/issues/artifacts")();self.assertIn("&lt;script&gt;bad&lt;/script&gt;",q);before=dict(next(x for x in self.service.list_issues() if x["issue_id"]==issue["issue_id"]));self.endpoint(app,"/issues/artifacts/{issue_id}/acknowledge","POST")(issue["issue_id"],"seen");export=self.endpoint(app,"/issues/artifacts/{issue_id}/export")(issue["issue_id"]);self.assertFalse(export["source_record_mutated"]);after=next(x for x in self.service.list_issues() if x["issue_id"]==issue["issue_id"]);self.assertEqual(before["error"],after["error"])
         text=_format_task(self.service.get_task("demo",parent.task_id).to_dict());self.assertIn("Delegations: 1",text)
+
+    # --- Artifact manifest contract in the agent prompt (#88) -------------
+    def _capture_deliveries(self):
+        captured=[];original=self.service.artifact_service.create_execution_context_delivery
+        def spy(*args,**kwargs):
+            delivery=original(*args,**kwargs);captured.append(delivery);return delivery
+        self.service.artifact_service.create_execution_context_delivery=spy
+        self.addCleanup(setattr,self.service.artifact_service,"create_execution_context_delivery",original)
+        return captured
+
+    def test_support_task_delivery_carries_expected_artifact_types(self):
+        self._install("architecture");captured=self._capture_deliveries();parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link)
+        by_task={d.task_id:d for d in captured}
+        self.assertEqual(by_task[parent.task_id].expected_artifact_types,())
+        self.assertEqual(by_task[link.delegated_task_id].expected_artifact_types,("architecture_decision",))
+        self.assertEqual(by_task[link.delegated_task_id].to_dict()["expected_artifact_types"],["architecture_decision"])
+        # A delivery without expected types keeps the pre-existing fingerprint formula.
+        plain=by_task[parent.task_id]
+        self.assertEqual(plain.delivery_fingerprint,canonical_fingerprint({"context_id":plain.context_id,"content_fingerprint":plain.content_fingerprint,"rendered":plain.rendered}))
+        support=by_task[link.delegated_task_id]
+        self.assertEqual(support.delivery_fingerprint,canonical_fingerprint({"context_id":support.context_id,"content_fingerprint":support.content_fingerprint,"rendered":support.rendered,"expected_artifact_types":["architecture_decision"]}))
+
+    def test_support_task_delivery_fails_closed_without_its_approved_spec(self):
+        self._install("architecture");parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p)
+        state_path=TaskStore(self.project).get_task(link.delegated_task_id).task_path.parent/"state.json"
+        raw=json.loads(state_path.read_text());raw["approved_delegation_spec_id"]="spec_missing";state_path.write_text(json.dumps(raw))
+        with self.assertRaises(ArtifactTransitionError) as caught:self.service.artifact_service._expected_artifact_types(self.project,link.delegated_task_id)
+        self.assertEqual(str(caught.exception),"delegation_spec_missing")
+
+    def test_prompt_describes_strict_artifact_manifest_only_when_expected(self):
+        adapter=ClaudeAdapter("claude","Claude","claude",5);base=dict(schema_version=1,context_id="context_x",task_id="task_x",attempt=1,content_fingerprint="sha256:c",delivery_fingerprint="sha256:d",rendered="Frozen.\n")
+        plain=adapter.build_prompt(Path("task.md"),execution_root=Path("."),execution_context=ExecutionContextDelivery(**base))
+        self.assertNotIn(".virtuoso-artifacts.json",plain);self.assertIn(".virtuoso-delegations.json",plain)
+        prompt=adapter.build_prompt(Path("task.md"),execution_root=Path("."),execution_context=ExecutionContextDelivery(**base,expected_artifact_types=("interface_contract","research_summary")))
+        self.assertIn(".virtuoso-artifacts.json",prompt);self.assertIn('{"schema_version":1,"artifacts":[{"type":str,"title":str,"summary":str,"payload":object}]}',prompt)
+        self.assertIn('interface_contract: {"interface":str,"inputs":[str],"outputs":[str],"constraints":[str]}',prompt);self.assertIn('research_summary: {"question":str,"findings":[str],"assumptions":[str],"open_questions":[str]}',prompt)
+        self.assertLess(prompt.index(".virtuoso-artifacts.json"),prompt.index("--- BEGIN FROZEN EXECUTION CONTEXT ---"))
+
+    def test_artifact_instructions_match_validator_for_every_type(self):
+        limits=ArtifactLimits()
+        for kind,schema in SCHEMAS.items():
+            text=artifact_manifest_instructions([kind.value]);sample={key:("value" if typ is str else ["item"]) for key,typ in schema.items()}
+            for key,typ in schema.items():self.assertIn(f'"{key}":{"str" if typ is str else "[str]"}',text)
+            parsed=ArtifactValidator().parse_manifest({"schema_version":1,"artifacts":[{"type":kind.value,"title":"t","summary":"s","payload":sample}]},project="demo",task_id="task_x",workspace_id=None,snapshot_commit=None,source_agent="a",provenance={})
+            self.assertEqual(parsed[0].artifact_type,kind)
+        text=artifact_manifest_instructions(["generic_note"])
+        for number in (limits.max_artifacts_per_task,ARTIFACT_TITLE_MAX_CHARS,limits.max_summary_chars,limits.max_item_chars,limits.max_list_items):self.assertIn(str(number),text)
+        # The stated title limit is the validator's limit.
+        sample={"body":"b","tags":[]}
+        ArtifactValidator().parse_manifest({"schema_version":1,"artifacts":[{"type":"generic_note","title":"t"*ARTIFACT_TITLE_MAX_CHARS,"summary":"s","payload":sample}]},project="demo",task_id="task_x",workspace_id=None,snapshot_commit=None,source_agent="a",provenance={})
+        with self.assertRaises(ArtifactValidationError):ArtifactValidator().parse_manifest({"schema_version":1,"artifacts":[{"type":"generic_note","title":"t"*(ARTIFACT_TITLE_MAX_CHARS+1),"summary":"s","payload":sample}]},project="demo",task_id="task_x",workspace_id=None,snapshot_commit=None,source_agent="a",provenance={})
+        self.assertEqual(artifact_manifest_instructions([]),"");self.assertEqual(artifact_manifest_instructions(["unknown"]),"")
+        self.assertEqual(artifact_manifest_instructions(["generic_note","generic_note"]).count("generic_note:"),1)
 
 if __name__=="__main__":unittest.main()
