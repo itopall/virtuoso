@@ -98,6 +98,16 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(res, {"status": "rejected"})
         mock_request.assert_called_with("POST", "/tasks/proj1/task-1/reject", data={"reason": "Not acceptable"})
 
+        # task lifecycle: cancel / retry / resume
+        for method, path in (
+            (client.cancel_task, "cancel"),
+            (client.retry_task, "retry"),
+            (client.resume_task, "resume"),
+        ):
+            mock_request.return_value = {"id": "task-1"}
+            self.assertEqual(method("proj1", "task-1"), {"id": "task-1"})
+            mock_request.assert_called_with("POST", f"/tasks/proj1/task-1/{path}", data={})
+
         # approve_plan
         mock_request.return_value = {"status": "approved"}
         res = client.approve_plan("proj1", "goal-1", "plan-1")
