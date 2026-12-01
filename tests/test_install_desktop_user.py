@@ -24,7 +24,14 @@ FAKE_SETTINGS = '''
 class Settings:
     @classmethod
     def from_environment(cls, values):
-        assert values["VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL"] == "true", values
+        if values["VIRTUOSO_WEB_BIND"] == "unix":
+            assert values["VIRTUOSO_WEB_SOCKET"].endswith("/virtuoso/control.sock"), values
+            assert values["VIRTUOSO_WEB_ALLOWED_UIDS"].isdigit(), values
+            assert values["VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR"] == "true", values
+            assert "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL" not in values, values
+        else:
+            assert values["VIRTUOSO_WEB_BIND"] == "tcp", values
+            assert values["VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL"] == "true", values
         assert values["VIRTUOSO_REPOSITORY_ROOT"].endswith("/app"), values
         return cls()
 '''
@@ -73,7 +80,9 @@ class InstallerTests(unittest.TestCase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "XDG_DATA_HOME": str(self.root / "data"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
+            "XDG_RUNTIME_DIR": str(self.root / "run"),
         }
+        self.socket = self.root / "run" / "virtuoso" / "control.sock"
         self.layout = installer.Layout.for_user(self.environ)
 
     def tearDown(self):
@@ -120,13 +129,18 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(installer.manifest(self.projects), self.data_before)
 
     def test_first_install_creates_private_layout_and_keeps_data(self):
-        self.assertEqual(self.install("--projects-root", str(self.projects), "--port", "8123"), 0, self.output)
+        self.assertEqual(self.install("--projects-root", str(self.projects)), 0, self.output)
         env = self.layout.env_file
         self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
         values = installer.parse_env_file(env)
         self.assertEqual(values["VIRTUOSO_PROJECTS_ROOT"], str(self.projects.resolve()))
-        self.assertEqual(values["VIRTUOSO_WEB_HOST"], "127.0.0.1")
-        self.assertEqual(values["VIRTUOSO_WEB_PORT"], "8123")
+        # ADR 0034: the default is the Unix socket with the installing user as operator.
+        self.assertEqual(values["VIRTUOSO_WEB_BIND"], "unix")
+        self.assertEqual(values["VIRTUOSO_WEB_SOCKET"], str(self.socket))
+        self.assertEqual(values["VIRTUOSO_WEB_ALLOWED_UIDS"], str(os.getuid()))
+        self.assertEqual(values["VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR"], "true")
+        for key in installer.TCP_BIND_KEYS:
+            self.assertNotIn(key, values)
         self.assertEqual(values["PATH"], values["VIRTUOSO_AGENT_PATH"])
         self.assertEqual(values["VIRTUOSO_AGENT_POLICY_BASELINE"], "desktop")
         release = self.layout.releases / self.first[:12]
@@ -144,7 +158,10 @@ class InstallerTests(unittest.TestCase):
             unit.index(f"EnvironmentFile={env}"),
         )
         self.assertIn("current/app/scripts/run_pilot_service.py", unit)
-        self.assertIn("--server http://127.0.0.1:8123", self.layout.desktop_file.read_text())
+        self.assertIn("RuntimeDirectory=virtuoso\nRuntimeDirectoryMode=0700\n", unit)
+        desktop = self.layout.desktop_file.read_text()
+        self.assertIn(f'--socket "{self.socket}"', desktop)
+        self.assertNotIn("--server", desktop)
         backups = list(self.layout.backups.iterdir())
         self.assertEqual(len(backups), 1)
         recorded = json.loads((backups[0] / "manifest.json").read_text())["files"]
@@ -280,7 +297,98 @@ class InstallerTests(unittest.TestCase):
             "--user daemon-reload",
             "--user start virtuoso.service",
         ])
-        healthy.assert_called_once_with("8000")
+        healthy.assert_called_once()
+        self.assertEqual(healthy.call_args.args[0]["VIRTUOSO_WEB_SOCKET"], str(self.socket))
+
+    def test_web_opt_in_serves_loopback_tcp(self):
+        self.assertEqual(self.install("--projects-root", str(self.projects), "--web", "--port", "8123"),
+                         0, self.output)
+        values = installer.parse_env_file(self.layout.env_file)
+        self.assertEqual(values["VIRTUOSO_WEB_BIND"], "tcp")
+        self.assertEqual(values["VIRTUOSO_WEB_HOST"], "127.0.0.1")
+        self.assertEqual(values["VIRTUOSO_WEB_PORT"], "8123")
+        self.assertEqual(values["VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL"], "true")
+        for key in installer.UNIX_BIND_KEYS:
+            self.assertNotIn(key, values)
+        self.assertIn(installer.TCP_COMMENT, self.layout.env_file.read_text())
+        self.assertIn("--server http://127.0.0.1:8123", self.layout.desktop_file.read_text())
+        # An existing TCP install keeps working, with a warning pointing at the migration.
+        self.assertEqual(self.install(), 0, self.output)
+        self.assertIn("migrate-to-unix", self.output)
+        self.assertEqual(self.main("check"), 0, self.output)
+        self.assertIn("migrate-to-unix", self.output)
+
+    def test_port_without_web_and_web_on_unix_env_are_refused(self):
+        self.assertEqual(self.install("--projects-root", str(self.projects), "--port", "8123"), 1)
+        self.assertIn("--port applies only to TCP", self.output)
+        self.assertFalse(self.layout.env_file.exists())
+        self.assertEqual(self.install("--projects-root", str(self.projects)), 0, self.output)
+        before = self.layout.env_file.read_text()
+        self.assertEqual(self.install("--web"), 1)
+        self.assertIn("serves a Unix socket", self.output)
+        self.assertEqual(self.layout.env_file.read_text(), before)
+
+    def tcp_install(self, **kwargs):
+        self.assertEqual(self.install("--projects-root", str(self.projects), "--web", "--port", "8123",
+                                      **kwargs), 0, self.output)
+        with self.layout.env_file.open("a", encoding="utf-8") as handle:
+            handle.write("# operator note\nVIRTUOSO_EXTRA=kept\n")
+        return self.layout.env_file.read_text()
+
+    def test_migrate_to_unix_switches_bind_and_keeps_everything_else(self):
+        tcp_text = self.tcp_install()
+        systemctl, log = self.fake_systemctl(active=True)
+        with mock.patch.object(installer, "wait_healthy") as healthy:
+            self.assertEqual(self.main("migrate-to-unix", "--systemctl", str(systemctl)), 0, self.output)
+        values = installer.parse_env_file(self.layout.env_file)
+        self.assertEqual(values["VIRTUOSO_WEB_BIND"], "unix")
+        self.assertEqual(values["VIRTUOSO_WEB_SOCKET"], str(self.socket))
+        self.assertEqual(values["VIRTUOSO_WEB_ALLOWED_UIDS"], str(os.getuid()))
+        for key in installer.TCP_BIND_KEYS:
+            self.assertNotIn(key, values)
+        self.assertEqual(values["VIRTUOSO_EXTRA"], "kept")
+        self.assertEqual(values["VIRTUOSO_PROJECTS_ROOT"], str(self.projects.resolve()))
+        text = self.layout.env_file.read_text()
+        self.assertIn("# operator note", text)
+        self.assertIn(installer.UNIX_COMMENT, text)
+        self.assertNotIn(installer.TCP_COMMENT, text)
+        self.assertEqual(stat.S_IMODE(self.layout.env_file.stat().st_mode), 0o600)
+        backups = list(self.layout.config_dir.glob("virtuoso.env.tcp-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), tcp_text)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertIn(f'--socket "{self.socket}"', self.layout.desktop_file.read_text())
+        self.assertIn("RuntimeDirectory=virtuoso", self.layout.unit_file.read_text())
+        self.assertEqual(log.read_text().splitlines(), [
+            "--user is-active --quiet virtuoso.service",
+            "--user stop virtuoso.service",
+            "--user daemon-reload",
+            "--user start virtuoso.service",
+        ])
+        self.assertEqual(healthy.call_args.args[0]["VIRTUOSO_WEB_BIND"], "unix")
+        self.assertDataUnchanged()
+        # A second run changes nothing.
+        self.assertEqual(self.main("migrate-to-unix", "--no-systemd"), 0, self.output)
+        self.assertIn("nothing to migrate", self.output)
+        self.assertEqual(self.layout.env_file.read_text(), text)
+
+    def test_failed_migration_restores_the_tcp_env_and_shortcut(self):
+        tcp_text = self.tcp_install()
+        desktop_before = self.layout.desktop_file.read_text()
+        systemctl, log = self.fake_systemctl(active=True)
+        with mock.patch.object(installer, "wait_healthy",
+                               side_effect=installer.InstallError("no answer")):
+            self.assertEqual(self.main("migrate-to-unix", "--systemctl", str(systemctl)), 1)
+        self.assertIn("TCP env file was restored", self.output)
+        self.assertEqual(self.layout.env_file.read_text(), tcp_text)
+        self.assertEqual(stat.S_IMODE(self.layout.env_file.stat().st_mode), 0o600)
+        self.assertEqual(self.layout.desktop_file.read_text(), desktop_before)
+        self.assertEqual(log.read_text().splitlines()[-1], "--user restart virtuoso.service")
+        self.assertEqual(len(list(self.layout.config_dir.glob("virtuoso.env.tcp-*"))), 1)
+
+    def test_migration_needs_an_install(self):
+        self.assertEqual(self.main("migrate-to-unix", "--no-systemd"), 1)
+        self.assertIn("run 'install' first", self.output)
 
     def test_root_and_bad_port_are_refused(self):
         with mock.patch.object(installer.os, "geteuid", return_value=0):
@@ -310,6 +418,47 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(len(parts), len(set(parts)))
         for directory in installer.SYSTEM_PATH:
             self.assertIn(directory, parts)
+
+    def test_migrated_env_text_replaces_only_bind_keys_in_place(self):
+        text = (f"{installer.MARKER}\n{installer.TCP_COMMENT}\nVIRTUOSO_PROJECTS_ROOT=/p\n"
+                "VIRTUOSO_WEB_BIND=tcp\nVIRTUOSO_WEB_HOST=127.0.0.1\nVIRTUOSO_WEB_PORT=8000\n"
+                "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL=true\nPATH=/usr/bin\n# VIRTUOSO_WEB_PORT=1 note\n")
+        result = installer.migrated_env_text(text, {"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_SOCKET": "/s"})
+        self.assertEqual(result, (f"{installer.MARKER}\n{installer.UNIX_COMMENT}\nVIRTUOSO_PROJECTS_ROOT=/p\n"
+                                  "VIRTUOSO_WEB_BIND=unix\nVIRTUOSO_WEB_SOCKET=/s\nPATH=/usr/bin\n"
+                                  "# VIRTUOSO_WEB_PORT=1 note\n"))
+
+    def test_socket_path_longer_than_sun_path_is_refused(self):
+        self.assertEqual(installer.runtime_socket_path({"XDG_RUNTIME_DIR": "/run/user/1000"}),
+                         Path("/run/user/1000/virtuoso/control.sock"))
+        with self.assertRaises(installer.InstallError):
+            installer.runtime_socket_path({"XDG_RUNTIME_DIR": "/" + "r" * 100})
+        with self.assertRaises(installer.InstallError):
+            installer.runtime_socket_path({"XDG_RUNTIME_DIR": "relative"})
+
+    def test_unix_probe_reads_status_over_the_socket(self):
+        import socket
+        import threading
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "s.sock")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(path)
+            server.listen(1)
+
+            def answer():
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(4096)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+            thread = threading.Thread(target=answer)
+            thread.start()
+            try:
+                status = installer._probe({"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_SOCKET": path})
+            finally:
+                thread.join(5)
+                server.close()
+        self.assertEqual(status, 200)
 
     def test_unit_paths_with_unsafe_characters_are_refused(self):
         layout = installer.Layout.for_user({"HOME": "/home/x", "XDG_DATA_HOME": "/home/x/da$ta"})

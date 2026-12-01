@@ -21,9 +21,13 @@ hashed again. Any difference stops the run with a report. ``uninstall`` removes
 only installed code, the unit and the launcher; data, backups and the env file
 are kept.
 
-The service runs ``scripts/run_pilot_service.py`` (supervisor + Web) on
-127.0.0.1 in the TCP mode browsers need. That mode has no identity proof: any
-local process can call it; the browser guard only stops other web sites.
+The service runs ``scripts/run_pilot_service.py`` (supervisor + Web). A new
+install serves the control API on a Unix socket under ``$XDG_RUNTIME_DIR``: the
+kernel reports each caller's UID (SO_PEERCRED) and only the installing user is
+an operator (ADR 0034). Browsers cannot reach a Unix socket, so ``--web`` opts
+in to loopback TCP instead; that mode has no identity proof, any local process
+can call it and the browser guard only stops other web sites. An existing TCP
+install keeps its env file until ``migrate-to-unix`` switches it explicitly.
 """
 
 from __future__ import annotations
@@ -31,10 +35,12 @@ from __future__ import annotations
 import argparse
 import ctypes.util
 import hashlib
+import http.client
 import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -60,6 +66,15 @@ DESKTOP_ENV_DEFAULTS = {
     "VIRTUOSO_DEPLOYMENT_PROFILE": "desktop",
 }
 RUNTIME_IMPORTS = "import fastapi, uvicorn, multipart, PySide6.QtCore"
+RUNTIME_DIRECTORY = "virtuoso"  # systemd RuntimeDirectory= under %t ($XDG_RUNTIME_DIR)
+SOCKET_NAME = "control.sock"
+MAX_SOCKET_PATH_BYTES = 107  # sockaddr_un.sun_path is 108 bytes including the NUL
+# Env keys that select how the control API is served; migrate-to-unix replaces them.
+TCP_BIND_KEYS = ("VIRTUOSO_WEB_HOST", "VIRTUOSO_WEB_PORT", "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL")
+UNIX_BIND_KEYS = ("VIRTUOSO_WEB_SOCKET", "VIRTUOSO_WEB_ALLOWED_UIDS",
+                  "VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR")
+TCP_COMMENT = "# Loopback TCP without identity proof (needed by browsers); see RUNNING_DESKTOP.md."
+UNIX_COMMENT = "# Unix socket; the kernel proves the caller's UID (ADR 0034); see RUNNING_DESKTOP.md."
 
 
 class InstallError(Exception):
@@ -171,8 +186,45 @@ def agent_path(environ: Mapping[str, str]) -> str:
     return ":".join(directories)
 
 
+def runtime_socket_path(environ: Mapping[str, str]) -> Path:
+    """The socket inside the service's RuntimeDirectory (%t/virtuoso for a user unit)."""
+    runtime = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not Path(runtime).is_absolute():
+        raise InstallError(f"XDG_RUNTIME_DIR must be an absolute path, got {runtime!r}")
+    path = Path(runtime) / RUNTIME_DIRECTORY / SOCKET_NAME
+    if len(os.fsencode(path)) > MAX_SOCKET_PATH_BYTES:
+        raise InstallError(f"control socket path {path} is longer than the {MAX_SOCKET_PATH_BYTES} "
+                           "bytes a Unix socket allows; use a shorter XDG_RUNTIME_DIR or --web")
+    return path
+
+
+def unix_bind_values(environ: Mapping[str, str]) -> Dict[str, str]:
+    # The service, the operator and interactive agents share this UID on a
+    # single-operator desktop host, so the daemon UID must be allowed as an
+    # operator; on a shared host this needs a dedicated service user (ADR 0034).
+    return {
+        "VIRTUOSO_WEB_BIND": "unix",
+        "VIRTUOSO_WEB_SOCKET": str(runtime_socket_path(environ)),
+        "VIRTUOSO_WEB_ALLOWED_UIDS": str(os.getuid()),
+        "VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR": "true",
+    }
+
+
+def tcp_bind_values(port: Optional[int]) -> Dict[str, str]:
+    return {
+        "VIRTUOSO_WEB_BIND": "tcp",
+        "VIRTUOSO_WEB_HOST": "127.0.0.1",
+        "VIRTUOSO_WEB_PORT": str(port or DEFAULT_PORT),
+        "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL": "true",
+    }
+
+
+def web_bind(values: Mapping[str, str]) -> str:
+    return values.get("VIRTUOSO_WEB_BIND", "tcp") or "tcp"
+
+
 def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Optional[int],
-                    environ: Mapping[str, str]) -> Dict[str, str]:
+                    environ: Mapping[str, str], web: bool = False) -> Dict[str, str]:
     """Create the env file once (0600); afterwards only read it and check it agrees."""
     if layout.env_file.exists():
         if layout.env_file.is_symlink() or not layout.env_file.is_file():
@@ -190,6 +242,11 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
                 f"--projects-root {projects_root} differs from VIRTUOSO_PROJECTS_ROOT={configured} "
                 f"in {layout.env_file}; edit the env file deliberately instead"
             )
+        if web and web_bind(values) != "tcp":
+            raise InstallError(f"--web asks for TCP but {layout.env_file} serves a Unix socket; "
+                               "edit the env file deliberately instead")
+        if port is not None and web_bind(values) != "tcp":
+            raise InstallError(f"--port applies only to TCP; {layout.env_file} serves a Unix socket")
         if port is not None and str(port) != values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT)):
             raise InstallError(f"--port {port} differs from {layout.env_file}; edit it deliberately")
         missing = {key: value for key, value in DESKTOP_ENV_DEFAULTS.items() if key not in values}
@@ -209,12 +266,11 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
         return values
     root = (projects_root or layout.default_projects_root).expanduser().resolve()
     path_value = agent_path(environ)
+    if port is not None and not web:
+        raise InstallError("--port applies only to TCP; add --web to serve the Web UI on loopback TCP")
     values = {
         "VIRTUOSO_PROJECTS_ROOT": str(root),
-        "VIRTUOSO_WEB_BIND": "tcp",
-        "VIRTUOSO_WEB_HOST": "127.0.0.1",
-        "VIRTUOSO_WEB_PORT": str(port or DEFAULT_PORT),
-        "VIRTUOSO_WEB_LEGACY_TCP_PRINCIPAL": "true",
+        **(tcp_bind_values(port) if web else unix_bind_values(environ)),
         "PATH": path_value,
         "VIRTUOSO_AGENT_PATH": path_value,
         "VIRTUOSO_WORKSPACE_MODE": "worktree",
@@ -225,7 +281,7 @@ def ensure_env_file(layout: Layout, *, projects_root: Optional[Path], port: Opti
             raise InstallError(f"refusing to write unsafe value for {key}")
     body = "\n".join(
         [MARKER, "# Created once by the installer and never overwritten; edit by hand.",
-         "# Loopback TCP without identity proof (needed by browsers); see RUNNING_DESKTOP.md."]
+         TCP_COMMENT if web else UNIX_COMMENT]
         + [f"{key}={value}" for key, value in values.items()]
     ) + "\n"
     make_private_dir(layout.config_dir)
@@ -426,6 +482,8 @@ Environment=VIRTUOSO_DEPLOYMENT_PROFILE=desktop
 EnvironmentFile={_unit_quote(layout.env_file)}
 WorkingDirectory={_unit_quote(app)}
 ExecStart={_unit_quote(python)} {_unit_quote(app / "scripts" / "run_pilot_service.py")}
+RuntimeDirectory={RUNTIME_DIRECTORY}
+RuntimeDirectoryMode=0700
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=45
@@ -439,19 +497,24 @@ WantedBy=default.target
 """
 
 
-def desktop_body(layout: Layout, port: str) -> str:
+def _desktop_quote(value: object) -> str:
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def desktop_body(layout: Layout, env_values: Mapping[str, str]) -> str:
     python = layout.current / "venv" / "bin" / "python"
     launcher = layout.current / "app" / "bin" / "virtuoso-desktop"
-    exec_line = " ".join(
-        '"' + str(part).replace("\\", "\\\\").replace('"', '\\"') + '"'
-        for part in (python, launcher)
-    )
+    exec_line = " ".join(_desktop_quote(part) for part in (python, launcher))
+    if web_bind(env_values) == "unix":
+        target = f"--socket {_desktop_quote(env_values['VIRTUOSO_WEB_SOCKET'])}"
+    else:
+        target = f"--server http://127.0.0.1:{env_values.get('VIRTUOSO_WEB_PORT', DEFAULT_PORT)}"
     return f"""[Desktop Entry]
 {MARKER}
 Type=Application
 Name=Virtuoso Desktop
 Comment=Local, human-governed agent orchestration
-Exec={exec_line} --server http://127.0.0.1:{port}
+Exec={exec_line} {target}
 Icon=utilities-terminal
 Terminal=false
 Categories=Development;
@@ -475,21 +538,59 @@ class Systemd:
         return result is not None and result.returncode == 0
 
 
-def wait_healthy(port: str, timeout: float = 30.0) -> None:
-    url = f"http://127.0.0.1:{port}/"
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self) -> None:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(self.timeout)
+        try:
+            connection.connect(self.socket_path)
+        except OSError:
+            connection.close()
+            raise
+        self.sock = connection
+
+
+def _probe(env_values: Mapping[str, str]) -> int:
+    """HTTP status of GET / on the configured control API."""
+    if web_bind(env_values) == "unix":
+        connection = _UnixHTTPConnection(env_values["VIRTUOSO_WEB_SOCKET"], timeout=3)
+        try:
+            connection.request("GET", "/")
+            return connection.getresponse().status
+        finally:
+            connection.close()
+    port = env_values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT))
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as response:
+        return response.status
+
+
+def service_address(env_values: Mapping[str, str]) -> str:
+    if web_bind(env_values) == "unix":
+        return f"unix:{env_values['VIRTUOSO_WEB_SOCKET']}"
+    return f"http://127.0.0.1:{env_values.get('VIRTUOSO_WEB_PORT', DEFAULT_PORT)}/"
+
+
+def wait_healthy(env_values: Mapping[str, str], timeout: float = 30.0) -> None:
+    address = service_address(env_values)
     deadline = time.monotonic() + timeout
     last = "no response"
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=3) as response:
-                if response.status == 200:
-                    log(f"service answers at {url}")
-                    return
-                last = f"HTTP {response.status}"
-        except (urllib.error.URLError, OSError) as error:
+            status = _probe(env_values)
+            if status == 200:
+                log(f"service answers at {address}")
+                return
+            last = f"HTTP {status}"
+        except urllib.error.HTTPError as error:
+            last = f"HTTP {error.code}"
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             last = str(error)
         time.sleep(1)
-    raise InstallError(f"service did not answer at {url} within {timeout:.0f}s ({last}); "
+    raise InstallError(f"service did not answer at {address} within {timeout:.0f}s ({last}); "
                        f"see: journalctl --user -u {SERVICE_NAME}")
 
 
@@ -522,14 +623,14 @@ def activate(layout: Layout, release: Path, env_values: Mapping[str, str], syste
             layout.previous.unlink()
         raise
     write_managed(layout.unit_file, unit_body(layout))
-    write_managed(layout.desktop_file, desktop_body(layout, env_values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT))))
+    write_managed(layout.desktop_file, desktop_body(layout, env_values))
     systemd.call("daemon-reload")
     if enable:
         systemd.call("enable", SERVICE_NAME)
     if start or was_active:
         systemd.call("start", SERVICE_NAME)
         if systemd.executable is not None:
-            wait_healthy(env_values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT)))
+            wait_healthy(env_values)
     log(f"current -> {release.name}" + (f" (previous: {old.name})" if old and old != release else ""))
 
 
@@ -544,8 +645,11 @@ def command_install(options, layout: Layout, systemd: Systemd) -> None:
     env_values = ensure_env_file(
         layout,
         projects_root=None if options.projects_root is None else Path(options.projects_root),
-        port=options.port, environ=os.environ,
+        port=options.port, environ=os.environ, web=options.web,
     )
+    if web_bind(env_values) == "tcp" and not options.web:
+        log("warning: this install serves the control API on loopback TCP without identity proof; "
+            "run 'migrate-to-unix' to switch to the Unix socket (ADR 0034)")
     commit = resolve_commit(Path(options.source), options.ref)
     release = build_release(layout, Path(options.source), commit, python=options.python,
                             offline=options.offline, env_values=env_values)
@@ -564,6 +668,95 @@ def command_rollback(options, layout: Layout, systemd: Systemd) -> None:
     verify_release(target, env_values)
     activate(layout, target, env_values, systemd, label=f"rollback-{target.name}",
              start=options.start, enable=False)
+
+
+def migrated_env_text(text: str, bind_values: Mapping[str, str]) -> str:
+    """``text`` with its bind keys replaced by ``bind_values``; every other line kept as is."""
+    replaced = set(TCP_BIND_KEYS) | set(UNIX_BIND_KEYS) | {"VIRTUOSO_WEB_BIND"}
+    block = [f"{key}={value}" for key, value in bind_values.items()]
+    lines: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == TCP_COMMENT:
+            lines.append(UNIX_COMMENT)
+            continue
+        key = stripped.split("=", 1)[0].strip() if "=" in stripped and not stripped.startswith("#") else None
+        if key in replaced:
+            if key == "VIRTUOSO_WEB_BIND" and block:
+                lines.extend(block)
+                block = []
+            continue
+        lines.append(line)
+    return "\n".join(lines + block) + "\n"
+
+
+def write_private(path: Path, text: str) -> None:
+    """Replace ``path`` atomically with a 0600 file holding ``text``."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary.exists():
+            temporary.unlink()
+        raise
+
+
+def command_migrate_to_unix(options, layout: Layout, systemd: Systemd) -> None:
+    """Switch an existing TCP install to the Unix socket; restore the old env on failure."""
+    os.umask(0o077)
+    if not layout.env_file.exists():
+        raise InstallError(f"{layout.env_file} does not exist; run 'install' first")
+    values = ensure_env_file(layout, projects_root=None, port=None, environ=os.environ)
+    if web_bind(values) == "unix":
+        log(f"{layout.env_file} already serves a Unix socket; nothing to migrate")
+        return
+    if not (layout.current / "RELEASE.json").is_file():
+        raise InstallError("no installed release; run 'install' first")
+    require_managed(layout.unit_file)
+    require_managed(layout.desktop_file)
+    bind_values = unix_bind_values(os.environ)
+    new_values = {key: value for key, value in values.items()
+                  if key not in TCP_BIND_KEYS and key != "VIRTUOSO_WEB_BIND"}
+    new_values.update(bind_values)
+    # Prove the release accepts the new settings before anything changes.
+    verify_release(layout.current.resolve(), new_values)
+    original = layout.env_file.read_text(encoding="utf-8")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = layout.config_dir / f"virtuoso.env.tcp-{stamp}"
+    descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(original)
+    log(f"saved the TCP env file to {backup}")
+    was_active = systemd.is_active()
+    if was_active:
+        log("stopping the running service for the switch")
+        systemd.call("stop", SERVICE_NAME)
+    write_private(layout.env_file, migrated_env_text(original, bind_values))
+    try:
+        write_managed(layout.unit_file, unit_body(layout))
+        write_managed(layout.desktop_file, desktop_body(layout, new_values))
+        systemd.call("daemon-reload")
+        if was_active or options.start:
+            systemd.call("start", SERVICE_NAME)
+            if systemd.executable is not None:
+                wait_healthy(new_values)
+    except InstallError as error:
+        write_private(layout.env_file, original)
+        write_managed(layout.desktop_file, desktop_body(layout, values))
+        systemd.call("daemon-reload", check=False)
+        if was_active:
+            systemd.call("restart", SERVICE_NAME, check=False)
+        raise InstallError(f"switch to the Unix socket failed and the TCP env file was restored "
+                           f"(copy kept at {backup}): {error}") from error
+    log(f"control API now served at {service_address(new_values)}; TCP env kept at {backup}")
+    if not (was_active or options.start):
+        log("the service was not running; start it with --start or "
+            f"systemctl --user start {SERVICE_NAME}")
 
 
 def command_uninstall(options, layout: Layout, systemd: Systemd) -> None:
@@ -597,6 +790,9 @@ def command_check(options, layout: Layout, systemd: Systemd) -> None:
     for warning in prerequisite_warnings():
         log(f"warning: {warning}")
     log(f"agent PATH would be: {agent_path(os.environ)}")
+    if layout.env_file.is_file() and web_bind(parse_env_file(layout.env_file)) == "tcp":
+        log("warning: the control API is served on loopback TCP without identity proof; "
+            "'migrate-to-unix' switches it to the Unix socket (ADR 0034)")
     if problems:
         raise InstallError("host is not ready")
     log("host is ready")
@@ -606,11 +802,15 @@ def parser() -> argparse.ArgumentParser:
     repository = Path(__file__).resolve().parents[1]
     result = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     result.add_argument("command", nargs="?", default="install",
-                        choices=("install", "rollback", "uninstall", "check"))
+                        choices=("install", "rollback", "uninstall", "check", "migrate-to-unix"))
     result.add_argument("--source", default=str(repository), help="git checkout to release from")
     result.add_argument("--ref", default="HEAD", help="commit, tag or branch to install (default HEAD)")
     result.add_argument("--projects-root", help="existing data root to use in place (first install only)")
-    result.add_argument("--port", type=int, help=f"loopback Web port (first install only, default {DEFAULT_PORT})")
+    result.add_argument("--web", action="store_true",
+                        help="first install only: serve the control API on loopback TCP so a browser "
+                             "can use the Web UI (no identity proof; default is the Unix socket)")
+    result.add_argument("--port", type=int,
+                        help=f"loopback Web port with --web (first install only, default {DEFAULT_PORT})")
     result.add_argument("--python", default=sys.executable, help="interpreter for the release venv")
     result.add_argument("--offline", action="store_true",
                         help="no pip: venv sees system/user site packages (deps must be present)")
@@ -633,7 +833,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     layout = Layout.for_user(os.environ)
     systemd = Systemd(None if options.no_systemd else options.systemctl)
     handlers = {"install": command_install, "rollback": command_rollback,
-                "uninstall": command_uninstall, "check": command_check}
+                "uninstall": command_uninstall, "check": command_check,
+                "migrate-to-unix": command_migrate_to_unix}
     try:
         handlers[options.command](options, layout, systemd)
     except InstallError as error:

@@ -34,8 +34,13 @@ Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kur
 ```bash
 sudo apt-get install -y python3-venv git libxcb-cursor0 libegl1 bubblewrap
 python3 scripts/install_desktop_user.py check
-# İlk kurulum; mevcut veri kökü yerinde kullanılır (taşınmaz, kopyalanmaz):
+# İlk kurulum; mevcut veri kökü yerinde kullanılır (taşınmaz, kopyalanmaz).
+# Varsayılan: Unix socket (yalnız kurulumu yapan kullanıcı operatördür):
 python3 scripts/install_desktop_user.py install --projects-root /path/to/projects --enable --start
+# Tarayıcıdan Web arayüzü gerekiyorsa (kimlik doğrulamasız loopback TCP, açıkça seçilir):
+python3 scripts/install_desktop_user.py install --projects-root /path/to/projects --web --port 8000 --enable --start
+# Mevcut bir TCP kurulumunu Unix socket'e geçirme:
+python3 scripts/install_desktop_user.py migrate-to-unix
 # Yükseltme (yeni commit'e geçtikten sonra), geri alma, kaldırma:
 python3 scripts/install_desktop_user.py install --start
 python3 scripts/install_desktop_user.py rollback --start
@@ -46,7 +51,10 @@ python3 scripts/install_desktop_user.py uninstall --yes
 - Ajan CLI'ları (`claude`, `codex`, `agy`) kurulum anındaki `PATH`'ten bulunur ve env dosyasına `PATH` / `VIRTUOSO_AGENT_PATH` olarak yazılır. CLI'ları sonradan başka yere kurarsanız env dosyasını elle güncelleyin.
 - Ajan politikası tabanı: masaüstü kurulum birimi ve yeni oluşturulan `virtuoso.env` dosyası `VIRTUOSO_AGENT_POLICY_BASELINE=desktop` değerini ayarlar; böylece `VIRTUOSO_AGENT_CONFIG` ile verilen harici ajan yapılandırmaları sürümle gelen değişmez `config/agents.json` üst sınırına göre doğrulanır (ör. `fallback`/`fallback_on` daraltma geçer, yetki genişletme veya `executable` değiştirme fail-closed reddedilir). `systemd` biriminde `EnvironmentFile=` satırı `Environment=` ile tanımlanan değeri ezer; bu nedenle `~/.config/virtuoso/virtuoso.env` içine açıkça yazılan bir `VIRTUOSO_AGENT_POLICY_BASELINE` değeri birim varsayılanının önüne geçer. Kurulum `VIRTUOSO_DEPLOYMENT_PROFILE=desktop` değerini de ayarlar; pilot sözleşmesindeki `agent_policy_baseline` kontrolü bu profilde FAIL yerine WARN verir (ADR 0032). Eski bir env dosyasında bu iki anahtar yoksa kurulum yalnızca eksik olanları dosyanın sonuna ekler, var olan değerleri değiştirmez; böylece `pilot_preflight` servisin kullandığı değeri ölçer.
 - Eski quarantine kaydı: olayı teslim edilmiş, kaynağı ortadan kalkmış artifact dışı bir runtime issue, `scripts/resolve_runtime_issue.py <issue_id> --reason "…"` veya `POST /issues/{issue_id}/resolve` ile çözüldü olarak işaretlenir. Kayıt silinmez, `runtime.issue_resolved` audit olayı yazılır, sorun tekrarlarsa kayıt yeniden açılır (ADR 0033).
-- Güvenlik notu: tarayıcı Unix socket kullanamadığı için servis `127.0.0.1` üzerinde kimlik doğrulamasız TCP modunda çalışır. Host/Origin koruması diğer web sitelerini engeller, ancak aynı makinedeki herhangi bir yerel süreç API'yi çağırabilir. Çok kullanıcılı makinelerde kullanmayın.
+- Kontrol API'si bağlantısı (ADR 0034):
+  - **Varsayılan, Unix socket:** Servis `$XDG_RUNTIME_DIR/virtuoso/control.sock` üzerinde dinler (`RuntimeDirectory=virtuoso`, `0700`; soket `0660`). Çekirdek her bağlantının UID'sini `SO_PEERCRED` ile verir; yalnız `VIRTUOSO_WEB_ALLOWED_UIDS` içindeki kurulumu yapan kullanıcı operatördür. Masaüstü kısayolu `--socket` ile açılır. Servis, operatör ve etkileşimli ajanlar aynı UID'yi paylaştığı için `VIRTUOSO_WEB_ALLOW_DAEMON_UID_OPERATOR=true` yazılır; bu yalnız tek operatörlü bir masaüstü makine için kabul edilir. Çok kullanıcılı makinede ayrı bir servis kullanıcısı gerekir.
+  - **`--web` ile TCP:** Tarayıcı Unix socket kullanamadığı için Web arayüzü yalnız bu modda çalışır. Servis `127.0.0.1` üzerinde kimlik doğrulamasız TCP modunda çalışır; Host/Origin koruması diğer web sitelerini engeller, ancak aynı makinedeki herhangi bir yerel süreç API'yi çağırabilir. Servis aynı anda tek modda çalışır.
+  - **Mevcut TCP kurulumları** env dosyası üzerine yazılmadığı için olduğu gibi çalışmaya devam eder; `install` ve `check` bir uyarı gösterir. `migrate-to-unix` önce yeni ayarların kurulu sürümde yüklendiğini doğrular, env dosyasının kopyasını `~/.config/virtuoso/virtuoso.env.tcp-<zaman>` olarak saklar (`0600`), yalnız bağlantı anahtarlarını değiştirir, unit'i ve kısayolu yeniler, servisi yeniden başlatıp soket üzerinden sağlık kontrolü yapar. Bir adım başarısız olursa TCP env dosyası ve kısayol geri yüklenir ve servis yeniden başlatılır. Elle geri dönmek için: servisi durdurun, saklanan kopyayı `virtuoso.env` üzerine koyun ve `install --start` çalıştırın.
 - Aynı veri köküne karşı geliştirici sunucusunu (`./start_system.sh`) ve kurulu servisi aynı anda çalıştırmayın.
 - Sorun giderme: `systemctl --user status virtuoso`, `journalctl --user -u virtuoso`.
 
