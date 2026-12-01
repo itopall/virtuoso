@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -109,7 +110,7 @@ class TestDesktopUI(unittest.TestCase):
             self.assertIn("task_2", task2_item.text(0))
             self.assertEqual(task2_item.text(1), "COMPLETED")
         finally:
-            window.close()
+            dispose_widget(window)
 
     def test_task_selection_and_button_states(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
@@ -157,7 +158,7 @@ class TestDesktopUI(unittest.TestCase):
             self.assertFalse(window.btn_reject.isEnabled())
             self.assertFalse(window.btn_approve_plan.isEnabled())
         finally:
-            window.close()
+            dispose_widget(window)
 
     def test_log_filtering(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
@@ -173,11 +174,12 @@ class TestDesktopUI(unittest.TestCase):
             window._filter_logs()
             self.assertIn("Line 1: init", window.log_text_edit.toPlainText())
         finally:
-            window.close()
+            dispose_widget(window)
 
     @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
     def test_rework_dialog_validation(self, mock_msg_warning):
         dialog = ReworkDialog("task_1")
+        self.addCleanup(dispose_widget, dialog)
         # Empty reason should not validate
         dialog.reason_text.setPlainText("   ")
         dialog._validate_and_accept()
@@ -209,6 +211,7 @@ class TestDesktopUI(unittest.TestCase):
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        self.addCleanup(dispose_widget, dialog)
 
         # Before preflight and without checkbox, Publish button MUST be disabled
         self.assertFalse(dialog.publish_btn.isEnabled())
@@ -244,6 +247,7 @@ class TestDesktopUI(unittest.TestCase):
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        self.addCleanup(dispose_widget, dialog)
         dialog.confirm_checkbox.setChecked(True)
         dialog._run_preflight()
 
@@ -264,6 +268,7 @@ class TestDesktopUI(unittest.TestCase):
         self.mock_client.preflight_publish.side_effect = RuntimeError("Daemon network drop")
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        self.addCleanup(dispose_widget, dialog)
         dialog.confirm_checkbox.setChecked(True)
         dialog._run_preflight()
 
@@ -286,6 +291,7 @@ class TestDesktopUI(unittest.TestCase):
         }
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_1")
+        self.addCleanup(dispose_widget, dialog)
         dialog.confirm_checkbox.setChecked(True)
         dialog._run_preflight()
 
@@ -332,7 +338,7 @@ class TestDesktopUI(unittest.TestCase):
             self.mock_client.rework_task.assert_called_once_with("inventory-proj", "task_1", "Needs rework")
             self.mock_client.reject_task.assert_called_once_with("inventory-proj", "task_1", "Task rejected")
         finally:
-            window.close()
+            dispose_widget(window)
             if hasattr(window, "thread_pool") and window.thread_pool:
                 window.thread_pool.waitForDone(1000)
             self.app.processEvents()
@@ -383,7 +389,7 @@ class TestDesktopUI(unittest.TestCase):
             self.assertTrue(window.reviews_view.btn_publish.isEnabled())
             self.assertEqual(window.reviews_view.btn_publish.toolTip(), "")
         finally:
-            window.close()
+            dispose_widget(window)
             if hasattr(window, "thread_pool") and window.thread_pool:
                 window.thread_pool.waitForDone(1000)
             self.app.processEvents()
@@ -395,6 +401,7 @@ class TestDesktopUI(unittest.TestCase):
         )
 
         dialog = PublishDialog(self.mock_client, "inventory-proj", "task_ro")
+        self.addCleanup(dispose_widget, dialog)
         dialog.confirm_checkbox.setChecked(True)
         dialog._run_preflight()
 

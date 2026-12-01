@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -156,6 +157,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_dag_node_selection_synchronizes_task_detail_and_logs(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "sample-project"
         window.dag_panel.set_graph_data(self.sample_dag)
 
@@ -167,6 +169,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_stale_async_response_discarded_on_task_switch(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
 
         # 1. User selects Task 1 (generation token 1)
         window._task_request_id = 1
@@ -207,6 +210,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_live_agent_session_and_error_summary_display(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         detail = {
             "state": {
                 "id": "task_live_1",
@@ -239,6 +243,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_log_viewer_stdout_stderr_stream_filtering(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.current_task_logs = {
             "attempts": [
                 {
@@ -266,6 +271,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_log_viewer_autoscroll_toggle(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         self.assertTrue(window.auto_scroll_checkbox.isChecked())
 
         window.raw_logs_content = "\n".join(f"Line {i}" for i in range(100))
@@ -276,6 +282,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_log_viewer_disconnect_and_reconnect_preserves_buffer(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.raw_logs_content = "Existing buffer line 1\nExisting buffer line 2"
         window.log_text_edit.setPlainText(window.raw_logs_content)
 
@@ -438,6 +445,7 @@ class TestDesktopGatewayM1b(unittest.TestCase):
 
     def test_review_decision_security_and_negative_states(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
 
         negative_statuses = [
             "succeeded",
@@ -573,6 +581,7 @@ class TestDesktopGatewayM1b(unittest.TestCase):
 
         # 3. Integration with VirtuosoMainWindow async fetch error handling
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         self.mock_client.get_project_dag.side_effect = ApiError(403, "Erişim reddedildi")
         self.mock_client.list_projects.return_value = ["secret-proj"]
         self.mock_client.list_tasks.return_value = []

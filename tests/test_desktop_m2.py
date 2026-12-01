@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -633,6 +634,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_main_window_has_four_operator_tabs(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
 
         self.assertGreaterEqual(window.center_tabs.count(), 4)
         self.assertIn("DAG", window.center_tabs.tabText(0))
@@ -642,6 +644,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_main_window_quick_jump_navigation(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "proj1"
         window.selected_task_id = "task_m2_1"
 
@@ -662,6 +665,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_universal_jump_synchronizes_all_views(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.projects = ["proj1"]
         window.tasks_cache = [{"state": {"id": "task_m2_1", "project": "proj1", "status": "running"}}]
         window._populate_tree()
@@ -677,6 +681,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_polling_backpressure_prevents_overlapping_fetches(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
 
         # Set in_progress to True (simulating an ongoing slow fetch)
         window._fetch_in_progress = True
@@ -690,6 +695,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_stale_async_response_discarded_across_rapid_switch(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
 
         window._task_request_id = 1
         stale_detail = {"state": {"id": "task_slow", "project": "proj1", "status": "failed"}}
@@ -713,6 +719,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_main_window_server_side_sessions_navigation_and_params(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "proj1"
 
         # Verify that _async_fetch_data passes page_size and offset
@@ -732,6 +739,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_worktree_403_error_preserves_cache_and_shows_honest_error(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "proj1"
 
         # Pre-seed cached worktree
@@ -782,6 +790,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_sessions_403_error_preserves_cache_and_shows_honest_error(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "proj1"
 
         # Pre-seed cached session
@@ -830,6 +839,7 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
 
     def test_stale_prevention_on_rapid_project_and_page_switch(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = "proj_A"
 
         # Generation 1 started for proj_A
