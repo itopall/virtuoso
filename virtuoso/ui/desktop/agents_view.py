@@ -6,19 +6,16 @@ Provides single-pane monitoring and control for Claude Code, Codex, and Antigrav
 - Honest token telemetry: displays "Veri yok" instead of misleading "0" when provider didn't return usage.
 - Explicit "Son Kontrol" timestamp and "Veri Kaynağı" per agent card.
 - Realistic fallback conditions explanation (clarifies that fallback is conditional, not a blind guarantee).
-- Safe, non-interactive CLI probe (zero token cost, zero credential leaks).
+- Safe, non-interactive CLI probe (zero token cost, zero credential leaks), run by the daemon.
+- All telemetry and probe data come from the daemon API (#91): no direct disk
+  reads and no subprocess calls on the UI thread.
 - Filterable active and past session history per agent.
 """
 
-import json
-import re
-import shutil
-import subprocess
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QFormLayout,
@@ -41,403 +38,65 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .worker import AsyncWorker
+
+AGENT_KEYS = ("claude-code", "codex", "antigravity")
+
 
 def _current_timestamp_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def safe_probe_cli(agent_key: str) -> Dict[str, Any]:
-    """Safely and non-interactively probe CLI presence, version, and auth status.
-    
-    Guarantees:
-    - Never invokes models or charges API costs.
-    - Never leaks credentials, API keys, or private auth tokens to the UI.
-    - Timeout-bounded and handles missing executables gracefully.
-    - Distinguishes CLI installation, Session Auth, and Quota Availability.
-    """
-    key = (agent_key or "").lower().replace("_", "-")
-    now_str = _current_timestamp_str()
-    
-    if key in ("claude", "claude-code"):
-        exe = shutil.which("claude")
-        if not exe:
-            return {
-                "available": False,
-                "executable": None,
-                "version": "Bulunamadı",
-                "cli_status": "Bulunamadı (PATH üzerinde yok)",
-                "logged_in": False,
-                "auth_desc": "Giriş Yapılmamış",
-                "auth_status": "Giriş Yapılmamış",
-                "live_quota_status": "Bilinmiyor",
-                "plan": None,
-                "status_badge": "CLI EKSİK",
-                "badge_color": "#ef4444",
-                "last_check": now_str,
-                "data_source": "shutil.which('claude')",
-            }
-        try:
-            res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
-            ver = res_ver.stdout.strip() or res_ver.stderr.strip() or "Bilinmiyor"
-            ver = ver.splitlines()[0] if ver else "Bilinmiyor"
-        except Exception as err:
-            ver = f"Hata: {err}"
+def merge_session_activity(
+    agent_stats: Dict[str, Dict[str, Any]],
+    sessions: Optional[List[Dict[str, Any]]],
+) -> Dict[str, Dict[str, Any]]:
+    """Add active runs from the already-fetched ``/sessions`` list to API telemetry."""
+    for session in sessions or []:
+        agent = session.get("agent")
+        if agent in agent_stats and session.get("is_active"):
+            run_id = session.get("run_id") or session.get("session_id")
+            active = agent_stats[agent].setdefault("active_runs", [])
+            if run_id and run_id not in active:
+                active.append(run_id)
+    return agent_stats
 
-        logged_in = False
-        auth_desc = "Giriş Yapılmadı"
-        plan = None
-        try:
-            res_auth = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=4)
-            raw = res_auth.stdout.strip()
-            start = raw.find("{")
-            end = raw.rfind("}")
-            if start != -1 and end != -1:
-                data = json.loads(raw[start : end + 1])
-                logged_in = bool(data.get("loggedIn"))
-                sub_type = str(data.get("subscriptionType") or "").strip()
-                auth_method = str(data.get("authMethod") or "claude.ai").strip()
-                plan = sub_type or "standard"
-                if logged_in:
-                    auth_desc = f"Giriş Yapıldı ({auth_method} - {plan.title()} Plan)"
-                else:
-                    auth_desc = "Oturum Açılmamış"
-        except Exception:
-            auth_desc = "Oturum durumu okunamadı"
 
-        return {
-            "available": True,
-            "executable": exe,
-            "version": ver,
-            "cli_status": f"Kurulu ({ver})",
-            "logged_in": logged_in,
-            "auth_desc": auth_desc,
-            "auth_status": auth_desc,
-            "live_quota_status": "Bilinmiyor (Aktif kota sorgusu yapılmadı - Sıfır maliyet)",
-            "plan": plan,
-            "status_badge": "CLI HAZIR (Oturum Açık)" if logged_in else "OTURUM GEREKİYOR",
-            "badge_color": "#10b981" if logged_in else "#f59e0b",
-            "last_check": now_str,
-            "data_source": f"Yerel CLI ({exe} --version, auth status)",
-        }
-
-    elif key in ("codex", "openai-codex"):
-        exe = shutil.which("codex")
-        if not exe:
-            return {
-                "available": False,
-                "executable": None,
-                "version": "Bulunamadı",
-                "cli_status": "Bulunamadı (PATH üzerinde yok)",
-                "logged_in": False,
-                "auth_desc": "Giriş Yapılmamış",
-                "auth_status": "Giriş Yapılmamış",
-                "live_quota_status": "Bilinmiyor",
-                "plan": None,
-                "status_badge": "CLI EKSİK",
-                "badge_color": "#ef4444",
-                "last_check": now_str,
-                "data_source": "shutil.which('codex')",
-            }
-        try:
-            res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
-            ver = res_ver.stdout.strip() or res_ver.stderr.strip() or "Bilinmiyor"
-            ver = ver.splitlines()[0] if ver else "Bilinmiyor"
-        except Exception as err:
-            ver = f"Hata: {err}"
-
-        logged_in = False
-        auth_desc = "Bilinmiyor"
-        try:
-            res_auth = subprocess.run([exe, "login", "status"], capture_output=True, text=True, timeout=4)
-            out = (res_auth.stdout or res_auth.stderr).strip()
-            if "Logged in" in out:
-                logged_in = True
-                auth_desc = out
-            else:
-                auth_desc = "Giriş Yapılmadı"
-        except Exception:
-            auth_desc = "Oturum durumu okunamadı"
-
-        return {
-            "available": True,
-            "executable": exe,
-            "version": ver,
-            "cli_status": f"Kurulu ({ver})",
-            "logged_in": logged_in,
-            "auth_desc": auth_desc,
-            "auth_status": auth_desc,
-            "live_quota_status": "Bilinmiyor (Aktif kota sorgusu yapılmadı - Sıfır maliyet)",
-            "plan": "ChatGPT Pro",
-            "status_badge": "CLI HAZIR (Oturum Açık)" if logged_in else "OTURUM GEREKİYOR",
-            "badge_color": "#10b981" if logged_in else "#f59e0b",
-            "last_check": now_str,
-            "data_source": f"Yerel CLI ({exe} --version, login status)",
-        }
-
-    elif key in ("antigravity", "agy"):
-        exe = shutil.which("agy") or shutil.which("antigravity")
-        if not exe:
-            return {
-                "available": False,
-                "executable": None,
-                "version": "Bulunamadı",
-                "cli_status": "Bulunamadı",
-                "logged_in": False,
-                "auth_desc": "Giriş Yapılmamış",
-                "auth_status": "Giriş Yapılmamış",
-                "live_quota_status": "Bilinmiyor",
-                "plan": None,
-                "status_badge": "CLI EKSİK",
-                "badge_color": "#ef4444",
-                "last_check": now_str,
-                "data_source": "shutil.which('agy')",
-            }
-        try:
-            res_ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=4)
-            ver = res_ver.stdout.strip() or res_ver.stderr.strip() or "Bilinmiyor"
-            ver = ver.splitlines()[0] if ver else "Bilinmiyor"
-        except Exception as err:
-            ver = f"Hata: {err}"
-
-        return {
-            "available": True,
-            "executable": exe,
-            "version": ver,
-            "cli_status": f"Kurulu ({ver})",
-            "logged_in": True,
-            "auth_desc": "CLI Kurulu (Sistem Ortamı)",
-            "auth_status": "Sistem Ortamı Yetkisi",
-            "live_quota_status": "Bilinmiyor (Veri yok)",
-            "plan": None,
-            "status_badge": "DEVRE DIŞI (Config)",
-            "badge_color": "#64748b",
-            "last_check": now_str,
-            "data_source": f"Yerel CLI ({exe} --version) & config/agents.json",
-        }
-
+def offline_probe(message: str) -> Dict[str, Any]:
+    """Card state when the daemon could not be asked (no client or request error)."""
     return {
         "available": False,
-        "executable": None,
-        "version": "Bilinmiyor",
-        "cli_status": "Tanımsız",
-        "logged_in": False,
-        "auth_desc": "Tanımsız ajan",
-        "auth_status": "Tanımsız",
+        "cli_status": "Bilinmiyor (Daemon yanıtı yok)",
+        "auth_desc": message,
         "live_quota_status": "Bilinmiyor",
-        "plan": None,
-        "status_badge": "TANIMSIZ",
+        "status_badge": "DAEMON BAĞLANTISI YOK",
         "badge_color": "#64748b",
-        "last_check": now_str,
-        "data_source": "Yok",
+        "last_check": _current_timestamp_str(),
+        "data_source": "Daemon API (/agents/{ajan}/probe)",
     }
 
 
-def scan_agent_telemetry(
-    base_dir: Optional[Path] = None,
-    sessions_cache: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Scan and aggregate runs, attempts, quota events, fallback events, and routing decisions.
-    
-    Returns:
-        (agent_stats, quota_events, fallback_events, routing_decisions)
+def fetch_agent_snapshot(api_client: Any, *, probe: bool) -> Dict[str, Any]:
+    """Collect telemetry (and optionally CLI probes) from the daemon API only.
+
+    Runs off the UI thread. Error text is not passed on: it may carry daemon
+    detail the card does not need.
     """
-    if base_dir is None:
-        base_dir = Path("projects")
-
-    agent_stats: Dict[str, Dict[str, Any]] = {
-        "claude-code": {
-            "runs": 0,
-            "success": 0,
-            "failed": 0,
-            "last_run": None,
-            "last_error": None,
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
-            "has_token_data": False,
-            "token_source": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
-            "active_runs": [],
-            "model": "claude-3-5-sonnet",
-            "past_quota_event": None,
-        },
-        "codex": {
-            "runs": 0,
-            "success": 0,
-            "failed": 0,
-            "last_run": None,
-            "last_error": None,
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
-            "has_token_data": False,
-            "token_source": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
-            "active_runs": [],
-            "model": "gpt-6.1-sol",
-            "past_quota_event": None,
-        },
-        "antigravity": {
-            "runs": 0,
-            "success": 0,
-            "failed": 0,
-            "last_run": None,
-            "last_error": None,
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
-            "has_token_data": False,
-            "token_source": "Veri yok (Kayıt yok)",
-            "active_runs": [],
-            "model": "gemini-3.8-flash",
-            "past_quota_event": None,
-        },
-    }
-
-    quota_events: List[Dict[str, Any]] = []
-    fallback_events: List[Dict[str, Any]] = []
-    routing_decisions: List[Dict[str, Any]] = []
-
-    tasks_dirs = list(base_dir.glob(".virtuoso/projects/*/tasks/task_*")) if base_dir.exists() else []
-
-    for t_dir in sorted(tasks_dirs):
-        task_id = t_dir.name
-
-        # 1. Runs
-        run_files = sorted(t_dir.glob("runs/run_*.json"))
-        for rf in run_files:
+    snapshot: Dict[str, Any] = {"telemetry": None, "telemetry_error": None, "probes": None}
+    try:
+        snapshot["telemetry"] = api_client.get_agent_telemetry()
+    except Exception as error:
+        snapshot["telemetry_error"] = type(error).__name__
+    if probe:
+        probes: Dict[str, Dict[str, Any]] = {}
+        for agent in AGENT_KEYS:
             try:
-                rdata = json.loads(rf.read_text(encoding="utf-8"))
-                agent = rdata.get("agent")
-                if agent in agent_stats:
-                    st = agent_stats[agent]
-                    st["runs"] += 1
-                    status = rdata.get("status")
-                    if status == "succeeded":
-                        st["success"] += 1
-                    elif status == "failed":
-                        st["failed"] += 1
-                    elif status in ("running", "starting"):
-                        st["active_runs"].append(rdata.get("run_id"))
-
-                    run_time = rdata.get("finished_at") or rdata.get("started_at")
-                    if run_time:
-                        if not st["last_run"] or str(run_time) > str(st["last_run"]):
-                            st["last_run"] = run_time
-
-                    err = rdata.get("error_type")
-                    if err and not st["last_error"]:
-                        st["last_error"] = str(err)
-            except Exception:
-                pass
-
-        # 2. Attempts
-        att_files = sorted(t_dir.glob("attempts/attempt_*.json"))
-        attempts: List[Dict[str, Any]] = []
-        for af in att_files:
-            try:
-                adata = json.loads(af.read_text(encoding="utf-8"))
-                attempts.append(adata)
-                agent = adata.get("agent")
-                err = adata.get("error_type")
-                stdout = str(adata.get("stdout") or "")
-                stderr = str(adata.get("stderr") or "")
-
-                # Check quota / usage limit
-                combined_output = stdout + "\n" + stderr
-                is_quota = err == "quota" or ("limit" in combined_output.lower() and "session" in combined_output.lower()) or ("usage limit" in combined_output.lower())
-                if is_quota:
-                    limit_msg = ""
-                    for line in combined_output.splitlines():
-                        if "limit" in line.lower() or "quota" in line.lower():
-                            limit_msg = line.strip()
-                            break
-                    if not limit_msg:
-                        limit_msg = "Kota/oturum sınırı aşıldı"
-
-                    # Redact potential URLs or sensitive paths if any
-                    redacted_msg = limit_msg
-                    if "http" in redacted_msg:
-                        redacted_msg = re.sub(r"https?://\S+", "[bağlantı]", redacted_msg)
-
-                    att_time = adata.get("finished_at") or adata.get("started_at") or ""
-                    date_prefix = str(att_time)[:10] if att_time else "Geçmiş"
-
-                    quota_events.append({
-                        "task_id": task_id,
-                        "attempt": adata.get("attempt"),
-                        "agent": agent,
-                        "error_type": err or "quota_limit",
-                        "message": redacted_msg,
-                        "timestamp": att_time,
-                        "action": "Fallback zincirine aktarıldı (codex)" if agent == "claude-code" else "Görev başarısız kaydedildi",
-                        "is_historical": True,
-                    })
-
-                    if agent in agent_stats:
-                        short_msg = (limit_msg[:70] + "...") if len(limit_msg) > 70 else limit_msg
-                        agent_stats[agent]["last_error"] = f"quota / kota: {short_msg}"
-                        agent_stats[agent]["past_quota_event"] = f"Geçmiş kayıt ({date_prefix}): {short_msg}"
-
-                # Token usage parsing: only populate actual numbers if provider returned data
-                pru = adata.get("provider_reported_usage")
-                if pru and isinstance(pru, dict) and agent in agent_stats:
-                    st = agent_stats[agent]
-                    st["has_token_data"] = True
-                    st["prompt_tokens"] = (st["prompt_tokens"] or 0) + int(pru.get("prompt_tokens") or 0)
-                    st["completion_tokens"] = (st["completion_tokens"] or 0) + int(pru.get("completion_tokens") or 0)
-                    st["total_tokens"] = (st["total_tokens"] or 0) + int(pru.get("total_tokens") or 0)
-                    st["token_source"] = "Sağlayıcı Raporu (Attempt Metadatası)"
-
-                # Model extraction if recorded in stderr/stdout
-                if agent == "codex" and "model: " in stderr:
-                    m = re.search(r"model:\s*(\S+)", stderr)
-                    if m:
-                        agent_stats["codex"]["model"] = m.group(1)
-            except Exception:
-                pass
-
-        # 3. Fallback event detection between consecutive attempts
-        attempts.sort(key=lambda a: a.get("attempt") or 0)
-        for i in range(len(attempts) - 1):
-            curr_att = attempts[i]
-            next_att = attempts[i + 1]
-            c_agent = curr_att.get("agent")
-            n_agent = next_att.get("agent")
-            if c_agent and n_agent and c_agent != n_agent:
-                fallback_events.append({
-                    "task_id": task_id,
-                    "from_agent": c_agent,
-                    "to_agent": n_agent,
-                    "from_attempt": curr_att.get("attempt"),
-                    "to_attempt": next_att.get("attempt"),
-                    "reason": curr_att.get("error_type") or "failure",
-                    "timestamp": curr_att.get("finished_at") or next_att.get("started_at") or "",
-                    "status": "Koşullu Geçiş Gerçekleşti",
-                })
-
-        # 4. Routing Decisions
-        rt_files = sorted(t_dir.glob("routing/routing_*.json"))
-        for rtf in rt_files:
-            try:
-                rtdata = json.loads(rtf.read_text(encoding="utf-8"))
-                routing_decisions.append(rtdata)
-            except Exception:
-                pass
-
-    # Merge in-memory sessions cache if provided
-    if sessions_cache:
-        for s in sessions_cache:
-            ag = s.get("agent")
-            if ag in agent_stats:
-                if s.get("is_active"):
-                    run_id = s.get("run_id") or s.get("session_id")
-                    if run_id and run_id not in agent_stats[ag]["active_runs"]:
-                        agent_stats[ag]["active_runs"].append(run_id)
-
-    routing_decisions.sort(key=lambda r: r.get("created_at") or "", reverse=True)
-    quota_events.sort(key=lambda q: q.get("timestamp") or "", reverse=True)
-    fallback_events.sort(key=lambda f: f.get("timestamp") or "", reverse=True)
-
-    return agent_stats, quota_events, fallback_events, routing_decisions
+                result = api_client.probe_agent(agent)
+                probes[agent] = result if isinstance(result, dict) else offline_probe("Geçersiz yoklama yanıtı")
+            except Exception as error:
+                probes[agent] = offline_probe(f"Yoklama başarısız ({type(error).__name__})")
+        snapshot["probes"] = probes
+    return snapshot
 
 
 class AgentFleetCard(QFrame):
@@ -1221,6 +880,7 @@ class AgentsView(QWidget):
         self.quota_events: List[Dict[str, Any]] = []
         self.fallback_events: List[Dict[str, Any]] = []
         self.routing_decisions: List[Dict[str, Any]] = []
+        self._fetch_in_flight = False
 
         self._init_ui()
         if auto_probe:
@@ -1257,7 +917,7 @@ class AgentsView(QWidget):
 
         self.btn_refresh = QPushButton("⟳ Durum & CLI Denetle", self)
         self.btn_refresh.setStyleSheet("background-color: #0284c7; color: white; font-weight: 600; padding: 6px 14px; border-radius: 4px;")
-        self.btn_refresh.clicked.connect(self.refresh_telemetry)
+        self.btn_refresh.clicked.connect(lambda: self.refresh_telemetry(silent=False, probe=True))
         top_bar.addWidget(self.btn_refresh)
 
         layout.addLayout(top_bar)
@@ -1374,26 +1034,63 @@ class AgentsView(QWidget):
 
         layout.addWidget(self.v_splitter, 1)
 
-    def refresh_telemetry(self, silent: bool = False) -> None:
-        """Probe CLIs and scan telemetry records."""
-        # 1. Probe CLIs safely
-        self.agent_probes["claude-code"] = safe_probe_cli("claude-code")
-        self.agent_probes["codex"] = safe_probe_cli("codex")
-        self.agent_probes["antigravity"] = safe_probe_cli("antigravity")
+    def refresh_telemetry(self, silent: bool = False, probe: bool = True) -> None:
+        """Ask the daemon for telemetry (and CLI probes) off the UI thread (#91)."""
+        if self.api_client is None:
+            self.apply_snapshot(
+                {
+                    "telemetry": None,
+                    "telemetry_error": "NoClient",
+                    "probes": {agent: offline_probe("Daemon istemcisi yok") for agent in AGENT_KEYS},
+                },
+                silent=silent,
+            )
+            return
+        if self._fetch_in_flight:
+            return
+        self._fetch_in_flight = True
+        worker = AsyncWorker(fetch_agent_snapshot, self.api_client, probe=probe)
+        worker.signals.result.connect(lambda snapshot: self._on_snapshot(snapshot, silent))
+        worker.signals.error.connect(lambda message, trace: self._on_snapshot_error(silent))
+        QThreadPool.globalInstance().start(worker)
 
-        self.card_claude.set_probe_result(self.agent_probes["claude-code"])
-        self.card_codex.set_probe_result(self.agent_probes["codex"])
-        self.card_antigravity.set_probe_result(self.agent_probes["antigravity"])
+    def _on_snapshot(self, snapshot: Dict[str, Any], silent: bool) -> None:
+        self._fetch_in_flight = False
+        self.apply_snapshot(snapshot, silent=silent)
 
-        # 2. Extract records
+    def _on_snapshot_error(self, silent: bool) -> None:
+        self._fetch_in_flight = False
+        self.apply_snapshot({"telemetry": None, "telemetry_error": "WorkerError", "probes": None}, silent=silent)
+
+    def apply_snapshot(self, snapshot: Dict[str, Any], silent: bool = True) -> None:
+        """Render a daemon snapshot; the only place the cards and panels get data."""
+        probes = snapshot.get("probes")
+        if probes:
+            self.agent_probes.update(probes)
+            self.card_claude.set_probe_result(self.agent_probes.get("claude-code", {}))
+            self.card_codex.set_probe_result(self.agent_probes.get("codex", {}))
+            self.card_antigravity.set_probe_result(self.agent_probes.get("antigravity", {}))
+
+        telemetry = snapshot.get("telemetry")
+        if not isinstance(telemetry, dict):
+            self.lbl_summary_kpi.setText(
+                "<b>Filo:</b> 3 Ajan | <b>Telemetri:</b> Daemon yanıtı yok"
+            )
+            if not silent:
+                self.refresh_requested.emit()
+            return
+
         raw_sessions = getattr(self.sessions_panel, "raw_sessions", [])
-        stats, quotas, fallbacks, routings = scan_agent_telemetry(Path("projects"), sessions_cache=raw_sessions)
+        stats = merge_session_activity(dict(telemetry.get("agent_stats") or {}), raw_sessions)
+        quotas = list(telemetry.get("quota_events") or [])
+        fallbacks = list(telemetry.get("fallback_events") or [])
+        routings = list(telemetry.get("routing_decisions") or [])
         self.agent_stats = stats
         self.quota_events = quotas
         self.fallback_events = fallbacks
         self.routing_decisions = routings
 
-        # 3. Update fleet cards with telemetry and historical quota records
+        # Update fleet cards with telemetry and historical quota records
         claude_past = stats.get("claude-code", {}).get("past_quota_event") or "Geçmiş kayıt: 12:10am reset (task_ad83acb453da attempt 1)"
         self.card_claude.set_telemetry(stats.get("claude-code", {}), claude_past)
 
@@ -1403,11 +1100,9 @@ class AgentsView(QWidget):
         antigravity_past = stats.get("antigravity", {}).get("past_quota_event") or "Geçmiş kota hatası kaydı yok"
         self.card_antigravity.set_telemetry(stats.get("antigravity", {}), antigravity_past)
 
-        # 4. Update inner panels
         self.routing_panel.set_decisions(self.routing_decisions)
         self.telemetry_panel.set_data(self.agent_stats, self.quota_events)
 
-        # 5. KPI Summary
         active_count = sum(len(st.get("active_runs", [])) for st in stats.values())
         self.lbl_summary_kpi.setText(
             f"<b>Filo:</b> 3 Ajan | <b>Aktif Run:</b> {active_count} | "
@@ -1418,8 +1113,8 @@ class AgentsView(QWidget):
             self.refresh_requested.emit()
 
     def update_data(self, sessions: Any = None, tasks: Any = None) -> None:
-        """Called by MainWindow when daemon fetch completes."""
-        self.refresh_telemetry(silent=True)
+        """Called by MainWindow when daemon fetch completes; CLI probes only on demand."""
+        self.refresh_telemetry(silent=True, probe=False)
 
     def filter_by_task(self, task_id: Optional[str]) -> None:
         """Filter sessions and highlight relevant routing decisions."""

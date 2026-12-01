@@ -177,6 +177,16 @@ class DesktopApiClient:
             return res
         return {"sessions": [], "total": 0, "limit": limit, "offset": offset}
 
+    def get_agent_telemetry(self) -> Dict[str, Any]:
+        """Fetch redacted agent fleet telemetry (runs, quota, fallback, routing) (#91)."""
+        res = self.request("GET", "/agents/telemetry")
+        return res if isinstance(res, dict) else {}
+
+    def probe_agent(self, agent: str) -> Dict[str, Any]:
+        """Run the daemon-side CLI presence/login probe for one agent (#91)."""
+        res = self.request("GET", f"/agents/{urllib.parse.quote(agent, safe='')}/probe")
+        return res if isinstance(res, dict) else {}
+
     def list_workspaces(
         self,
         project: Optional[str] = None,

@@ -845,6 +845,24 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/agents/telemetry")
+    def agent_telemetry():
+        try:
+            return coordination.get_agent_telemetry(principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/agents/{agent}/probe")
+    def agent_probe(agent: str):
+        try:
+            return coordination.probe_agent_cli(agent, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @application.get("/projects/{project}/pull-requests")
     def project_pull_requests(
         project: str,
