@@ -277,6 +277,20 @@ def generate_project_slug(text: str) -> str:
     return slug or f"project-{datetime.now().strftime('%M%S')}"
 
 
+class ProjectNotGitRepository(ValueError):
+    """A task was submitted for an existing project whose directory is not the
+    root of its own Git repository; worktree mode cannot run it (issue #44)."""
+
+    def __init__(self, project_name: str) -> None:
+        super().__init__(
+            f"'{project_name}' projesi bir Git deposu değil (proje klasörü kendi "
+            "Git deposunun kökü olmalı); görev oluşturulmadı. Proje klasöründe "
+            "`git init` çalıştırıp ilk commit'i yapın ya da Git deposu olan bir "
+            "proje seçin."
+        )
+        self.project_name = project_name
+
+
 @dataclass(frozen=True)
 class TaskSubmission:
     project: str
@@ -1264,6 +1278,25 @@ class CoordinationService:
         for name in names:
             ProjectStore.from_name(self.projects_root, name)
         return names
+
+    def _require_project_repository_root(self, project_path: Path, project_name: str) -> None:
+        """Refuse an existing project that is not the root of its own Git
+        repository; the task worktree would otherwise block it later (#44)."""
+        result = run_git(
+            ProcessRunner(),
+            ["rev-parse", "--show-toplevel"],
+            actor="git:project-check",
+            cwd=project_path,
+            executable=getattr(self.workspace_manager, "executable", None),
+            timeout_seconds=30,
+        )
+        if result.error_type == "git_config_refused":
+            # A refused repository config is reported by the workspace
+            # manager with its own reason; do not mislabel it here.
+            return
+        root = result.stdout.strip() if result.success else ""
+        if not root or Path(root).resolve() != project_path.resolve():
+            raise ProjectNotGitRepository(project_name)
 
     def ensure_project_repository(self, project: ProjectStore) -> None:
         git_dir = project.project_path / ".git"
@@ -2539,6 +2572,10 @@ class CoordinationService:
             )
         project_path = self.projects_root / selected_project
         project_existed = project_path.exists()
+        if project_existed and self.workspace_mode == "worktree":
+            # Checked before ProjectStore touches the directory, so a refused
+            # project is left exactly as the user had it.
+            self._require_project_repository_root(project_path, selected_project)
         project = ProjectStore.from_name(self.projects_root, selected_project)
         if not project_existed:
             self.ensure_project_repository(project)

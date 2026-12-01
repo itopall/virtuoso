@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.authorization import Principal
 from virtuoso.core.models import ExecutionResult, TaskStatus, WorkspaceStatus
 from virtuoso.core.supervisor import TaskSupervisor
-from virtuoso.core.task_service import CoordinationService
+from virtuoso.core.task_service import CoordinationService, ProjectNotGitRepository
 from virtuoso.core.validation import (
     ValidationCheck,
     ValidationPipeline,
@@ -548,7 +549,15 @@ class WorktreeExecutionTests(unittest.TestCase):
 
         plain = ProjectStore.from_name(self.projects, "plain")
         plain_service = self.service(adapter)
+        # Issue #44: creation refuses a project that is not a Git repository.
+        with self.assertRaises(ProjectNotGitRepository):
+            plain_service.submit_task("plain", project_name="plain")
+        self.assertEqual(list(TaskStore(plain).iter_tasks()), [])
+        # The execution-time guard still blocks a task whose repository was
+        # removed after the task was created.
+        git(plain.project_path, "init")
         non_git = plain_service.submit_task("plain", project_name="plain")
+        shutil.rmtree(plain.project_path / ".git")
         non_git_outcome = plain_service.execute_task("plain", non_git.task_id)
         self.assertEqual(
             non_git_outcome.result.error_type, "workspace_non_git_repository"

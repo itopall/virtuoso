@@ -13,7 +13,7 @@ env_guards.require_pyside6_module()
 
 from PySide6.QtWidgets import QApplication, QDialog
 
-from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dashboard_view import DashboardView
 from virtuoso.ui.desktop.dialogs import CreateTaskDialog
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
@@ -217,6 +217,28 @@ class TestDesktopV2(unittest.TestCase):
                 required_capabilities="code.modify",
                 preferred_capabilities="",
             )
+
+    def test_create_task_dialog_shows_daemon_refusal_reason(self):
+        # Issue #44: the daemon refuses a project that is not a Git repository;
+        # the dialog shows that reason, not the raw HTTP wrapper.
+        reason = "'plain' projesi bir Git deposu değil; görev oluşturulmadı."
+        self.mock_client.submit_task.side_effect = ApiError(400, reason)
+        dialog = CreateTaskDialog(
+            api_client=self.mock_client,
+            projects=["plain"],
+            default_project="plain",
+        )
+        dialog.desc_input.setPlainText("Add a file")
+
+        with patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical") as mock_critical:
+            dialog._validate_and_submit()
+
+        mock_critical.assert_called_once()
+        shown = mock_critical.call_args.args[2]
+        self.assertIn(reason, shown)
+        self.assertNotIn("API error (400)", shown)
+        self.assertIsNone(dialog.created_task)
+        self.assertTrue(dialog.submit_btn.isEnabled())
 
     def test_settings_view_ping_and_interval(self):
         settings_view = SettingsView(self.mock_client, refresh_interval_ms=5000)
