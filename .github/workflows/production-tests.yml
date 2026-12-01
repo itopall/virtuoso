@@ -67,6 +67,8 @@ jobs:
       PYTHONUNBUFFERED: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
+      # Print every thread's Python stack on a fatal signal (exit 139, #92).
+      PYTHONFAULTHANDLER: '1'
       # bubblewrap and PySide6 are installed below: a test that would skip
       # for lack of either must fail here instead (tests/env_guards.py).
       VIRTUOSO_REQUIRE_BWRAP: '1'
@@ -189,6 +191,8 @@ jobs:
       PYTHONUNBUFFERED: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
+      # Print every thread's Python stack on a fatal signal (exit 139, #92).
+      PYTHONFAULTHANDLER: '1'
       VIRTUOSO_REQUIRE_BWRAP: '1'
       VIRTUOSO_REQUIRE_SLIRP: '1'
       ANTHROPIC_API_KEY: ''
