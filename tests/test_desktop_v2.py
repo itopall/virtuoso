@@ -14,6 +14,7 @@ env_guards.require_pyside6_module()
 from PySide6.QtWidgets import QApplication, QDialog
 
 from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.dashboard_view import DashboardView
 from virtuoso.ui.desktop.dialogs import CreateTaskDialog
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 from virtuoso.ui.desktop.settings_view import SettingsView
@@ -157,6 +158,27 @@ class TestDesktopV2(unittest.TestCase):
             self.assertEqual(window.dashboard_view.tasks_table.item(2, 1).text(), "task_3")
         finally:
             window.close()
+
+    def test_dashboard_supervisor_card_never_reports_active_without_data(self):
+        # A failed or empty /supervisor response must read as unknown, not as a healthy daemon.
+        view = DashboardView()
+        try:
+            for missing in (None, {}):
+                view.update_data(projects=[], tasks=[], supervisor=missing)
+                self.assertEqual(view.card_supervisor.lbl_value.text(), "BİLİNMİYOR")
+                self.assertNotIn("Online", view.card_supervisor.lbl_subtitle.text())
+                self.assertNotIn("#10b981", view.lbl_system_info.text())
+
+            view.update_data(projects=[], tasks=[], supervisor={"state": "offline"})
+            self.assertEqual(view.card_supervisor.lbl_value.text(), "OFFLINE")
+            self.assertNotIn("#10b981", view.lbl_system_info.text())
+
+            view.update_data(projects=[], tasks=[], supervisor={"state": "active", "pid": 7})
+            self.assertEqual(view.card_supervisor.lbl_value.text(), "ACTIVE")
+            self.assertIn("#10b981", view.lbl_system_info.text())
+        finally:
+            view.close()
+            view.deleteLater()
 
     def test_create_task_dialog_validation_and_submission(self):
         self.mock_client.submit_task.return_value = {
