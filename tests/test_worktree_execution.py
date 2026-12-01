@@ -556,6 +556,13 @@ class WorktreeExecutionTests(unittest.TestCase):
         # The execution-time guard still blocks a task whose repository was
         # removed after the task was created.
         git(plain.project_path, "init")
+        # Issue #119: creation also needs a commit to branch the worktree from.
+        git(
+            plain.project_path,
+            "-c", "user.name=Virtuoso Test",
+            "-c", "user.email=virtuoso@example.invalid",
+            "commit", "--allow-empty", "-m", "initial",
+        )
         non_git = plain_service.submit_task("plain", project_name="plain")
         shutil.rmtree(plain.project_path / ".git")
         non_git_outcome = plain_service.execute_task("plain", non_git.task_id)

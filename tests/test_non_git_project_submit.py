@@ -4,6 +4,7 @@ In worktree mode every task runs in a Git worktree of the project. A project
 directory without its own repository used to accept the task and then block it
 with ``not a git repository``. Creation must refuse it with a readable message,
 the same through the service, the Web/API route and (via that route) the desktop.
+Issue #119 extends this to a repository with no commit yet (no HEAD).
 """
 
 import subprocess
@@ -16,7 +17,11 @@ from fastapi.testclient import TestClient
 from fakes import FakeAdapter
 from virtuoso.agents.registry import AgentRegistry
 from virtuoso.configuration import Settings
-from virtuoso.core.task_service import CoordinationService, ProjectNotGitRepository
+from virtuoso.core.task_service import (
+    CoordinationService,
+    ProjectHasNoCommits,
+    ProjectNotGitRepository,
+)
 from virtuoso.vcs.worktree import GitWorktreeManager
 from web_legacy_fixture import legacy_create_app as create_app
 from test_worktree_execution import definition
@@ -81,9 +86,46 @@ class NonGitProjectSubmitTests(unittest.TestCase):
         with self.assertRaises(ProjectNotGitRepository):
             self.service().submit_task("add a file", project_name="nested")
 
+    def test_repository_without_commits_is_refused_without_creating_a_task(self):
+        # Issue #119: a repository with no HEAD used to accept the task and
+        # then block it with "Repository has no usable HEAD".
+        path = self.plain_project("empty-repo")
+        git(path, "init", "-q")
+
+        with self.assertRaises(ProjectHasNoCommits) as caught:
+            self.service().submit_task("add a file", project_name="empty-repo")
+
+        message = str(caught.exception)
+        self.assertIn("empty-repo", message)
+        self.assertIn("commit", message)
+        self.assertIsInstance(caught.exception, ValueError)
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [".git", "notes.txt"])
+
+    def test_web_upload_for_repository_without_commits_returns_readable_400(self):
+        git(self.plain_project("empty-repo"), "init", "-q")
+
+        response = self.client().post(
+            "/upload",
+            data={"selected_project": "empty-repo", "description": "add", "agent": "worker"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        detail = response.json()["detail"]
+        self.assertIn("henüz commit'i yok", detail)
+        self.assertNotIn("Traceback", detail)
+
+    def test_shared_mode_keeps_accepting_repository_without_commits(self):
+        git(self.plain_project("empty-repo"), "init", "-q")
+
+        submission = self.service("shared").submit_task("add a file", project_name="empty-repo")
+
+        self.assertEqual(submission.project, "empty-repo")
+
     def test_git_project_and_new_project_are_still_accepted(self):
         path = self.plain_project("versioned")
         git(path, "init", "-q")
+        git(path, "add", "notes.txt")
+        git(path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init")
         service = self.service()
 
         accepted = service.submit_task("add a file", project_name="versioned")
@@ -100,17 +142,19 @@ class NonGitProjectSubmitTests(unittest.TestCase):
 
         self.assertEqual(submission.project, "plain")
 
-    def test_web_upload_returns_readable_400(self):
-        self.plain_project()
+    def client(self):
         settings = Settings(
             repository_root=self.root,
             projects_root=self.projects,
             agent_config=self.root / "agents.json",
             plugin_root=self.root / "plugins",
         )
-        client = TestClient(create_app(settings=settings, service=self.service()))
+        return TestClient(create_app(settings=settings, service=self.service()))
 
-        response = client.post(
+    def test_web_upload_returns_readable_400(self):
+        self.plain_project()
+
+        response = self.client().post(
             "/upload",
             data={"selected_project": "plain", "description": "add", "agent": "worker"},
         )
