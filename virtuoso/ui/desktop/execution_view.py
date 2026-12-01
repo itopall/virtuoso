@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from virtuoso.core.redaction import ConservativeContextRedactor
+from virtuoso.core.task_redaction import redact_task_text
 
 
 # Agent to model lookup fallback table
@@ -188,7 +189,8 @@ def resolve_canonical_run(
     error_type = target_att.get("error_type") or target_run.get("error_type") or "-"
     error_msg = target_att.get("error_message") or target_run.get("error_message") or ""
     if not error_msg and chosen_att_num == state.get("attempt"):
-        error_msg = state.get("last_error_message") or state.get("error") or ""
+        error_msg = task_error_text(state)
+    error_msg = redact_task_text(error_msg) or ""
 
     return {
         "attempt": chosen_att_num,
@@ -205,6 +207,19 @@ def resolve_canonical_run(
         "error_type": error_type,
         "error_message": error_msg,
     }
+
+
+ERROR_DISPLAY_MAX_CHARS = 500
+TASK_ERROR_KEYS = ("last_error_message", "last_error", "error")
+
+
+def task_error_text(state: Dict[str, Any]) -> str:
+    """First non-empty task error field, raw; callers redact before display (#76)."""
+    for key in TASK_ERROR_KEYS:
+        value = state.get(key)
+        if value:
+            return str(value)
+    return ""
 
 
 @dataclass
@@ -455,7 +470,7 @@ class ExecutionSessionsList(QWidget):
                     "agent": str(st.get("agent") or st.get("selected_agent") or st.get("requested_agent") or "-"),
                     "status": str(st.get("status") or "queued").lower(),
                     "attempt": st.get("attempt", 1),
-                    "error": str(st.get("last_error_message") or st.get("error") or ""),
+                    "error": redact_task_text(task_error_text(st)) or "",
                 }
 
         # 2. From raw_sessions (merge or add)
@@ -1477,7 +1492,10 @@ class ExecutionRunDetailsPanel(QWidget):
         self.lbl_error_type.setText(str(error_type))
 
         if error_msg:
-            redacted_err = self.redactor.redact_text(str(error_msg), max_chars=500)
+            # Redact the whole value first, then bound for display (#72, #91).
+            redacted_err = redact_task_text(str(error_msg), redactor=self.redactor) or ""
+            if len(redacted_err) > ERROR_DISPLAY_MAX_CHARS:
+                redacted_err = redacted_err[:ERROR_DISPLAY_MAX_CHARS] + "…"
             self.lbl_error_msg.setText(redacted_err)
             self.lbl_error_msg.setVisible(True)
         else:

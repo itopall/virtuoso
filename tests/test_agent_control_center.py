@@ -29,10 +29,27 @@ from virtuoso.ui.desktop.agents_view import (
     FallbackFlowWidget,
     RoutingDecisionsPanel,
     UsageQuotaTelemetryPanel,
-    safe_probe_cli,
-    scan_agent_telemetry,
+)
+from virtuoso.core.agent_telemetry import (
+    TaskTelemetryInput,
+    aggregate_agent_telemetry,
+    probe_agent_cli,
 )
 from virtuoso.ui.desktop.sessions_view import SessionsPanel
+
+
+def _fake_which(name):
+    return f"/opt/fake/{name}"
+
+
+def _fake_run(argv, **kwargs):
+    from types import SimpleNamespace
+
+    if argv[1:] == ["--version"]:
+        return SimpleNamespace(stdout="1.2.3\n", stderr="")
+    if argv[1:] == ["auth", "status"]:
+        return SimpleNamespace(stdout='{"loggedIn": true, "subscriptionType": "pro"}', stderr="")
+    return SimpleNamespace(stdout="Logged in using ChatGPT", stderr="")
 
 
 class TestAgentControlCenter(unittest.TestCase):
@@ -40,8 +57,8 @@ class TestAgentControlCenter(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_safe_probe_cli_claude(self):
-        result = safe_probe_cli("claude-code")
+    def test_probe_agent_cli_claude(self):
+        result = probe_agent_cli("claude-code", which=_fake_which, run=_fake_run)
         self.assertIsInstance(result, dict)
         self.assertIn("available", result)
         self.assertIn("version", result)
@@ -56,8 +73,8 @@ class TestAgentControlCenter(unittest.TestCase):
             self.assertNotIn("sk-ant-", val_str)
             self.assertNotIn("session_key", val_str)
 
-    def test_safe_probe_cli_codex(self):
-        result = safe_probe_cli("codex")
+    def test_probe_agent_cli_codex(self):
+        result = probe_agent_cli("codex", which=_fake_which, run=_fake_run)
         self.assertIsInstance(result, dict)
         self.assertIn("available", result)
         self.assertIn("version", result)
@@ -67,21 +84,21 @@ class TestAgentControlCenter(unittest.TestCase):
         self.assertIn("last_check", result)
         self.assertIn("data_source", result)
 
-    def test_safe_probe_cli_antigravity(self):
-        result = safe_probe_cli("antigravity")
+    def test_probe_agent_cli_antigravity(self):
+        result = probe_agent_cli("antigravity", which=_fake_which, run=_fake_run)
         self.assertIsInstance(result, dict)
         self.assertIn("available", result)
         self.assertIn("version", result)
         self.assertIn("status_badge", result)
         self.assertIn("last_check", result)
 
-    def test_safe_probe_cli_unknown(self):
-        result = safe_probe_cli("unknown_vendor_agent_xyz")
+    def test_probe_agent_cli_unknown(self):
+        result = probe_agent_cli("unknown_vendor_agent_xyz", which=_fake_which, run=_fake_run)
         self.assertIsInstance(result, dict)
         self.assertFalse(result["available"])
         self.assertEqual(result["status_badge"], "TANIMSIZ")
 
-    def test_scan_agent_telemetry_from_repo_records(self):
+    def test_aggregate_agent_telemetry_from_repo_records(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_root = Path(tmp_dir)
             task_dir = tmp_root / ".virtuoso" / "projects" / "e2e-desktop-test" / "tasks" / "task_ad83acb453da45b1bd7ebf1b27c2bff9"
@@ -169,7 +186,22 @@ class TestAgentControlCenter(unittest.TestCase):
                 "created_at": "2026-11-04T19:34:00Z",
             }), encoding="utf-8")
 
-            stats, quotas, fallbacks, routings = scan_agent_telemetry(tmp_root)
+            def load(pattern):
+                return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(task_dir.glob(pattern))]
+
+            payload = aggregate_agent_telemetry([
+                TaskTelemetryInput(
+                    task_id=task_dir.name,
+                    project="e2e-desktop-test",
+                    runs=load("runs/run_*.json"),
+                    attempts=load("attempts/attempt_*.json"),
+                    routing=load("routing/routing_*.json"),
+                )
+            ])
+            stats = payload["agent_stats"]
+            quotas = payload["quota_events"]
+            fallbacks = payload["fallback_events"]
+            routings = payload["routing_decisions"]
 
             # Verify 3 core agents are tracked
             self.assertIn("claude-code", stats)

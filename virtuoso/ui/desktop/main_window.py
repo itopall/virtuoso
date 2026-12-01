@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from virtuoso.core.task_redaction import redact_task_text
+
 from .agents_view import AgentsView
 from .api_client import DesktopApiClient, ApiError
 from .dag_view import DagPanel
@@ -46,7 +48,7 @@ from .detail_widgets import (
     status_color,
 )
 from .dialogs import CreateTaskDialog, PublishDialog, ReworkDialog
-from .execution_view import ExecutionStudioView
+from .execution_view import ExecutionStudioView, task_error_text
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
 from .sessions_view import SessionsPanel
@@ -1902,7 +1904,7 @@ class VirtuosoMainWindow(QMainWindow):
 
         started = state.get("started_at") or "-"
         completed = state.get("completed_at") or "-"
-        error_msg = state.get("last_error_message") or state.get("error") or "-"
+        error_msg = redact_task_text(task_error_text(state)) or "-"
 
         self.lbl_task_title.setText(self._task_display_title(state, self._dag_title_map()))
         self.lbl_task_id.setText(str(task_id))

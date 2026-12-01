@@ -1904,6 +1904,74 @@ class CoordinationService:
             reverse=True,
         )
 
+    def get_agent_telemetry(self, *, principal: Optional[Principal] = None) -> dict:
+        """Fleet telemetry over the projects the principal may read (#91).
+
+        Reads runs, attempts and routing decisions through the stores under
+        ``projects_root``; attempt stdout/stderr never leaves this method raw.
+        """
+        from virtuoso.core.agent_telemetry import (
+            TaskTelemetryInput,
+            aggregate_agent_telemetry,
+        )
+
+        projects = self.list_projects()
+        if principal is not None:
+            projects = [p for p in projects if self.can(principal, Capability.TASK_READ, p)]
+        inputs = []
+        for name in projects:
+            project = ProjectStore.from_name(self.projects_root, name)
+            tasks = TaskStore(project)
+            routing_store = RoutingStore(project)
+            records, task_issues = tasks.scan_tasks()
+            self.record_storage_issues(task_issues)
+            for record in records:
+                task_id = record.state.id
+                runs, run_issues = tasks.scan_runs(task_id)
+                attempts, attempt_issues = tasks.scan_attempts(task_id)
+                routings, routing_issues = routing_store.scan(task_id)
+                self.record_storage_issues(run_issues)
+                self.record_storage_issues(attempt_issues)
+                self.record_storage_issues(routing_issues)
+                inputs.append(
+                    TaskTelemetryInput(
+                        task_id=task_id,
+                        project=name,
+                        runs=[
+                            {
+                                "run_id": run.state.run_id,
+                                "agent": run.state.agent,
+                                "status": getattr(run.state.status, "value", str(run.state.status)),
+                                "started_at": run.state.started_at,
+                                "finished_at": run.state.finished_at,
+                                "error_type": run.state.error_type,
+                            }
+                            for run in runs
+                        ],
+                        attempts=attempts,
+                        routing=[routing.to_dict() for routing in routings],
+                    )
+                )
+        payload = aggregate_agent_telemetry(inputs)
+        payload["projects"] = projects
+        return payload
+
+    def probe_agent_cli(self, agent: str, *, principal: Optional[Principal] = None) -> dict:
+        """Daemon-side CLI presence/login probe; never calls a model (#91)."""
+        from virtuoso.core.agent_telemetry import AGENT_KEYS, probe_agent_cli
+
+        key = (agent or "").lower().replace("_", "-")
+        if principal is not None:
+            self.require_capability(
+                principal,
+                Capability.SUPERVISOR_READ,
+                resource_type="agent_probe",
+                resource_id=key or "unknown",
+            )
+        if key not in AGENT_KEYS:
+            raise ValueError(f"Unknown agent: {agent!r}")
+        return {"agent": key, **probe_agent_cli(key)}
+
     def list_agent_sessions(
         self,
         project_name: Optional[str] = None,
