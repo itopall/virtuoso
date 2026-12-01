@@ -291,6 +291,19 @@ class ProjectNotGitRepository(ValueError):
         self.project_name = project_name
 
 
+class ProjectHasNoCommits(ValueError):
+    """A task was submitted for an existing project whose Git repository has
+    no commit yet; worktree mode needs a HEAD to branch from (issue #119)."""
+
+    def __init__(self, project_name: str) -> None:
+        super().__init__(
+            f"'{project_name}' projesinin Git deposunun henüz commit'i yok "
+            "(HEAD yok); görev oluşturulmadı. Proje klasöründe ilk commit'i "
+            "yapın ya da commit'i olan bir proje seçin."
+        )
+        self.project_name = project_name
+
+
 @dataclass(frozen=True)
 class TaskSubmission:
     project: str
@@ -1281,15 +1294,20 @@ class CoordinationService:
 
     def _require_project_repository_root(self, project_path: Path, project_name: str) -> None:
         """Refuse an existing project that is not the root of its own Git
-        repository; the task worktree would otherwise block it later (#44)."""
-        result = run_git(
-            ProcessRunner(),
-            ["rev-parse", "--show-toplevel"],
-            actor="git:project-check",
-            cwd=project_path,
-            executable=getattr(self.workspace_manager, "executable", None),
-            timeout_seconds=30,
-        )
+        repository (#44) or whose repository has no commit yet (#119); the
+        task worktree would otherwise block it later."""
+
+        def git(arguments: list[str]):
+            return run_git(
+                ProcessRunner(),
+                arguments,
+                actor="git:project-check",
+                cwd=project_path,
+                executable=getattr(self.workspace_manager, "executable", None),
+                timeout_seconds=30,
+            )
+
+        result = git(["rev-parse", "--show-toplevel"])
         if result.error_type == "git_config_refused":
             # A refused repository config is reported by the workspace
             # manager with its own reason; do not mislabel it here.
@@ -1297,6 +1315,11 @@ class CoordinationService:
         root = result.stdout.strip() if result.success else ""
         if not root or Path(root).resolve() != project_path.resolve():
             raise ProjectNotGitRepository(project_name)
+        head = git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        if head.error_type == "git_config_refused":
+            return
+        if not head.success:
+            raise ProjectHasNoCommits(project_name)
 
     def ensure_project_repository(self, project: ProjectStore) -> None:
         git_dir = project.project_path / ".git"
