@@ -251,15 +251,16 @@ class DashboardView(QWidget):
         self.card_running.set_value(str(running_tasks), "Ajanlar Yürütüyor")
         self.card_succeeded.set_value(str(succeeded_tasks), "Başarıyla Tamamlandı")
 
-        # Supervisor
-        sup_state = "OFFLINE"
+        # Supervisor: a missing or failed /supervisor response is unknown, never healthy.
+        sup_state = "BİLİNMİYOR"
         sup_pid = "-"
         if supervisor and isinstance(supervisor, dict):
             sup_state = str(supervisor.get("state", "offline")).upper()
             sup_pid = str(supervisor.get("pid") or "-")
             self.card_supervisor.set_value(sup_state, f"PID: {sup_pid}")
         else:
-            self.card_supervisor.set_value("AKTİF", "Daemon Online")
+            self.card_supervisor.set_value(sup_state, "Supervisor durumu alınamadı")
+        sup_color = "#10b981" if sup_state == "ACTIVE" else "#f59e0b"
 
         # System info box
         principal = (health or {}).get("principal", "operator:local")
@@ -274,7 +275,7 @@ class DashboardView(QWidget):
         self.lbl_system_info.setText(
             f"<b>Servis:</b> {service_name} (Çevrimiçi)<br>"
             f"<b>Yetkili:</b> <code>{principal}</code><br>"
-            f"<b>Supervisor:</b> <span style='color:#10b981;font-weight:bold;'>{sup_state}</span> (PID {sup_pid})<br>"
+            f"<b>Supervisor:</b> <span style='color:{sup_color};font-weight:bold;'>{sup_state}</span> (PID {sup_pid})<br>"
             f"<b>Outbox Olayları:</b> {outbox_pending} bekleyen, {outbox_failed} başarısız<br>"
             f"<b>Aktif Proje Havuzu:</b> {total_projects} proje"
         )
