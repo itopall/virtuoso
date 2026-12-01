@@ -253,6 +253,18 @@ class DesktopApiClient:
             raise ValueError("Red gerekçesi zorunludur.")
         return self.request("POST", f"/tasks/{project}/{task_id}/reject", data={"reason": reason.strip()})
 
+    def cancel_task(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Task lifecycle: request cancellation of a running task."""
+        return self.request("POST", f"/tasks/{project}/{task_id}/cancel", data={})
+
+    def retry_task(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Task lifecycle: requeue a failed or blocked task."""
+        return self.request("POST", f"/tasks/{project}/{task_id}/retry", data={})
+
+    def resume_task(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Task lifecycle: requeue a blocked or cancelled task."""
+        return self.request("POST", f"/tasks/{project}/{task_id}/resume", data={})
+
     def approve_plan(
         self,
         project: str,

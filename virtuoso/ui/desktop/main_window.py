@@ -1,6 +1,6 @@
 """Main window of Virtuoso Desktop V2 — Modern AI Orchestration Studio Shell."""
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
@@ -602,7 +602,22 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_replan.triggered.connect(self._request_replan)
         self.act_show_logs = QAction("📜 Logları göster", self)
         self.act_show_logs.triggered.connect(lambda: self._toggle_logs_panel(True))
+        # Task lifecycle: enabled only for the status the daemon accepts
+        # (see _apply_lifecycle_actions); disabled until a task detail loads.
+        self.act_cancel_task = QAction("⏹ Görevi İptal Et", self)
+        self.act_cancel_task.setEnabled(False)
+        self.act_cancel_task.triggered.connect(lambda: self._run_lifecycle_action("cancel"))
+        self.act_retry_task = QAction("↻ Yeniden Dene", self)
+        self.act_retry_task.setEnabled(False)
+        self.act_retry_task.triggered.connect(lambda: self._run_lifecycle_action("retry"))
+        self.act_resume_task = QAction("▶ Devam Ettir", self)
+        self.act_resume_task.setEnabled(False)
+        self.act_resume_task.triggered.connect(lambda: self._run_lifecycle_action("resume"))
 
+        self.task_more_menu.aboutToShow.connect(self._sync_lifecycle_actions)
+        self.task_more_menu.addSection("Görev")
+        for act in (self.act_cancel_task, self.act_retry_task, self.act_resume_task):
+            self.task_more_menu.addAction(act)
         self.task_more_menu.addSection("Geçiş")
         for act in (self.btn_nav_execution, self.btn_nav_dag, self.btn_nav_session,
                     self.btn_nav_worktree, self.btn_nav_pr, self.act_show_logs):
@@ -1809,6 +1824,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_pr.setEnabled(True)
         if hasattr(self, "btn_nav_execution"):
             self.btn_nav_execution.setEnabled(True)
+        # The previous task's status must not drive actions for another task.
+        self._sync_lifecycle_actions()
 
         if self.selected_project:
             if in_workflows_view:
@@ -1850,6 +1867,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_nav_pr.setEnabled(True)
         if hasattr(self, "btn_nav_execution"):
             self.btn_nav_execution.setEnabled(True)
+        # The previous task's status must not drive actions for another task.
+        self._sync_lifecycle_actions()
 
         self._async_load_task_detail(project, task_id)
 
@@ -1940,6 +1959,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_accept.setEnabled(is_review_pending)
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
+        self._apply_lifecycle_actions(status_norm, str(project), str(task_id))
         publish_na = detail.get("publish_status") == "publish_not_applicable_read_only"
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
@@ -2061,6 +2081,90 @@ class VirtuosoMainWindow(QMainWindow):
             worker.signals.result.connect(lambda res: self._on_action_success("Görev reddedildi."))
             worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Red Hatası", f"İşlem başarısız:\n{msg}"))
             self.thread_pool.start(worker)
+
+    # Status sets mirror TaskStore.request_cancel / manual_retry / resume.
+    _LIFECYCLE_ALLOWED_STATUSES = {
+        "cancel": frozenset({"running"}),
+        "retry": frozenset({"failed", "blocked"}),
+        "resume": frozenset({"blocked", "cancelled"}),
+    }
+
+    _LIFECYCLE_TEXT = {
+        "cancel": (
+            "Görevi İptal Et",
+            "Çalışan görev '{task}' için iptal istensin mi?\n\n"
+            "Supervisor ajan sürecini durdurur; iptal edilen görev daha sonra 'Devam Ettir' ile yeniden kuyruğa alınabilir.",
+            "İptal talebi iletildi.",
+            "İptal Hatası",
+        ),
+        "retry": (
+            "Görevi Yeniden Dene",
+            "Görev '{task}' yeniden kuyruğa alınsın mı?\n\nYeni bir ajan çalışması (model çağrısı) başlar.",
+            "Görev yeniden kuyruğa alındı.",
+            "Yeniden Deneme Hatası",
+        ),
+        "resume": (
+            "Göreve Devam Et",
+            "Görev '{task}' devam ettirilmek üzere yeniden kuyruğa alınsın mı?\n\nYeni bir ajan çalışması (model çağrısı) başlar.",
+            "Görev devam etmek üzere kuyruğa alındı.",
+            "Devam Ettirme Hatası",
+        ),
+    }
+
+    def _apply_lifecycle_actions(self, status_norm: str, project: str, task_id: str) -> None:
+        """Record the loaded task's identity and status, then refresh the actions."""
+        self._lifecycle_status = status_norm.rsplit(".", 1)[-1]
+        self._lifecycle_target = (project, task_id) if project and task_id else None
+        self._sync_lifecycle_actions()
+
+    def _current_lifecycle_target(self) -> Optional[Tuple[str, str]]:
+        """The loaded task, only while it is still the selected task."""
+        target = getattr(self, "_lifecycle_target", None)
+        if target is None or target != (self.selected_project, self.selected_task_id):
+            return None
+        return target
+
+    def _sync_lifecycle_actions(self) -> None:
+        """Enable cancel/retry/resume only for the selected task's loaded status."""
+        target = self._current_lifecycle_target()
+        status = getattr(self, "_lifecycle_status", "")
+        actions = {
+            "cancel": self.act_cancel_task,
+            "retry": self.act_retry_task,
+            "resume": self.act_resume_task,
+        }
+        for name, action in actions.items():
+            action.setEnabled(target is not None and status in self._LIFECYCLE_ALLOWED_STATUSES[name])
+
+    def _run_lifecycle_action(self, action: str) -> None:
+        # Act only on the task whose status enabled the action, and only while it is still selected.
+        target = self._current_lifecycle_target()
+        if target is None:
+            return
+        project, task_id = target
+        title, question, success, error_title = self._LIFECYCLE_TEXT[action]
+        confirm = QMessageBox.question(
+            self,
+            title,
+            question.format(task=task_id),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        calls = {
+            "cancel": self.client.cancel_task,
+            "retry": self.client.retry_task,
+            "resume": self.client.resume_task,
+        }
+        call = calls[action]
+
+        worker = AsyncWorker(lambda: call(project, task_id))
+        worker.signals.result.connect(lambda res: self._on_action_success(success))
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(self, error_title, f"İşlem başarısız:\n{redact_task_text(str(msg))}")
+        )
+        self.thread_pool.start(worker)
 
     def _approve_plan(self) -> None:
         if not self.current_task_detail:

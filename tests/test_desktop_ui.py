@@ -427,6 +427,119 @@ class TestDesktopUI(unittest.TestCase):
         self.assertEqual(title, "Kabul Hatası")
         self.assertIn("Review reason exceeds 2000 characters", message)
 
+    def _drain_workers(self, window):
+        # Deliver queued worker results while the window is alive, so no
+        # callback reaches a deleted widget after dispose (#92 hygiene).
+        for _ in range(3):
+            window.thread_pool.waitForDone(5000)
+            self.app.processEvents()
+
+    def _load_lifecycle_detail(self, window, task_id, status):
+        detail = {
+            "id": task_id,
+            "project": "inventory-proj",
+            "status": status,
+            "agent": "codex",
+            "attempt": 1,
+            "created_at": "2026-12-01T12:00:00Z",
+        }
+        window.selected_project = "inventory-proj"
+        window.selected_task_id = task_id
+        window._handle_task_detail_loaded(
+            (detail, {"content": ""}, "inventory-proj", task_id, window._task_request_id, "")
+        )
+
+    def test_lifecycle_actions_follow_daemon_status_rules(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            self.assertFalse(window.act_cancel_task.isEnabled())
+            self.assertFalse(window.act_retry_task.isEnabled())
+            self.assertFalse(window.act_resume_task.isEnabled())
+            # (cancel, retry, resume) per status, matching TaskStore transitions.
+            expected = {
+                "running": (True, False, False),
+                "cancel_requested": (False, False, False),
+                "failed": (False, True, False),
+                "blocked": (False, True, True),
+                "cancelled": (False, False, True),
+                "queued": (False, False, False),
+                "review_pending": (False, False, False),
+                "succeeded": (False, False, False),
+                "TaskStatus.RUNNING": (True, False, False),
+            }
+            for status, flags in expected.items():
+                with self.subTest(status=status):
+                    self._load_lifecycle_detail(window, "task_1", status)
+                    self.assertEqual(
+                        (
+                            window.act_cancel_task.isEnabled(),
+                            window.act_retry_task.isEnabled(),
+                            window.act_resume_task.isEnabled(),
+                        ),
+                        flags,
+                    )
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.question")
+    def test_lifecycle_actions_confirm_and_call_daemon(self, mock_question, mock_info, mock_critical):
+        from PySide6.QtWidgets import QMessageBox
+
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            # Declined confirmation sends nothing.
+            self._load_lifecycle_detail(window, "task_1", "running")
+            mock_question.return_value = QMessageBox.No
+            window.act_cancel_task.trigger()
+            window.thread_pool.waitForDone(5000)
+            self.mock_client.cancel_task.assert_not_called()
+
+            mock_question.return_value = QMessageBox.Yes
+            window.act_cancel_task.trigger()
+            self._load_lifecycle_detail(window, "task_2", "failed")
+            window.act_retry_task.trigger()
+            self._load_lifecycle_detail(window, "task_3", "cancelled")
+            window.act_resume_task.trigger()
+            window.thread_pool.waitForDone(5000)
+            self.app.processEvents()
+
+            self.mock_client.cancel_task.assert_called_once_with("inventory-proj", "task_1")
+            self.mock_client.retry_task.assert_called_once_with("inventory-proj", "task_2")
+            self.mock_client.resume_task.assert_called_once_with("inventory-proj", "task_3")
+            mock_critical.assert_not_called()
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.question")
+    def test_lifecycle_action_ignores_stale_selection(self, mock_question):
+        from PySide6.QtWidgets import QMessageBox
+
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            mock_question.return_value = QMessageBox.Yes
+            self._load_lifecycle_detail(window, "task_1", "running")
+            self.assertTrue(window.act_cancel_task.isEnabled())
+            # Operator selects another task before its detail has loaded.
+            window.selected_task_id = "task_other"
+            window.task_more_menu.aboutToShow.emit()
+            self.assertFalse(window.act_cancel_task.isEnabled())
+            window._run_lifecycle_action("cancel")
+            window.thread_pool.waitForDone(5000)
+            self.mock_client.cancel_task.assert_not_called()
+            mock_question.assert_not_called()
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
+
     def test_read_only_publish_not_applicable_disables_publish_buttons_with_exact_tooltip(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
         try:
