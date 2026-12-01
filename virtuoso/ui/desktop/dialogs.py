@@ -467,7 +467,10 @@ class CreateTaskDialog(QDialog):
             )
             self.accept()
         except (ApiError, DaemonConnectionError, Exception) as err:
-            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{err}")
+            # A refusal from the daemon (e.g. a project that is not a Git
+            # repository, #44) carries a readable reason; show it as is.
+            reason = err.detail if isinstance(err, ApiError) and err.detail else err
+            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{reason}")
             self.submit_btn.setEnabled(True)
             self.submit_btn.setText("Görevi Başlat (Submit)")
 
