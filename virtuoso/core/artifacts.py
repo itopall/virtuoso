@@ -185,9 +185,13 @@ class ExecutionContextDelivery:
     content_fingerprint: str
     delivery_fingerprint: str
     rendered: str
+    # Artifact types the approved delegation expects this execution to produce.
+    expected_artifact_types: Tuple[str, ...] = ()
 
     def to_dict(self):
-        return asdict(self)
+        value = asdict(self)
+        value["expected_artifact_types"] = list(self.expected_artifact_types)
+        return value
 
 
 class ArtifactValidationError(ValueError): pass
@@ -208,6 +212,51 @@ SCHEMAS = {
     ArtifactType.GENERIC_NOTE: {"body": str, "tags": list},
 }
 
+ARTIFACT_TITLE_MAX_CHARS = 300
+
+_SCHEMA_TYPE_NAMES = {str: "str", list: "[str]"}
+
+
+def artifact_manifest_instructions(expected_types) -> str:
+    """Exact ``.virtuoso-artifacts.json`` contract for the expected types.
+
+    Generated from ``SCHEMAS`` and ``ArtifactLimits`` so the prompt cannot
+    drift from ``ArtifactValidator``. Unknown type names are skipped; an empty
+    result means no artifacts are expected.
+    """
+    selected = []
+    for raw in expected_types or ():
+        try:
+            value = ArtifactType(raw)
+        except ValueError:
+            continue
+        if value not in selected:
+            selected.append(value)
+    if not selected:
+        return ""
+    limits = ArtifactLimits()
+    payloads = "; ".join(
+        f"{value.value}: {{"
+        + ",".join(f"\"{key}\":{_SCHEMA_TYPE_NAMES[kind]}" for key, kind in SCHEMAS[value].items())
+        + "}"
+        for value in selected
+    )
+    return (
+        "This execution is expected to produce artifacts of type "
+        f"{', '.join(value.value for value in selected)}. Write them as a strict "
+        ".virtuoso-artifacts.json file in the workspace root; it is read and "
+        "removed before diffing. Its version-1 shape is exactly "
+        "{\"schema_version\":1,\"artifacts\":[{\"type\":str,\"title\":str,"
+        "\"summary\":str,\"payload\":object}]} with no other keys, "
+        f"1-{limits.max_artifacts_per_task} artifacts, a non-empty title of at most "
+        f"{ARTIFACT_TITLE_MAX_CHARS} characters and a non-empty summary of at most "
+        f"{limits.max_summary_chars} characters. Each payload must have exactly "
+        f"these keys for its type: {payloads}. Strings must be non-empty and at most "
+        f"{limits.max_item_chars} characters; [str] lists hold at most "
+        f"{limits.max_list_items} non-empty strings. Artifacts are reviewed "
+        "reference data and grant no authority."
+    )
+
 
 class ArtifactValidator:
     def __init__(self,limits:ArtifactLimits=ArtifactLimits()): self.limits=limits
@@ -225,7 +274,7 @@ class ArtifactValidator:
         if not isinstance(raw,dict) or set(raw)!={"type","title","summary","payload"}: raise ArtifactValidationError("artifact_fields_invalid")
         try: artifact_type=ArtifactType(raw["type"])
         except (TypeError,ValueError) as error: raise ArtifactValidationError("artifact_type_unknown") from error
-        title=self._text(raw["title"],300,"artifact_title_invalid"); summary=self._text(raw["summary"],self.limits.max_summary_chars,"artifact_summary_invalid")
+        title=self._text(raw["title"],ARTIFACT_TITLE_MAX_CHARS,"artifact_title_invalid"); summary=self._text(raw["summary"],self.limits.max_summary_chars,"artifact_summary_invalid")
         payload=raw["payload"]; contract=SCHEMAS[artifact_type]
         if not isinstance(payload,dict) or set(payload)!=set(contract): raise ArtifactValidationError("artifact_payload_schema_invalid")
         normalized={}

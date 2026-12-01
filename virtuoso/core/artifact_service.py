@@ -202,8 +202,22 @@ class ArtifactService:
         rendered_path=project.tasks_dir/task_id/"execution-context"/f"attempt_{attempt:03d}.md"
         rendered=rendered_path.read_text(encoding="utf-8")
         if len(rendered.encode("utf-8"))>self.limits.max_handoff_context_bytes: raise ArtifactTransitionError("execution_context_render_too_large")
-        delivery_fingerprint=canonical_fingerprint({"context_id":manifest.context_id,"content_fingerprint":manifest.content_fingerprint,"rendered":rendered})
-        return ExecutionContextDelivery(1,manifest.context_id,task_id,attempt,manifest.content_fingerprint,delivery_fingerprint,rendered)
+        expected=self._expected_artifact_types(project,task_id)
+        fingerprinted={"context_id":manifest.context_id,"content_fingerprint":manifest.content_fingerprint,"rendered":rendered}
+        # Only support tasks add the key, so every other delivery keeps its fingerprint.
+        if expected:fingerprinted["expected_artifact_types"]=list(expected)
+        delivery_fingerprint=canonical_fingerprint(fingerprinted)
+        return ExecutionContextDelivery(1,manifest.context_id,task_id,attempt,manifest.content_fingerprint,delivery_fingerprint,rendered,expected)
+
+    @staticmethod
+    def _expected_artifact_types(project,task_id):
+        """Artifact types from the approved delegation spec of a support task."""
+        state=TaskStore(project).get_task(task_id).state
+        if not state.approved_delegation_spec_id or not state.parent_task_id:return ()
+        specs,_=DelegationStore(project).specs(state.parent_task_id)
+        spec=next((item for item in specs if item.spec_id==state.approved_delegation_spec_id),None)
+        if spec is None:raise ArtifactTransitionError("delegation_spec_missing")
+        return tuple(spec.expected_artifact_types)
 
     def details(self,project_name,task_id):
         project=ProjectStore.from_name(self.projects_root,project_name); store=ArtifactStore(project)
