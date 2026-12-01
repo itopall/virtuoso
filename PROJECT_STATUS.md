@@ -17,7 +17,7 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 
 <!-- Planlanan somut hedefler gerekiyorsa: - [ ] Kısa hedef -->
 - [ ] ADR 0030: Skill Bundle **Accepted (conditional)** (Phase 24E, varsayılan `off`). Codex Skill modu kabul edildi; aktivasyon yalnızca operatör onayıyla `docs/pilot/SKILL_BUNDLE_ACTIVATION.md` üzerinden. Claude Skill modu kapalı (`enforcement_unverified`, sürüm izin listesi `2.1.332`); açmak için test edilmiş sürüm + canlı L2 + ADR incelemesi gerekli. O2 yalnızca tek operatörlü host için kabul; çok kullanıcılı ortamda ayrı servis kullanıcısı gerekli
-- [ ] Yeni Claude Code oturumunda `CLAUDE.md` → `AGENTS.md` yüklemesinin doğrulanması
+- [x] Yeni Claude Code oturumunda `CLAUDE.md` → `AGENTS.md` yüklemesinin doğrulanması (2026-12-01, masaüstü Code oturumu: `@AGENTS.md` içeriği proje talimatı olarak yüklendi)
 - [x] M4: Web görev ve review formları için opt-in Post/Redirect/Get (`response_mode=html`)
 - [x] M4: Publish formlarına (proposal/preflight/authorize/publish/cancel) Post/Redirect/Get ve aşama gösterimi
 - [x] M4: Canlı görev sayfası `/tasks/{p}/{id}/live` (run, olaylar, redakte log, validation/review/snapshot; aktifken otomatik yenileme)
