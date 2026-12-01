@@ -11,7 +11,6 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Eksik
 
 <!-- Doğrulanmış hata, engel veya eksikler gerekiyorsa: - [ ] Kısa açıklama -->
-- [ ] `virtuoso/core/reviews.py` hiçbir yerden kullanılmıyor ve kapsamı %0; kaldırılmalı ya da test edilmeli
 
 ## Yol haritası
 
