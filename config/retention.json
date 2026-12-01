@@ -14,6 +14,7 @@
     "completed_plan_composed_base": {"eligible": false, "min_age_seconds": 604800},
     "blocked_plan_composed_base": {"eligible": false, "min_age_seconds": 2592000},
     "plan_integration_workspace": {"eligible": false, "min_age_seconds": 604800},
-    "plan_integration_conflict": {"eligible": false, "min_age_seconds": 2592000}
+    "plan_integration_conflict": {"eligible": false, "min_age_seconds": 2592000},
+    "accepted_read_only_task_workspace": {"eligible": false, "min_age_seconds": 604800}
   }
 }

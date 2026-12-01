@@ -12,6 +12,7 @@ from virtuoso.storage.outbox import OutboxRecord, OutboxStore
 from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.plan_store import PlanStore
+from virtuoso.storage.requirement_store import RequirementStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
@@ -43,6 +44,7 @@ from .models import (
     WorkspaceStatus,
 )
 from .outbox import EventOutboxReconciler
+from .read_only_report import is_read_only_no_changes
 from .workspaces import TaskWorkspaceManager
 
 
@@ -288,8 +290,12 @@ class CleanupService:
                 runs, run_issues = tasks.scan_runs(workspace.task_id)
                 reviews, review_issues = ReviewStore(project).scan(workspace.task_id)
                 publishes, publish_issues = PublishStore(project).scan(workspace.task_id)
+                resolutions, requirement_issues = RequirementStore(project).scan(
+                    workspace.task_id
+                )
                 category, reason = self._task_category(
-                    workspace, task, runs, reviews, publishes
+                    workspace, task, runs, reviews, publishes,
+                    resolutions, requirement_issues,
                 )
                 if workspace.task_id in corrupt or run_issues or review_issues or publish_issues:
                     category, reason = None, "cleanup_metadata_corrupt"
@@ -302,7 +308,10 @@ class CleanupService:
                 ))
         return results
 
-    def _task_category(self, workspace, task, runs, reviews, publishes):
+    def _task_category(
+        self, workspace, task, runs, reviews, publishes,
+        resolutions=(), requirement_issues=(),
+    ):
         if workspace.cleanup_status == "removed":
             return None, "workspace_removed"
         if task.status in ACTIVE_TASK or any(item.state.status in ACTIVE_RUN for item in runs):
@@ -332,6 +341,25 @@ class CleanupService:
             newer = any(item.attempt > workspace.attempt for item in self._workspace_records(project=None, workspace=workspace))
             if newer:
                 return "rework_superseded_workspace", "retention_eligible"
+        accepted = [
+            item for item in linked_review
+            if item.status == ReviewStatus.ACCEPTED
+            and item.snapshot_commit
+            and item.snapshot_commit == workspace.snapshot_commit
+        ]
+        if accepted:
+            # Since #67 an accepted read-only no-change task never gets a publish
+            # record (older ones may hold a failed ``publish_no_changes`` one;
+            # active and published records returned above), so it is terminal
+            # here. Anything short of the full fail-closed predicate falls
+            # through and stays preserved.
+            if requirement_issues:
+                return None, "cleanup_metadata_corrupt"
+            if is_read_only_no_changes(
+                task, [item.state for item in runs], resolutions, workspace,
+                requirement_issues=requirement_issues,
+            ):
+                return "accepted_read_only_task_workspace", "retention_eligible"
         if workspace.composed_base_commit and task.plan_version_id:
             try:
                 execution = PlanStore(self.project_from_workspace(workspace)).get_execution(
