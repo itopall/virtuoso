@@ -229,6 +229,26 @@ class GatewayTests(unittest.TestCase):
                 )("demo", submission.task_id)
             self.assertEqual(invalid.exception.status_code, 409)
 
+    def test_web_operations_policy_reports_profile_names_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = self.settings(
+                root,
+                agent_policy_baseline="desktop",
+                deployment_profile="desktop",
+            )
+            app = create_app(settings=settings, service=self.service(root))
+            policy = self.endpoint(app, "/operations/policy")()
+            self.assertEqual(
+                policy,
+                {
+                    "agent_policy_baseline": "desktop",
+                    "deployment_profile": "desktop",
+                    "agent_box": settings.agent_box,
+                },
+            )
+            self.assertNotIn(str(root), repr(policy))
+
     def test_web_supervisor_health_and_quarantine_visibility(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

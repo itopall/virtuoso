@@ -43,8 +43,17 @@ class DesktopApiClient:
         socket_path: Optional[str] = None,
         timeout: float = 10.0,
     ) -> None:
-        self.socket_path = socket_path
         self.timeout = timeout
+        self.reconfigure(base_url, socket_path)
+
+    def reconfigure(self, base_url: str, socket_path: Optional[str] = None) -> None:
+        """Point this client at another daemon address in place.
+
+        Views share one client object, so changing it here moves every view
+        to the new address at once (Settings → reconnect, #113).
+        """
+        self.socket_path = socket_path or None
+        self.is_https = False
         if socket_path:
             self.base_url = f"unix://{socket_path}"
             self.is_uds = True
@@ -60,7 +69,7 @@ class DesktopApiClient:
 
     def _get_connection(self) -> http.client.HTTPConnection:
         try:
-            if self.is_uds:
+            if self.is_uds and self.socket_path:
                 return UDSHTTPConnection(self.socket_path, timeout=self.timeout)
             if hasattr(self, "is_https") and self.is_https:
                 return http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
@@ -336,6 +345,10 @@ class DesktopApiClient:
     def get_supervisor(self) -> Dict[str, Any]:
         """Fetch supervisor health and active runtime state."""
         return self.request("GET", "/supervisor")
+
+    def get_operations_policy(self) -> Dict[str, Any]:
+        """Fetch the agent policy baseline and deployment profile (ADR 0032)."""
+        return self.request("GET", "/operations/policy")
 
     def get_outbox(self, project: Optional[str] = None) -> Dict[str, Any]:
         """Fetch outbox health and event queue status."""

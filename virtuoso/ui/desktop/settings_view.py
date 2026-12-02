@@ -1,7 +1,8 @@
 """Settings and System Diagnostics view for Virtuoso Desktop V2."""
 
 import time
-from typing import Any, Dict, Optional
+import urllib.parse
+from typing import Any, Dict, Optional, Tuple
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QFormLayout,
@@ -16,14 +17,53 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from virtuoso.core.task_redaction import redact_task_text
+
 from .api_client import DesktopApiClient
+
+POLICY_UNKNOWN = "bilinmiyor"
+_POLICY_VALUES = {
+    "agent_policy_baseline": ("pilot", "desktop"),
+    "deployment_profile": ("pilot", "desktop"),
+    "agent_box": ("required", "off"),
+}
+
+
+def connection_target(url: str, socket_path: str) -> Tuple[str, Optional[str]]:
+    """Validate the Settings inputs as ``(base_url, socket_path)``.
+
+    A socket path wins over the URL (ADR 0034: a default desktop install
+    listens on a Unix socket). Raises ``ValueError`` with a user message.
+    """
+    url = url.strip()
+    socket_path = socket_path.strip()
+    if socket_path:
+        if not socket_path.startswith("/"):
+            raise ValueError("Unix socket yolu mutlak olmalı (/ ile başlamalı).")
+        return url, socket_path
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            "Socket yolu boşken adres http:// veya https:// ile başlamalı ve bir host içermeli."
+        )
+    return url, None
+
+
+def policy_display(policy: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Shown values for the policy rows; anything unexpected reads as unknown."""
+    shown = {}
+    for key, allowed in _POLICY_VALUES.items():
+        value = policy.get(key) if isinstance(policy, dict) else None
+        shown[key] = value if value in allowed else POLICY_UNKNOWN
+    return shown
 
 
 class SettingsView(QWidget):
     """Studio Settings View managing daemon connection, polling rates, and diagnostics."""
 
     refresh_interval_changed = Signal(int)
-    reconnect_requested = Signal(str, Optional[str])
+    # (base_url, socket_path); socket_path is "" for TCP: Qt signals carry str, not None.
+    reconnect_requested = Signal(str, str)
 
     def __init__(self, api_client: DesktopApiClient, refresh_interval_ms: int = 5000, parent=None) -> None:
         super().__init__(parent)
@@ -56,6 +96,13 @@ class SettingsView(QWidget):
         self.btn_test_conn.clicked.connect(self._test_connection)
         btn_test_layout.addWidget(self.btn_test_conn)
 
+        self.btn_reconnect = QPushButton("🔌 Bu Adrese Bağlan", self)
+        self.btn_reconnect.setToolTip(
+            "Girilen adresi sınar; yanıt verirse tüm görünümler yeni adrese geçer."
+        )
+        self.btn_reconnect.clicked.connect(self._request_reconnect)
+        btn_test_layout.addWidget(self.btn_reconnect)
+
         self.lbl_ping_result = QLabel("", self)
         btn_test_layout.addWidget(self.lbl_ping_result)
         btn_test_layout.addStretch()
@@ -82,7 +129,23 @@ class SettingsView(QWidget):
 
         layout.addWidget(poll_group)
 
-        # 3. System Diagnostics Group
+        # 3. Deployment profile and agent policy baseline (ADR 0032, #113)
+        policy_group = QGroupBox("DAĞITIM PROFİLİ VE AJAN POLİTİKASI", self)
+        policy_layout = QFormLayout(policy_group)
+        policy_layout.setSpacing(10)
+        self.lbl_policy_baseline = QLabel(POLICY_UNKNOWN, self)
+        self.lbl_deployment_profile = QLabel(POLICY_UNKNOWN, self)
+        self.lbl_agent_box = QLabel(POLICY_UNKNOWN, self)
+        policy_layout.addRow("Politika tabanı:", self.lbl_policy_baseline)
+        policy_layout.addRow("Dağıtım profili:", self.lbl_deployment_profile)
+        policy_layout.addRow("Ajan kutusu:", self.lbl_agent_box)
+        self.lbl_policy_note = QLabel("Daemon'dan henüz okunmadı.", self)
+        self.lbl_policy_note.setWordWrap(True)
+        self.lbl_policy_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        policy_layout.addRow("", self.lbl_policy_note)
+        layout.addWidget(policy_group)
+
+        # 4. System Diagnostics Group
         diag_group = QGroupBox("SİSTEM VE SERVİS TEŞHİS BİLGİLERİ", self)
         diag_layout = QVBoxLayout(diag_group)
 
@@ -110,6 +173,45 @@ class SettingsView(QWidget):
         except Exception as err:
             self.lbl_ping_result.setText(f"✕ Hata: {err}")
             self.lbl_ping_result.setStyleSheet("color: #ef4444; font-weight: bold;")
+
+    def _request_reconnect(self) -> None:
+        try:
+            base_url, socket_path = connection_target(
+                self.server_url_input.text(), self.socket_path_input.text()
+            )
+        except ValueError as err:
+            self.show_reconnect_result(False, str(err))
+            return
+        self.lbl_ping_result.setText("Bağlanılıyor...")
+        self.lbl_ping_result.setStyleSheet("color: #38bdf8;")
+        self.reconnect_requested.emit(base_url, socket_path or "")
+
+    def show_reconnect_result(self, ok: bool, message: str) -> None:
+        if ok:
+            self.lbl_ping_result.setText(f"✓ Bağlandı: {message}")
+            self.lbl_ping_result.setStyleSheet("color: #10b981; font-weight: bold;")
+            self.server_url_input.setText(self.client.base_url)
+            self.socket_path_input.setText(self.client.socket_path or "")
+        else:
+            text = redact_task_text(message) or "bilinmeyen hata"
+            self.lbl_ping_result.setText(f"✕ Bağlanılamadı: {text[:300]}")
+            self.lbl_ping_result.setStyleSheet("color: #ef4444; font-weight: bold;")
+
+    def update_policy(self, policy: Optional[Dict[str, Any]]) -> None:
+        shown = policy_display(policy)
+        self.lbl_policy_baseline.setText(shown["agent_policy_baseline"])
+        self.lbl_deployment_profile.setText(shown["deployment_profile"])
+        self.lbl_agent_box.setText(shown["agent_box"])
+        if not isinstance(policy, dict):
+            self.lbl_policy_note.setText(
+                "Daemon politika bilgisini döndürmedi (eski sürüm veya yetki yok)."
+            )
+        elif shown["agent_policy_baseline"] == "desktop":
+            self.lbl_policy_note.setText(
+                "Masaüstü kurulumu masaüstü politika tabanını bilerek kullanır (ADR 0032)."
+            )
+        else:
+            self.lbl_policy_note.setText("")
 
     def _apply_interval(self) -> None:
         val = self.spin_interval.value()

@@ -765,6 +765,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         )
         return coordination.get_supervisor_health()
 
+    @application.get("/operations/policy")
+    def operations_policy():
+        # JSON form of the profile rows on /operations/pilot (ADR 0032) for
+        # the desktop settings view (#113). Names only: no paths or values.
+        _require(
+            coordination, principal, Capability.OBSERVABILITY_READ,
+            resource_type="pilot_operations", resource_id="policy",
+        )
+        return {
+            "agent_policy_baseline": selected_settings.agent_policy_baseline,
+            "deployment_profile": selected_settings.deployment_profile,
+            "agent_box": selected_settings.agent_box,
+        }
+
     @application.get("/issues")
     def data_issues():
         _require(
