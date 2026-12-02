@@ -173,6 +173,45 @@ class ControlledDelegationTests(unittest.TestCase):
                 self.assertEqual(raised.exception.status_code,status)
                 if status==404:self.assertEqual(raised.exception.detail,"Task not found")
 
+    def test_artifacts_json_shows_content_and_decision_state(self):
+        self._install();parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link)
+        settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1)
+        app=create_app(settings=settings,service=self.service);view=self.endpoint(app,"/tasks/{project}/{task_id}/artifacts.json")
+        result=view("demo",link.delegated_task_id);self.assertTrue(result["can_decide"])
+        item=result["artifacts"][0]
+        # Before the specialist's review is accepted the artifact is only a draft.
+        self.assertEqual((item["derived_status"],item["fresh"],item["decision"]),("draft",True,None))
+        self.assertTrue(item["summary"]);self.assertIsInstance(item["payload"],dict)
+        encoded=json.dumps(item)
+        for raw in ("provenance","content_fingerprint","source_workspace_id","current_validation"):self.assertNotIn(raw,encoded)
+        self._accept_task(link.delegated_task_id)
+        self.assertEqual(view("demo",link.delegated_task_id)["artifacts"][0]["derived_status"],"validated")
+        self.service.decide_artifact("demo",link.delegated_task_id,item["artifact_id"],"accepted",principal=self.operator,reason="tamam")
+        item=view("demo",link.delegated_task_id)["artifacts"][0]
+        self.assertEqual((item["derived_status"],item["decision"]["decision"],item["decision"]["reason"]),("accepted","accepted","tamam"))
+
+    def test_artifacts_json_maps_refusals_and_bounds_content(self):
+        from unittest.mock import MagicMock,patch
+        from fastapi import HTTPException
+        from virtuoso.storage.task_store import TaskNotFoundError
+        self._install()
+        settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1)
+        app=create_app(settings=settings,service=self.service);view=self.endpoint(app,"/tasks/{project}/{task_id}/artifacts.json")
+        for error,status in ((AuthorizationDenied(MagicMock()),403),(TaskNotFoundError("task_missing"),404),(ValueError("Invalid project name"),400)):
+            with self.subTest(status=status):
+                with patch.object(self.service,"get_task_artifacts",side_effect=error):
+                    with self.assertRaises(HTTPException) as raised:view("demo","task_x")
+                self.assertEqual(raised.exception.status_code,status)
+        secret="ghp_"+"G"*36
+        details={"artifacts":[{"artifact_id":"a1","artifact_type":"generic_note","title":secret,"summary":"s"*9000,"payload":{"body":f"x {secret}","tags":["t"*5000]*80},"derived_status":"validated","fresh":True,"provenance":{"path":"/home/x"},"decision":{"decision":"rejected","principal":"op","reason":secret}}]*30}
+        result=web_module._artifact_list_view(details,can_decide=False)
+        self.assertNotIn(secret,json.dumps(result));self.assertEqual(len(result["artifacts"]),web_module.ARTIFACT_LIST_LIMIT)
+        item=result["artifacts"][0]
+        self.assertEqual(len(item["summary"]),web_module.ARTIFACT_SUMMARY_LIMIT)
+        self.assertEqual(len(item["payload"]["tags"]),web_module.DELEGATION_LIST_LIMIT)
+        self.assertEqual(len(item["payload"]["tags"][0]),web_module.ARTIFACT_ITEM_LIMIT)
+        self.assertNotIn("provenance",item);self.assertFalse(result["can_decide"])
+
     def test_delegation_summary_view_redacts_and_bounds_agent_text(self):
         secret="ghp_"+"E"*36
         details={"delegations":[{"delegation_id":"d1","derived_status":"proposed","title":"x"*5000,"reason":f"token {secret}","proposed_by_agent":"codex","depth":1,"required_capabilities":["research.perform"]*80,"expected_artifact_types":["research_summary"],"decision":{"decision":"rejected","principal":"op","reason":f"see {secret}","created_at":"t"},"specialist_task":{"id":"t2","status":"succeeded","selected_agent":"claude-code","last_error":secret,"artifacts":[{"artifact_id":"a1","artifact_type":"research_summary","title":secret,"derived_status":"validated","fresh":True,"payload":{"body":secret}}]}}],"continuations":[{"delegation_id":"d1"},{"delegation_id":"other"}],"issues":["bad"]}

@@ -1134,6 +1134,22 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (TaskNotFoundError, ValueError) as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
+    @application.get("/tasks/{project}/{task_id}/artifacts.json")
+    def task_artifacts_json(project: str, task_id: str):
+        """Bounded, redacted artifact contents for API clients (#88 P1-2)."""
+        try:
+            details = coordination.get_task_artifacts(project, task_id, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _artifact_list_view(
+            details,
+            can_decide=coordination.can(principal, Capability.ARTIFACT_ACCEPT, project),
+        )
+
     @application.get(
         "/tasks/{project}/{task_id}/artifacts", response_class=HTMLResponse
     )
@@ -3457,6 +3473,53 @@ def _delegation_summary_view(details, *, can_decide: bool, can_continue: bool) -
         "can_decide": can_decide,
         "can_continue": can_continue,
     }
+
+
+# Artifact JSON view (#88 P1-2): agent-written text is redacted, then bounded.
+ARTIFACT_SUMMARY_LIMIT = 2000
+ARTIFACT_ITEM_LIMIT = 1000
+ARTIFACT_LIST_LIMIT = 20
+
+
+def _artifact_text(value, limit: int) -> str:
+    text = redact_task_text(str(value or "")) or ""
+    return text[:limit]
+
+
+def _artifact_payload_view(payload) -> dict:
+    view = {}
+    for key, value in list((payload or {}).items())[:DELEGATION_LIST_LIMIT]:
+        name = str(key)[:128]
+        if isinstance(value, list):
+            view[name] = [_artifact_text(item, ARTIFACT_ITEM_LIMIT) for item in value[:DELEGATION_LIST_LIMIT]]
+        else:
+            view[name] = _artifact_text(value, ARTIFACT_ITEM_LIMIT)
+    return view
+
+
+def _artifact_list_view(details, *, can_decide: bool) -> dict:
+    """Selected, bounded fields of ``get_task_artifacts``; contexts and handoffs stay out."""
+    items = []
+    for artifact in (details.get("artifacts") or [])[:ARTIFACT_LIST_LIMIT]:
+        decision = artifact.get("decision") or None
+        items.append({
+            "artifact_id": str(artifact.get("artifact_id") or ""),
+            "artifact_type": str(artifact.get("artifact_type") or ""),
+            "title": _artifact_text(artifact.get("title"), DELEGATION_TEXT_LIMIT),
+            "summary": _artifact_text(artifact.get("summary"), ARTIFACT_SUMMARY_LIMIT),
+            "payload": _artifact_payload_view(
+                artifact.get("payload") if isinstance(artifact.get("payload"), dict) else {}
+            ),
+            "derived_status": str(artifact.get("derived_status") or ""),
+            "fresh": bool(artifact.get("fresh")),
+            "source_agent": str(artifact.get("source_agent") or ""),
+            "decision": None if not decision else {
+                "decision": str(decision.get("decision") or ""),
+                "principal": str(decision.get("principal") or ""),
+                "reason": _artifact_text(decision.get("reason"), DELEGATION_TEXT_LIMIT),
+            },
+        })
+    return {"artifacts": items, "can_decide": can_decide}
 
 
 def _delegation_page(project,task_id,details,permissions):

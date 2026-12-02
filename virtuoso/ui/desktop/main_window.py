@@ -52,6 +52,7 @@ from .detail_widgets import (
 )
 from .dialogs import (
     AcceptDialog,
+    ArtifactDecisionDialog,
     CreateTaskDialog,
     DelegationDecisionDialog,
     PlanRejectDialog,
@@ -83,6 +84,24 @@ DELEGATION_ACTIONS_NOTE = (
     "Değiştirerek onay ve üst görevi devam ettirme henüz masaüstünde yok; "
     "Web'de /tasks/{project}/{task_id}/delegations sayfasını kullanın."
 )
+
+
+def specialists_with_undecided_artifacts(summary: Any) -> List[str]:
+    """Specialist task ids whose artifacts still wait for an operator decision."""
+    if not isinstance(summary, dict):
+        return []
+    tasks: List[str] = []
+    for item in summary.get("delegations") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("specialist_task"), dict):
+            continue
+        task_id = str(item["specialist_task"].get("id") or "")
+        undecided = any(
+            isinstance(a, dict) and a.get("derived_status") not in {"accepted", "rejected"}
+            for a in item.get("artifacts") or []
+        )
+        if task_id and undecided and task_id not in tasks:
+            tasks.append(task_id)
+    return tasks
 
 
 def pending_delegation_choices(summary: Any) -> List[Tuple[str, str]]:
@@ -860,6 +879,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_delegation_decide.setVisible(False)
         self.btn_delegation_decide.clicked.connect(self._decide_delegation)
         delegation_layout.addWidget(self.btn_delegation_decide)
+        self.btn_artifact_decide = QPushButton("Artifact kararı…", self.delegation_section)
+        self.btn_artifact_decide.setToolTip("Uzman görevin artifact'ını okuyup kabul edin veya reddedin")
+        self.btn_artifact_decide.setVisible(False)
+        self.btn_artifact_decide.clicked.connect(self._decide_artifact)
+        delegation_layout.addWidget(self.btn_artifact_decide)
         delegation_layout.addWidget(self.lbl_delegation_note)
         self.delegation_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self.delegation_section.setVisible(False)
@@ -2269,6 +2293,8 @@ class VirtuosoMainWindow(QMainWindow):
         self._delegation_choices: List[Tuple[str, str]] = []
         self._delegation_target: Optional[Tuple[str, str]] = None
         self.btn_delegation_decide.setVisible(False)
+        self._artifact_specialists: List[str] = []
+        self.btn_artifact_decide.setVisible(False)
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
             self.delegation_section.setVisible(False)
             self.lbl_delegations.setText("")
@@ -2278,6 +2304,8 @@ class VirtuosoMainWindow(QMainWindow):
         self._delegation_choices = pending_delegation_choices(summary)
         self._delegation_target = (str(state.get("project") or ""), str(state.get("id") or ""))
         self.btn_delegation_decide.setVisible(bool(self._delegation_choices))
+        self._artifact_specialists = specialists_with_undecided_artifacts(summary)
+        self.btn_artifact_decide.setVisible(bool(self._artifact_specialists))
         lines = delegation_lines(summary)
         if lines:
             self.lbl_delegations.setText("\n".join(lines))
@@ -2292,6 +2320,71 @@ class VirtuosoMainWindow(QMainWindow):
             )
         )
         self.delegation_section.setVisible(True)
+
+    def _decide_artifact(self) -> None:
+        """Read the specialists' undecided artifacts, then decide one (#88 P1-2)."""
+        target = getattr(self, "_delegation_target", None)
+        specialists = list(getattr(self, "_artifact_specialists", []))
+        if not specialists or target is None or target != (self.selected_project, self.selected_task_id):
+            return
+        project, parent_task_id = target
+
+        def fetch():
+            artifacts: List[Dict[str, Any]] = []
+            can_decide = False
+            for task_id in specialists:
+                view = self.client.get_task_artifacts(project, task_id)
+                can_decide = can_decide or bool(view.get("can_decide"))
+                artifacts.extend(dict(item, task_id=task_id) for item in view.get("artifacts") or [])
+            return artifacts, can_decide
+
+        def on_loaded(res: Any) -> None:
+            if getattr(self, "_is_closing", False):
+                return
+            if (project, parent_task_id) != (self.selected_project, self.selected_task_id):
+                return
+            artifacts, can_decide = res
+            if not can_decide:
+                QMessageBox.information(self, "Artifact Kararı", "Artifact kararı verme yetkiniz yok.")
+                return
+            self._open_artifact_dialog(project, parent_task_id, artifacts)
+
+        worker = AsyncWorker(fetch)
+        worker.signals.result.connect(on_loaded)
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Artifact'lar Alınamadı", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
+        )
+        self.thread_pool.start(worker)
+
+    def _open_artifact_dialog(self, project: str, parent_task_id: str, artifacts: List[Dict[str, Any]]) -> None:
+        dialog = ArtifactDecisionDialog(artifacts, self)
+        if not dialog.artifacts:
+            QMessageBox.information(self, "Artifact Kararı", "Karar bekleyen artifact kalmadı.")
+            return
+        if dialog.exec() != QDialog.Accepted:
+            return
+        task_id, artifact_id = dialog.selected_artifact()
+        decision = dialog.decision()
+        reason = dialog.get_reason()
+
+        def on_success(res: Any) -> None:
+            if getattr(self, "_is_closing", False):
+                return
+            text = "Artifact kabul edildi." if decision == "accepted" else "Artifact reddedildi."
+            self.status_bar.showMessage(f"{artifact_id} · {text}", 8000)
+            if (project, parent_task_id) == (self.selected_project, self.selected_task_id):
+                self._async_load_task_detail(project, parent_task_id)
+
+        worker = AsyncWorker(lambda: self.client.decide_artifact(project, task_id, artifact_id, decision, reason))
+        worker.signals.result.connect(on_success)
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Artifact Kararı Başarısız", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
+        )
+        self.thread_pool.start(worker)
 
     def _decide_delegation(self) -> None:
         """Approve or reject a proposed delegation of the loaded task (#88 P1-2)."""

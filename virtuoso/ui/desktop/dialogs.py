@@ -225,6 +225,149 @@ class DelegationDecisionDialog(QDialog):
         self.accept()
 
 
+ARTIFACT_REASON_MAX_CHARS = 2000
+_ARTIFACT_DECIDED = {"accepted", "rejected"}
+
+
+def artifact_accept_block(artifact: dict) -> Optional[str]:
+    """Why an artifact cannot be accepted (the daemon refuses it), or ``None``."""
+    if not artifact.get("fresh"):
+        return "Artifact güncel değil: kaynağı değişti, kabul edilemez."
+    if artifact.get("derived_status") != "validated":
+        return "Artifact doğrulanmadı; yalnızca reddedilebilir."
+    return None
+
+
+def artifact_content_text(artifact: dict) -> str:
+    """Plain-text view of one artifact for the operator to read before deciding."""
+    lines = [
+        f"Tür: {artifact.get('artifact_type') or '-'} · durum: {artifact.get('derived_status') or '-'}"
+        f" · güncel: {'evet' if artifact.get('fresh') else 'hayır'} · ajan: {artifact.get('source_agent') or '-'}",
+        "",
+        f"Başlık: {artifact.get('title') or '-'}",
+        "",
+        "Özet:",
+        str(artifact.get("summary") or "-"),
+    ]
+    payload = artifact.get("payload") if isinstance(artifact.get("payload"), dict) else {}
+    for key, value in payload.items():
+        lines.extend(["", f"{key}:"])
+        if isinstance(value, list):
+            lines.extend(f"  - {item}" for item in value) if value else lines.append("  (boş)")
+        else:
+            lines.append(f"  {value}")
+    return "\n".join(lines)
+
+
+class ArtifactDecisionDialog(QDialog):
+    """Accept or reject one undecided artifact after reading it (#88 P1-2).
+
+    ``artifacts`` are artifact views (``/artifacts.json``) each tagged with
+    ``task_id`` (the specialist task that produced it).
+    """
+
+    def __init__(self, artifacts, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Artifact Kararı")
+        self.setMinimumWidth(560)
+        self.artifacts = [a for a in artifacts if a.get("derived_status") not in _ARTIFACT_DECIDED]
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            "Artifact'lar yetki vermeyen, incelenmiş başvuru verisidir. Kabul edilen artifact üst göreve "
+            "devam ederken aktarılabilir; karar aynı artifact için değiştirilemez.",
+            self,
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.artifact_combo = QComboBox(self)
+        for artifact in self.artifacts:
+            self.artifact_combo.addItem(
+                f"{artifact.get('title') or artifact.get('artifact_id')} · {artifact.get('artifact_type') or '-'}",
+                artifact.get("artifact_id"),
+            )
+        form.addRow("Artifact:", self.artifact_combo)
+        layout.addLayout(form)
+
+        self.content_view = QPlainTextEdit(self)
+        self.content_view.setReadOnly(True)
+        self.content_view.setMinimumHeight(220)
+        layout.addWidget(self.content_view)
+
+        decision_row = QHBoxLayout()
+        self.accept_radio = QRadioButton("Kabul et", self)
+        self.reject_radio = QRadioButton("Reddet", self)
+        # The theme draws disabled controls like enabled ones; a blocked acceptance must look so.
+        self.accept_radio.setStyleSheet("QRadioButton:disabled { color: #64748b; }")
+        decision_row.addWidget(self.accept_radio)
+        decision_row.addWidget(self.reject_radio)
+        self.lbl_block = QLabel("", self)
+        self.lbl_block.setWordWrap(True)
+        self.lbl_block.setStyleSheet("color: #fbbf24; font-size: 11px;")
+        decision_row.addWidget(self.lbl_block, 1)
+        layout.addLayout(decision_row)
+
+        self.reason_text = QPlainTextEdit(self)
+        self.reason_text.setPlaceholderText(
+            f"Gerekçe (redde zorunlu, en fazla {ARTIFACT_REASON_MAX_CHARS} karakter)"
+        )
+        self.reason_text.setMaximumHeight(90)
+        layout.addWidget(self.reason_text)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Kararı Gönder")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+        self.artifact_combo.currentIndexChanged.connect(self._sync_artifact)
+        self._sync_artifact()
+
+    def current_artifact(self) -> dict:
+        index = self.artifact_combo.currentIndex()
+        return self.artifacts[index] if 0 <= index < len(self.artifacts) else {}
+
+    def _sync_artifact(self) -> None:
+        artifact = self.current_artifact()
+        self.content_view.setPlainText(artifact_content_text(artifact) if artifact else "")
+        block = artifact_accept_block(artifact) if artifact else "Karar bekleyen artifact yok."
+        self.accept_radio.setEnabled(block is None)
+        self.lbl_block.setText(block or "")
+        if block is not None:
+            self.reject_radio.setChecked(True)
+        elif not self.reject_radio.isChecked():
+            self.accept_radio.setChecked(True)
+
+    def decision(self) -> str:
+        return "accepted" if self.accept_radio.isChecked() else "rejected"
+
+    def selected_artifact(self) -> tuple:
+        artifact = self.current_artifact()
+        return str(artifact.get("task_id") or ""), str(artifact.get("artifact_id") or "")
+
+    def get_reason(self) -> str:
+        return self.reason_text.toPlainText().strip()
+
+    def _validate_and_accept(self) -> None:
+        reason = self.get_reason()
+        if not self.current_artifact():
+            QMessageBox.warning(self, "Artifact Yok", "Karar bekleyen bir artifact yok.")
+            return
+        if self.decision() == "rejected" and not reason:
+            QMessageBox.warning(self, "Eksik Gerekçe", "Artifact'ı reddetmek için bir gerekçe yazmalısınız.")
+            return
+        if len(reason) > ARTIFACT_REASON_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Gerekçe Çok Uzun",
+                f"Gerekçe en fazla {ARTIFACT_REASON_MAX_CHARS} karakter olabilir (şu an {len(reason)}).",
+            )
+            return
+        self.accept()
+
+
 ACCEPT_REASON_MAX_CHARS = 2000
 """Same limit the daemon enforces on review reasons (HTTP 400 above it)."""
 
