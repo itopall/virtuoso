@@ -288,12 +288,22 @@ class DesktopApiClient:
         goal_id: str,
         plan_id: str,
         reason: str = "Approved via Virtuoso Desktop",
+        *,
+        high_impact_acknowledged: bool = False,
     ) -> Dict[str, Any]:
-        """Plan decision: approve plan."""
+        """Plan decision: approve plan.
+
+        ``high_impact_acknowledged`` is sent only after the operator explicitly
+        accepted that the replan changes already-accepted nodes; the daemon
+        refuses such a replan without it (409).
+        """
+        data = {"reason": reason}
+        if high_impact_acknowledged:
+            data["high_impact_acknowledged"] = "true"
         return self.request(
             "POST",
             f"/goals/{project}/{goal_id}/plans/{plan_id}/approved",
-            data={"reason": reason, "high_impact_acknowledged": "true"},
+            data=data,
         )
 
     def request_replan(
