@@ -365,9 +365,9 @@ the current generation's validation/review IDs and optional snapshot commit.
 Malformed records are exposed through the existing issue/quarantine surface and
 are never repaired automatically.
 
-`Reviewer` and `ReviewContext` define a vendor-neutral future automated reviewer
-boundary, but no reviewer agent is invoked in this phase. Operator decisions use
-the service operations `snapshot_workspace` and `review_task`.
+Automated review goes through the advisory `AdvisoryReviewer` port (section "Advisory reviewer");
+its suggestions never decide a review. Operator decisions use the service
+operations `snapshot_workspace` and `review_task`.
 
 ## Review lifecycle
 
