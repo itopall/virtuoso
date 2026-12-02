@@ -155,6 +155,17 @@ class TestDesktopApiClient(unittest.TestCase):
             data={"reason": "Approved via Virtuoso Desktop", "high_impact_acknowledged": "true"}
         )
 
+        # reject_plan: reason is mandatory and stripped
+        mock_request.return_value = {"decision": {"status": "rejected"}}
+        client.reject_plan("proj1", "goal-1", "plan-1", "  Kapsam yanlış  ")
+        mock_request.assert_called_with(
+            "POST", "/goals/proj1/goal-1/plans/plan-1/rejected", data={"reason": "Kapsam yanlış"}
+        )
+        mock_request.reset_mock()
+        with self.assertRaises(ValueError):
+            client.reject_plan("proj1", "goal-1", "plan-1", "   ")
+        mock_request.assert_not_called()
+
         # request_replan
         mock_request.return_value = {"status": "replan_requested"}
         res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")

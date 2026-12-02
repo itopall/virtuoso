@@ -21,6 +21,7 @@ class WorkflowsView(QWidget):
     task_selected = Signal(str)
     approve_plan_requested = Signal()
     replan_requested = Signal()
+    reject_plan_requested = Signal()
     refresh_requested = Signal()
 
     def __init__(self, dag_panel: QWidget, parent=None) -> None:
@@ -137,6 +138,11 @@ class WorkflowsView(QWidget):
         self.act_replan.triggered.connect(self.replan_requested.emit)
         self.actions_menu.addAction(self.act_replan)
 
+        self.act_reject_plan = QAction("✕ Planı Reddet", self)
+        self.act_reject_plan.setEnabled(False)
+        self.act_reject_plan.triggered.connect(self.reject_plan_requested.emit)
+        self.actions_menu.addAction(self.act_reject_plan)
+
         self.actions_menu.addSeparator()
 
         self.act_zoom_in = QAction("＋ Yakınlaştır", self)
@@ -162,6 +168,9 @@ class WorkflowsView(QWidget):
             self.act_approve.setEnabled(can_approve)
         if hasattr(self, "act_replan"):
             self.act_replan.setEnabled(can_replan)
+        if hasattr(self, "act_reject_plan"):
+            # A plan that can be approved can be rejected instead.
+            self.act_reject_plan.setEnabled(can_approve)
         if info_text:
             self.lbl_goal_info.setText(info_text)
 

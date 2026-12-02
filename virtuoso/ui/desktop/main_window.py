@@ -50,7 +50,7 @@ from .detail_widgets import (
     WrapAnywhereLabel,
     status_color,
 )
-from .dialogs import AcceptDialog, CreateTaskDialog, PublishDialog, ReworkDialog
+from .dialogs import AcceptDialog, CreateTaskDialog, PlanRejectDialog, PublishDialog, ReworkDialog
 
 # Read-only report (#68, #111): the daemon sends it redacted and bounded to
 # 20,000 chars; the drawer redacts again whole and keeps the same bound.
@@ -472,6 +472,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.workflows_view = WorkflowsView(self.dag_panel, self)
         self.workflows_view.approve_plan_requested.connect(self._approve_plan)
         self.workflows_view.replan_requested.connect(self._request_replan)
+        self.workflows_view.reject_plan_requested.connect(self._reject_plan)
         self.center_tabs.addTab(self.workflows_view, "⚡ İş Akışı (DAG)")
 
         # Tab 1: Agent Sessions & Control Center (M2 & V2)
@@ -686,6 +687,9 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_approve_plan = QAction("✓ Planı Onayla", self)
         self.btn_approve_plan.setEnabled(False)
         self.btn_approve_plan.triggered.connect(self._approve_plan)
+        self.btn_reject_plan = QAction("✕ Planı Reddet", self)
+        self.btn_reject_plan.setEnabled(False)
+        self.btn_reject_plan.triggered.connect(self._reject_plan)
         self.btn_replan = QAction("↺ Plan Revizyonu İste", self)
         self.btn_replan.setEnabled(False)
         self.btn_replan.triggered.connect(self._request_replan)
@@ -713,6 +717,7 @@ class VirtuosoMainWindow(QMainWindow):
             self.task_more_menu.addAction(act)
         self.task_more_menu.addSection("Plan")
         self.task_more_menu.addAction(self.btn_approve_plan)
+        self.task_more_menu.addAction(self.btn_reject_plan)
         self.task_more_menu.addAction(self.btn_replan)
         self.btn_task_more.setMenu(self.task_more_menu)
         secondary_row.addWidget(self.btn_task_more)
@@ -2128,10 +2133,12 @@ class VirtuosoMainWindow(QMainWindow):
         if goal_id and plan_id:
             self.lbl_plan_info.setText(f"Goal: {goal_id} | Plan: {plan_id}")
             self.btn_approve_plan.setEnabled(True)
+            self.btn_reject_plan.setEnabled(True)
             self.btn_replan.setEnabled(bool(plan_version_id))
         else:
             self.lbl_plan_info.setText("İlişkili bağımsız plan kaydı yok.")
             self.btn_approve_plan.setEnabled(False)
+            self.btn_reject_plan.setEnabled(False)
             self.btn_replan.setEnabled(False)
 
         self.btn_nav_session.setEnabled(True)
@@ -2398,6 +2405,30 @@ class VirtuosoMainWindow(QMainWindow):
         )
         if answer == QMessageBox.Yes:
             self._submit_plan_approval(project, goal_id, plan_id, acknowledged=True)
+
+    def _reject_plan(self) -> None:
+        """Reject the selected task's generated plan with a mandatory reason (#88)."""
+        if not self.current_task_detail:
+            return
+        state = self.current_task_detail.get("state", self.current_task_detail)
+        goal_id = str(state.get("goal_id") or "")
+        plan_id = str(state.get("plan_id") or "")
+        project = str(state.get("project") or "")
+        if not (goal_id and plan_id and project):
+            return
+        dialog = PlanRejectDialog(plan_id, goal_id, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        reason = dialog.get_reason()
+
+        worker = AsyncWorker(lambda: self.client.reject_plan(project, goal_id, plan_id, reason))
+        worker.signals.result.connect(lambda res: self._on_action_success("Plan reddedildi."))
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Plan Red Hatası", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
+        )
+        self.thread_pool.start(worker)
 
     def _request_replan(self) -> None:
         if not self.current_task_detail:

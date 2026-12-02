@@ -306,6 +306,16 @@ class DesktopApiClient:
             data=data,
         )
 
+    def reject_plan(self, project: str, goal_id: str, plan_id: str, reason: str) -> Dict[str, Any]:
+        """Plan decision: reject a generated plan with a mandatory reason."""
+        if not reason or not reason.strip():
+            raise ValueError("Plan red gerekçesi zorunludur.")
+        return self.request(
+            "POST",
+            f"/goals/{project}/{goal_id}/plans/{plan_id}/rejected",
+            data={"reason": reason.strip()},
+        )
+
     def request_replan(
         self,
         project: str,
