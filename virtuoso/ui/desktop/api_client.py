@@ -251,6 +251,27 @@ class DesktopApiClient:
             "reviews": [],
         }
 
+    def refresh_pull_request(self, project: str, pr_record_id: str) -> Dict[str, Any]:
+        """Read the remote PR state and CI checks again from the provider (#88 P2-1).
+
+        Only a few status fields of the updated record are returned; the
+        daemon refuses a PR that has not been created on the remote (409).
+        """
+        res = self.request(
+            "POST",
+            f"/remote/{urllib.parse.quote(project, safe='')}/pull-requests/"
+            f"{urllib.parse.quote(pr_record_id, safe='')}/refresh",
+            data={},
+        )
+        record = res if isinstance(res, dict) else {}
+        checks = record.get("checks")
+        return {
+            "pr_record_id": str(record.get("pr_record_id") or pr_record_id),
+            "remote_state": str(record.get("remote_state") or "unknown"),
+            "checks_state": str(record.get("checks_state") or "unknown"),
+            "checks_count": len(checks) if isinstance(checks, list) else 0,
+        }
+
     def accept_task(self, project: str, task_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
         """Canonical review action: accept task with an optional human reason.
 

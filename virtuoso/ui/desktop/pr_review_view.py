@@ -42,11 +42,37 @@ class _SignalBlocker:
                 pass
 
 
+_CHECK_OUTCOME_LABELS = {
+    "success": ("✓ Başarılı", "#198754"),
+    "failure": ("✕ Başarısız", "#dc3545"),
+    "pending": ("⏳ Sürüyor", "#b58105"),
+    "unknown": ("? Bilinmiyor", "#6c757d"),
+}
+
+
+def ci_refresh_state(pr: Optional[Dict[str, Any]], *, connected: bool, allowed: bool) -> tuple:
+    """Whether the daemon would accept "refresh CI" for ``pr``: (enabled, tooltip).
+
+    The daemon reads the remote state only for a PR record it created on the
+    remote and only for a principal with ``remote.pr.read``.
+    """
+    if not connected:
+        return False, "Daemon bağlantısı yok."
+    if not allowed:
+        return False, "PR durumunu okuma yetkiniz yok (remote.pr.read)."
+    if not isinstance(pr, dict):
+        return False, "Önce bir PR seçin."
+    if str(pr.get("status") or "") != "created" or not pr.get("remote_pr_number"):
+        return False, "Yalnızca remote'ta oluşturulmuş PR'ın CI durumu yenilenebilir."
+    return True, "Remote PR durumunu ve CI check'lerini sağlayıcıdan yeniden okur."
+
+
 class PRReviewPanel(QWidget):
     """Panel showing GitHub Pull Requests and canonical operator/advisory review evidence."""
 
     task_selected = Signal(str)
     refresh_requested = Signal()
+    ci_refresh_requested = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -55,8 +81,12 @@ class PRReviewPanel(QWidget):
         self.reviews: List[Dict[str, Any]] = []
         self.selected_task_id: Optional[str] = None
         self.is_connected: bool = True
+        self.can_refresh_ci: bool = False
+        self._ci_busy_id: Optional[str] = None
 
         self._init_ui()
+        self._render_checks(None)
+        self._apply_ci_refresh_state()
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -151,6 +181,34 @@ class PRReviewPanel(QWidget):
         self.lbl_pr_details.setWordWrap(True)
         pr_layout.addWidget(self.lbl_pr_details)
 
+        ci_bar = QHBoxLayout()
+        self.lbl_checks = QLabel("<b>CI Check'leri</b>", self)
+        ci_bar.addWidget(self.lbl_checks)
+        ci_bar.addStretch()
+        self.btn_refresh_ci = QPushButton("CI Durumunu Yenile", self)
+        self.btn_refresh_ci.setMaximumHeight(26)
+        self.btn_refresh_ci.setStyleSheet(
+            "QPushButton:disabled { color: #64748b; border-color: #1f2937; }"
+        )
+        self.btn_refresh_ci.clicked.connect(self._on_refresh_ci_clicked)
+        ci_bar.addWidget(self.btn_refresh_ci)
+        pr_layout.addLayout(ci_bar)
+
+        self.checks_table = QTableWidget(self)
+        check_headers = ["Check", "Workflow", "Sonuç", "Bağlantı"]
+        self.checks_table.setColumnCount(len(check_headers))
+        self.checks_table.setHorizontalHeaderLabels(check_headers)
+        self.checks_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.checks_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.checks_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.checks_table.setMaximumHeight(150)
+        checks_header = self.checks_table.horizontalHeader()
+        checks_header.setSectionResizeMode(0, QHeaderView.Interactive)
+        checks_header.setSectionResizeMode(1, QHeaderView.Interactive)
+        checks_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        checks_header.setSectionResizeMode(3, QHeaderView.Stretch)
+        pr_layout.addWidget(self.checks_table)
+
         splitter.addWidget(pr_group)
 
         # --- Bottom: Canonical Review & Validation Evidence Group ---
@@ -201,7 +259,7 @@ class PRReviewPanel(QWidget):
 
         # 4. Security Barrier Notice
         self.lbl_security = QLabel(
-            "🔒 <b>Güvenlik Bariyeri:</b> Virtuoso Desktop üzerinden otomatik Git/GitHub merge, publish veya deploy tetiklenmez. Token'lar loglara ve arayüze sızdırılmaz.",
+            "🔒 <b>Güvenlik Bariyeri:</b> Virtuoso Desktop üzerinden otomatik Git/GitHub merge, publish veya deploy tetiklenmez; CI yenileme yalnızca durumu okur. Token'lar loglara ve arayüze sızdırılmaz.",
             self,
         )
         self.lbl_security.setStyleSheet(
@@ -219,6 +277,7 @@ class PRReviewPanel(QWidget):
                 self.provider_banner.setStyleSheet(
                     "background-color: #fff3cd; color: #856404; border: 1px solid #ffeeba; padding: 6px 10px; border-radius: 4px; font-weight: bold;"
                 )
+        self._apply_ci_refresh_state()
 
     def set_pr_data(self, data: Dict[str, Any]) -> None:
         incoming = data or {}
@@ -239,9 +298,11 @@ class PRReviewPanel(QWidget):
                 else "background-color: #fff3cd; color: #664d03; border: 1px solid #ffecb5; padding: 6px 10px; border-radius: 4px;"
             )
 
+        self.can_refresh_ci = bool(incoming.get("can_refresh_pull_requests"))
         prs = list(incoming.get("pull_requests") or [])
         revs = list(incoming.get("reviews") or [])
         if self.raw_data == incoming and self.pull_requests == prs and self.reviews == revs:
+            self._apply_ci_refresh_state()
             return
 
         self.raw_data = incoming
@@ -299,6 +360,67 @@ class PRReviewPanel(QWidget):
                 if isinstance(pr, dict):
                     return str(pr.get("pr_record_id") or pr.get("remote_pr_number") or "")
         return None
+
+    def selected_pull_request(self) -> Optional[Dict[str, Any]]:
+        row = self._get_selected_row(self.pr_table)
+        if row is None or not 0 <= row < self.pr_table.rowCount():
+            return None
+        item = self.pr_table.item(row, 0)
+        pr = item.data(Qt.UserRole) if item else None
+        return pr if isinstance(pr, dict) else None
+
+    def selected_pr_record_id(self) -> Optional[str]:
+        pr = self.selected_pull_request()
+        value = str(pr.get("pr_record_id") or "") if pr else ""
+        return value or None
+
+    def set_ci_refresh_busy(self, pr_record_id: Optional[str]) -> None:
+        """Mark a CI refresh running for ``pr_record_id`` or, with ``None``, idle."""
+        self._ci_busy_id = pr_record_id
+        self._apply_ci_refresh_state()
+
+    def _apply_ci_refresh_state(self) -> None:
+        enabled, tip = ci_refresh_state(
+            self.selected_pull_request(), connected=self.is_connected, allowed=self.can_refresh_ci,
+        )
+        if self._ci_busy_id is not None:
+            enabled, tip = False, "CI durumu yenileniyor..."
+        self.btn_refresh_ci.setText(
+            "Yenileniyor..." if self._ci_busy_id is not None else "CI Durumunu Yenile"
+        )
+        self.btn_refresh_ci.setEnabled(enabled)
+        self.btn_refresh_ci.setToolTip(tip)
+
+    def _on_refresh_ci_clicked(self) -> None:
+        pr = self.selected_pull_request()
+        enabled, _ = ci_refresh_state(pr, connected=self.is_connected, allowed=self.can_refresh_ci)
+        pr_id = self.selected_pr_record_id()
+        if enabled and pr_id and self._ci_busy_id is None:
+            self.ci_refresh_requested.emit(pr_id)
+
+    def _render_checks(self, pr: Optional[Dict[str, Any]]) -> None:
+        checks = [c for c in ((pr or {}).get("checks") or []) if isinstance(c, dict)]
+        self.checks_table.setRowCount(len(checks))
+        for row, check in enumerate(checks):
+            outcome = str(check.get("outcome") or "unknown")
+            label, color = _CHECK_OUTCOME_LABELS.get(outcome, _CHECK_OUTCOME_LABELS["unknown"])
+            state = str(check.get("state") or "")
+            item_outcome = QTableWidgetItem(f"{label} ({state})" if state else label)
+            item_outcome.setForeground(QColor(color))
+            item_name = QTableWidgetItem(str(check.get("name") or "-"))
+            item_name.setData(Qt.UserRole, check)
+            self.checks_table.setItem(row, 0, item_name)
+            self.checks_table.setItem(row, 1, QTableWidgetItem(str(check.get("workflow") or "-")))
+            self.checks_table.setItem(row, 2, item_outcome)
+            self.checks_table.setItem(row, 3, QTableWidgetItem(str(check.get("url") or "-")))
+        if pr is None:
+            text = "<b>CI Check'leri</b> — bir PR seçin"
+        elif not checks:
+            text = f"<b>CI Check'leri</b> — check kaydı yok (özet: {pr.get('checks_state') or '-'})"
+        else:
+            text = f"<b>CI Check'leri</b> — {len(checks)} check (özet: {pr.get('checks_state') or '-'})"
+        if self.lbl_checks.text() != text:
+            self.lbl_checks.setText(text)
 
     def _get_selected_rev_key(self) -> Optional[str]:
         row = self._get_selected_row(self.review_table)
@@ -469,6 +591,8 @@ class PRReviewPanel(QWidget):
 
     def _on_pr_selection_changed(self) -> None:
         self._update_selection_state()
+        self._render_checks(self.selected_pull_request())
+        self._apply_ci_refresh_state()
         row = self._get_selected_row(self.pr_table)
         if row is None or row < 0 or row >= self.pr_table.rowCount():
             if self.lbl_pr_details.text() != "Detay için bir PR seçin.":

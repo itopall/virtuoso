@@ -15,6 +15,15 @@ SAFE_REF_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 REPOSITORY_PATTERN = re.compile(
     r"^(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
 )
+# Single CI checks of a pull request (#88 P2-1): bounded count and text.
+CHECK_LIMIT = 50
+CHECK_TEXT_LIMIT = 120
+CHECK_STATE_PATTERN = re.compile(r"^[a-z_]{0,32}$")
+CHECK_OUTCOMES = ("success", "failure", "pending", "unknown")
+_CHECK_FAILURE = frozenset({"failure", "failed", "error", "cancelled", "timed_out", "action_required", "startup_failure"})
+_CHECK_PENDING = frozenset({"pending", "queued", "in_progress", "expected", "waiting", "requested"})
+_CHECK_SUCCESS = frozenset({"success", "completed", "neutral", "skipped"})
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 class RemoteSubjectType(str, Enum):
@@ -108,6 +117,60 @@ class RemoteDeliveryRecord:
         return cls(**value)
 
 
+def check_outcome(state: str) -> str:
+    """Bucket one provider check state into success, failure, pending or unknown."""
+    if state in _CHECK_FAILURE:
+        return "failure"
+    if state in _CHECK_PENDING:
+        return "pending"
+    if state in _CHECK_SUCCESS:
+        return "success"
+    return "unknown"
+
+
+def check_text(value) -> str:
+    """Single-line, bounded text of a check name or workflow."""
+    return _CONTROL.sub(" ", str(value or "")).strip()[:CHECK_TEXT_LIMIT]
+
+
+@dataclass(frozen=True)
+class RemoteCheck:
+    """One CI check of a pull request as the provider reported it."""
+
+    name: str
+    outcome: str
+    state: str = ""
+    workflow: str = ""
+    url: Optional[str] = None
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value):
+        if not isinstance(value, dict):
+            raise ValueError("remote_check_invalid")
+        name, outcome = value.get("name"), value.get("outcome")
+        state, workflow = value.get("state", ""), value.get("workflow", "")
+        url = value.get("url")
+        if not (isinstance(name, str) and isinstance(outcome, str)
+                and isinstance(state, str) and isinstance(workflow, str)):
+            raise ValueError("remote_check_invalid")
+        if (outcome not in CHECK_OUTCOMES or not CHECK_STATE_PATTERN.fullmatch(state)
+                or len(name) > CHECK_TEXT_LIMIT or len(workflow) > CHECK_TEXT_LIMIT
+                or not (url is None or isinstance(url, str) and len(url) <= 2048)):
+            raise ValueError("remote_check_invalid")
+        return cls(name, outcome, state, workflow, url)
+
+
+def checks_from_dicts(values) -> Tuple[RemoteCheck, ...]:
+    if values is None:
+        return ()
+    if not isinstance(values, (list, tuple)) or len(values) > CHECK_LIMIT:
+        raise ValueError("remote_check_invalid")
+    return tuple(RemoteCheck.from_dict(item) for item in values)
+
+
 @dataclass(frozen=True)
 class PullRequestRecord:
     schema_version: int
@@ -136,16 +199,19 @@ class PullRequestRecord:
     checks_state: str = "unknown"
     failure_reason: Optional[str] = None
     event_id: Optional[str] = None
+    checks: Tuple[RemoteCheck, ...] = ()
 
     def to_dict(self):
         value = asdict(self)
         value["status"] = self.status.value
         value["remote_state"] = self.remote_state.value
+        value["checks"] = [item.to_dict() for item in self.checks]
         return value
 
     @classmethod
     def from_dict(cls, value):
         value = dict(value)
+        value["checks"] = checks_from_dicts(value.get("checks"))
         value["status"] = PullRequestStatus(value["status"])
         value["remote_state"] = RemotePullRequestState(
             value.get("remote_state", "unknown")
@@ -190,10 +256,12 @@ class RemotePullRequest:
     checks_state: str = "unknown"
     mergeability: str = "unknown"
     review_state: str = "unknown"
+    checks: Tuple[RemoteCheck, ...] = ()
 
     def to_dict(self):
         value = asdict(self)
         value["state"] = self.state.value
+        value["checks"] = [item.to_dict() for item in self.checks]
         return value
 
 
