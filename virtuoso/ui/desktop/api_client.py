@@ -316,6 +316,10 @@ class DesktopApiClient:
             data={"reason": reason.strip()},
         )
 
+    def get_task_delegations(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Bounded, redacted delegation summary of a parent task (#88 P1-2)."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/delegations.json")
+
     def request_replan(
         self,
         project: str,

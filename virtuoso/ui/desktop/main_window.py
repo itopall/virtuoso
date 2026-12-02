@@ -62,6 +62,58 @@ READ_ONLY_REPORT_MISSING = (
 READ_ONLY_REPORT_EMPTY = "Ajan bu denemede çıktı üretmedi."
 
 
+_DELEGATION_STATUS_TEXT = {
+    "proposed": "Onay bekliyor",
+    "stale": "Eskimiş",
+    "rejected": "Reddedildi",
+    "approved": "Onaylandı",
+    "materialized": "Kuyrukta",
+    "running": "Çalışıyor",
+    "awaiting_artifact": "İnceleme bekliyor",
+    "completed": "Tamamlandı",
+}
+DELEGATION_ACTIONS_NOTE = (
+    "Delegasyon kararı ve üst görevi devam ettirme henüz masaüstünde yok; "
+    "Web'de /tasks/{project}/{task_id}/delegations sayfasını kullanın."
+)
+
+
+def delegation_lines(summary: Any) -> List[str]:
+    """Plain-text lines for the drawer's delegation section (#88 P1-2).
+
+    The daemon already redacts and bounds agent text; lines stay plain text, so
+    nothing an agent wrote can render as markup.
+    """
+    if not isinstance(summary, dict):
+        return []
+    lines: List[str] = []
+    for item in summary.get("delegations") or []:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("derived_status") or "")
+        lines.append(
+            f"● {item.get('title') or item.get('delegation_id') or '-'} — "
+            f"{_DELEGATION_STATUS_TEXT.get(status, status or '-')} · öneren: {item.get('proposed_by_agent') or '-'}"
+        )
+        expected = ", ".join(item.get("expected_artifact_types") or []) or "yok"
+        lines.append(f"   Beklenen artifact: {expected}")
+        specialist = item.get("specialist_task")
+        if isinstance(specialist, dict):
+            artifacts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+            fresh = sum(1 for a in artifacts if a.get("fresh"))
+            lines.append(
+                f"   Uzman: {specialist.get('id') or '-'} ({specialist.get('agent') or '-'}, "
+                f"{specialist.get('status') or '-'}) · artifact: {len(artifacts)} ({fresh} güncel)"
+            )
+        decision = item.get("decision")
+        if isinstance(decision, dict) and decision.get("reason"):
+            lines.append(f"   Karar gerekçesi: {decision.get('reason')}")
+    issues = summary.get("issue_count")
+    if isinstance(issues, int) and issues > 0:
+        lines.append(f"⚠ {issues} delegasyon kaydı okunamadı (Sorunlar listesine bakın).")
+    return lines
+
+
 def read_only_report_display(detail: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     """Drawer content for a task's read-only report as ``(meta, text)``.
 
@@ -762,6 +814,29 @@ class VirtuosoMainWindow(QMainWindow):
         self.report_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self.report_section.setVisible(False)
         right_layout.addWidget(self.report_section)
+
+        # ---- Delegations (#88 P1-2): read-only summary for parent tasks ----
+        self.delegation_section = QWidget(right_widget)
+        delegation_layout = QVBoxLayout(self.delegation_section)
+        delegation_layout.setContentsMargins(0, 0, 0, 0)
+        delegation_layout.setSpacing(4)
+        lbl_delegation_caption = QLabel("DELEGASYONLAR", self.delegation_section)
+        lbl_delegation_caption.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8;")
+        delegation_layout.addWidget(lbl_delegation_caption)
+        self.lbl_delegations = QLabel("", self.delegation_section)
+        self.lbl_delegations.setTextFormat(Qt.PlainText)
+        self.lbl_delegations.setWordWrap(True)
+        self.lbl_delegations.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_delegations.setStyleSheet("color: #e2e8f0; font-size: 11px;")
+        delegation_layout.addWidget(self.lbl_delegations)
+        self.lbl_delegation_note = QLabel("", self.delegation_section)
+        self.lbl_delegation_note.setTextFormat(Qt.PlainText)
+        self.lbl_delegation_note.setWordWrap(True)
+        self.lbl_delegation_note.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        delegation_layout.addWidget(self.lbl_delegation_note)
+        self.delegation_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.delegation_section.setVisible(False)
+        right_layout.addWidget(self.delegation_section)
 
         # ---- Technical details (collapsed by default) ----
         tech_content = QWidget(right_widget)
@@ -2041,7 +2116,13 @@ class VirtuosoMainWindow(QMainWindow):
                     diff_text = self.client.get_workspace_diff(project, workspace_id)
                 except Exception:
                     diff_text = ""
-            return detail, logs, project, task_id, req_token, diff_text
+            delegations: Tuple[Any, Optional[str]] = (None, None)
+            if int(detail.get("delegation_proposal_count") or 0) > 0:
+                try:
+                    delegations = (self.client.get_task_delegations(project, task_id), None)
+                except Exception as error:
+                    delegations = (None, redact_task_text(str(error)))
+            return detail, logs, project, task_id, req_token, diff_text, delegations
 
         worker = AsyncWorker(fetch)
         worker.signals.result.connect(self._handle_task_detail_loaded)
@@ -2117,6 +2198,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_reject.setEnabled(is_review_pending)
         self._apply_lifecycle_actions(status_norm, str(project), str(task_id))
         self._apply_read_only_report(detail)
+        delegations = result[6] if len(result) > 6 else (None, None)
+        self._apply_delegations(detail, delegations)
         publish_na = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
@@ -2153,6 +2236,29 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_logs_title.setText(f"<b>GÖREV LOGLARI</b> · {logs.get('returned_lines', 0)} satır")
         self.lbl_logs_title.setToolTip(f"Görev: {task_id}")
         self._filter_logs()
+
+    def _apply_delegations(self, detail: Dict[str, Any], delegations: Any) -> None:
+        count = detail.get("delegation_proposal_count")
+        if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+            self.delegation_section.setVisible(False)
+            self.lbl_delegations.setText("")
+            return
+        summary, error = delegations if isinstance(delegations, tuple) and len(delegations) == 2 else (None, None)
+        lines = delegation_lines(summary)
+        if lines:
+            self.lbl_delegations.setText("\n".join(lines))
+        else:
+            self.lbl_delegations.setText(
+                f"{count} delegasyon önerisi var; ayrıntı alınamadı"
+                + (f": {error}" if error else ".")
+            )
+        state = detail.get("state", detail)
+        self.lbl_delegation_note.setText(
+            DELEGATION_ACTIONS_NOTE.format(
+                project=state.get("project") or "-", task_id=state.get("id") or "-"
+            )
+        )
+        self.delegation_section.setVisible(True)
 
     def _apply_read_only_report(self, detail: Dict[str, Any]) -> None:
         display = read_only_report_display(detail)
