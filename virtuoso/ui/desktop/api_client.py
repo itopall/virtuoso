@@ -366,6 +366,36 @@ class DesktopApiClient:
             data={"reason": reason.strip()},
         )
 
+    def continue_parent(
+        self,
+        project: str,
+        task_id: str,
+        delegation_id: str,
+        artifact_ids: List[str],
+        instruction: Optional[str] = None,
+        *,
+        carry_source_snapshot: bool = False,
+    ) -> Dict[str, Any]:
+        """Continue the parent task with accepted specialist artifacts (#88 P1-2).
+
+        An empty instruction is left out, so the daemon keeps the legacy
+        continuation; the snapshot flag is sent only when ticked.
+        """
+        ids = [str(item) for item in dict.fromkeys(artifact_ids) if str(item)]
+        if not ids:
+            raise ValueError("Devam için en az bir kabul edilmiş artifact seçilmeli.")
+        data = {"artifact_ids": ",".join(ids)}
+        text = (instruction or "").strip()
+        if text:
+            data["instruction"] = text
+        if carry_source_snapshot:
+            data["carry_source_snapshot"] = "1"
+        return self.request(
+            "POST",
+            f"/tasks/{project}/{task_id}/delegations/{delegation_id}/continuations",
+            data=data,
+        )
+
     def request_replan(
         self,
         project: str,

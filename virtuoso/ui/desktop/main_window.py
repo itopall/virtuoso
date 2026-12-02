@@ -53,6 +53,7 @@ from .detail_widgets import (
 from .dialogs import (
     AcceptDialog,
     ArtifactDecisionDialog,
+    ContinuationDialog,
     CreateTaskDialog,
     DelegationDecisionDialog,
     PlanRejectDialog,
@@ -81,9 +82,35 @@ _DELEGATION_STATUS_TEXT = {
     "completed": "Tamamlandı",
 }
 DELEGATION_ACTIONS_NOTE = (
-    "Değiştirerek onay ve üst görevi devam ettirme henüz masaüstünde yok; "
+    "Değiştirerek onay henüz masaüstünde yok; "
     "Web'de /tasks/{project}/{task_id}/delegations sayfasını kullanın."
 )
+
+
+def continuation_choices(summary: Any) -> List[Tuple[str, str, List[Tuple[str, str]]]]:
+    """Delegations the parent can continue with: specialist accepted, fresh accepted artifacts.
+
+    Mirrors the daemon's ``continue_parent`` checks so the action is offered
+    only when it could succeed; the daemon still decides.
+    """
+    if not isinstance(summary, dict) or summary.get("can_continue") is not True:
+        return []
+    choices: List[Tuple[str, str, List[Tuple[str, str]]]] = []
+    for item in summary.get("delegations") or []:
+        if not isinstance(item, dict):
+            continue
+        specialist = item.get("specialist_task")
+        if not isinstance(specialist, dict) or specialist.get("human_review_accepted") is not True:
+            continue
+        artifacts = [
+            (str(a.get("artifact_id")), f"{a.get('title') or a.get('artifact_id')} · {a.get('artifact_type') or '-'}")
+            for a in item.get("artifacts") or []
+            if isinstance(a, dict) and a.get("derived_status") == "accepted" and a.get("fresh") and a.get("artifact_id")
+        ]
+        delegation_id = str(item.get("delegation_id") or "")
+        if delegation_id and artifacts:
+            choices.append((delegation_id, f"{item.get('title') or delegation_id} · uzman: {specialist.get('agent') or '-'}", artifacts))
+    return choices
 
 
 def specialists_with_undecided_artifacts(summary: Any) -> List[str]:
@@ -884,6 +911,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_artifact_decide.setVisible(False)
         self.btn_artifact_decide.clicked.connect(self._decide_artifact)
         delegation_layout.addWidget(self.btn_artifact_decide)
+        self.btn_continue_parent = QPushButton("Üst görevi devam ettir…", self.delegation_section)
+        self.btn_continue_parent.setToolTip("Kabul edilmiş artifact'larla üst görevi yeni bir denemeyle sürdürün")
+        self.btn_continue_parent.setVisible(False)
+        self.btn_continue_parent.clicked.connect(self._continue_parent)
+        delegation_layout.addWidget(self.btn_continue_parent)
         delegation_layout.addWidget(self.lbl_delegation_note)
         self.delegation_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self.delegation_section.setVisible(False)
@@ -2295,6 +2327,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_delegation_decide.setVisible(False)
         self._artifact_specialists: List[str] = []
         self.btn_artifact_decide.setVisible(False)
+        self._continuation_choices: List[Tuple[str, str, List[Tuple[str, str]]]] = []
+        self.btn_continue_parent.setVisible(False)
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
             self.delegation_section.setVisible(False)
             self.lbl_delegations.setText("")
@@ -2306,6 +2340,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_delegation_decide.setVisible(bool(self._delegation_choices))
         self._artifact_specialists = specialists_with_undecided_artifacts(summary)
         self.btn_artifact_decide.setVisible(bool(self._artifact_specialists))
+        self._continuation_choices = continuation_choices(summary)
+        self.btn_continue_parent.setVisible(bool(self._continuation_choices))
         lines = delegation_lines(summary)
         if lines:
             self.lbl_delegations.setText("\n".join(lines))
@@ -2320,6 +2356,41 @@ class VirtuosoMainWindow(QMainWindow):
             )
         )
         self.delegation_section.setVisible(True)
+
+    def _continue_parent(self) -> None:
+        """Continue the loaded parent task with accepted artifacts (#88 P1-2)."""
+        target = getattr(self, "_delegation_target", None)
+        choices = list(getattr(self, "_continuation_choices", []))
+        if not choices or target is None or target != (self.selected_project, self.selected_task_id):
+            return
+        dialog = ContinuationDialog(choices, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        project, task_id = target
+        delegation_id = dialog.selected_delegation_id()
+        artifact_ids = dialog.selected_artifact_ids()
+        instruction = dialog.get_instruction() or None
+        carry = dialog.carry_source_snapshot()
+
+        def on_success(res: Any) -> None:
+            if getattr(self, "_is_closing", False):
+                return
+            self.status_bar.showMessage(f"{task_id} · Üst görev devam ettirildi; yeni deneme kuyrukta.", 8000)
+            if (project, task_id) == (self.selected_project, self.selected_task_id):
+                self._async_load_task_detail(project, task_id)
+
+        worker = AsyncWorker(
+            lambda: self.client.continue_parent(
+                project, task_id, delegation_id, artifact_ids, instruction, carry_source_snapshot=carry
+            )
+        )
+        worker.signals.result.connect(on_success)
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Devam Başarısız", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
+        )
+        self.thread_pool.start(worker)
 
     def _decide_artifact(self) -> None:
         """Read the specialists' undecided artifacts, then decide one (#88 P1-2)."""

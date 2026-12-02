@@ -20,6 +20,8 @@ from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import (
     ACCEPT_REASON_MAX_CHARS,
     ARTIFACT_REASON_MAX_CHARS,
+    CONTINUATION_INSTRUCTION_MAX_CHARS,
+    ContinuationDialog,
     DELEGATION_REASON_MAX_CHARS,
     ArtifactDecisionDialog,
     artifact_accept_block,
@@ -39,6 +41,7 @@ from virtuoso.ui.desktop.main_window import (
     VirtuosoMainWindow,
     box_evidence_display,
     delegation_lines,
+    continuation_choices,
     pending_delegation_choices,
     specialists_with_undecided_artifacts,
     read_only_report_display,
@@ -635,6 +638,121 @@ class TestDesktopUI(unittest.TestCase):
             window._decide_artifact()
             self._drain_workers(window)
             self.mock_client.get_task_artifacts.assert_not_called()
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    _CONTINUABLE = {
+        "can_continue": True,
+        "delegations": [
+            {"delegation_id": "d1", "title": "Araştırma", "derived_status": "completed",
+             "specialist_task": {"id": "task_s", "agent": "claude-code", "human_review_accepted": True},
+             "artifacts": [
+                 {"artifact_id": "a1", "title": "Bulgular", "artifact_type": "research_summary", "derived_status": "accepted", "fresh": True},
+                 {"artifact_id": "a2", "title": "Eski", "artifact_type": "generic_note", "derived_status": "accepted", "fresh": False},
+                 {"artifact_id": "a3", "title": "Ret", "artifact_type": "generic_note", "derived_status": "rejected", "fresh": True},
+             ]},
+            {"delegation_id": "d2", "title": "İnceleme bekliyor", "derived_status": "awaiting_artifact",
+             "specialist_task": {"id": "task_t", "agent": "codex", "human_review_accepted": False},
+             "artifacts": [{"artifact_id": "b1", "derived_status": "accepted", "fresh": True}]},
+        ],
+    }
+
+    def test_continuation_choices_mirror_daemon_checks(self):
+        self.assertEqual(
+            continuation_choices(self._CONTINUABLE),
+            [("d1", "Araştırma · uzman: claude-code", [("a1", "Bulgular · research_summary")])],
+        )
+        self.assertEqual(continuation_choices(dict(self._CONTINUABLE, can_continue=False)), [])
+        self.assertEqual(continuation_choices(None), [])
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_continuation_dialog_rules(self, mock_warning):
+        choices = [
+            ("d1", "Araştırma", [("a1", "Bulgular"), ("a4", "Ek")]),
+            ("d5", "Sözleşme", [("c1", "Arayüz")]),
+        ]
+        dialog = ContinuationDialog(choices)
+        try:
+            self.assertEqual(dialog.selected_artifact_ids(), ["a1", "a4"])
+            self.assertFalse(dialog.carry_source_snapshot())
+            dialog.delegation_combo.setCurrentIndex(1)
+            self.assertEqual(dialog.selected_artifact_ids(), ["c1"])
+            dialog.artifact_checks[0].setChecked(False)
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.artifact_checks[0].setChecked(True)
+            dialog.instruction_text.setPlainText("i" * (CONTINUATION_INSTRUCTION_MAX_CHARS + 1))
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            self.assertEqual(mock_warning.call_count, 2)
+            dialog.instruction_text.setPlainText("  Sözleşmeyi uygula  ")
+            dialog.carry_check.setChecked(True)
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(
+                (dialog.selected_delegation_id(), dialog.get_instruction(), dialog.carry_source_snapshot()),
+                ("d5", "Sözleşmeyi uygula", True),
+            )
+        finally:
+            dispose_widget(dialog)
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.ContinuationDialog")
+    def test_drawer_continuation_flow(self, mock_dialog, mock_critical):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            detail = {"id": "task_p", "project": "inventory-proj", "status": "succeeded", "delegation_proposal_count": 2}
+
+            def load(summary):
+                window._handle_task_detail_loaded(
+                    (detail, {"content": ""}, "inventory-proj", "task_p", window._task_request_id, "", (summary, None))
+                )
+
+            load(dict(self._CONTINUABLE, can_continue=False))
+            self.assertTrue(window.btn_continue_parent.isHidden())
+            load(self._CONTINUABLE)
+            self.assertFalse(window.btn_continue_parent.isHidden())
+            self.assertIn("Değiştirerek onay", window.lbl_delegation_note.text())
+            self.assertNotIn("devam ettirme", window.lbl_delegation_note.text())
+
+            window.selected_project, window.selected_task_id = "inventory-proj", "task_p"
+            self.mock_client.get_task.return_value = detail
+            self.mock_client.get_task_logs.return_value = {"content": ""}
+            self.mock_client.get_task_delegations.return_value = self._CONTINUABLE
+            dialog = mock_dialog.return_value
+            dialog.exec.return_value = QDialog.Rejected
+            window.btn_continue_parent.click()
+            self._drain_workers(window)
+            self.mock_client.continue_parent.assert_not_called()
+
+            dialog.exec.return_value = QDialog.Accepted
+            dialog.selected_delegation_id.return_value = "d1"
+            dialog.selected_artifact_ids.return_value = ["a1"]
+            dialog.get_instruction.return_value = ""
+            dialog.carry_source_snapshot.return_value = True
+            self.mock_client.get_task.reset_mock()
+            window.btn_continue_parent.click()
+            self._drain_workers(window)
+            self.mock_client.continue_parent.assert_called_once_with(
+                "inventory-proj", "task_p", "d1", ["a1"], None, carry_source_snapshot=True
+            )
+            self.mock_client.get_task.assert_called_once_with("inventory-proj", "task_p")
+            self.assertIn("yeni deneme kuyrukta", window.status_bar.currentMessage())
+
+            secret = "ghp_" + "J" * 36
+            self.mock_client.continue_parent.side_effect = ApiError(409, f"specialist_not_human_accepted {secret}")
+            window.btn_continue_parent.click()
+            self._drain_workers(window)
+            mock_critical.assert_called_once()
+            self.assertNotIn(secret, mock_critical.call_args[0][2])
+
+            self.mock_client.continue_parent.reset_mock()
+            mock_dialog.reset_mock()
+            window.selected_task_id = "task_other"
+            window._continue_parent()
+            mock_dialog.assert_not_called()
         finally:
             self._drain_workers(window)
             dispose_widget(window)
