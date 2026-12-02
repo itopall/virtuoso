@@ -21,6 +21,7 @@ class WorktreePanel(QWidget):
 
     task_selected = Signal(str)
     refresh_requested = Signal()
+    sync_target_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -30,8 +31,11 @@ class WorktreePanel(QWidget):
         self.current_page: int = 1
         self.page_size: int = 50
         self.is_connected: bool = True
+        self.sync_project: Optional[str] = None
+        self._sync_busy: bool = False
 
         self._init_ui()
+        self._apply_sync_target_state()
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -70,6 +74,14 @@ class WorktreePanel(QWidget):
         self.btn_jump_to_task.setEnabled(False)
         self.btn_jump_to_task.clicked.connect(self._on_jump_clicked)
         top_bar.addWidget(self.btn_jump_to_task)
+
+        self.btn_sync_target = QPushButton("Hedef Dalı Güncelle (ff-only)", self)
+        self.btn_sync_target.setMaximumHeight(26)
+        self.btn_sync_target.setStyleSheet(
+            "QPushButton:disabled { color: #64748b; border-color: #1f2937; }"
+        )
+        self.btn_sync_target.clicked.connect(self._on_sync_target_clicked)
+        top_bar.addWidget(self.btn_sync_target)
 
         self.btn_refresh = QPushButton("Yenile", self)
         self.btn_refresh.setMaximumHeight(26)
@@ -164,8 +176,37 @@ class WorktreePanel(QWidget):
 
         layout.addLayout(page_bar)
 
+    def set_sync_project(self, project: Optional[str]) -> None:
+        """The project whose checked-out target branch the sync button acts on."""
+        self.sync_project = project or None
+        self._apply_sync_target_state()
+
+    def set_sync_target_busy(self, busy: bool) -> None:
+        self._sync_busy = bool(busy)
+        self._apply_sync_target_state()
+
+    def _apply_sync_target_state(self) -> None:
+        if self._sync_busy:
+            enabled, tip = False, "Hedef dal işlemi sürüyor..."
+        elif not self.is_connected:
+            enabled, tip = False, "Daemon bağlantısı yok."
+        elif not self.sync_project:
+            enabled, tip = False, "Önce bir proje seçin."
+        else:
+            enabled, tip = True, (
+                f"{self.sync_project}: remote'u fetch eder ve yalnızca fast-forward "
+                "mümkünse onayınızla günceller. Önce önizleme gösterilir."
+            )
+        self.btn_sync_target.setEnabled(enabled)
+        self.btn_sync_target.setToolTip(tip)
+
+    def _on_sync_target_clicked(self) -> None:
+        if self.is_connected and self.sync_project and not self._sync_busy:
+            self.sync_target_requested.emit()
+
     def set_connection_status(self, is_connected: bool, message: Optional[str] = None) -> None:
         self.is_connected = is_connected
+        self._apply_sync_target_state()
         if is_connected:
             self.disconnect_banner.setVisible(False)
         else:

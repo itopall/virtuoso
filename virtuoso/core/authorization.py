@@ -85,6 +85,8 @@ class Capability(str, Enum):
     REMOTE_PR_PROPOSE = "remote.pr.propose"
     REMOTE_PR_CREATE = "remote.pr.create"
     REMOTE_PR_READ = "remote.pr.read"
+    # Fast-forward-only update of the canonical checked-out branch (#88 P2-1).
+    PROJECT_TARGET_SYNC = "project.target.sync"
     POLICY_READ = "policy.read"
     POLICY_PROPOSE = "policy.propose"
     POLICY_ACTIVATE = "policy.activate"
@@ -123,6 +125,7 @@ AGENT_FORBIDDEN_CAPABILITIES = frozenset(
         Capability.REMOTE_DELIVERY_PUSH,
         Capability.REMOTE_PR_PROPOSE,
         Capability.REMOTE_PR_CREATE,
+        Capability.PROJECT_TARGET_SYNC,
         Capability.POLICY_PROPOSE,
         Capability.POLICY_ACTIVATE,
         Capability.OPERATIONS_MAINTENANCE,

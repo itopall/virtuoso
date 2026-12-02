@@ -1805,6 +1805,20 @@ class CoordinationService:
             project_name, pr_record_id, principal
         )
 
+    def inspect_target_sync(self, project_name, *, principal, remote_name=None):
+        return self.remote_delivery_service.inspect_target_sync(
+            project_name, principal, remote_name=remote_name
+        )
+
+    def sync_target(
+        self, project_name, *, principal, expected_local_head, expected_remote_head,
+        remote_name=None,
+    ):
+        return self.remote_delivery_service.sync_target(
+            project_name, principal, expected_local_head=expected_local_head,
+            expected_remote_head=expected_remote_head, remote_name=remote_name,
+        )
+
     def reconcile_remote_delivery(self, project_name, *, principal):
         return self.remote_delivery_service.reconcile(project_name, principal)
 
