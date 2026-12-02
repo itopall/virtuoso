@@ -3,11 +3,18 @@
 import json
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from virtuoso.core.remote_delivery import (
+    CHECK_LIMIT,
+    CHECK_STATE_PATTERN,
     ProviderPullRequestResult,
+    RemoteCheck,
     RemotePullRequest,
     RemotePullRequestState,
+    check_outcome,
+    check_text,
+    safe_pr_url,
 )
 from virtuoso.process import ProcessRunner
 
@@ -118,6 +125,10 @@ class GhCliPullRequestProvider:
                     checks_state=self._checks(item.get("statusCheckRollup")),
                     mergeability=str(item.get("mergeStateStatus") or "unknown").lower(),
                     review_state=str(item.get("reviewDecision") or "unknown").lower(),
+                    checks=self._check_details(
+                        item.get("statusCheckRollup"),
+                        urlsplit(str(item["url"])).hostname or "",
+                    ),
                 ))
         except (KeyError, TypeError, ValueError):
             return ProviderPullRequestResult(False, reason="github_response_invalid")
@@ -126,20 +137,52 @@ class GhCliPullRequestProvider:
         )
 
     @staticmethod
-    def _checks(value):
+    def _check_state(item):
+        return str(item.get("conclusion") or item.get("state") or item.get("status") or "").lower()
+
+    @classmethod
+    def _checks(cls, value):
         if not isinstance(value, list) or not value:
             return "unknown"
-        states = {
-            str(item.get("conclusion") or item.get("state") or item.get("status") or "").lower()
-            for item in value if isinstance(item, dict)
+        outcomes = {
+            check_outcome(cls._check_state(item)) for item in value if isinstance(item, dict)
         }
-        if states & {"failure", "failed", "error", "cancelled", "timed_out"}:
+        if "failure" in outcomes:
             return "failure"
-        if states & {"pending", "queued", "in_progress", "expected", "waiting"}:
+        if "pending" in outcomes:
             return "pending"
-        if states and states <= {"success", "completed", "neutral", "skipped"}:
+        if outcomes == {"success"}:
             return "success"
         return "unknown"
+
+    @classmethod
+    def _check_details(cls, value, host):
+        """Single checks of a ``statusCheckRollup``: CheckRun and StatusContext items.
+
+        At most ``CHECK_LIMIT`` entries; a link is kept only when it is an https
+        URL on the pull request's own host, and an unknown state is left empty.
+        """
+        if not isinstance(value, list):
+            return ()
+        output = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            name = check_text(item.get("name") or item.get("context"))
+            if not name:
+                continue
+            state = cls._check_state(item)
+            url = item.get("detailsUrl") or item.get("targetUrl")
+            output.append(RemoteCheck(
+                name=name,
+                outcome=check_outcome(state),
+                state=state if CHECK_STATE_PATTERN.fullmatch(state) else "",
+                workflow=check_text(item.get("workflowName")),
+                url=safe_pr_url(url, host) if host and isinstance(url, str) else None,
+            ))
+            if len(output) >= CHECK_LIMIT:
+                break
+        return tuple(output)
 
     @staticmethod
     def _error(result):

@@ -516,6 +516,25 @@ class TaskDetails:
         return payload
 
 
+def _pull_request_checks_view(values, redactor) -> list:
+    """Bounded, redacted single CI checks of one stored PR record (#88 P2-1)."""
+    from .remote_delivery import CHECK_LIMIT, CHECK_TEXT_LIMIT
+
+    output = []
+    for item in (values if isinstance(values, list) else [])[:CHECK_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        output.append({
+            "name": redactor.redact_text(str(item.get("name") or ""), max_chars=CHECK_TEXT_LIMIT),
+            "workflow": redactor.redact_text(str(item.get("workflow") or ""), max_chars=CHECK_TEXT_LIMIT),
+            "outcome": str(item.get("outcome") or "unknown"),
+            "state": str(item.get("state") or ""),
+            "url": url if isinstance(url, str) and url.startswith("https://") else None,
+        })
+    return output
+
+
 def _path_within(path: Path, directory: Path) -> bool:
     return path == directory or directory in path.parents
 
@@ -2291,6 +2310,7 @@ class CoordinationService:
                         pr["body_summary"] = redactor.redact_text(pr["body_summary"], max_chars=2000)
                     if pr.get("failure_reason"):
                         pr["failure_reason"] = redactor.redact_text(pr["failure_reason"], max_chars=500)
+                    pr["checks"] = _pull_request_checks_view(pr.get("checks"), redactor)
 
                 if github_pr_enabled:
                     try:
@@ -2336,6 +2356,11 @@ class CoordinationService:
             "task_id": task_id,
             "enabled": enabled,
             "github_pr_enabled": github_pr_enabled,
+            # The desktop offers "refresh CI" only when the daemon would accept it.
+            "can_refresh_pull_requests": bool(can_remote and (
+                principal is None
+                or self.can(principal, Capability.REMOTE_PR_READ, project_name)
+            )),
             "provider_status": provider_status,
             "pull_requests": pull_requests,
             "reviews": reviews,
