@@ -171,6 +171,28 @@ class TestDesktopApiClient(unittest.TestCase):
         client.get_task_delegations("proj1", "task-1")
         mock_request.assert_called_with("GET", "/tasks/proj1/task-1/delegations.json")
 
+        # delegation decisions (#88 P1-2)
+        mock_request.return_value = {"decision": {}}
+        client.decide_delegation("proj1", "task-1", "del-1", "approved", " ok ", allow_parent_agent=True)
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/approved",
+            data={"reason": "ok", "allow_parent_agent": "true"},
+        )
+        client.decide_delegation("proj1", "task-1", "del-1", "approved")
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/approved", data={"reason": ""}
+        )
+        # Rejection never carries the parent-agent flag.
+        client.decide_delegation("proj1", "task-1", "del-1", "rejected", "kapsam dışı", allow_parent_agent=True)
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/rejected", data={"reason": "kapsam dışı"}
+        )
+        mock_request.reset_mock()
+        for decision, reason in (("rejected", "  "), ("modified", "x"), ("continuations", "x")):
+            with self.assertRaises(ValueError):
+                client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
+        mock_request.assert_not_called()
+
         # request_replan
         mock_request.return_value = {"status": "replan_requested"}
         res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")

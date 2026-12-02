@@ -320,6 +320,34 @@ class DesktopApiClient:
         """Bounded, redacted delegation summary of a parent task (#88 P1-2)."""
         return self.request("GET", f"/tasks/{project}/{task_id}/delegations.json")
 
+    def decide_delegation(
+        self,
+        project: str,
+        task_id: str,
+        delegation_id: str,
+        decision: str,
+        reason: str = "",
+        *,
+        allow_parent_agent: bool = False,
+    ) -> Dict[str, Any]:
+        """Approve or reject a delegation proposal (#88 P1-2).
+
+        ``allow_parent_agent`` is sent only when the operator ticked it; the
+        project policy may still exclude the parent agent.
+        """
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("Delegasyon kararı approved veya rejected olmalı.")
+        if decision == "rejected" and not reason.strip():
+            raise ValueError("Delegasyon reddi için gerekçe zorunludur.")
+        data = {"reason": reason.strip()}
+        if decision == "approved" and allow_parent_agent:
+            data["allow_parent_agent"] = "true"
+        return self.request(
+            "POST",
+            f"/tasks/{project}/{task_id}/delegations/{delegation_id}/{decision}",
+            data=data,
+        )
+
     def request_replan(
         self,
         project: str,

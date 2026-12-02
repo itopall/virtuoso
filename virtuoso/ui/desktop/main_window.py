@@ -50,7 +50,14 @@ from .detail_widgets import (
     WrapAnywhereLabel,
     status_color,
 )
-from .dialogs import AcceptDialog, CreateTaskDialog, PlanRejectDialog, PublishDialog, ReworkDialog
+from .dialogs import (
+    AcceptDialog,
+    CreateTaskDialog,
+    DelegationDecisionDialog,
+    PlanRejectDialog,
+    PublishDialog,
+    ReworkDialog,
+)
 
 # Read-only report (#68, #111): the daemon sends it redacted and bounded to
 # 20,000 chars; the drawer redacts again whole and keeps the same bound.
@@ -73,9 +80,24 @@ _DELEGATION_STATUS_TEXT = {
     "completed": "Tamamlandı",
 }
 DELEGATION_ACTIONS_NOTE = (
-    "Delegasyon kararı ve üst görevi devam ettirme henüz masaüstünde yok; "
+    "Değiştirerek onay ve üst görevi devam ettirme henüz masaüstünde yok; "
     "Web'de /tasks/{project}/{task_id}/delegations sayfasını kullanın."
 )
+
+
+def pending_delegation_choices(summary: Any) -> List[Tuple[str, str]]:
+    """``(delegation_id, label)`` of proposals still waiting for a decision."""
+    if not isinstance(summary, dict) or summary.get("can_decide") is not True:
+        return []
+    choices: List[Tuple[str, str]] = []
+    for item in summary.get("delegations") or []:
+        if not isinstance(item, dict) or item.get("derived_status") != "proposed":
+            continue
+        delegation_id = str(item.get("delegation_id") or "")
+        if delegation_id:
+            label = f"{item.get('title') or delegation_id} · öneren: {item.get('proposed_by_agent') or '-'}"
+            choices.append((delegation_id, label))
+    return choices
 
 
 def delegation_lines(summary: Any) -> List[str]:
@@ -833,6 +855,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_delegation_note.setTextFormat(Qt.PlainText)
         self.lbl_delegation_note.setWordWrap(True)
         self.lbl_delegation_note.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        self.btn_delegation_decide = QPushButton("Delegasyon kararı…", self.delegation_section)
+        self.btn_delegation_decide.setToolTip("Karar bekleyen bir delegasyonu onaylayın veya reddedin")
+        self.btn_delegation_decide.setVisible(False)
+        self.btn_delegation_decide.clicked.connect(self._decide_delegation)
+        delegation_layout.addWidget(self.btn_delegation_decide)
         delegation_layout.addWidget(self.lbl_delegation_note)
         self.delegation_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self.delegation_section.setVisible(False)
@@ -2239,11 +2266,18 @@ class VirtuosoMainWindow(QMainWindow):
 
     def _apply_delegations(self, detail: Dict[str, Any], delegations: Any) -> None:
         count = detail.get("delegation_proposal_count")
+        self._delegation_choices: List[Tuple[str, str]] = []
+        self._delegation_target: Optional[Tuple[str, str]] = None
+        self.btn_delegation_decide.setVisible(False)
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
             self.delegation_section.setVisible(False)
             self.lbl_delegations.setText("")
             return
         summary, error = delegations if isinstance(delegations, tuple) and len(delegations) == 2 else (None, None)
+        state = detail.get("state", detail)
+        self._delegation_choices = pending_delegation_choices(summary)
+        self._delegation_target = (str(state.get("project") or ""), str(state.get("id") or ""))
+        self.btn_delegation_decide.setVisible(bool(self._delegation_choices))
         lines = delegation_lines(summary)
         if lines:
             self.lbl_delegations.setText("\n".join(lines))
@@ -2252,13 +2286,50 @@ class VirtuosoMainWindow(QMainWindow):
                 f"{count} delegasyon önerisi var; ayrıntı alınamadı"
                 + (f": {error}" if error else ".")
             )
-        state = detail.get("state", detail)
         self.lbl_delegation_note.setText(
             DELEGATION_ACTIONS_NOTE.format(
                 project=state.get("project") or "-", task_id=state.get("id") or "-"
             )
         )
         self.delegation_section.setVisible(True)
+
+    def _decide_delegation(self) -> None:
+        """Approve or reject a proposed delegation of the loaded task (#88 P1-2)."""
+        target = getattr(self, "_delegation_target", None)
+        choices = getattr(self, "_delegation_choices", [])
+        # Act only on the task whose summary offered the choices, while still selected.
+        if not choices or target is None or target != (self.selected_project, self.selected_task_id):
+            return
+        dialog = DelegationDecisionDialog(choices, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        project, task_id = target
+        delegation_id = dialog.selected_delegation_id()
+        decision = dialog.decision()
+        reason = dialog.get_reason()
+        allow_parent = dialog.allow_parent_agent()
+
+        def do_decide():
+            return self.client.decide_delegation(
+                project, task_id, delegation_id, decision, reason, allow_parent_agent=allow_parent
+            )
+
+        def on_success(res: Any) -> None:
+            if getattr(self, "_is_closing", False):
+                return
+            text = "Delegasyon onaylandı; uzman görev oluşturuldu." if decision == "approved" else "Delegasyon reddedildi."
+            self.status_bar.showMessage(f"{task_id} · {text}", 8000)
+            if (project, task_id) == (self.selected_project, self.selected_task_id):
+                self._async_load_task_detail(project, task_id)
+
+        worker = AsyncWorker(do_decide)
+        worker.signals.result.connect(on_success)
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Delegasyon Kararı Başarısız", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
+        )
+        self.thread_pool.start(worker)
 
     def _apply_read_only_report(self, detail: Dict[str, Any]) -> None:
         display = read_only_report_display(detail)

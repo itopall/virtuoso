@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QVBoxLayout,
 )
 
@@ -119,6 +120,109 @@ class PlanRejectDialog(QDialog):
 
     def get_reason(self) -> str:
         return self.reason_text.toPlainText().strip()
+
+
+DELEGATION_REASON_MAX_CHARS = 2000
+"""The daemon keeps at most this many characters of a delegation decision reason."""
+
+
+class DelegationDecisionDialog(QDialog):
+    """Approve or reject one proposed delegation (#88 P1-2).
+
+    ``proposals`` are ``(delegation_id, label)`` pairs of delegations still
+    waiting for a decision. Rejection needs a reason; approval creates the
+    specialist support task.
+    """
+
+    def __init__(self, proposals, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Delegasyon Kararı")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            "Onay, öneriden bir uzman destek görevi oluşturur; yönlendirme ve yürütme ayrıca işler. "
+            "Kararı aynı delegasyon için değiştiremezsiniz.",
+            self,
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.proposal_combo = QComboBox(self)
+        for delegation_id, label in proposals:
+            self.proposal_combo.addItem(label, delegation_id)
+        form.addRow("Delegasyon:", self.proposal_combo)
+
+        decision_row = QHBoxLayout()
+        self.approve_radio = QRadioButton("Onayla", self)
+        self.reject_radio = QRadioButton("Reddet", self)
+        self.approve_radio.setChecked(True)
+        decision_row.addWidget(self.approve_radio)
+        decision_row.addWidget(self.reject_radio)
+        decision_row.addStretch()
+        form.addRow("Karar:", decision_row)
+
+        self.allow_parent_check = QCheckBox("Üst görevin ajanı da uzman olarak seçilebilsin", self)
+        # The theme draws disabled boxes like enabled ones; locked on rejection, it must look so.
+        self.allow_parent_check.setStyleSheet("QCheckBox:disabled { color: #64748b; }")
+        self.allow_parent_check.setToolTip(
+            "Varsayılan olarak uzman, üst görevi yürüten ajandan farklı seçilir. "
+            "Proje politikası bunu zorunlu tutuyorsa bu seçenek etkisizdir."
+        )
+        form.addRow("", self.allow_parent_check)
+
+        self.reason_text = QPlainTextEdit(self)
+        self.reason_text.setPlaceholderText(
+            f"Gerekçe (redde zorunlu, en fazla {DELEGATION_REASON_MAX_CHARS} karakter)"
+        )
+        self.reason_text.setMaximumHeight(120)
+        form.addRow("Gerekçe:", self.reason_text)
+        layout.addLayout(form)
+
+        self.reject_radio.toggled.connect(self._sync_decision)
+        self._sync_decision()
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Kararı Gönder")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _sync_decision(self) -> None:
+        rejecting = self.reject_radio.isChecked()
+        if rejecting:
+            self.allow_parent_check.setChecked(False)
+        self.allow_parent_check.setEnabled(not rejecting)
+
+    def decision(self) -> str:
+        return "rejected" if self.reject_radio.isChecked() else "approved"
+
+    def selected_delegation_id(self) -> str:
+        return str(self.proposal_combo.currentData() or "")
+
+    def get_reason(self) -> str:
+        return self.reason_text.toPlainText().strip()
+
+    def allow_parent_agent(self) -> bool:
+        return self.decision() == "approved" and self.allow_parent_check.isChecked()
+
+    def _validate_and_accept(self) -> None:
+        reason = self.get_reason()
+        if not self.selected_delegation_id():
+            QMessageBox.warning(self, "Delegasyon Yok", "Karar bekleyen bir delegasyon seçin.")
+            return
+        if self.decision() == "rejected" and not reason:
+            QMessageBox.warning(self, "Eksik Gerekçe", "Delegasyonu reddetmek için bir gerekçe yazmalısınız.")
+            return
+        if len(reason) > DELEGATION_REASON_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Gerekçe Çok Uzun",
+                f"Gerekçe en fazla {DELEGATION_REASON_MAX_CHARS} karakter olabilir (şu an {len(reason)}).",
+            )
+            return
+        self.accept()
 
 
 ACCEPT_REASON_MAX_CHARS = 2000
