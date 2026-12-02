@@ -19,7 +19,11 @@ from PySide6.QtWidgets import QApplication, QDialog
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import (
     ACCEPT_REASON_MAX_CHARS,
+    ARTIFACT_REASON_MAX_CHARS,
     DELEGATION_REASON_MAX_CHARS,
+    ArtifactDecisionDialog,
+    artifact_accept_block,
+    artifact_content_text,
     PLAN_REJECT_REASON_MAX_CHARS,
     AcceptDialog,
     DelegationDecisionDialog,
@@ -36,6 +40,7 @@ from virtuoso.ui.desktop.main_window import (
     box_evidence_display,
     delegation_lines,
     pending_delegation_choices,
+    specialists_with_undecided_artifacts,
     read_only_report_display,
 )
 from virtuoso.ui.desktop.reviews_view import workspace_action_state
@@ -516,6 +521,120 @@ class TestDesktopUI(unittest.TestCase):
             window._decide_delegation()
             mock_dialog.assert_not_called()
             self.mock_client.decide_delegation.assert_not_called()
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    _ARTIFACTS = [
+        {"artifact_id": "a1", "artifact_type": "research_summary", "title": "Bulgular",
+         "summary": "Özet metni", "payload": {"question": "Ne?", "findings": ["f1", "f2"], "open_questions": []},
+         "derived_status": "validated", "fresh": True, "source_agent": "claude-code", "task_id": "task_s"},
+        {"artifact_id": "a2", "artifact_type": "generic_note", "title": "Eski not", "summary": "s",
+         "payload": {}, "derived_status": "stale", "fresh": False, "task_id": "task_s"},
+        {"artifact_id": "a3", "artifact_type": "generic_note", "title": "Karar verilmiş", "summary": "s",
+         "payload": {}, "derived_status": "accepted", "fresh": True, "task_id": "task_s"},
+    ]
+
+    def test_artifact_helpers(self):
+        self.assertIsNone(artifact_accept_block(self._ARTIFACTS[0]))
+        self.assertIn("güncel değil", artifact_accept_block(self._ARTIFACTS[1]))
+        self.assertIn("doğrulanmadı", artifact_accept_block({"fresh": True, "derived_status": "draft"}))
+        text = artifact_content_text(self._ARTIFACTS[0])
+        for part in ("Tür: research_summary", "Başlık: Bulgular", "Özet metni", "findings:", "  - f2", "open_questions:", "  (boş)"):
+            self.assertIn(part, text)
+        summary = {"delegations": [
+            {"specialist_task": {"id": "task_s"}, "artifacts": [{"derived_status": "validated"}]},
+            {"specialist_task": {"id": "task_t"}, "artifacts": [{"derived_status": "accepted"}]},
+            {"specialist_task": None, "artifacts": []},
+            {"specialist_task": {"id": "task_s"}, "artifacts": [{"derived_status": "draft"}]},
+        ]}
+        self.assertEqual(specialists_with_undecided_artifacts(summary), ["task_s"])
+        self.assertEqual(specialists_with_undecided_artifacts(None), [])
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_artifact_decision_dialog_rules(self, mock_warning):
+        dialog = ArtifactDecisionDialog(self._ARTIFACTS)
+        try:
+            # Decided artifacts are not offered.
+            self.assertEqual([a["artifact_id"] for a in dialog.artifacts], ["a1", "a2"])
+            self.assertIn("Özet metni", dialog.content_view.toPlainText())
+            self.assertTrue(dialog.accept_radio.isEnabled())
+            self.assertEqual(dialog.decision(), "accepted")
+            # A stale artifact can only be rejected.
+            dialog.artifact_combo.setCurrentIndex(1)
+            self.assertFalse(dialog.accept_radio.isEnabled())
+            self.assertEqual(dialog.decision(), "rejected")
+            self.assertIn("güncel değil", dialog.lbl_block.text())
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.reason_text.setPlainText("z" * (ARTIFACT_REASON_MAX_CHARS + 1))
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            self.assertEqual(mock_warning.call_count, 2)
+            dialog.reason_text.setPlainText(" kaynak değişti ")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(dialog.selected_artifact(), ("task_s", "a2"))
+            self.assertEqual(dialog.get_reason(), "kaynak değişti")
+        finally:
+            dispose_widget(dialog)
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.ArtifactDecisionDialog")
+    def test_drawer_artifact_decision_flow(self, mock_dialog, mock_critical, mock_info):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            detail = {"id": "task_p", "project": "inventory-proj", "status": "running", "delegation_proposal_count": 1}
+            summary = {"delegations": [{"delegation_id": "d1", "derived_status": "awaiting_artifact",
+                                        "specialist_task": {"id": "task_s", "agent": "claude-code", "status": "succeeded"},
+                                        "artifacts": [{"artifact_id": "a1", "derived_status": "validated", "fresh": True}]}]}
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_p", window._task_request_id, "", (summary, None))
+            )
+            self.assertFalse(window.btn_artifact_decide.isHidden())
+            window.selected_project, window.selected_task_id = "inventory-proj", "task_p"
+            self.mock_client.get_task.return_value = detail
+            self.mock_client.get_task_logs.return_value = {"content": ""}
+            self.mock_client.get_task_delegations.return_value = summary
+
+            # Without permission the dialog never opens.
+            self.mock_client.get_task_artifacts.return_value = {"artifacts": self._ARTIFACTS[:1], "can_decide": False}
+            window.btn_artifact_decide.click()
+            self._drain_workers(window)
+            mock_dialog.assert_not_called()
+            mock_info.assert_called_once()
+
+            self.mock_client.get_task_artifacts.return_value = {"artifacts": self._ARTIFACTS[:1], "can_decide": True}
+            dialog = mock_dialog.return_value
+            dialog.artifacts = self._ARTIFACTS[:1]
+            dialog.exec.return_value = QDialog.Accepted
+            dialog.selected_artifact.return_value = ("task_s", "a1")
+            dialog.decision.return_value = "accepted"
+            dialog.get_reason.return_value = ""
+            self.mock_client.get_task.reset_mock()
+            window.btn_artifact_decide.click()
+            self._drain_workers(window)
+            self.mock_client.get_task_artifacts.assert_called_with("inventory-proj", "task_s")
+            passed = mock_dialog.call_args[0][0]
+            self.assertEqual(passed[0]["task_id"], "task_s")
+            self.mock_client.decide_artifact.assert_called_once_with("inventory-proj", "task_s", "a1", "accepted", "")
+            self.mock_client.get_task.assert_called_once_with("inventory-proj", "task_p")
+
+            secret = "ghp_" + "H" * 36
+            self.mock_client.decide_artifact.side_effect = ApiError(409, f"artifact_not_fresh_and_valid {secret}")
+            window.btn_artifact_decide.click()
+            self._drain_workers(window)
+            mock_critical.assert_called_once()
+            self.assertNotIn(secret, mock_critical.call_args[0][2])
+
+            # Another selected task: nothing is fetched or decided.
+            self.mock_client.get_task_artifacts.reset_mock()
+            window.selected_task_id = "task_other"
+            window._decide_artifact()
+            self._drain_workers(window)
+            self.mock_client.get_task_artifacts.assert_not_called()
         finally:
             self._drain_workers(window)
             dispose_widget(window)

@@ -193,6 +193,24 @@ class TestDesktopApiClient(unittest.TestCase):
                 client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
         mock_request.assert_not_called()
 
+        # artifact view and decisions (#88 P1-2)
+        mock_request.return_value = {"artifacts": []}
+        client.get_task_artifacts("proj1", "task-s")
+        mock_request.assert_called_with("GET", "/tasks/proj1/task-s/artifacts.json")
+        client.decide_artifact("proj1", "task-s", "art-1", "accepted")
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-s/artifacts/art-1/accepted", data={"reason": ""}
+        )
+        client.decide_artifact("proj1", "task-s", "art-1", "rejected", " eksik ")
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-s/artifacts/art-1/rejected", data={"reason": "eksik"}
+        )
+        mock_request.reset_mock()
+        for decision, reason in (("rejected", " "), ("handoffs", "x")):
+            with self.assertRaises(ValueError):
+                client.decide_artifact("proj1", "task-s", "art-1", decision, reason)
+        mock_request.assert_not_called()
+
         # request_replan
         mock_request.return_value = {"status": "replan_requested"}
         res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")

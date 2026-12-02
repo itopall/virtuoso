@@ -348,6 +348,24 @@ class DesktopApiClient:
             data=data,
         )
 
+    def get_task_artifacts(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Bounded, redacted artifact contents of a task (#88 P1-2)."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/artifacts.json")
+
+    def decide_artifact(
+        self, project: str, task_id: str, artifact_id: str, decision: str, reason: str = ""
+    ) -> Dict[str, Any]:
+        """Accept or reject one artifact of a (specialist) task."""
+        if decision not in {"accepted", "rejected"}:
+            raise ValueError("Artifact kararı accepted veya rejected olmalı.")
+        if decision == "rejected" and not reason.strip():
+            raise ValueError("Artifact reddi için gerekçe zorunludur.")
+        return self.request(
+            "POST",
+            f"/tasks/{project}/{task_id}/artifacts/{artifact_id}/{decision}",
+            data={"reason": reason.strip()},
+        )
+
     def request_replan(
         self,
         project: str,
