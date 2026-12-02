@@ -407,6 +407,29 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return result
 
 
+def agent_policy_baseline_check(settings: Settings) -> PilotCheck:
+    """The agent policy baseline and deployment profile as one pilot check (ADR 0032)."""
+    if settings.agent_policy_baseline == "pilot":
+        status = PilotCheckStatus.PASS
+        message = "Pilot agent policy baseline is configured."
+    elif settings.deployment_profile == "desktop":
+        # The desktop installer sets both values on purpose (ADR 0032).
+        status = PilotCheckStatus.WARN
+        message = "Desktop install uses the desktop agent policy baseline (ADR 0032)."
+    else:
+        status = PilotCheckStatus.FAIL
+        message = "Pilot deployments must use VIRTUOSO_AGENT_POLICY_BASELINE=pilot."
+    return PilotCheck(
+        "agent_policy_baseline",
+        status,
+        message,
+        {
+            "agent_policy_baseline": settings.agent_policy_baseline,
+            "deployment_profile": settings.deployment_profile,
+        },
+    )
+
+
 def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
     checks = []
     required = {
@@ -430,27 +453,7 @@ def validate_pilot_configuration(settings: Settings) -> ConfigValidationReport:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.PASS, "Agent configuration schema is valid.", {}))
     except (OSError, ValueError) as error:
         checks.append(PilotCheck("agent_configuration", PilotCheckStatus.FAIL, "Agent configuration is invalid.", {"error": str(error)[:200]}))
-    if settings.agent_policy_baseline == "pilot":
-        baseline_status = PilotCheckStatus.PASS
-        baseline_message = "Pilot agent policy baseline is configured."
-    elif settings.deployment_profile == "desktop":
-        # The desktop installer sets both values on purpose (ADR 0032).
-        baseline_status = PilotCheckStatus.WARN
-        baseline_message = (
-            "Desktop install uses the desktop agent policy baseline (ADR 0032)."
-        )
-    else:
-        baseline_status = PilotCheckStatus.FAIL
-        baseline_message = "Pilot deployments must use VIRTUOSO_AGENT_POLICY_BASELINE=pilot."
-    checks.append(PilotCheck(
-        "agent_policy_baseline",
-        baseline_status,
-        baseline_message,
-        {
-            "agent_policy_baseline": settings.agent_policy_baseline,
-            "deployment_profile": settings.deployment_profile,
-        },
-    ))
+    checks.append(agent_policy_baseline_check(settings))
     release_local_agent_config = default_agent_config_path().resolve()
     compatibility, _ = inspect_agent_policy_compatibility(
         settings.agent_config,

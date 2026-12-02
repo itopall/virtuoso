@@ -24,6 +24,28 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(client.socket_path, "/run/user/1000/virtuoso.sock")
         self.assertEqual(client.base_url, "unix:///run/user/1000/virtuoso.sock")
 
+    def test_configure_switches_target_in_place(self):
+        client = DesktopApiClient(base_url="https://daemon.local:9443/", timeout=3.0)
+        self.assertEqual((client.host, client.port, client.is_https), ("daemon.local", 9443, True))
+        client.configure("https://daemon.local:9443", "/run/user/1000/virtuoso.sock")
+        self.assertTrue(client.is_uds)
+        self.assertFalse(client.is_https)
+        self.assertEqual(client.socket_path, "/run/user/1000/virtuoso.sock")
+        self.assertEqual(client.base_url, "unix:///run/user/1000/virtuoso.sock")
+        # The TCP URL survives UDS mode so Settings can still show it.
+        self.assertEqual(client.tcp_base_url, "https://daemon.local:9443")
+        client.configure("http://127.0.0.1:8100/", "")
+        self.assertFalse(client.is_uds)
+        self.assertIsNone(client.socket_path)
+        self.assertEqual((client.base_url, client.host, client.port), ("http://127.0.0.1:8100", "127.0.0.1", 8100))
+        self.assertEqual(client.timeout, 3.0)
+
+    @patch("virtuoso.ui.desktop.api_client.DesktopApiClient.request")
+    def test_get_agent_policy_reads_operations_endpoint(self, mock_request):
+        mock_request.return_value = {"status": "WARN"}
+        self.assertEqual(DesktopApiClient().get_agent_policy(), {"status": "WARN"})
+        mock_request.assert_called_once_with("GET", "/operations/agent-policy")
+
     def test_connection_error_on_unreachable_host(self):
         # Choose a port that is guaranteed not to have a server
         client = DesktopApiClient(base_url="http://127.0.0.1:59999", timeout=0.5)

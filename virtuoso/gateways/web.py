@@ -34,7 +34,11 @@ from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService
-from virtuoso.pilot_operations import run_host_preflight, validate_pilot_configuration
+from virtuoso.pilot_operations import (
+    agent_policy_baseline_check,
+    run_host_preflight,
+    validate_pilot_configuration,
+)
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
@@ -1663,6 +1667,21 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
                 principal, Capability.OPERATIONS_MAINTENANCE
             ),
         )
+
+    @application.get("/operations/agent-policy")
+    def agent_policy_operations():
+        """Agent policy baseline and deployment profile as JSON (ADR 0032, #113)."""
+        _require(
+            coordination, principal, Capability.OBSERVABILITY_READ,
+            resource_type="pilot_operations", resource_id="agent_policy",
+        )
+        check = agent_policy_baseline_check(selected_settings)
+        return {
+            "agent_policy_baseline": check.details["agent_policy_baseline"],
+            "deployment_profile": check.details["deployment_profile"],
+            "status": check.status.value,
+            "summary": check.summary,
+        }
 
     @application.post("/operations/pilot/maintenance", response_class=HTMLResponse)
     def pilot_maintenance(

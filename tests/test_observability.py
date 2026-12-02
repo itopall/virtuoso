@@ -325,6 +325,34 @@ class ObservabilityTests(unittest.TestCase):
         for session in sessions:
             self.assertNotIn(self.BOUND_TOKEN[:7], session["error"])
 
+    def test_web_agent_policy_endpoint_reports_baseline_and_requires_observability(self):
+        import dataclasses
+        from unittest.mock import patch
+
+        from virtuoso.core.authorization import Capability
+
+        for baseline, profile, status in (("pilot", "pilot", "PASS"), ("desktop", "desktop", "WARN")):
+            with self.subTest(baseline=baseline):
+                settings = dataclasses.replace(
+                    self._settings(), agent_policy_baseline=baseline, deployment_profile=profile
+                )
+                app = create_app(settings=settings, service=self.service)
+                payload = self.endpoint(app, "/operations/agent-policy")()
+                self.assertEqual(set(payload), {
+                    "agent_policy_baseline", "deployment_profile", "status", "summary",
+                })
+                self.assertEqual(payload["agent_policy_baseline"], baseline)
+                self.assertEqual(payload["deployment_profile"], profile)
+                self.assertEqual(payload["status"], status)
+
+        app = create_app(settings=self._settings(), service=self.service)
+        with patch.object(
+            self.service, "require_capability", side_effect=PermissionError("denied")
+        ) as require:
+            with self.assertRaises(PermissionError):
+                self.endpoint(app, "/operations/agent-policy")()
+        self.assertEqual(require.call_args.args[1], Capability.OBSERVABILITY_READ)
+
     def test_web_operations_trace_replay_escape_and_telegram_command(self):
         task = self._execute_single("<script>trace</script>")
         app = create_app(settings=self._settings(), service=self.service)

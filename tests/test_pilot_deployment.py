@@ -32,6 +32,7 @@ from virtuoso.core.task_service import CoordinationService
 from virtuoso.pilot_operations import (
     PilotBackupManager,
     PilotOperationError,
+    agent_policy_baseline_check,
     run_host_preflight,
     validate_pilot_configuration,
 )
@@ -192,6 +193,26 @@ class PilotDeploymentTests(unittest.TestCase):
         )
         self.assertEqual(check.status, PilotCheckStatus.FAIL)
         self.assertEqual(check.details["agent_policy_baseline"], "desktop")
+
+    def test_agent_policy_baseline_check_matches_pilot_configuration_report(self):
+        cases = (
+            ("pilot", "pilot", PilotCheckStatus.PASS),
+            ("desktop", "desktop", PilotCheckStatus.WARN),
+            ("desktop", "pilot", PilotCheckStatus.FAIL),
+        )
+        for baseline, profile, expected in cases:
+            with self.subTest(baseline=baseline, profile=profile):
+                settings = self._settings()
+                object.__setattr__(settings, "agent_policy_baseline", baseline)
+                object.__setattr__(settings, "deployment_profile", profile)
+                check = agent_policy_baseline_check(settings)
+                self.assertEqual(check.status, expected)
+                self.assertEqual(
+                    dict(check.details),
+                    {"agent_policy_baseline": baseline, "deployment_profile": profile},
+                )
+                report = validate_pilot_configuration(settings)
+                self.assertIn(check, report.checks)
 
     def test_pilot_remote_provider_absence_is_irrelevant_while_remote_disabled(self):
         report = run_host_preflight(self._settings(), minimum_free_gb=0, hard_fail_free_gb=0)

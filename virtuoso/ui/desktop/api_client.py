@@ -43,16 +43,26 @@ class DesktopApiClient:
         socket_path: Optional[str] = None,
         timeout: float = 10.0,
     ) -> None:
-        self.socket_path = socket_path
         self.timeout = timeout
-        if socket_path:
-            self.base_url = f"unix://{socket_path}"
+        self.configure(base_url, socket_path)
+
+    def configure(self, base_url: str, socket_path: Optional[str] = None) -> None:
+        """Point this client at a new daemon target; a socket path wins over the URL.
+
+        Views share this one client object, so reconnecting in place reaches all of them.
+        """
+        self.socket_path = socket_path or None
+        # The TCP URL is kept even in UDS mode so Settings can show and edit it.
+        self.tcp_base_url = (base_url or "http://127.0.0.1:8000").rstrip("/")
+        self.is_https = False
+        if self.socket_path:
+            self.base_url = f"unix://{self.socket_path}"
             self.is_uds = True
             self.host = "localhost"
             self.port = 80
         else:
             self.is_uds = False
-            self.base_url = base_url.rstrip("/")
+            self.base_url = self.tcp_base_url
             parsed = urllib.parse.urlparse(self.base_url)
             self.host = parsed.hostname or "127.0.0.1"
             self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -126,6 +136,10 @@ class DesktopApiClient:
     def health(self) -> Dict[str, Any]:
         """Check daemon health status."""
         return self.request("GET", "/health")
+
+    def get_agent_policy(self) -> Dict[str, Any]:
+        """Agent policy baseline and deployment profile (ADR 0032)."""
+        return self.request("GET", "/operations/agent-policy")
 
     def list_projects(self) -> List[str]:
         """Fetch list of accessible project slugs."""

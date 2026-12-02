@@ -61,6 +61,51 @@ READ_ONLY_REPORT_MISSING = (
 READ_ONLY_REPORT_EMPTY = "Ajan bu denemede çıktı üretmedi."
 
 
+BOX_EVIDENCE_MISSING = "Kayıt yok"
+_BOX_FIELD_MAX_CHARS = 40
+
+
+def _box_field(value: Any) -> str:
+    return str(value)[:_BOX_FIELD_MAX_CHARS] if value not in (None, "") else "-"
+
+
+def box_evidence_summary(detail: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Latest run's agent-box evidence (#51, #113) as ``(text, tooltip, tone)``.
+
+    ``box_evidence`` is path-free by design; each value is still bounded for
+    display. ``tone`` is ``boxed``, ``unboxed`` or ``missing``.
+    """
+    runs = detail.get("runs")
+    latest: Optional[Dict[str, Any]] = None
+    for run in runs if isinstance(runs, list) else ():
+        if not isinstance(run, dict) or not isinstance(run.get("box_evidence"), dict):
+            continue
+        attempt = run.get("attempt")
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            continue
+        if latest is None or attempt >= latest["attempt"]:
+            latest = run
+    if latest is None:
+        return BOX_EVIDENCE_MISSING, "Bu görevin çalıştırmalarında kutu kanıtı yok.", "missing"
+    evidence = latest["box_evidence"]
+    mode = _box_field(evidence.get("box_mode"))
+    if evidence.get("boxed") is True:
+        parts = ["Kutulu", f"ağ: {_box_field(evidence.get('box_network'))}"]
+        tone = "boxed"
+    else:
+        parts = [f"Kutusuz (mod: {mode})"]
+        tone = "unboxed"
+    parts.append("ayrı HOME" if evidence.get("run_home_isolated") is True else "ortak HOME")
+    tooltip = (
+        f"Deneme {latest['attempt']} · mod: {mode} · runtime: "
+        f"{_box_field(evidence.get('box_runtime'))} · ağ: {_box_field(evidence.get('box_network'))}"
+    )
+    return " · ".join(parts), tooltip, tone
+
+
+_BOX_TONE_COLORS = {"boxed": "#86efac", "unboxed": "#fbbf24", "missing": "#94a3b8"}
+
+
 def read_only_report_display(detail: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     """Drawer content for a task's read-only report as ``(meta, text)``.
 
@@ -553,8 +598,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_agent.setWordWrap(True)
         self.lbl_attempt = QLabel("-", summary_card)
         self.lbl_project = WrapAnywhereLabel("-", summary_card)
+        self.lbl_box = QLabel("-", summary_card)
+        self.lbl_box.setWordWrap(True)
         for row_idx, (caption, value) in enumerate(
-            (("Ajan", self.lbl_agent), ("Deneme", self.lbl_attempt), ("Proje", self.lbl_project))
+            (("Ajan", self.lbl_agent), ("Deneme", self.lbl_attempt), ("Proje", self.lbl_project),
+             ("İzolasyon", self.lbl_box))
         ):
             cap = QLabel(caption, summary_card)
             cap.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -880,6 +928,7 @@ class VirtuosoMainWindow(QMainWindow):
         # View 2: Settings View
         self.settings_view = SettingsView(self.client, self.refresh_interval_ms, self)
         self.settings_view.refresh_interval_changed.connect(self._on_refresh_interval_changed)
+        self.settings_view.reconnect_requested.connect(self._on_reconnect_requested)
         self.main_stack.addWidget(self.settings_view)
 
         # Initial view: Projects view for maximum immediate productivity and test readiness
@@ -1152,6 +1201,47 @@ class VirtuosoMainWindow(QMainWindow):
         if self._fetch_in_progress:
             return
         self._async_fetch_data(silent=True)
+
+    def _connection_target(self) -> str:
+        return str(self.client.socket_path if self.client.is_uds else self.client.base_url)
+
+    def _on_reconnect_requested(self, url: str, socket_path: str) -> None:
+        """Settings: point the shared client at a new daemon target (#113)."""
+        self.client.configure(url, socket_path or None)
+        target = self._connection_target()
+        self.setWindowTitle(f"Virtuoso AI Orchestration Studio V2 — [{target}]")
+        self.status_indicator.setText("○ Bağlanıyor…")
+        self.status_indicator.setToolTip(f"Yeni hedef: {target}")
+        self.status_indicator.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        # The baseline belongs to the daemon behind the target: load it again.
+        self._agent_policy_requested = False
+        self._agent_policy_generation = getattr(self, "_agent_policy_generation", 0) + 1
+        self.settings_view.set_agent_policy(None, "yeni hedef için bekleniyor")
+        self.refresh_all()
+
+    def _async_load_agent_policy(self) -> None:
+        generation = getattr(self, "_agent_policy_generation", 0)
+
+        def stale() -> bool:
+            # Closing, or an answer from the target before a reconnect.
+            return getattr(self, "_is_closing", False) or generation != getattr(
+                self, "_agent_policy_generation", 0
+            )
+
+        def on_error(msg: Any, trace: Any) -> None:
+            if stale():
+                return
+            self.settings_view.set_agent_policy(None, redact_task_text(str(msg)))
+
+        def on_result(res: Any) -> None:
+            if stale():
+                return
+            self.settings_view.set_agent_policy(res if isinstance(res, dict) else None)
+
+        worker = AsyncWorker(self.client.get_agent_policy)
+        worker.signals.result.connect(on_result)
+        worker.signals.error.connect(on_error)
+        self.thread_pool.start(worker)
 
     def refresh_all(self) -> None:
         self.status_bar.showMessage("Veriler güncelleniyor...")
@@ -1490,6 +1580,10 @@ class VirtuosoMainWindow(QMainWindow):
 
         if isinstance(health, dict) and "principal" in health:
             self.lbl_principal.setText(f"👤 {health['principal']}")
+
+        if not getattr(self, "_agent_policy_requested", False):
+            self._agent_policy_requested = True
+            self._async_load_agent_policy()
 
         # Stale response guard
         if gen_id != self._refresh_generation or (self.selected_project is not None and fetch_proj != self.selected_project):
@@ -2023,6 +2117,10 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_reject.setEnabled(is_review_pending)
         self._apply_lifecycle_actions(status_norm, str(project), str(task_id))
         self._apply_read_only_report(detail)
+        box_text, box_tip, box_tone = box_evidence_summary(detail)
+        self.lbl_box.setText(box_text)
+        self.lbl_box.setToolTip(box_tip)
+        self.lbl_box.setStyleSheet(f"color: {_BOX_TONE_COLORS[box_tone]};")
         publish_na = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(

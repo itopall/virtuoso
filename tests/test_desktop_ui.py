@@ -23,12 +23,15 @@ from virtuoso.ui.desktop.dialogs import (
     ReworkDialog,
 )
 from virtuoso.ui.desktop.main_window import (
+    BOX_EVIDENCE_MISSING,
     READ_ONLY_REPORT_DISPLAY_MAX_CHARS,
     READ_ONLY_REPORT_EMPTY,
     READ_ONLY_REPORT_MISSING,
     VirtuosoMainWindow,
+    box_evidence_summary,
     read_only_report_display,
 )
+from virtuoso.ui.desktop.settings_view import SettingsView, connection_target_error
 from virtuoso.ui.desktop.reviews_view import workspace_action_state
 
 
@@ -707,6 +710,129 @@ class TestDesktopUI(unittest.TestCase):
             self.mock_client.revalidate_workspace.assert_not_called()
         finally:
             self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    def test_connection_target_error_validates_url_and_socket(self):
+        self.assertIsNone(connection_target_error("http://127.0.0.1:8000", ""))
+        self.assertIsNone(connection_target_error("https://daemon.local", "  "))
+        # A socket path wins over the URL, even a bad one.
+        self.assertIsNone(connection_target_error("", "/run/user/1000/virtuoso.sock"))
+        self.assertIn("mutlak", connection_target_error("http://x", "virtuoso.sock"))
+        for bad in ("", "127.0.0.1:8000", "ftp://host", "http://", "http://host:99999"):
+            with self.subTest(bad):
+                self.assertIsNotNone(connection_target_error(bad, ""))
+
+    def test_settings_reconnect_emits_only_valid_targets_and_shows_policy(self):
+        view = SettingsView(self.mock_client)
+        try:
+            emitted = []
+            view.reconnect_requested.connect(lambda url, sock: emitted.append((url, sock)))
+            view.server_url_input.setText("ftp://nope")
+            view.socket_path_input.setText("")
+            view.btn_connect.click()
+            self.assertEqual(emitted, [])
+            self.assertIn("http://", view.lbl_ping_result.text())
+
+            view.server_url_input.setText(" http://127.0.0.1:8100 ")
+            view.btn_connect.click()
+            view.socket_path_input.setText("/run/user/1000/virtuoso.sock")
+            view.btn_connect.click()
+            self.assertEqual(emitted, [
+                ("http://127.0.0.1:8100", ""),
+                ("http://127.0.0.1:8100", "/run/user/1000/virtuoso.sock"),
+            ])
+
+            view.set_agent_policy({
+                "agent_policy_baseline": "desktop", "deployment_profile": "desktop",
+                "status": "WARN", "summary": "Desktop install uses the desktop agent policy baseline (ADR 0032).",
+            })
+            self.assertEqual(view.lbl_policy_status.text(), "UYARI")
+            self.assertFalse(view.lbl_policy_status.isHidden())
+            self.assertEqual(view.lbl_policy_baseline.text(), "desktop")
+            self.assertEqual(view.lbl_policy_profile.text(), "desktop")
+            self.assertIn("ADR 0032", view.lbl_policy_summary.text())
+
+            view.set_agent_policy(None, "API error (403): Authorization denied")
+            self.assertTrue(view.lbl_policy_status.isHidden())
+            self.assertEqual(view.lbl_policy_baseline.text(), "–")
+            self.assertIn("403", view.lbl_policy_summary.text())
+        finally:
+            dispose_widget(view)
+            self.app.processEvents()
+
+    def test_window_reconnect_reconfigures_shared_client_and_reloads(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            window._agent_policy_requested = True
+            with patch.object(window, "refresh_all") as refresh:
+                window.settings_view.reconnect_requested.emit("http://127.0.0.1:8100", "/run/user/1000/v.sock")
+            self.mock_client.configure.assert_called_once_with("http://127.0.0.1:8100", "/run/user/1000/v.sock")
+            refresh.assert_called_once_with()
+            self.assertFalse(window._agent_policy_requested)
+            self.assertIn("yeni hedef", window.settings_view.lbl_policy_summary.text())
+
+            self.mock_client.configure.reset_mock()
+            with patch.object(window, "refresh_all"):
+                window.settings_view.reconnect_requested.emit("http://127.0.0.1:8000", "")
+            self.mock_client.configure.assert_called_once_with("http://127.0.0.1:8000", None)
+
+            # A policy answer from before the reconnect is dropped.
+            self.mock_client.get_agent_policy.return_value = {"status": "PASS", "agent_policy_baseline": "pilot"}
+            window._async_load_agent_policy()
+            window._agent_policy_generation += 1
+            self._drain_workers(window)
+            self.assertNotEqual(window.settings_view.lbl_policy_baseline.text(), "pilot")
+            window._async_load_agent_policy()
+            self._drain_workers(window)
+            self.assertEqual(window.settings_view.lbl_policy_baseline.text(), "pilot")
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    def test_box_evidence_summary_uses_latest_run(self):
+        self.assertEqual(box_evidence_summary({})[2], "missing")
+        self.assertEqual(box_evidence_summary({"runs": "x"})[0], BOX_EVIDENCE_MISSING)
+        self.assertEqual(box_evidence_summary({"runs": [{"attempt": 1, "box_evidence": None}]})[2], "missing")
+        boxed = {"box_mode": "required", "boxed": True, "box_runtime": "bwrap",
+                 "box_network": "none", "run_home_isolated": True}
+        unboxed = {"box_mode": "off", "boxed": False, "box_runtime": None,
+                   "box_network": None, "run_home_isolated": False}
+        text, tip, tone = box_evidence_summary({"runs": [
+            {"attempt": 2, "box_evidence": boxed},
+            {"attempt": 1, "box_evidence": unboxed},
+            {"attempt": True, "box_evidence": unboxed},
+        ]})
+        self.assertEqual((text, tone), ("Kutulu · ağ: none · ayrı HOME", "boxed"))
+        self.assertIn("Deneme 2", tip)
+        self.assertIn("bwrap", tip)
+        text, _, tone = box_evidence_summary({"runs": [{"attempt": 3, "box_evidence": unboxed}]})
+        self.assertEqual((text, tone), ("Kutusuz (mod: off) · ortak HOME", "unboxed"))
+        long_mode = dict(unboxed, box_mode="m" * 500)
+        self.assertLess(len(box_evidence_summary({"runs": [{"attempt": 1, "box_evidence": long_mode}]})[0]), 100)
+
+    def test_drawer_shows_box_evidence_badge(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            detail = {
+                "id": "task_box", "project": "inventory-proj", "status": "running", "agent": "codex",
+                "attempt": 1, "created_at": "2026-12-02T10:00:00Z",
+                "runs": [{"attempt": 1, "box_evidence": {
+                    "box_mode": "required", "boxed": True, "box_runtime": "bwrap",
+                    "box_network": "none", "run_home_isolated": True}}],
+            }
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_box", window._task_request_id, "")
+            )
+            self.assertEqual(window.lbl_box.text(), "Kutulu · ağ: none · ayrı HOME")
+            self.assertIn("bwrap", window.lbl_box.toolTip())
+            window._handle_task_detail_loaded(
+                ({**detail, "id": "task_none", "runs": []}, {"content": ""}, "inventory-proj",
+                 "task_none", window._task_request_id, "")
+            )
+            self.assertEqual(window.lbl_box.text(), BOX_EVIDENCE_MISSING)
+        finally:
             dispose_widget(window)
             self.app.processEvents()
 
