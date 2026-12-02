@@ -7,6 +7,14 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 
 
+GOAL_TITLE_MAX_CHARS = 300
+GOAL_DESCRIPTION_MAX_CHARS = 32000
+"""The daemon refuses longer goal titles and descriptions (``PlanService.create_goal``)."""
+
+PLAN_GENERATION_TIMEOUT_SECONDS = 900.0
+"""Plan generation runs the planner (and critic) inside the request."""
+
+
 class DaemonConnectionError(Exception):
     """Raised when the desktop client cannot establish communication with the daemon."""
     pass
@@ -89,8 +97,12 @@ class DesktopApiClient:
         data: Optional[Dict[str, Any]] = None,
         json_body: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
     ) -> Any:
         conn = self._get_connection()
+        if timeout is not None:
+            # Both connection types read ``timeout`` when they connect.
+            conn.timeout = timeout
         req_headers = dict(headers or {})
         query = urllib.parse.urlencode(params) if params else ""
         request_path = f"{path}?{query}" if query else path
@@ -281,6 +293,27 @@ class DesktopApiClient:
             "remote_pr_url": record.get("remote_pr_url"),
         }
 
+    def refresh_pull_request(self, project: str, pr_record_id: str) -> Dict[str, Any]:
+        """Read the remote PR state and CI checks again from the provider (#88 P2-1).
+
+        Only a few status fields of the updated record are returned; the
+        daemon refuses a PR that has not been created on the remote (409).
+        """
+        res = self.request(
+            "POST",
+            f"/remote/{urllib.parse.quote(project, safe='')}/pull-requests/"
+            f"{urllib.parse.quote(pr_record_id, safe='')}/refresh",
+            data={},
+        )
+        record = res if isinstance(res, dict) else {}
+        checks = record.get("checks")
+        return {
+            "pr_record_id": str(record.get("pr_record_id") or pr_record_id),
+            "remote_state": str(record.get("remote_state") or "unknown"),
+            "checks_state": str(record.get("checks_state") or "unknown"),
+            "checks_count": len(checks) if isinstance(checks, list) else 0,
+        }
+
     def accept_task(self, project: str, task_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
         """Canonical review action: accept task with an optional human reason.
 
@@ -388,6 +421,45 @@ class DesktopApiClient:
             "POST",
             f"/tasks/{project}/{task_id}/delegations/{delegation_id}/{decision}",
             data=data,
+        )
+
+    def list_goals(self, project: str) -> Dict[str, Any]:
+        """Bounded goal list of one project (#88 P1-3)."""
+        return self.request("GET", f"/projects/{project}/goals.json")
+
+    def get_goal_summary(self, project: str, goal_id: str) -> Dict[str, Any]:
+        """Bounded, redacted plan lifecycle summary of one goal (#88 P1-3)."""
+        return self.request("GET", f"/goals/{project}/{goal_id}/summary.json")
+
+    def create_goal(self, project: str, title: str, description: str) -> Dict[str, Any]:
+        """Create a goal; no plan or task is made until a plan is generated (#88 P1-3)."""
+        title, description = title.strip(), description.strip()
+        if not title or len(title) > GOAL_TITLE_MAX_CHARS:
+            raise ValueError(f"Hedef başlığı zorunlu ve en fazla {GOAL_TITLE_MAX_CHARS} karakter olmalı.")
+        if not description or len(description) > GOAL_DESCRIPTION_MAX_CHARS:
+            raise ValueError(f"Hedef açıklaması zorunlu ve en fazla {GOAL_DESCRIPTION_MAX_CHARS} karakter olmalı.")
+        return self.request(
+            "POST", "/goals", data={"project": project, "title": title, "description": description}
+        )
+
+    def generate_plan(self, project: str, goal_id: str, planner_name: str) -> Dict[str, Any]:
+        """Run a planner for the goal; the daemon waits for it, so allow it time."""
+        return self.request(
+            "POST",
+            f"/goals/{project}/{goal_id}/plans",
+            data={"planner_name": planner_name},
+            timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
+        )
+
+    def generate_replan(
+        self, project: str, goal_id: str, request_id: str, planner_name: str
+    ) -> Dict[str, Any]:
+        """Run a planner for a replan request; the daemon also compares it with its source."""
+        return self.request(
+            "POST",
+            f"/goals/{project}/{goal_id}/replans/{request_id}/plans",
+            data={"planner_name": planner_name},
+            timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
         )
 
     def get_task_artifacts(self, project: str, task_id: str) -> Dict[str, Any]:
