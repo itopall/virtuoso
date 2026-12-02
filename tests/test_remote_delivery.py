@@ -14,8 +14,9 @@ from virtuoso.core.events import EventDispatcher
 from virtuoso.core.models import PublishRecord, PublishStatus
 from virtuoso.core.planning import Goal, GoalStatus, PlanPublishRecord, PlanPublishStatus
 from virtuoso.core.remote_delivery import (
-    ProviderPullRequestResult, RemotePreflight, RemotePullRequest,
-    RemotePullRequestState, RemotePushResult, redact_remote_url,
+    ProviderPullRequestResult, PullRequestRecord, RemoteCheck, RemotePreflight,
+    RemotePullRequest, RemotePullRequestState, RemotePushResult, checks_from_dicts,
+    redact_remote_url,
 )
 from virtuoso.core.remote_delivery_service import (
     REMOTE_DELIVERY_EVENTS, RemoteDeliveryError, RemoteDeliveryService,
@@ -280,6 +281,44 @@ class RemoteDeliveryTests(unittest.TestCase):
         self.assertEqual(observed.remote_state, RemotePullRequestState.MERGED)
         self.assertFalse(hasattr(PullRequestProvider, "merge_pull_request"))
         self.assertNotIn("merge", inspect.getsource(RemoteDeliveryService.create_pull_request).lower())
+
+    def test_refresh_stores_single_checks_and_round_trips(self):
+        delivery = self.pushed()
+        proposal = self.service.propose_pull_request("demo", delivery.delivery_id, self.operator)
+        ready = self.service.preflight_pull_request("demo", proposal.pr_record_id, self.operator)
+        created = self.service.create_pull_request("demo", ready.pr_record_id, self.operator)
+        self.assertEqual(created.checks, ())
+        checks = (
+            RemoteCheck("unit", "failure", "failure", "CI", "https://github.com/acme/demo/actions/runs/1"),
+            RemoteCheck("lint", "success", "success"),
+        )
+        self.pr.items[0] = replace(self.pr.items[0], checks_state="failure", checks=checks)
+        observed = self.service.refresh_pull_request("demo", created.pr_record_id, self.operator)
+        self.assertEqual(observed.checks, checks)
+        stored = RemoteDeliveryStore(self.project).get_pr(created.pr_record_id)
+        self.assertEqual(stored.checks, checks)
+        self.assertEqual(stored.to_dict()["checks"][1], {
+            "name": "lint", "outcome": "success", "state": "success", "workflow": "", "url": None,
+        })
+        records = self.service.records("demo", self.operator)
+        self.assertEqual(records["pull_requests"][0]["checks"][0]["name"], "unit")
+
+    def test_pr_record_without_checks_loads_and_invalid_checks_fail(self):
+        delivery = self.pushed()
+        proposal = self.service.propose_pull_request("demo", delivery.delivery_id, self.operator)
+        legacy = proposal.to_dict()
+        legacy.pop("checks")
+        self.assertEqual(PullRequestRecord.from_dict(legacy).checks, ())
+        self.assertEqual(checks_from_dicts(None), ())
+        for bad in (
+            "x", [{"name": "a"}], [{"name": "a", "outcome": "weird"}],
+            [{"name": "a", "outcome": "success", "state": "BAD STATE"}],
+            [{"name": "a" * 500, "outcome": "success"}], ["not-a-dict"],
+            [{"name": "a", "outcome": "success", "url": 5}],
+            [{"name": "a", "outcome": "success"}] * 51,
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)[:60]):
+                checks_from_dicts(bad)
 
     def test_pr_crash_reconciliation_binds_exact_existing_pr(self):
         delivery = self.pushed()

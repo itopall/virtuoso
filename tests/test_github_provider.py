@@ -177,6 +177,45 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.pull_requests[0].state, RemotePullRequestState.MERGED)
         self.assertEqual(result.pull_requests[0].checks_state, "success")
 
+    def test_status_keeps_single_checks_with_safe_links(self):
+        checks = [
+            {"__typename": "CheckRun", "name": "unit tests", "workflowName": "CI",
+             "status": "COMPLETED", "conclusion": "FAILURE",
+             "detailsUrl": "https://github.com/acme/demo/actions/runs/1/job/2"},
+            {"__typename": "StatusContext", "context": "deploy/preview", "state": "PENDING",
+             "targetUrl": "https://ci.example.com/build/9"},
+            {"name": "lint\x1b[31m\nbad", "status": "IN_PROGRESS", "conclusion": "",
+             "detailsUrl": "http://github.com/acme/demo/actions/runs/3"},
+            {"name": "", "conclusion": "SUCCESS"},
+            {"name": "odd", "conclusion": "ÇOK GARİP"},
+            "not-a-dict",
+        ]
+        runner = ScriptedRunner({("pr", "view", "7"): ok(json.dumps(pr(checks=checks)))})
+        result = provider(runner).get_pull_request_status("github.com/acme/demo", 7)
+        self.assertTrue(result.success)
+        values = result.pull_requests[0].checks
+        self.assertEqual([item.name for item in values],
+                         ["unit tests", "deploy/preview", "lint [31m bad", "odd"])
+        unit, deploy, lint, odd = values
+        self.assertEqual((unit.outcome, unit.state, unit.workflow), ("failure", "failure", "CI"))
+        self.assertEqual(unit.url, "https://github.com/acme/demo/actions/runs/1/job/2")
+        self.assertEqual((deploy.outcome, deploy.url), ("pending", None))
+        self.assertEqual((lint.outcome, lint.state, lint.url), ("pending", "in_progress", None))
+        self.assertEqual((odd.outcome, odd.state), ("unknown", ""))
+        self.assertEqual(result.pull_requests[0].checks_state, "failure")
+        self.assertEqual(result.pull_requests[0].to_dict()["checks"][0]["name"], "unit tests")
+
+    def test_single_checks_are_bounded(self):
+        from virtuoso.core.remote_delivery import CHECK_LIMIT, CHECK_TEXT_LIMIT
+        many = [{"name": "n" * 500, "conclusion": "SUCCESS"} for _ in range(CHECK_LIMIT + 9)]
+        values = GhCliPullRequestProvider._check_details(many, "github.com")
+        self.assertEqual(len(values), CHECK_LIMIT)
+        self.assertEqual(len(values[0].name), CHECK_TEXT_LIMIT)
+        self.assertEqual(GhCliPullRequestProvider._check_details(None, "github.com"), ())
+        no_host = GhCliPullRequestProvider._check_details(
+            [{"name": "x", "detailsUrl": "https://github.com/a"}], "")
+        self.assertIsNone(no_host[0].url)
+
     def test_status_failure_and_invalid_json(self):
         runner = ScriptedRunner({("pr", "view", "7"): failed("API rate limit exceeded")})
         self.assertEqual(provider(runner).get_pull_request_status("github.com/a/b", 7).reason,

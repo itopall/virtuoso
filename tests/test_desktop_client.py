@@ -261,6 +261,27 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/publish", data={})
 
     @patch.object(DesktopApiClient, "request")
+    def test_refresh_pull_request_returns_only_status_fields(self, mock_request):
+        client = DesktopApiClient()
+        mock_request.return_value = {
+            "pr_record_id": "pr_1", "remote_state": "open", "checks_state": "failure",
+            "checks": [{"name": "unit"}, {"name": "lint"}], "body_summary": "uzun gövde",
+        }
+        res = client.refresh_pull_request("proj 1", "pr_1/x")
+        mock_request.assert_called_with(
+            "POST", "/remote/proj%201/pull-requests/pr_1%2Fx/refresh", data={}
+        )
+        self.assertEqual(res, {
+            "pr_record_id": "pr_1", "remote_state": "open",
+            "checks_state": "failure", "checks_count": 2,
+        })
+        mock_request.return_value = "unexpected"
+        self.assertEqual(client.refresh_pull_request("p", "pr_2"), {
+            "pr_record_id": "pr_2", "remote_state": "unknown",
+            "checks_state": "unknown", "checks_count": 0,
+        })
+
+    @patch.object(DesktopApiClient, "request")
     def test_get_workspace_diff_uses_json_endpoint_without_html_scraping(self, mock_request):
         client = DesktopApiClient("http://127.0.0.1:8000")
         raw_patch = "diff --git a/a.html b/a.html\n+<pre>&amp;raw</pre>\n"
