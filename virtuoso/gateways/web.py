@@ -545,7 +545,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise _forbidden(error) from error
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
-        return _goal_list_view(goals)
+        can_generate = coordination.can(principal, Capability.PLAN_GENERATE, project)
+        return _goal_list_view(
+            goals,
+            can_create=can_generate,
+            planners=coordination.planner_names() if can_generate else (),
+        )
 
     @application.get("/goals/{project}/{goal_id}/summary.json")
     def goal_summary_json(project: str, goal_id: str):
@@ -556,7 +561,12 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise _forbidden(error) from error
         except (KeyError, ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=404, detail="Goal not found") from error
-        return _plan_summary_view(details)
+        can_generate = coordination.can(principal, Capability.PLAN_GENERATE, project)
+        return _plan_summary_view(
+            details,
+            can_generate=can_generate,
+            planners=coordination.planner_names() if can_generate else (),
+        )
 
     @application.get("/goals/{project}/{goal_id}/graph")
     def goal_graph(project: str, goal_id: str, version_id: Optional[str] = None):
@@ -3556,7 +3566,7 @@ def _plan_text(value, limit: int = DELEGATION_TEXT_LIMIT) -> str:
     return text[:limit]
 
 
-def _goal_list_view(goals) -> dict:
+def _goal_list_view(goals, *, can_create: bool = False, planners=()) -> dict:
     """Newest goals first; the objective text stays in the per-goal summary."""
     values = [goal.to_dict() for goal in goals]
     values.sort(
@@ -3575,6 +3585,8 @@ def _goal_list_view(goals) -> dict:
             for item in values[:PLAN_GOAL_LIST_LIMIT]
         ],
         "truncated": len(values) > PLAN_GOAL_LIST_LIMIT,
+        "can_create": can_create,
+        "planners": [str(name)[:128] for name in list(planners)[:PLAN_LIST_LIMIT]],
     }
 
 
@@ -3592,7 +3604,7 @@ def _plan_node_view(node, key_by_id) -> dict:
     }
 
 
-def _plan_summary_view(details) -> dict:
+def _plan_summary_view(details, *, can_generate: bool = False, planners=()) -> dict:
     """Selected, bounded fields of ``get_plan_details``; raw plans and task state stay out."""
     goal = details.get("goal") or {}
     decisions = {
@@ -3651,9 +3663,21 @@ def _plan_summary_view(details) -> dict:
         }
         for item in (details.get("comparisons") or [])[-PLAN_LIST_LIMIT:]
     ]
+    proposals_by_request: dict = {}
+    for item in details.get("proposals") or []:
+        if item.get("replan_request_id") and item.get("status") == "generated":
+            proposals_by_request.setdefault(str(item["replan_request_id"]), []).append(str(item.get("plan_id") or ""))
+    latest_version = max(
+        (item for item in details.get("versions") or []),
+        key=lambda item: int(item.get("version") or 0),
+        default=None,
+    )
+    latest_version_id = str((latest_version or {}).get("version_id") or "")
     replans = [
         {
             "request_id": str(item.get("request_id") or ""),
+            "source_is_current": bool(latest_version_id) and str(item.get("source_plan_version") or "") == latest_version_id,
+            "generated_plan_ids": proposals_by_request.get(str(item.get("request_id") or ""), [])[-PLAN_LIST_LIMIT:],
             "source_plan_version": str(item.get("source_plan_version") or ""),
             "requested_by": str(item.get("requested_by") or "")[:128],
             "reason": _plan_text(item.get("reason")),
@@ -3673,6 +3697,8 @@ def _plan_summary_view(details) -> dict:
         "comparisons": comparisons,
         "replan_requests": replans,
         "issue_count": len(details.get("issues") or []),
+        "can_generate": can_generate,
+        "planners": [str(name)[:128] for name in list(planners)[:PLAN_LIST_LIMIT]],
     }
 
 

@@ -33,7 +33,10 @@ class GoalPlanJsonViewTests(unittest.TestCase):
         app = self._app()
         goals_view = self.endpoint(app, "/projects/{project}/goals.json")
         summary_view = self.endpoint(app, "/goals/{project}/{goal_id}/summary.json")
-        self.assertEqual(goals_view("demo"), {"goals": [], "truncated": False})
+        self.assertEqual(
+            goals_view("demo"),
+            {"goals": [], "truncated": False, "can_create": True, "planners": ["fake"]},
+        )
 
         goal, proposal = self.proposal(
             dag.plan_json([("a", "Design", "design"), ("b", "Build", "build")], [("a", "b")])
@@ -43,6 +46,7 @@ class GoalPlanJsonViewTests(unittest.TestCase):
         self.assertEqual((listed[0]["title"], listed[0]["status"]), ("Build feature", "open"))
 
         summary = summary_view("demo", goal.goal_id)
+        self.assertEqual((summary["can_generate"], summary["planners"]), (True, ["fake"]))
         self.assertEqual(summary["objective"], "Implement the approved DAG safely")
         self.assertEqual(summary["versions"], [])
         pending = summary["proposals"][0]
@@ -70,9 +74,12 @@ class GoalPlanJsonViewTests(unittest.TestCase):
             "demo", goal.goal_id, version.version_id, "scope changed", principal=self.operator
         )
         self.fake.outputs.append(dag.plan_json([("a", "Design", "design"), ("c", "Ship", "ship")], [("a", "c")]))
-        self.service.generate_replan("demo", goal.goal_id, request.request_id, principal=self.operator)
+        replanned = self.service.generate_replan("demo", goal.goal_id, request.request_id, principal=self.operator)
         summary = summary_view("demo", goal.goal_id)
-        self.assertEqual(summary["replan_requests"][0]["reason"], "scope changed")
+        replan = summary["replan_requests"][0]
+        self.assertEqual(replan["reason"], "scope changed")
+        self.assertTrue(replan["source_is_current"])
+        self.assertEqual(replan["generated_plan_ids"], [replanned.plan_id])
         comparison = summary["comparisons"][0]
         self.assertEqual(comparison["from_version"], version.version_id)
         self.assertGreaterEqual(comparison["added_nodes"] + comparison["removed_nodes"], 1)
@@ -80,6 +87,40 @@ class GoalPlanJsonViewTests(unittest.TestCase):
         encoded = json.dumps(summary)
         for raw in ("source_request", "fingerprint", "planner_context", "metadata", "description", "nodes_raw"):
             self.assertNotIn(raw, encoded)
+
+    def test_views_hide_actions_without_plan_generate(self):
+        from virtuoso.core.authorization import Capability
+        app = self._app()
+        goal, _ = self.proposal(dag.plan_json([("a", "Design", "design")]))
+        real_can = self.service.can
+        with patch.object(
+            self.service, "can",
+            side_effect=lambda principal, capability, *rest: capability != Capability.PLAN_GENERATE
+            and real_can(principal, capability, *rest),
+        ):
+            listed = self.endpoint(app, "/projects/{project}/goals.json")("demo")
+            summary = self.endpoint(app, "/goals/{project}/{goal_id}/summary.json")("demo", goal.goal_id)
+        self.assertEqual((listed["can_create"], listed["planners"]), (False, []))
+        self.assertEqual((summary["can_generate"], summary["planners"]), (False, []))
+
+    def test_replan_request_on_an_old_version_is_not_current(self):
+        details = {
+            "goal": {"goal_id": "g"},
+            "versions": [{"version_id": "v1", "version": 1}, {"version_id": "v2", "version": 2}],
+            "proposals": [
+                {"plan_id": "p_ok", "status": "generated", "replan_request_id": "r1"},
+                {"plan_id": "p_bad", "status": "failed", "replan_request_id": "r1"},
+            ],
+            "replan_requests": [
+                {"request_id": "r1", "source_plan_version": "v1"},
+                {"request_id": "r2", "source_plan_version": "v2"},
+            ],
+        }
+        replans = web_module._plan_summary_view(details)["replan_requests"]
+        self.assertEqual([item["source_is_current"] for item in replans], [False, True])
+        # Only usable proposals count as generated for the request.
+        self.assertEqual([item["generated_plan_ids"] for item in replans], [["p_ok"], []])
+        self.assertFalse(web_module._plan_summary_view({"replan_requests": [{"request_id": "r"}]})["replan_requests"][0]["source_is_current"])
 
     def test_views_map_refusals_to_http_status(self):
         app = self._app()
