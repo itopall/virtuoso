@@ -1,0 +1,435 @@
+"""Goals & plans view (#88 P1-3): read-only goal list and plan lifecycle summary.
+
+The daemon sends goal summaries redacted and bounded
+(``GET /goals/{project}/{goal_id}/summary.json``); this view redacts once more,
+shows every agent-written string as plain text, and drops results that arrive
+for a project or goal that is no longer selected.
+"""
+
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt, QThreadPool, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from virtuoso.core.task_redaction import redact_task_text
+
+from .worker import AsyncWorker
+
+GOAL_STATUS_LABELS = {
+    "open": "Açık",
+    "active": "Aktif",
+    "completed": "Tamamlandı",
+    "cancelled": "İptal edildi",
+}
+
+EXECUTION_STATUS_LABELS = {
+    "approved": "Onaylı (aktif değil)",
+    "active": "Aktif",
+    "completed": "Tamamlandı",
+    "blocked": "Engelli",
+    "superseded": "Yerini yenisi aldı",
+    "cancelled": "İptal edildi",
+}
+
+MUTED_STYLE = "color: #8b949e;"
+READ_ONLY_TEXT_STYLE = (
+    "QPlainTextEdit { color: #8b949e; background-color: #0d1117; border: 1px solid #21262d; }"
+)
+
+
+def _plain(value: Any) -> str:
+    """Redact again on the client; the daemon is the first line, not the only one."""
+    return redact_task_text(str(value or "")) or ""
+
+
+def _short_time(value: Any) -> str:
+    """``2026-12-02T10:00:00Z`` → ``2026-12-02 10:00``; anything else as is."""
+    text = str(value or "")
+    return text[:16].replace("T", " ") if text else "-"
+
+
+def _status_label(labels: Dict[str, str], value: Any) -> str:
+    key = str(value or "")
+    return labels.get(key, key or "-")
+
+
+class GoalsView(QWidget):
+    """Read-only list of a project's goals and the selected goal's plan lifecycle."""
+
+    task_selected = Signal(str)
+
+    def __init__(self, client: Any, parent: Optional[QWidget] = None, thread_pool: Optional[QThreadPool] = None) -> None:
+        super().__init__(parent)
+        self.client = client
+        self.thread_pool = thread_pool or QThreadPool.globalInstance()
+        self.project: Optional[str] = None
+        self.selected_goal_id: Optional[str] = None
+        self._list_generation = 0
+        self._summary_generation = 0
+        self._init_ui()
+        self._clear_detail()
+        self._show_no_project()
+
+    # ------------------------------------------------------------------ UI
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        self.lbl_title = QLabel("Hedefler ve planlar", self)
+        self.lbl_title.setTextFormat(Qt.PlainText)
+        self.lbl_title.setStyleSheet("font-weight: 600; font-size: 13px;")
+        header.addWidget(self.lbl_title)
+        self.lbl_project = QLabel("", self)
+        self.lbl_project.setTextFormat(Qt.PlainText)
+        self.lbl_project.setStyleSheet(MUTED_STYLE)
+        header.addWidget(self.lbl_project)
+        header.addStretch()
+        self.btn_refresh = QPushButton("⟳ Yenile", self)
+        self.btn_refresh.setToolTip("Hedef listesini ve seçili hedefi yeniden yükle")
+        self.btn_refresh.clicked.connect(self.refresh)
+        header.addWidget(self.btn_refresh)
+        layout.addLayout(header)
+
+        self.lbl_status = QLabel("", self)
+        self.lbl_status.setTextFormat(Qt.PlainText)
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet(MUTED_STYLE)
+        layout.addWidget(self.lbl_status)
+
+        splitter = QSplitter(Qt.Horizontal, self)
+
+        self.goal_list = QTreeWidget(splitter)
+        self.goal_list.setHeaderLabels(["Hedef", "Durum", "Güncelleme"])
+        self.goal_list.setRootIsDecorated(False)
+        self.goal_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.goal_list.itemSelectionChanged.connect(self._on_goal_selection_changed)
+        self.goal_list.setMinimumWidth(320)
+        self.goal_list.header().setStretchLastSection(False)
+        self.goal_list.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.goal_list.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.goal_list.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+
+        detail = QWidget(splitter)
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(6)
+        self.lbl_goal_header = QLabel("", detail)
+        self.lbl_goal_header.setTextFormat(Qt.PlainText)
+        self.lbl_goal_header.setWordWrap(True)
+        self.lbl_goal_header.setStyleSheet("font-weight: 600;")
+        detail_layout.addWidget(self.lbl_goal_header)
+        self.lbl_goal_meta = QLabel("", detail)
+        self.lbl_goal_meta.setTextFormat(Qt.PlainText)
+        self.lbl_goal_meta.setWordWrap(True)
+        self.lbl_goal_meta.setStyleSheet(MUTED_STYLE)
+        detail_layout.addWidget(self.lbl_goal_meta)
+        self.txt_objective = QPlainTextEdit(detail)
+        self.txt_objective.setReadOnly(True)
+        self.txt_objective.setMaximumHeight(90)
+        self.txt_objective.setStyleSheet(READ_ONLY_TEXT_STYLE)
+        self.txt_objective.setToolTip("Hedef açıklaması (salt okunur)")
+        detail_layout.addWidget(self.txt_objective)
+
+        self.detail_tabs = QTabWidget(detail)
+        self.proposals_table = self._make_table(
+            ["Plan", "Planlayıcı", "Durum", "Karar", "Güven", "Düğüm/Kenar", "Özet"]
+        )
+        self.detail_tabs.addTab(self.proposals_table, "Teklifler")
+        self.versions_tree = QTreeWidget(detail)
+        self.versions_tree.setHeaderLabels(["Sürüm / düğüm", "Durum", "Görev", "Bağımlılıklar"])
+        self.versions_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.versions_tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.versions_tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.versions_tree.itemDoubleClicked.connect(self._on_version_item_activated)
+        self.versions_tree.setToolTip("Bir düğüme çift tıklayarak ilgili göreve git")
+        self.detail_tabs.addTab(self.versions_tree, "Sürümler")
+        self.comparisons_table = self._make_table(
+            ["Karşılaştırma", "Kaynak sürüm → teklif", "Etki", "Düğüm +/-/~", "Kenar +/-", "Yetenek", "Kabul edilmiş düğüm"]
+        )
+        self.detail_tabs.addTab(self.comparisons_table, "Karşılaştırmalar")
+        self.replans_table = self._make_table(["İstek", "Kaynak sürüm", "İsteyen", "Gerekçe", "Tarih"])
+        self.detail_tabs.addTab(self.replans_table, "Revizyon istekleri")
+        detail_layout.addWidget(self.detail_tabs, 1)
+
+        splitter.addWidget(self.goal_list)
+        splitter.addWidget(detail)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        layout.addWidget(splitter, 1)
+
+    def _make_table(self, headers: List[str]) -> QTableWidget:
+        table = QTableWidget(0, len(headers), self)
+        table.setHorizontalHeaderLabels(headers)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True)
+        return table
+
+    # ------------------------------------------------------------ public API
+    def set_project(self, project: Optional[str]) -> None:
+        """Switch to ``project``; a change drops the shown goal and reloads."""
+        project = project or None
+        if project == self.project:
+            return
+        self.project = project
+        self.selected_goal_id = None
+        self._list_generation += 1
+        self._summary_generation += 1
+        self.goal_list.clear()
+        self._clear_detail()
+        if project is None:
+            self._show_no_project()
+            return
+        self.lbl_project.setText(f"Proje: {project}")
+        self.btn_refresh.setEnabled(True)
+        self.refresh()
+
+    def refresh(self) -> None:
+        if not self.project:
+            return
+        project = self.project
+        self._list_generation += 1
+        generation = self._list_generation
+        self.lbl_status.setText("Hedefler yükleniyor…")
+        worker = AsyncWorker(self.client.list_goals, project)
+        worker.signals.result.connect(
+            lambda data, p=project, g=generation: self._on_goals_loaded(p, g, data)
+        )
+        worker.signals.error.connect(
+            lambda msg, _trace, p=project, g=generation: self._on_goals_error(p, g, msg)
+        )
+        self.thread_pool.start(worker)
+
+    # -------------------------------------------------------------- loading
+    def _is_current_list(self, project: str, generation: int) -> bool:
+        return project == self.project and generation == self._list_generation
+
+    def _on_goals_loaded(self, project: str, generation: int, data: Any) -> None:
+        if not self._is_current_list(project, generation):
+            return
+        goals = data.get("goals") if isinstance(data, dict) else None
+        goals = [item for item in goals or [] if isinstance(item, dict) and item.get("goal_id")]
+        keep = self.selected_goal_id
+        self.goal_list.blockSignals(True)
+        self.goal_list.clear()
+        reselect = None
+        for goal in goals:
+            item = QTreeWidgetItem([
+                _plain(goal.get("title")) or str(goal["goal_id"]),
+                _status_label(GOAL_STATUS_LABELS, goal.get("status")),
+                _short_time(goal.get("updated_at")),
+            ])
+            item.setData(0, Qt.UserRole, str(goal["goal_id"]))
+            item.setToolTip(0, f"{item.text(0)}\n{goal['goal_id']}")
+            self.goal_list.addTopLevelItem(item)
+            if goal["goal_id"] == keep:
+                reselect = item
+        self.goal_list.blockSignals(False)
+        if not goals:
+            self.lbl_status.setText("Bu projede görünür hedef yok.")
+        elif isinstance(data, dict) and data.get("truncated"):
+            self.lbl_status.setText(f"En yeni {len(goals)} hedef gösteriliyor.")
+        else:
+            self.lbl_status.setText(f"{len(goals)} hedef.")
+        if reselect is not None:
+            self.goal_list.blockSignals(True)
+            self.goal_list.setCurrentItem(reselect)
+            self.goal_list.blockSignals(False)
+            self._load_summary(project, str(keep))
+        else:
+            self.selected_goal_id = None
+            self._clear_detail()
+
+    def _on_goals_error(self, project: str, generation: int, message: str) -> None:
+        if not self._is_current_list(project, generation):
+            return
+        self.lbl_status.setText(f"Hedefler alınamadı: {_plain(message)}")
+
+    def _on_goal_selection_changed(self) -> None:
+        items = self.goal_list.selectedItems()
+        goal_id = items[0].data(0, Qt.UserRole) if items else None
+        if not goal_id or not self.project:
+            self.selected_goal_id = None
+            self._summary_generation += 1
+            self._clear_detail()
+            return
+        self.selected_goal_id = str(goal_id)
+        self._load_summary(self.project, self.selected_goal_id)
+
+    def _load_summary(self, project: str, goal_id: str) -> None:
+        self._summary_generation += 1
+        generation = self._summary_generation
+        self.lbl_goal_meta.setText("Plan özeti yükleniyor…")
+        worker = AsyncWorker(self.client.get_goal_summary, project, goal_id)
+        worker.signals.result.connect(
+            lambda data, p=project, gid=goal_id, g=generation: self._on_summary_loaded(p, gid, g, data)
+        )
+        worker.signals.error.connect(
+            lambda msg, _trace, p=project, gid=goal_id, g=generation: self._on_summary_error(p, gid, g, msg)
+        )
+        self.thread_pool.start(worker)
+
+    def _is_current_goal(self, project: str, goal_id: str, generation: int) -> bool:
+        return (
+            project == self.project
+            and goal_id == self.selected_goal_id
+            and generation == self._summary_generation
+        )
+
+    def _on_summary_error(self, project: str, goal_id: str, generation: int, message: str) -> None:
+        if not self._is_current_goal(project, goal_id, generation):
+            return
+        self._clear_detail()
+        self.lbl_goal_meta.setText(f"Plan özeti alınamadı: {_plain(message)}")
+
+    def _on_summary_loaded(self, project: str, goal_id: str, generation: int, data: Any) -> None:
+        if not self._is_current_goal(project, goal_id, generation):
+            return
+        if not isinstance(data, dict):
+            self._on_summary_error(project, goal_id, generation, "Beklenmeyen yanıt biçimi")
+            return
+        self.lbl_goal_header.setText(_plain(data.get("title")) or goal_id)
+        meta = [
+            f"Durum: {_status_label(GOAL_STATUS_LABELS, data.get('status'))}",
+            f"Revizyon: {int(data.get('revision') or 1)}",
+            f"Kimlik: {goal_id}",
+        ]
+        if data.get("issue_count"):
+            meta.append(f"Okunamayan kayıt: {int(data['issue_count'])}")
+        self.lbl_goal_meta.setText(" · ".join(meta))
+        self.txt_objective.setPlainText(_plain(data.get("objective")))
+        self._fill_proposals(data.get("proposals") or [])
+        self._fill_versions(data.get("versions") or [])
+        self._fill_comparisons(data.get("comparisons") or [])
+        self._fill_replans(data.get("replan_requests") or [])
+
+    # -------------------------------------------------------------- filling
+    @staticmethod
+    def _fill_rows(table: QTableWidget, rows: List[List[str]]) -> None:
+        table.setRowCount(0)
+        for values in rows:
+            row = table.rowCount()
+            table.insertRow(row)
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                table.setItem(row, column, cell)
+
+    def _fill_proposals(self, proposals: List[Dict[str, Any]]) -> None:
+        rows = []
+        for item in reversed(proposals):
+            summary = _plain(item.get("summary"))
+            if item.get("failure_reason"):
+                summary = f"{summary} (hata: {_plain(item['failure_reason'])})".strip()
+            if item.get("warnings"):
+                summary = f"{summary} · uyarılar: {', '.join(_plain(w) for w in item['warnings'])}"
+            rows.append([
+                str(item.get("plan_id") or ""),
+                _plain(item.get("planner")),
+                str(item.get("status") or "-"),
+                str(item.get("decision") or "karar yok"),
+                f"%{float(item.get('confidence') or 0.0) * 100:.0f}",
+                f"{int(item.get('node_count') or 0)} / {int(item.get('edge_count') or 0)}",
+                summary,
+            ])
+        self._fill_rows(self.proposals_table, rows)
+
+    def _fill_versions(self, versions: List[Dict[str, Any]]) -> None:
+        self.versions_tree.clear()
+        for version in reversed(versions):
+            status = _status_label(EXECUTION_STATUS_LABELS, version.get("execution_status"))
+            if version.get("policy_stale"):
+                status += " · politika değişti"
+            if version.get("failure_reason"):
+                status += f" · {_plain(version['failure_reason'])}"
+            top = QTreeWidgetItem([
+                f"v{int(version.get('version') or 0)} — {_plain(version.get('summary')) or version.get('version_id')}",
+                status,
+                "",
+                f"{int(version.get('node_count') or 0)} düğüm",
+            ])
+            top.setToolTip(0, str(version.get("version_id") or ""))
+            for node in version.get("nodes") or []:
+                task_id = str(node.get("task_id") or "")
+                child = QTreeWidgetItem([
+                    _plain(node.get("title")) or str(node.get("node_key") or ""),
+                    str(node.get("derived_status") or "-"),
+                    task_id or "-",
+                    ", ".join(_plain(dep) for dep in node.get("depends_on") or []) or "kök",
+                ])
+                if task_id:
+                    child.setData(0, Qt.UserRole, task_id)
+                top.addChild(child)
+            if int(version.get("node_count") or 0) > len(version.get("nodes") or []):
+                note = QTreeWidgetItem(["… diğer düğümler gösterilmiyor", "", "", ""])
+                note.setForeground(0, self.palette().placeholderText())
+                top.addChild(note)
+            self.versions_tree.addTopLevelItem(top)
+        if self.versions_tree.topLevelItemCount():
+            self.versions_tree.topLevelItem(0).setExpanded(True)
+
+    def _fill_comparisons(self, comparisons: List[Dict[str, Any]]) -> None:
+        rows = [
+            [
+                str(item.get("comparison_id") or ""),
+                f"{item.get('from_version') or '-'} → {item.get('to_proposal_id') or '-'}",
+                str(item.get("impact") or "none"),
+                f"+{int(item.get('added_nodes') or 0)} / -{int(item.get('removed_nodes') or 0)} / ~{int(item.get('modified_nodes') or 0)}",
+                f"+{int(item.get('added_edges') or 0)} / -{int(item.get('removed_edges') or 0)}",
+                str(int(item.get("capability_changes") or 0)),
+                str(int(item.get("accepted_node_changes") or 0)),
+            ]
+            for item in reversed(comparisons)
+        ]
+        self._fill_rows(self.comparisons_table, rows)
+
+    def _fill_replans(self, replans: List[Dict[str, Any]]) -> None:
+        rows = [
+            [
+                str(item.get("request_id") or ""),
+                str(item.get("source_plan_version") or ""),
+                _plain(item.get("requested_by")),
+                _plain(item.get("reason")),
+                str(item.get("created_at") or "-"),
+            ]
+            for item in reversed(replans)
+        ]
+        self._fill_rows(self.replans_table, rows)
+
+    def _on_version_item_activated(self, item: QTreeWidgetItem, _column: int) -> None:
+        task_id = item.data(0, Qt.UserRole)
+        if task_id:
+            self.task_selected.emit(str(task_id))
+
+    # --------------------------------------------------------------- states
+    def _clear_detail(self) -> None:
+        self.lbl_goal_header.setText("Bir hedef seçin.")
+        self.lbl_goal_meta.setText("")
+        self.txt_objective.setPlainText("")
+        for table in (self.proposals_table, self.comparisons_table, self.replans_table):
+            table.setRowCount(0)
+        self.versions_tree.clear()
+
+    def _show_no_project(self) -> None:
+        self.lbl_project.setText("Proje seçilmedi")
+        self.lbl_status.setText("Hedefleri görmek için üst çubuktan bir proje seçin.")
+        self.btn_refresh.setEnabled(False)

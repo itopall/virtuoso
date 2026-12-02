@@ -536,6 +536,28 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (ValueError, FileNotFoundError) as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
+    @application.get("/projects/{project}/goals.json")
+    def project_goals_json(project: str):
+        """Bounded goal list for API clients (#88 P1-3)."""
+        try:
+            goals = coordination.list_goals(project, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        return _goal_list_view(goals)
+
+    @application.get("/goals/{project}/{goal_id}/summary.json")
+    def goal_summary_json(project: str, goal_id: str):
+        """Bounded, redacted plan lifecycle summary for API clients (#88 P1-3)."""
+        try:
+            details = coordination.get_plan_details(project, goal_id, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail="Goal not found") from error
+        return _plan_summary_view(details)
+
     @application.get("/goals/{project}/{goal_id}/graph")
     def goal_graph(project: str, goal_id: str, version_id: Optional[str] = None):
         try:
@@ -3520,6 +3542,138 @@ def _artifact_list_view(details, *, can_decide: bool) -> dict:
             },
         })
     return {"artifacts": items, "can_decide": can_decide}
+
+
+# Goal / plan JSON views (#88 P1-3): agent-written text is redacted, then bounded.
+PLAN_OBJECTIVE_LIMIT = 2000
+PLAN_GOAL_LIST_LIMIT = 100
+PLAN_LIST_LIMIT = 20
+PLAN_NODE_LIMIT = 100
+
+
+def _plan_text(value, limit: int = DELEGATION_TEXT_LIMIT) -> str:
+    text = redact_task_text(str(value or "")) or ""
+    return text[:limit]
+
+
+def _goal_list_view(goals) -> dict:
+    """Newest goals first; the objective text stays in the per-goal summary."""
+    values = [goal.to_dict() for goal in goals]
+    values.sort(
+        key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""), str(item.get("goal_id") or "")),
+        reverse=True,
+    )
+    return {
+        "goals": [
+            {
+                "goal_id": str(item.get("goal_id") or ""),
+                "title": _plan_text(item.get("title")),
+                "status": str(item.get("status") or ""),
+                "created_at": item.get("created_at"),
+                "updated_at": item.get("updated_at") or item.get("created_at"),
+            }
+            for item in values[:PLAN_GOAL_LIST_LIMIT]
+        ],
+        "truncated": len(values) > PLAN_GOAL_LIST_LIMIT,
+    }
+
+
+def _plan_node_view(node, key_by_id) -> dict:
+    return {
+        "node_key": str(node.get("node_key") or "")[:128],
+        "title": _plan_text(node.get("title") or node.get("node_key")),
+        "derived_status": str(node.get("derived_status") or ""),
+        "task_id": str(node.get("task_id") or "") or None,
+        "depends_on": [
+            str(key_by_id.get(item, item))[:128]
+            for item in (node.get("depends_on") or [])[:PLAN_NODE_LIMIT]
+        ],
+        "requested_agent": str(node.get("requested_agent") or "auto")[:128],
+    }
+
+
+def _plan_summary_view(details) -> dict:
+    """Selected, bounded fields of ``get_plan_details``; raw plans and task state stay out."""
+    goal = details.get("goal") or {}
+    decisions = {
+        str(item.get("plan_id")): str(item.get("status") or "")
+        for item in details.get("decisions") or []
+    }
+    proposals = []
+    for item in (details.get("proposals") or [])[-PLAN_LIST_LIMIT:]:
+        plan_id = str(item.get("plan_id") or "")
+        proposals.append({
+            "plan_id": plan_id,
+            "planner": str(item.get("planner") or "")[:128],
+            "status": str(item.get("status") or ""),
+            "decision": decisions.get(plan_id),
+            "summary": _plan_text(item.get("summary")),
+            "confidence": float(item.get("confidence") or 0.0),
+            "created_at": item.get("created_at"),
+            "node_count": len(item.get("nodes") or []),
+            "edge_count": len(item.get("edges") or []),
+            "warnings": [str(value)[:128] for value in (item.get("quality_warnings") or [])[:PLAN_LIST_LIMIT]],
+            "failure_reason": _plan_text(item.get("failure_reason")) or None,
+            "replan_request_id": item.get("replan_request_id"),
+        })
+    versions = []
+    for item in (details.get("versions") or [])[-PLAN_LIST_LIMIT:]:
+        execution = item.get("execution") or {}
+        nodes = item.get("nodes") or []
+        key_by_id = {node.get("node_id"): node.get("node_key") for node in nodes}
+        versions.append({
+            "version_id": str(item.get("version_id") or ""),
+            "version": int(item.get("version") or 0),
+            "source_plan_id": str(item.get("source_plan_id") or ""),
+            "decision": str(item.get("decision") or ""),
+            "decided_by": str(item.get("decided_by") or "")[:128],
+            "approved_at": item.get("approved_at"),
+            "summary": _plan_text(item.get("summary")),
+            "execution_status": str(execution.get("status") or ""),
+            "failure_reason": _plan_text(execution.get("failure_reason")) or None,
+            "policy_stale": bool(item.get("policy_stale")),
+            "node_count": len(nodes),
+            "nodes": [_plan_node_view(node, key_by_id) for node in nodes[:PLAN_NODE_LIMIT]],
+        })
+    comparisons = [
+        {
+            "comparison_id": str(item.get("comparison_id") or ""),
+            "from_version": str(item.get("from_version") or ""),
+            "to_proposal_id": str(item.get("to_proposal_id") or ""),
+            "impact": str(item.get("impact") or "none"),
+            "added_nodes": len(item.get("added_nodes") or []),
+            "removed_nodes": len(item.get("removed_nodes") or []),
+            "modified_nodes": len(item.get("modified_nodes") or []),
+            "added_edges": len(item.get("added_edges") or []),
+            "removed_edges": len(item.get("removed_edges") or []),
+            "capability_changes": len(item.get("capability_changes") or []),
+            "accepted_node_changes": len(item.get("accepted_node_changes") or []),
+        }
+        for item in (details.get("comparisons") or [])[-PLAN_LIST_LIMIT:]
+    ]
+    replans = [
+        {
+            "request_id": str(item.get("request_id") or ""),
+            "source_plan_version": str(item.get("source_plan_version") or ""),
+            "requested_by": str(item.get("requested_by") or "")[:128],
+            "reason": _plan_text(item.get("reason")),
+            "created_at": item.get("created_at"),
+        }
+        for item in (details.get("replan_requests") or [])[-PLAN_LIST_LIMIT:]
+    ]
+    return {
+        "goal_id": str(goal.get("goal_id") or details.get("goal_id") or ""),
+        "project": str(goal.get("project") or details.get("project") or ""),
+        "title": _plan_text(goal.get("title") or details.get("title")),
+        "objective": _plan_text(details.get("objective") or goal.get("description"), PLAN_OBJECTIVE_LIMIT),
+        "status": str(details.get("derived_status") or goal.get("status") or ""),
+        "revision": int(details.get("revision") or goal.get("revision") or 1),
+        "proposals": proposals,
+        "versions": versions,
+        "comparisons": comparisons,
+        "replan_requests": replans,
+        "issue_count": len(details.get("issues") or []),
+    }
 
 
 def _delegation_page(project,task_id,details,permissions):
