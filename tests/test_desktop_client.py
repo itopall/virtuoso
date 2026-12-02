@@ -108,6 +108,15 @@ class TestDesktopApiClient(unittest.TestCase):
             self.assertEqual(method("proj1", "task-1"), {"id": "task-1"})
             mock_request.assert_called_with("POST", f"/tasks/proj1/task-1/{path}", data={})
 
+        # workspace review actions: snapshot / revalidate
+        for method, path in (
+            (client.snapshot_workspace, "snapshot"),
+            (client.revalidate_workspace, "revalidate"),
+        ):
+            mock_request.return_value = {"status": "ok"}
+            self.assertEqual(method("proj1", "ws-1"), {"status": "ok"})
+            mock_request.assert_called_with("POST", f"/workspaces/proj1/ws-1/{path}", data={})
+
         # approve_plan
         mock_request.return_value = {"status": "approved"}
         res = client.approve_plan("proj1", "goal-1", "plan-1")
