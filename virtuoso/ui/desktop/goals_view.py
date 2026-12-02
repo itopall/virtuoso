@@ -1,9 +1,10 @@
-"""Goals & plans view (#88 P1-3): read-only goal list and plan lifecycle summary.
+"""Goals & plans view (#88 P1-3): goal list, plan lifecycle summary, goal and plan creation.
 
 The daemon sends goal summaries redacted and bounded
 (``GET /goals/{project}/{goal_id}/summary.json``); this view redacts once more,
 shows every agent-written string as plain text, and drops results that arrive
-for a project or goal that is no longer selected.
+for a project or goal that is no longer selected. Actions are offered only
+where the daemon's permission flags allow them; the daemon still decides.
 """
 
 from typing import Any, Dict, List, Optional
@@ -11,9 +12,11 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -28,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from virtuoso.core.task_redaction import redact_task_text
 
+from .dialogs import CreateGoalDialog, GeneratePlanDialog
 from .worker import AsyncWorker
 
 GOAL_STATUS_LABELS = {
@@ -81,6 +85,9 @@ class GoalsView(QWidget):
         self.selected_goal_id: Optional[str] = None
         self._list_generation = 0
         self._summary_generation = 0
+        self._can_create = False
+        self._summary: Dict[str, Any] = {}
+        self._busy = False
         self._init_ui()
         self._clear_detail()
         self._show_no_project()
@@ -101,6 +108,9 @@ class GoalsView(QWidget):
         self.lbl_project.setStyleSheet(MUTED_STYLE)
         header.addWidget(self.lbl_project)
         header.addStretch()
+        self.btn_new_goal = QPushButton("＋ Yeni Hedef", self)
+        self.btn_new_goal.clicked.connect(self._create_goal)
+        header.addWidget(self.btn_new_goal)
         self.btn_refresh = QPushButton("⟳ Yenile", self)
         self.btn_refresh.setToolTip("Hedef listesini ve seçili hedefi yeniden yükle")
         self.btn_refresh.clicked.connect(self.refresh)
@@ -146,6 +156,15 @@ class GoalsView(QWidget):
         self.txt_objective.setStyleSheet(READ_ONLY_TEXT_STYLE)
         self.txt_objective.setToolTip("Hedef açıklaması (salt okunur)")
         detail_layout.addWidget(self.txt_objective)
+        actions = QHBoxLayout()
+        self.btn_generate_plan = QPushButton("Plan Üret", detail)
+        self.btn_generate_plan.clicked.connect(self._generate_plan)
+        actions.addWidget(self.btn_generate_plan)
+        self.btn_generate_replan = QPushButton("Seçili Revizyon İçin Plan Üret", detail)
+        self.btn_generate_replan.clicked.connect(self._generate_replan)
+        actions.addWidget(self.btn_generate_replan)
+        actions.addStretch()
+        detail_layout.addLayout(actions)
 
         self.detail_tabs = QTabWidget(detail)
         self.proposals_table = self._make_table(
@@ -164,7 +183,9 @@ class GoalsView(QWidget):
             ["Karşılaştırma", "Kaynak sürüm → teklif", "Etki", "Düğüm +/-/~", "Kenar +/-", "Yetenek", "Kabul edilmiş düğüm"]
         )
         self.detail_tabs.addTab(self.comparisons_table, "Karşılaştırmalar")
-        self.replans_table = self._make_table(["İstek", "Kaynak sürüm", "İsteyen", "Gerekçe", "Tarih"])
+        self.replans_table = self._make_table(["İstek", "Kaynak sürüm", "İsteyen", "Gerekçe", "Tarih", "Üretilen teklif"])
+        self.replans_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.replans_table.itemSelectionChanged.connect(self._sync_actions)
         self.detail_tabs.addTab(self.replans_table, "Revizyon istekleri")
         detail_layout.addWidget(self.detail_tabs, 1)
 
@@ -228,6 +249,7 @@ class GoalsView(QWidget):
             return
         goals = data.get("goals") if isinstance(data, dict) else None
         goals = [item for item in goals or [] if isinstance(item, dict) and item.get("goal_id")]
+        self._can_create = bool(isinstance(data, dict) and data.get("can_create"))
         keep = self.selected_goal_id
         self.goal_list.blockSignals(True)
         self.goal_list.clear()
@@ -258,6 +280,7 @@ class GoalsView(QWidget):
         else:
             self.selected_goal_id = None
             self._clear_detail()
+        self._sync_actions()
 
     def _on_goals_error(self, project: str, generation: int, message: str) -> None:
         if not self._is_current_list(project, generation):
@@ -307,6 +330,7 @@ class GoalsView(QWidget):
         if not isinstance(data, dict):
             self._on_summary_error(project, goal_id, generation, "Beklenmeyen yanıt biçimi")
             return
+        self._summary = data
         self.lbl_goal_header.setText(_plain(data.get("title")) or goal_id)
         meta = [
             f"Durum: {_status_label(GOAL_STATUS_LABELS, data.get('status'))}",
@@ -321,6 +345,7 @@ class GoalsView(QWidget):
         self._fill_versions(data.get("versions") or [])
         self._fill_comparisons(data.get("comparisons") or [])
         self._fill_replans(data.get("replan_requests") or [])
+        self._sync_actions()
 
     # -------------------------------------------------------------- filling
     @staticmethod
@@ -406,10 +431,12 @@ class GoalsView(QWidget):
         rows = [
             [
                 str(item.get("request_id") or ""),
-                str(item.get("source_plan_version") or ""),
+                str(item.get("source_plan_version") or "")
+                + ("" if item.get("source_is_current") else " (güncel değil)"),
                 _plain(item.get("requested_by")),
                 _plain(item.get("reason")),
                 str(item.get("created_at") or "-"),
+                ", ".join(str(plan) for plan in item.get("generated_plan_ids") or []) or "yok",
             ]
             for item in reversed(replans)
         ]
@@ -422,14 +449,153 @@ class GoalsView(QWidget):
 
     # --------------------------------------------------------------- states
     def _clear_detail(self) -> None:
+        self._summary = {}
         self.lbl_goal_header.setText("Bir hedef seçin.")
         self.lbl_goal_meta.setText("")
         self.txt_objective.setPlainText("")
         for table in (self.proposals_table, self.comparisons_table, self.replans_table):
             table.setRowCount(0)
         self.versions_tree.clear()
+        self._sync_actions()
 
     def _show_no_project(self) -> None:
         self.lbl_project.setText("Proje seçilmedi")
         self.lbl_status.setText("Hedefleri görmek için üst çubuktan bir proje seçin.")
         self.btn_refresh.setEnabled(False)
+        self._can_create = False
+        self._sync_actions()
+
+    # -------------------------------------------------------------- actions
+    def _selected_replan(self) -> Optional[Dict[str, Any]]:
+        row = self.replans_table.currentRow()
+        if row < 0 or not self.replans_table.selectedItems():
+            return None
+        cell = self.replans_table.item(row, 0)
+        request_id = cell.text() if cell else ""
+        for item in self._summary.get("replan_requests") or []:
+            if str(item.get("request_id") or "") == request_id:
+                return item
+        return None
+
+    def _sync_actions(self) -> None:
+        """Offer only what the daemon's flags allow; the daemon still decides."""
+        busy = " (başka bir işlem sürüyor)" if self._busy else ""
+        can_create = bool(self.project) and self._can_create and not self._busy
+        self.btn_new_goal.setEnabled(can_create)
+        self.btn_new_goal.setToolTip(
+            "Bu projede yeni hedef oluştur" if can_create
+            else "Hedef oluşturma yetkiniz yok veya proje seçilmedi" + busy
+        )
+        shown = bool(self._summary) and self._summary.get("goal_id") == self.selected_goal_id
+        planners = list(self._summary.get("planners") or []) if shown else []
+        can_generate = shown and bool(self._summary.get("can_generate")) and bool(planners) and not self._busy
+        self.btn_generate_plan.setEnabled(can_generate)
+        self.btn_generate_plan.setToolTip(
+            "Seçili hedef için planlayıcıyla yeni plan teklifi üret" if can_generate
+            else "Plan üretme yetkiniz yok, etkin planlayıcı yok veya hedef seçilmedi" + busy
+        )
+        request = self._selected_replan() if shown else None
+        can_replan = can_generate and bool(request and request.get("source_is_current"))
+        self.btn_generate_replan.setEnabled(can_replan)
+        self.btn_generate_replan.setToolTip(
+            "Seçili revizyon isteği için plan teklifi üret" if can_replan
+            else "Revizyon istekleri sekmesinde, kaynağı güncel sürüm olan bir istek seçin" + busy
+        )
+
+    def _show_action_error(self, title: str, message: str) -> None:
+        QMessageBox.critical(self, title, f"İşlem başarısız:\n{_plain(message)}")
+
+    def _run_action(self, label: str, fn, on_done, error_title: str) -> None:
+        self._busy = True
+        self._sync_actions()
+        self.lbl_status.setText(label)
+        worker = AsyncWorker(fn)
+
+        def finish():
+            self._busy = False
+            self._sync_actions()
+
+        def done(result):
+            finish()
+            on_done(result)
+
+        def failed(message, _trace):
+            finish()
+            self.lbl_status.setText("")
+            self._show_action_error(error_title, message)
+
+        worker.signals.result.connect(done)
+        worker.signals.error.connect(failed)
+        self.thread_pool.start(worker)
+
+    def _create_goal(self) -> None:
+        project = self.project
+        if not project or not self._can_create or self._busy:
+            return
+        dialog = CreateGoalDialog(project, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        title, description = dialog.get_values()
+
+        def created(result):
+            if project != self.project:
+                return
+            goal_id = result.get("goal_id") if isinstance(result, dict) else None
+            if goal_id:
+                self.selected_goal_id = str(goal_id)
+            self.refresh()
+
+        self._run_action(
+            "Hedef oluşturuluyor…",
+            lambda: self.client.create_goal(project, title, description),
+            created,
+            "Hedef Oluşturulamadı",
+        )
+
+    def _generate_plan(self) -> None:
+        self._start_generation(replan=False)
+
+    def _generate_replan(self) -> None:
+        self._start_generation(replan=True)
+
+    def _start_generation(self, *, replan: bool) -> None:
+        project, goal_id, summary = self.project, self.selected_goal_id, self._summary
+        if not (project and goal_id and summary.get("goal_id") == goal_id) or self._busy:
+            return
+        request = self._selected_replan() if replan else None
+        if not (summary.get("can_generate") and summary.get("planners")):
+            return
+        if replan and not (request and request.get("source_is_current")):
+            return
+        context = f"Hedef: {_plain(summary.get('title')) or goal_id}"
+        if request:
+            context += f"\nRevizyon isteği: {request.get('request_id')}\nGerekçe: {_plain(request.get('reason'))}"
+        dialog = GeneratePlanDialog(context, summary.get("planners") or [], self, replan=replan)
+        if dialog.exec() != QDialog.Accepted or not dialog.get_planner():
+            return
+        planner = dialog.get_planner()
+        if request:
+            request_id = str(request.get("request_id"))
+            call = lambda: self.client.generate_replan(project, goal_id, request_id, planner)  # noqa: E731
+        else:
+            call = lambda: self.client.generate_plan(project, goal_id, planner)  # noqa: E731
+
+        def generated(result):
+            if project != self.project:
+                return
+            status = result.get("status") if isinstance(result, dict) else None
+            if status == "failed":
+                self.lbl_status.setText(
+                    f"Planlayıcı geçerli bir plan üretemedi: {_plain(result.get('failure_reason')) or '-'}"
+                )
+            else:
+                self.lbl_status.setText("Plan teklifi üretildi; onay için Teklifler sekmesine bakın.")
+            if goal_id == self.selected_goal_id:
+                self._load_summary(project, goal_id)
+
+        self._run_action(
+            "Plan üretiliyor… (planlayıcı çalışıyor, birkaç dakika sürebilir)",
+            call,
+            generated,
+            "Plan Üretilemedi",
+        )

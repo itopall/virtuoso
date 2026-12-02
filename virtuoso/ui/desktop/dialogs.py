@@ -2,6 +2,7 @@
 
 import html
 from typing import Optional
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,7 +22,13 @@ from PySide6.QtWidgets import (
 
 from virtuoso.agents.capabilities import AgentTaskCapability
 
-from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
+from .api_client import (
+    GOAL_DESCRIPTION_MAX_CHARS,
+    GOAL_TITLE_MAX_CHARS,
+    ApiError,
+    DaemonConnectionError,
+    DesktopApiClient,
+)
 
 
 class ReworkDialog(QDialog):
@@ -947,3 +954,98 @@ class CreateTaskDialog(QDialog):
             self.submit_btn.setEnabled(True)
             self.submit_btn.setText("Görevi Başlat (Submit)")
 
+
+
+class CreateGoalDialog(QDialog):
+    """Create a goal for a project (#88 P1-3).
+
+    A goal holds no plan or task yet: a planner has to generate a proposal,
+    which then still needs a decision and activation.
+    """
+
+    def __init__(self, project: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Yeni Hedef - {project}")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"Proje: {project}\n\nHedef, plan üretilene kadar görev oluşturmaz. "
+            "Başlık ve açıklama planlayıcıya aynen iletilir; kimlik bilgisi yazmayın.",
+            self,
+        )
+        info.setTextFormat(Qt.PlainText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        form = QFormLayout()
+        self.title_edit = QLineEdit(self)
+        self.title_edit.setMaxLength(GOAL_TITLE_MAX_CHARS)
+        self.title_edit.setPlaceholderText(f"Kısa başlık (en fazla {GOAL_TITLE_MAX_CHARS} karakter)")
+        form.addRow("Başlık:", self.title_edit)
+        self.description_edit = QPlainTextEdit(self)
+        self.description_edit.setPlaceholderText(
+            f"Ne yapılmalı, kabul ölçütleri ve sınırlar (en fazla {GOAL_DESCRIPTION_MAX_CHARS} karakter)"
+        )
+        form.addRow("Açıklama:", self.description_edit)
+        layout.addLayout(form)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Hedefi Oluştur")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _validate_and_accept(self) -> None:
+        title, description = self.get_values()
+        if not title or not description:
+            QMessageBox.warning(self, "Eksik Bilgi", "Hedef için başlık ve açıklama zorunludur.")
+            return
+        if len(description) > GOAL_DESCRIPTION_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Açıklama Çok Uzun",
+                f"Açıklama en fazla {GOAL_DESCRIPTION_MAX_CHARS} karakter olabilir (şu an {len(description)}).",
+            )
+            return
+        self.accept()
+
+    def get_values(self) -> tuple:
+        return self.title_edit.text().strip(), self.description_edit.toPlainText().strip()
+
+
+class GeneratePlanDialog(QDialog):
+    """Pick a planner for a plan or replan proposal (#88 P1-3).
+
+    The result is advisory: it creates no task and still needs a decision.
+    ``context`` is plain text naming the goal (and the replan reason).
+    """
+
+    def __init__(self, context: str, planners, parent=None, *, replan: bool = False) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Revizyon Planı Üret" if replan else "Plan Üret")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"{context}\n\nPlanlayıcı ajan çalıştırılır ve birkaç dakika sürebilir. "
+            "Sonuç yalnızca bir tekliftir: görev oluşturmaz, onay ve aktivasyon ayrıca gerekir."
+            + ("\nDaemon yeni teklifi kaynak sürümle karşılaştırır." if replan else ""),
+            self,
+        )
+        info.setTextFormat(Qt.PlainText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        form = QFormLayout()
+        self.planner_combo = QComboBox(self)
+        for name in planners:
+            self.planner_combo.addItem(str(name), str(name))
+        form.addRow("Planlayıcı:", self.planner_combo)
+        layout.addLayout(form)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Planı Üret")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.button(QDialogButtonBox.Ok).setEnabled(self.planner_combo.count() > 0)
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def get_planner(self) -> str:
+        return str(self.planner_combo.currentData() or "")

@@ -3,7 +3,7 @@
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -12,10 +12,11 @@ import env_guards  # noqa: E402
 env_guards.require_pyside6_module()
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox  # noqa: E402
 
 from qt_cleanup import dispose_widget, drain_workers  # noqa: E402
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient  # noqa: E402
+from virtuoso.ui.desktop.dialogs import CreateGoalDialog, GeneratePlanDialog  # noqa: E402
 from virtuoso.ui.desktop.goals_view import GoalsView  # noqa: E402
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow  # noqa: E402
 
@@ -31,6 +32,8 @@ def summary(goal_id="goal_1", **overrides):
         "status": "active",
         "revision": 2,
         "issue_count": 1,
+        "can_generate": True,
+        "planners": ["fake", "other"],
         "proposals": [
             {"plan_id": "plan_old", "planner": "fake", "status": "generated", "decision": "approved",
              "summary": "Old plan", "confidence": 0.5, "node_count": 2, "edge_count": 1,
@@ -54,7 +57,11 @@ def summary(goal_id="goal_1", **overrides):
         ],
         "replan_requests": [
             {"request_id": "req_1", "source_plan_version": "ver_1", "requested_by": "operator:local",
-             "reason": f"scope {SECRET}", "created_at": "2026-12-01T00:00:00Z"},
+             "reason": f"scope {SECRET}", "created_at": "2026-12-01T00:00:00Z",
+             "source_is_current": True, "generated_plan_ids": []},
+            {"request_id": "req_0", "source_plan_version": "ver_0", "requested_by": "operator:local",
+             "reason": "old", "created_at": "2026-11-01T00:00:00Z",
+             "source_is_current": False, "generated_plan_ids": ["plan_old"]},
         ],
     }
     value.update(overrides)
@@ -74,6 +81,7 @@ class GoalsViewTests(unittest.TestCase):
                 {"goal_id": "goal_2", "title": f"Other {SECRET}", "status": "open", "updated_at": "2026-12-01"},
             ],
             "truncated": False,
+            "can_create": True,
         }
         self.client.get_goal_summary.side_effect = lambda project, goal_id: summary(goal_id)
         self.view = GoalsView(self.client)
@@ -129,7 +137,9 @@ class GoalsViewTests(unittest.TestCase):
 
         self.assertEqual(self.view.comparisons_table.item(0, 3).text(), "+1 / -2 / ~3")
         self.assertEqual(self.view.comparisons_table.item(0, 6).text(), "7")
-        self.assertNotIn(SECRET, self.view.replans_table.item(0, 3).text())
+        self.assertNotIn(SECRET, self.view.replans_table.item(1, 3).text())
+        self.assertEqual(self.view.replans_table.item(0, 5).text(), "plan_old")
+        self.assertIn("güncel değil", self.view.replans_table.item(0, 1).text())
 
     def test_node_with_task_jumps_to_that_task(self):
         self.view.set_project("demo")
@@ -212,6 +222,195 @@ class GoalsViewTests(unittest.TestCase):
         self.view.goal_list.clearSelection()
         self.assertIsNone(self.view.selected_goal_id)
         self.assertEqual(self.view.proposals_table.rowCount(), 0)
+
+
+def accepted_dialog(**values):
+    dialog = MagicMock()
+    dialog.exec.return_value = QDialog.Accepted
+    for name, value in values.items():
+        getattr(dialog, name).return_value = value
+    return MagicMock(return_value=dialog)
+
+
+class GoalsViewActionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def setUp(self):
+        self.client = MagicMock(spec=DesktopApiClient)
+        self.client.list_goals.return_value = {
+            "goals": [{"goal_id": "goal_1", "title": "Ship feature", "status": "open"}],
+            "can_create": True,
+        }
+        self.client.get_goal_summary.side_effect = lambda project, goal_id: summary(goal_id)
+        self.view = GoalsView(self.client)
+
+    def tearDown(self):
+        dispose_widget(self.view)
+
+    def _open_goal(self):
+        self.view.set_project("demo")
+        drain_workers()
+        self.view.goal_list.setCurrentItem(self.view.goal_list.topLevelItem(0))
+        drain_workers()
+
+    def test_actions_follow_permission_flags(self):
+        self.assertFalse(self.view.btn_new_goal.isEnabled())
+        self.client.list_goals.return_value = {"goals": [{"goal_id": "goal_1", "title": "A"}], "can_create": False}
+        self.client.get_goal_summary.side_effect = lambda p, g: summary(g, can_generate=False)
+        self._open_goal()
+        self.assertFalse(self.view.btn_new_goal.isEnabled())
+        self.assertFalse(self.view.btn_generate_plan.isEnabled())
+        self.assertIn("yetkiniz yok", self.view.btn_generate_plan.toolTip())
+        with patch("virtuoso.ui.desktop.goals_view.CreateGoalDialog") as dialog:
+            self.view._create_goal()
+            self.view._generate_plan()
+        dialog.assert_not_called()
+
+        self.client.get_goal_summary.side_effect = lambda p, g: summary(g, planners=[])
+        self.view._load_summary("demo", "goal_1")
+        drain_workers()
+        self.assertFalse(self.view.btn_generate_plan.isEnabled())
+
+    def test_create_goal_selects_the_new_goal(self):
+        self._open_goal()
+        self.assertTrue(self.view.btn_new_goal.isEnabled())
+        self.client.create_goal.return_value = {"goal_id": "goal_new"}
+        self.client.list_goals.return_value = {
+            "goals": [{"goal_id": "goal_new", "title": "New"}, {"goal_id": "goal_1", "title": "A"}],
+            "can_create": True,
+        }
+        with patch("virtuoso.ui.desktop.goals_view.CreateGoalDialog", accepted_dialog(get_values=("New", "Desc"))):
+            self.view._create_goal()
+            self.assertFalse(self.view.btn_new_goal.isEnabled())  # busy until the daemon answers
+            drain_workers()
+        self.client.create_goal.assert_called_once_with("demo", "New", "Desc")
+        self.assertEqual(self.view.selected_goal_id, "goal_new")
+        self.client.get_goal_summary.assert_called_with("demo", "goal_new")
+        self.assertTrue(self.view.btn_new_goal.isEnabled())
+
+    def test_cancelled_dialog_sends_nothing(self):
+        self._open_goal()
+        rejected = MagicMock()
+        rejected.return_value.exec.return_value = QDialog.Rejected
+        with patch("virtuoso.ui.desktop.goals_view.CreateGoalDialog", rejected), \
+                patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog", rejected):
+            self.view._create_goal()
+            self.view._generate_plan()
+        self.client.create_goal.assert_not_called()
+        self.client.generate_plan.assert_not_called()
+
+    def test_generate_plan_reloads_the_summary_and_reports_failure(self):
+        self._open_goal()
+        self.assertTrue(self.view.btn_generate_plan.isEnabled())
+        self.client.generate_plan.return_value = {"status": "failed", "failure_reason": f"bad {SECRET}"}
+        self.client.get_goal_summary.reset_mock()
+        with patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog", accepted_dialog(get_planner="other")) as dialog:
+            self.view._generate_plan()
+            drain_workers()
+        self.assertEqual(dialog.call_args.args[1], ["fake", "other"])
+        self.client.generate_plan.assert_called_once_with("demo", "goal_1", "other")
+        self.client.get_goal_summary.assert_called_once_with("demo", "goal_1")
+        self.assertIn("geçerli bir plan üretemedi", self.view.lbl_status.text())
+        self.assertNotIn(SECRET, self.view.lbl_status.text())
+
+        self.client.generate_plan.return_value = {"status": "generated"}
+        with patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog", accepted_dialog(get_planner="fake")):
+            self.view._generate_plan()
+            drain_workers()
+        self.assertIn("Plan teklifi üretildi", self.view.lbl_status.text())
+
+    def test_generate_replan_needs_a_current_request(self):
+        self._open_goal()
+        self.assertFalse(self.view.btn_generate_replan.isEnabled())
+        self.view.replans_table.selectRow(0)  # req_0: source is an old version
+        self.assertFalse(self.view.btn_generate_replan.isEnabled())
+        with patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog") as dialog:
+            self.view._generate_replan()
+        dialog.assert_not_called()
+        self.view.replans_table.selectRow(1)  # req_1: source is current
+        self.assertTrue(self.view.btn_generate_replan.isEnabled())
+        self.client.generate_replan.return_value = {"status": "generated"}
+        with patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog", accepted_dialog(get_planner="fake")) as dialog:
+            self.view._generate_replan()
+            drain_workers()
+        self.assertTrue(dialog.call_args.kwargs["replan"])
+        self.assertNotIn(SECRET, dialog.call_args.args[0])
+        self.client.generate_replan.assert_called_once_with("demo", "goal_1", "req_1", "fake")
+
+    def test_errors_are_shown_redacted_and_results_for_other_projects_ignored(self):
+        self._open_goal()
+        self.client.create_goal.side_effect = ApiError(400, f"Goal title is invalid {SECRET}")
+        with patch("virtuoso.ui.desktop.goals_view.CreateGoalDialog", accepted_dialog(get_values=("x", "y"))), \
+                patch("virtuoso.ui.desktop.goals_view.QMessageBox.critical") as critical:
+            self.view._create_goal()
+            drain_workers()
+        message = critical.call_args.args[2]
+        self.assertIn("Goal title is invalid", message)
+        self.assertNotIn(SECRET, message)
+        self.assertTrue(self.view.btn_new_goal.isEnabled())
+
+        # The project changed while the planner ran: nothing is reloaded for it.
+        # (Only the attribute changes here: the call runs on a worker thread.)
+        def switch_project(*_args):
+            self.view.project = "other"
+            return {"status": "generated"}
+
+        self.client.generate_plan.side_effect = switch_project
+        self.client.get_goal_summary.reset_mock()
+        with patch("virtuoso.ui.desktop.goals_view.GeneratePlanDialog", accepted_dialog(get_planner="fake")):
+            self.view._generate_plan()
+            drain_workers()
+        self.client.get_goal_summary.assert_not_called()
+
+        self.view.project = "demo"
+        self.client.create_goal.side_effect = lambda *args: switch_project() and {"goal_id": "goal_z"}
+        with patch("virtuoso.ui.desktop.goals_view.CreateGoalDialog", accepted_dialog(get_values=("x", "y"))):
+            self.view._create_goal()
+            drain_workers()
+        self.assertNotEqual(self.view.selected_goal_id, "goal_z")
+
+
+class GoalDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def test_create_goal_dialog_requires_title_and_description(self):
+        dialog = CreateGoalDialog("demo")
+        try:
+            self.assertEqual(dialog.title_edit.maxLength(), 300)
+            with patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning") as warning:
+                dialog._validate_and_accept()
+                self.assertEqual(dialog.result(), 0)
+                dialog.title_edit.setText("  Ship  ")
+                dialog.description_edit.setPlainText("x" * 32001)
+                dialog._validate_and_accept()
+                self.assertEqual(warning.call_count, 2)
+            dialog.description_edit.setPlainText("  Do it  ")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(dialog.get_values(), ("Ship", "Do it"))
+        finally:
+            dispose_widget(dialog)
+
+    def test_generate_plan_dialog_lists_planners_as_plain_text(self):
+        dialog = GeneratePlanDialog("Hedef: <b>x</b>", ["fake", "other"], replan=True)
+        try:
+            self.assertEqual(dialog.planner_combo.count(), 2)
+            dialog.planner_combo.setCurrentIndex(1)
+            self.assertEqual(dialog.get_planner(), "other")
+            self.assertEqual(dialog.windowTitle(), "Revizyon Planı Üret")
+        finally:
+            dispose_widget(dialog)
+        empty = GeneratePlanDialog("Hedef", [])
+        try:
+            ok = empty.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok)
+            self.assertFalse(ok.isEnabled())
+            self.assertEqual(empty.get_planner(), "")
+        finally:
+            dispose_widget(empty)
 
 
 class MainWindowGoalsTabTests(unittest.TestCase):
