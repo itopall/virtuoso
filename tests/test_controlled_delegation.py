@@ -159,6 +159,20 @@ class ControlledDelegationTests(unittest.TestCase):
         for raw in ("execution_contexts","human_reviews","execution_runs","routing_decisions","description","source_fingerprint"):
             self.assertNotIn(raw,encoded)
 
+    def test_delegation_json_maps_refusals_to_http_status(self):
+        from unittest.mock import MagicMock,patch
+        from fastapi import HTTPException
+        from virtuoso.storage.task_store import TaskNotFoundError
+        self._install()
+        settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1)
+        app=create_app(settings=settings,service=self.service);view=self.endpoint(app,"/tasks/{project}/{task_id}/delegations.json")
+        for error,status in ((AuthorizationDenied(MagicMock()),403),(TaskNotFoundError("task_missing"),404),(ValueError("Invalid project name"),400)):
+            with self.subTest(status=status):
+                with patch.object(self.service,"get_delegations",side_effect=error):
+                    with self.assertRaises(HTTPException) as raised:view("demo","task_x")
+                self.assertEqual(raised.exception.status_code,status)
+                if status==404:self.assertEqual(raised.exception.detail,"Task not found")
+
     def test_delegation_summary_view_redacts_and_bounds_agent_text(self):
         secret="ghp_"+"E"*36
         details={"delegations":[{"delegation_id":"d1","derived_status":"proposed","title":"x"*5000,"reason":f"token {secret}","proposed_by_agent":"codex","depth":1,"required_capabilities":["research.perform"]*80,"expected_artifact_types":["research_summary"],"decision":{"decision":"rejected","principal":"op","reason":f"see {secret}","created_at":"t"},"specialist_task":{"id":"t2","status":"succeeded","selected_agent":"claude-code","last_error":secret,"artifacts":[{"artifact_id":"a1","artifact_type":"research_summary","title":secret,"derived_status":"validated","fresh":True,"payload":{"body":secret}}]}}],"continuations":[{"delegation_id":"d1"},{"delegation_id":"other"}],"issues":["bad"]}
