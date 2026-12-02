@@ -64,6 +64,61 @@ class ReworkDialog(QDialog):
         return self.reason_text.toPlainText().strip()
 
 
+PLAN_REJECT_REASON_MAX_CHARS = 2000
+"""The daemon keeps at most this many characters of a plan decision reason."""
+
+
+class PlanRejectDialog(QDialog):
+    """Reject a generated plan with a mandatory reason (#88).
+
+    The decision is final for this plan: the daemon refuses a second decision
+    on the same plan.
+    """
+
+    def __init__(self, plan_id: str, goal_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Planı Reddet - {plan_id}")
+        self.setMinimumWidth(450)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"<b>Plan:</b> {html.escape(plan_id)}<br><b>Hedef:</b> {html.escape(goal_id)}<br><br>"
+            "Reddedilen plan onaylanamaz ve aktive edilemez; bu plan için verilen karar "
+            "geri alınamaz. Reddetme gerekçesini yazın:",
+            self,
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        self.reason_text = QPlainTextEdit(self)
+        self.reason_text.setPlaceholderText(
+            f"Gerekçe (zorunlu, en fazla {PLAN_REJECT_REASON_MAX_CHARS} karakter)"
+        )
+        layout.addWidget(self.reason_text)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Planı Reddet")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _validate_and_accept(self) -> None:
+        reason = self.reason_text.toPlainText().strip()
+        if not reason:
+            QMessageBox.warning(self, "Eksik Gerekçe", "Planı reddetmek için bir gerekçe yazmalısınız.")
+            return
+        if len(reason) > PLAN_REJECT_REASON_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Gerekçe Çok Uzun",
+                f"Gerekçe en fazla {PLAN_REJECT_REASON_MAX_CHARS} karakter olabilir "
+                f"(şu an {len(reason)}).",
+            )
+            return
+        self.accept()
+
+    def get_reason(self) -> str:
+        return self.reason_text.toPlainText().strip()
+
+
 ACCEPT_REASON_MAX_CHARS = 2000
 """Same limit the daemon enforces on review reasons (HTTP 400 above it)."""
 

@@ -13,12 +13,14 @@ from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import (
     ACCEPT_REASON_MAX_CHARS,
+    PLAN_REJECT_REASON_MAX_CHARS,
     AcceptDialog,
+    PlanRejectDialog,
     PublishDialog,
     ReworkDialog,
 )
@@ -255,6 +257,85 @@ class TestDesktopUI(unittest.TestCase):
                 mock_warning.assert_not_called()
                 mock_critical.assert_called_once()
                 self.assertNotIn(secret, mock_critical.call_args[0][2])
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_plan_reject_dialog_requires_bounded_reason(self, mock_warning):
+        dialog = PlanRejectDialog("plan_1", "goal_1")
+        try:
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.reason_text.setPlainText("x" * (PLAN_REJECT_REASON_MAX_CHARS + 1))
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            self.assertEqual(mock_warning.call_count, 2)
+            dialog.reason_text.setPlainText("  Hedefle uyumsuz  ")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(dialog.get_reason(), "Hedefle uyumsuz")
+        finally:
+            dispose_widget(dialog)
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.PlanRejectDialog")
+    def test_plan_rejection_sends_reason_only_after_dialog(self, mock_dialog, mock_critical, mock_info):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            self.assertFalse(window.btn_reject_plan.isEnabled())
+            self.assertIn(window.btn_reject_plan, window.task_more_menu.actions())
+            detail = self._plan_detail()
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_plan", window._task_request_id, "")
+            )
+            self.assertTrue(window.btn_reject_plan.isEnabled())
+
+            with patch.object(window, "refresh_all"):
+                mock_dialog.return_value.exec.return_value = QDialog.Rejected
+                window.btn_reject_plan.trigger()
+                self._drain_workers(window)
+                self.mock_client.reject_plan.assert_not_called()
+
+                mock_dialog.return_value.exec.return_value = QDialog.Accepted
+                mock_dialog.return_value.get_reason.return_value = "Kapsam yanlış"
+                window.btn_reject_plan.trigger()
+                self._drain_workers(window)
+                mock_dialog.assert_called_with("plan_1", "goal_1", window)
+                self.mock_client.reject_plan.assert_called_once_with(
+                    "inventory-proj", "goal_1", "plan_1", "Kapsam yanlış"
+                )
+                mock_critical.assert_not_called()
+
+                secret = "ghp_" + "D" * 36
+                self.mock_client.reject_plan.side_effect = ApiError(409, f"Plan already decided {secret}")
+                window.btn_reject_plan.trigger()
+                self._drain_workers(window)
+                mock_critical.assert_called_once()
+                self.assertNotIn(secret, mock_critical.call_args[0][2])
+
+            # A task without a plan offers no rejection.
+            window._handle_task_detail_loaded((
+                {"state": {"id": "task_x", "project": "inventory-proj", "status": "running"}},
+                {"content": ""}, "inventory-proj", "task_x", window._task_request_id, "",
+            ))
+            self.assertFalse(window.btn_reject_plan.isEnabled())
+
+            # The Workflows view offers the same action when a plan can be approved.
+            window.workflows_view.set_plan_actions_enabled(True, False)
+            self.assertTrue(window.workflows_view.act_reject_plan.isEnabled())
+            window.workflows_view.set_plan_actions_enabled(False, False)
+            self.assertFalse(window.workflows_view.act_reject_plan.isEnabled())
+            # Its signal reaches the same flow (dialog opened for the loaded plan).
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_plan", window._task_request_id, "")
+            )
+            mock_dialog.reset_mock()
+            mock_dialog.return_value.exec.return_value = QDialog.Rejected
+            window.workflows_view.reject_plan_requested.emit()
+            mock_dialog.assert_called_once_with("plan_1", "goal_1", window)
         finally:
             self._drain_workers(window)
             dispose_widget(window)
