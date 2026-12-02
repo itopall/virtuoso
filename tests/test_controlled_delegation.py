@@ -212,6 +212,25 @@ class ControlledDelegationTests(unittest.TestCase):
         self.assertEqual(len(item["payload"]["tags"][0]),web_module.ARTIFACT_ITEM_LIMIT)
         self.assertNotIn("provenance",item);self.assertFalse(result["can_decide"])
 
+    def test_desktop_continuation_choices_match_what_the_daemon_accepts(self):
+        # The desktop offers a continuation from the real summary only once it can succeed.
+        try:from virtuoso.ui.desktop.main_window import continuation_choices
+        except ImportError:self.skipTest("PySide6 is not installed")
+        self._install();parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link)
+        settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1)
+        app=create_app(settings=settings,service=self.service);summary=self.endpoint(app,"/tasks/{project}/{task_id}/delegations.json")
+        self.assertEqual(continuation_choices(summary("demo",parent.task_id)),[])
+        artifact=self.endpoint(app,"/tasks/{project}/{task_id}/artifacts.json")("demo",link.delegated_task_id)["artifacts"][0]
+        self._accept_task(link.delegated_task_id)
+        self.assertEqual(continuation_choices(summary("demo",parent.task_id)),[])
+        self.service.decide_artifact("demo",link.delegated_task_id,artifact["artifact_id"],"accepted",principal=self.operator)
+        choices=continuation_choices(summary("demo",parent.task_id))
+        self.assertEqual([(c[0],[a[0] for a in c[2]]) for c in choices],[(p["delegation_id"],[artifact["artifact_id"]])])
+        # The same form fields the desktop client sends are accepted by the route.
+        result=self.endpoint(app,"/tasks/{project}/{task_id}/delegations/{delegation_id}/continuations","POST")("demo",parent.task_id,p["delegation_id"],artifact["artifact_id"],"Bulguları uygula",None)
+        self.assertEqual(result["instruction"],"Bulguları uygula")
+        self.assertEqual(summary("demo",parent.task_id)["delegations"][0]["continuation_count"],1)
+
     def test_delegation_summary_view_redacts_and_bounds_agent_text(self):
         secret="ghp_"+"E"*36
         details={"delegations":[{"delegation_id":"d1","derived_status":"proposed","title":"x"*5000,"reason":f"token {secret}","proposed_by_agent":"codex","depth":1,"required_capabilities":["research.perform"]*80,"expected_artifact_types":["research_summary"],"decision":{"decision":"rejected","principal":"op","reason":f"see {secret}","created_at":"t"},"specialist_task":{"id":"t2","status":"succeeded","selected_agent":"claude-code","last_error":secret,"artifacts":[{"artifact_id":"a1","artifact_type":"research_summary","title":secret,"derived_status":"validated","fresh":True,"payload":{"body":secret}}]}}],"continuations":[{"delegation_id":"d1"},{"delegation_id":"other"}],"issues":["bad"]}

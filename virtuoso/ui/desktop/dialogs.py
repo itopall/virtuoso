@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from virtuoso.agents.capabilities import AgentTaskCapability
@@ -363,6 +364,110 @@ class ArtifactDecisionDialog(QDialog):
                 self,
                 "Gerekçe Çok Uzun",
                 f"Gerekçe en fazla {ARTIFACT_REASON_MAX_CHARS} karakter olabilir (şu an {len(reason)}).",
+            )
+            return
+        self.accept()
+
+
+CONTINUATION_INSTRUCTION_MAX_CHARS = 4000
+"""DelegationLimits.max_continuation_instruction_chars; the daemon refuses longer text."""
+
+
+class ContinuationDialog(QDialog):
+    """Continue the parent task with accepted specialist artifacts (#88 P1-2).
+
+    ``choices`` are ``(delegation_id, label, [(artifact_id, label), ...])`` for
+    delegations whose specialist was accepted and has fresh accepted artifacts.
+    """
+
+    def __init__(self, choices, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Üst Görevi Devam Ettir")
+        self.setMinimumWidth(500)
+        self.choices = list(choices)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            "Seçilen kabul edilmiş artifact'lar üst göreve aktarılır ve üst görev yeni bir "
+            "denemeyle yeniden kuyruğa alınır. Artifact'lar başvuru verisidir, yetki vermez.",
+            self,
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.delegation_combo = QComboBox(self)
+        for delegation_id, label, _ in self.choices:
+            self.delegation_combo.addItem(label, delegation_id)
+        form.addRow("Delegasyon:", self.delegation_combo)
+
+        self.artifact_box = QWidget(self)
+        self.artifact_layout = QVBoxLayout(self.artifact_box)
+        self.artifact_layout.setContentsMargins(0, 0, 0, 0)
+        self.artifact_checks: list = []
+        form.addRow("Artifact'lar:", self.artifact_box)
+
+        self.instruction_text = QPlainTextEdit(self)
+        self.instruction_text.setPlaceholderText(
+            f"Talimat (isteğe bağlı, en fazla {CONTINUATION_INSTRUCTION_MAX_CHARS} karakter): "
+            "üst görevin ajanı bu artifact'larla ne yapmalı?"
+        )
+        self.instruction_text.setMaximumHeight(120)
+        form.addRow("Talimat:", self.instruction_text)
+
+        self.carry_check = QCheckBox("Üst görevin kaynak denemesindeki snapshot'ı taşı", self)
+        self.carry_check.setToolTip(
+            "İşaretlenirse üst görevin onaylı snapshot'ı yeni denemenin worktree'sine tek bir "
+            "commit olarak aktarılır; işaretlenmezse yeni deneme kanonik tabandan başlar."
+        )
+        form.addRow("", self.carry_check)
+        layout.addLayout(form)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Devam Ettir")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self._validate_and_accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+        self.delegation_combo.currentIndexChanged.connect(self._sync_artifacts)
+        self._sync_artifacts()
+
+    def _sync_artifacts(self) -> None:
+        for box in self.artifact_checks:
+            self.artifact_layout.removeWidget(box)
+            box.deleteLater()
+        self.artifact_checks = []
+        index = self.delegation_combo.currentIndex()
+        artifacts = self.choices[index][2] if 0 <= index < len(self.choices) else []
+        for artifact_id, label in artifacts:
+            box = QCheckBox(label, self.artifact_box)
+            box.setChecked(True)
+            box.setProperty("artifact_id", artifact_id)
+            self.artifact_layout.addWidget(box)
+            self.artifact_checks.append(box)
+
+    def selected_delegation_id(self) -> str:
+        return str(self.delegation_combo.currentData() or "")
+
+    def selected_artifact_ids(self) -> list:
+        return [str(box.property("artifact_id")) for box in self.artifact_checks if box.isChecked()]
+
+    def get_instruction(self) -> str:
+        return self.instruction_text.toPlainText().strip()
+
+    def carry_source_snapshot(self) -> bool:
+        return self.carry_check.isChecked()
+
+    def _validate_and_accept(self) -> None:
+        if not self.selected_delegation_id() or not self.selected_artifact_ids():
+            QMessageBox.warning(self, "Artifact Seçilmedi", "Devam için en az bir kabul edilmiş artifact seçin.")
+            return
+        instruction = self.get_instruction()
+        if len(instruction) > CONTINUATION_INSTRUCTION_MAX_CHARS:
+            QMessageBox.warning(
+                self,
+                "Talimat Çok Uzun",
+                f"Talimat en fazla {CONTINUATION_INSTRUCTION_MAX_CHARS} karakter olabilir (şu an {len(instruction)}).",
             )
             return
         self.accept()

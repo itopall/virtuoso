@@ -211,6 +211,23 @@ class TestDesktopApiClient(unittest.TestCase):
                 client.decide_artifact("proj1", "task-s", "art-1", decision, reason)
         mock_request.assert_not_called()
 
+        # parent continuation (#88 P1-2)
+        mock_request.return_value = {"continuation_id": "c1"}
+        client.continue_parent("proj1", "task-1", "del-1", ["a1", "a2", "a1"], "  Bulguları uygula  ", carry_source_snapshot=True)
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/continuations",
+            data={"artifact_ids": "a1,a2", "instruction": "Bulguları uygula", "carry_source_snapshot": "1"},
+        )
+        # Empty instruction and no snapshot keep the legacy continuation.
+        client.continue_parent("proj1", "task-1", "del-1", ["a1"], "   ")
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/continuations", data={"artifact_ids": "a1"}
+        )
+        mock_request.reset_mock()
+        with self.assertRaises(ValueError):
+            client.continue_parent("proj1", "task-1", "del-1", [])
+        mock_request.assert_not_called()
+
         # request_replan
         mock_request.return_value = {"status": "replan_requested"}
         res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")
