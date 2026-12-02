@@ -1795,6 +1795,21 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/remote/{project}/state.json")
+    def remote_delivery_state_json(project: str, publish_id: Optional[str] = None):
+        """Bounded, redacted remote delivery and PR records for API clients (#88 P2-1)."""
+        try:
+            details = coordination.get_remote_delivery_records(project, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _remote_delivery_view(
+            details,
+            frozenset(item for item in Capability if coordination.can(principal, item, project)),
+            publish_id=publish_id or None,
+        )
+
     @application.post("/remote/{project}/deliveries")
     def create_remote_delivery(
         project: str,
@@ -3495,6 +3510,63 @@ def _artifact_payload_view(payload) -> dict:
         else:
             view[name] = _artifact_text(value, ARTIFACT_ITEM_LIMIT)
     return view
+
+
+REMOTE_VIEW_LIMIT = 50
+
+
+def _remote_delivery_view(details, capabilities, *, publish_id=None) -> dict:
+    """Selected fields of remote delivery records; preflight internals stay out.
+
+    ``can`` says which step the daemon would accept from this principal, so a
+    client offers only those. ``publish_id`` keeps one publish's records.
+    """
+    deliveries = [
+        item for item in (details.get("deliveries") or [])
+        if publish_id is None or item.get("source_publish_id") == publish_id
+    ][-REMOTE_VIEW_LIMIT:]
+    delivery_ids = {item.get("delivery_id") for item in deliveries}
+    pull_requests = [
+        item for item in (details.get("pull_requests") or [])
+        if publish_id is None or item.get("delivery_id") in delivery_ids
+    ][-REMOTE_VIEW_LIMIT:]
+    return {
+        "enabled": bool(details.get("enabled")),
+        "github_pr_enabled": bool(details.get("github_pr_enabled")),
+        "can": {
+            "propose": Capability.REMOTE_DELIVERY_PROPOSE in capabilities,
+            "preflight": Capability.REMOTE_DELIVERY_PREFLIGHT in capabilities,
+            "deliver": Capability.REMOTE_DELIVERY_PUSH in capabilities,
+            "pr_propose": Capability.REMOTE_PR_PROPOSE in capabilities,
+            "pr_create": Capability.REMOTE_PR_CREATE in capabilities,
+        },
+        "deliveries": [{
+            "delivery_id": str(item.get("delivery_id") or ""),
+            "source_publish_id": str(item.get("source_publish_id") or ""),
+            "task_id": str((item.get("source_provenance") or {}).get("task_id") or ""),
+            "status": str(item.get("status") or ""),
+            "remote_name": str(item.get("remote_name") or ""),
+            "remote_url": _artifact_text(item.get("remote_url"), 300),
+            "remote_branch": str(item.get("remote_branch") or ""),
+            "target_branch": str(item.get("target_branch") or ""),
+            "source_commit": str(item.get("source_commit") or ""),
+            "divergence": str((item.get("preflight_result") or {}).get("divergence") or ""),
+            "failure_reason": _artifact_text(item.get("failure_reason"), 300) or None,
+            "created_at": str(item.get("created_at") or ""),
+        } for item in deliveries],
+        "pull_requests": [{
+            "pr_record_id": str(item.get("pr_record_id") or ""),
+            "delivery_id": str(item.get("delivery_id") or ""),
+            "status": str(item.get("status") or ""),
+            "title": _artifact_text(item.get("title"), DELEGATION_TEXT_LIMIT),
+            "source_branch": str(item.get("source_branch") or ""),
+            "target_branch": str(item.get("target_branch") or ""),
+            "remote_pr_number": item.get("remote_pr_number"),
+            "remote_pr_url": item.get("remote_pr_url"),
+            "failure_reason": _artifact_text(item.get("failure_reason"), 300) or None,
+            "created_at": str(item.get("created_at") or ""),
+        } for item in pull_requests],
+    }
 
 
 def _artifact_list_view(details, *, can_decide: bool) -> dict:
