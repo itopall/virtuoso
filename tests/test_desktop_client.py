@@ -193,6 +193,13 @@ class TestDesktopApiClient(unittest.TestCase):
                 client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
         mock_request.assert_not_called()
 
+        # goal list and plan summary (#88 P1-3)
+        mock_request.return_value = {"goals": []}
+        client.list_goals("proj1")
+        mock_request.assert_called_with("GET", "/projects/proj1/goals.json")
+        client.get_goal_summary("proj1", "goal_1")
+        mock_request.assert_called_with("GET", "/goals/proj1/goal_1/summary.json")
+
         # artifact view and decisions (#88 P1-2)
         mock_request.return_value = {"artifacts": []}
         client.get_task_artifacts("proj1", "task-s")

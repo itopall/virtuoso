@@ -348,6 +348,14 @@ class DesktopApiClient:
             data=data,
         )
 
+    def list_goals(self, project: str) -> Dict[str, Any]:
+        """Bounded goal list of one project (#88 P1-3)."""
+        return self.request("GET", f"/projects/{project}/goals.json")
+
+    def get_goal_summary(self, project: str, goal_id: str) -> Dict[str, Any]:
+        """Bounded, redacted plan lifecycle summary of one goal (#88 P1-3)."""
+        return self.request("GET", f"/goals/{project}/{goal_id}/summary.json")
+
     def get_task_artifacts(self, project: str, task_id: str) -> Dict[str, Any]:
         """Bounded, redacted artifact contents of a task (#88 P1-2)."""
         return self.request("GET", f"/tasks/{project}/{task_id}/artifacts.json")

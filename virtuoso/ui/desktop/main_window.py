@@ -256,6 +256,7 @@ def box_evidence_display(detail: Dict[str, Any]) -> Tuple[str, str]:
 
 
 from .execution_view import ExecutionStudioView, task_error_text
+from .goals_view import GoalsView
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
 from .sessions_view import SessionsPanel
@@ -635,6 +636,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.execution_view.navigate_to_review.connect(self._jump_to_review_studio)
         self.execution_view.refresh_requested.connect(self.refresh_all)
         self.center_tabs.addTab(self.execution_view, "📺 Canlı Yürütme")
+
+        # Tab 5: Goals & plan lifecycle, read-only (#88 P1-3)
+        self.goals_view = GoalsView(self.client, self, thread_pool=self.thread_pool)
+        self.goals_view.task_selected.connect(self._on_jump_to_task)
+        self.center_tabs.addTab(self.goals_view, "🎯 Hedefler && Planlar")
 
         # Center Container (hosts center_tabs + overlay drawer on narrow screens)
         self.center_container = CenterOverlayContainer(self, self)
@@ -1829,6 +1835,8 @@ class VirtuosoMainWindow(QMainWindow):
                 can_replan = bool(self.btn_replan.isEnabled())
         if hasattr(self, "workflows_view"):
             self.workflows_view.set_plan_actions_enabled(can_approve, can_replan, goal_text)
+        if hasattr(self, "goals_view"):
+            self.goals_view.set_project(self.selected_project)
 
         self._populate_tree()
 
