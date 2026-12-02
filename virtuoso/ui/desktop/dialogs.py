@@ -769,6 +769,79 @@ TASK_AGENT_CHOICES = (
 READ_ONLY_TASK_CAPABILITY = AgentTaskCapability.RESEARCH_PERFORM.value
 
 
+TARGET_SYNC_RELATIONS = {
+    "synchronized": "Yerel dal remote ile aynı; güncellenecek bir şey yok.",
+    "behind": "Yerel dal geride; remote'a fast-forward edilebilir.",
+    "local_ahead": "Yerel dalda remote'ta olmayan commit'ler var; güncellenecek bir şey yok.",
+    "diverged": "AYRILMA: yerel dal ile remote farklı geçmişlere sahip. Fast-forward mümkün değil; "
+                "Virtuoso birleştirme yapmaz, durumu elle çözmeniz gerekir.",
+    "unknown": "İlişki belirlenemedi; işlem yapılmaz.",
+}
+
+
+class TargetSyncDialog(QDialog):
+    """Preview of a fast-forward-only target branch update and its confirmation (#88 P2-1)."""
+
+    def __init__(self, project: str, state: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.state = dict(state or {})
+        self.setWindowTitle("Hedef Dalı Güncelle (ff-only)")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+
+        relation = str(self.state.get("relation") or "unknown")
+        clean = bool(self.state.get("clean"))
+        self.can_apply = bool(self.state.get("can_fast_forward")) and relation == "behind" and clean
+        form = QFormLayout()
+        rows = (
+            ("Proje:", project),
+            ("Dal:", str(self.state.get("branch") or "-")),
+            ("Remote:", str(self.state.get("remote_name") or "-")),
+            ("Yerel HEAD:", str(self.state.get("local_head") or "-")[:12]),
+            ("Remote HEAD:", str(self.state.get("remote_head") or "-")[:12]),
+            ("Çalışma ağacı:", "temiz" if clean else "KİRLİ (commit'lenmemiş/izlenmeyen dosya var)"),
+        )
+        for title, value in rows:
+            label = QLabel(value, self)
+            label.setTextFormat(Qt.PlainText)
+            form.addRow(title, label)
+        layout.addLayout(form)
+
+        message = TARGET_SYNC_RELATIONS.get(relation, TARGET_SYNC_RELATIONS["unknown"])
+        if relation == "behind" and not clean:
+            message += " Çalışma ağacı temiz olmadığı için işlem reddedilir."
+        self.lbl_relation = QLabel(message, self)
+        self.lbl_relation.setWordWrap(True)
+        danger = relation in {"diverged", "unknown"} or (relation == "behind" and not clean)
+        self.lbl_relation.setStyleSheet(
+            "padding: 6px; border-radius: 4px; font-weight: bold; "
+            + ("background-color: #f8d7da; color: #842029;" if danger
+               else "background-color: #d1e7dd; color: #0f5132;" if self.can_apply
+               else "background-color: #e2e3e5; color: #41464b;")
+        )
+        layout.addWidget(self.lbl_relation)
+
+        warning = QLabel(
+            "Onaylarsanız daemon remote'u yeniden fetch eder; yerel ve remote HEAD bu pencerede "
+            "görünenle aynıysa <b>yalnızca</b> <code>git merge --ff-only</code> çalıştırır. "
+            "Merge commit, rebase veya push yapılmaz. İşlem canonical çalışma ağacını değiştirir.",
+            self,
+        )
+        warning.setWordWrap(True)
+        layout.addWidget(warning)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel, self)
+        self.btn_apply = buttons.addButton("Fast-forward Et", QDialogButtonBox.AcceptRole)
+        self.btn_apply.setEnabled(self.can_apply)
+        self.btn_apply.setStyleSheet("QPushButton:disabled { color: #64748b; }")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def expected_heads(self) -> tuple:
+        return str(self.state.get("local_head") or ""), str(self.state.get("remote_head") or "")
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 

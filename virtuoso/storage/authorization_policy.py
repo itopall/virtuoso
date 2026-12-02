@@ -184,6 +184,7 @@ def bootstrap_authorization_policy(
             Capability.REMOTE_DELIVERY_PROPOSE,
             Capability.REMOTE_DELIVERY_PREFLIGHT,
             Capability.REMOTE_PR_PROPOSE,
+            Capability.PROJECT_TARGET_SYNC,
             Capability.POLICY_PROPOSE,
             Capability.POLICY_ACTIVATE,
             Capability.OPERATIONS_MAINTENANCE,

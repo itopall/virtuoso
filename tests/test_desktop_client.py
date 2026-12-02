@@ -305,6 +305,25 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.assert_called_with("POST", "/publishes/proj1/task-1/pub-1/publish", data={})
 
     @patch.object(DesktopApiClient, "request")
+    def test_target_sync_calls(self, mock_request):
+        client = DesktopApiClient()
+        mock_request.return_value = {"relation": "behind"}
+        self.assertEqual(client.preview_target_sync("my proj"), {"relation": "behind"})
+        mock_request.assert_called_with("POST", "/projects/my%20proj/sync-target/preview", data={})
+        client.sync_target("p", "a" * 40, "b" * 40)
+        mock_request.assert_called_with("POST", "/projects/p/sync-target", data={
+            "confirm": "fast_forward_target", "expected_local_head": "a" * 40,
+            "expected_remote_head": "b" * 40,
+        })
+        mock_request.return_value = "x"
+        self.assertEqual(client.preview_target_sync("p"), {})
+        self.assertEqual(client.sync_target("p", "a", "b"), {})
+        mock_request.reset_mock()
+        with self.assertRaises(ValueError):
+            client.sync_target("p", "", "b" * 40)
+        mock_request.assert_not_called()
+
+    @patch.object(DesktopApiClient, "request")
     def test_refresh_pull_request_returns_only_status_fields(self, mock_request):
         client = DesktopApiClient()
         mock_request.return_value = {
