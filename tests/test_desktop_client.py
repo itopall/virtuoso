@@ -24,6 +24,27 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(client.socket_path, "/run/user/1000/virtuoso.sock")
         self.assertEqual(client.base_url, "unix:///run/user/1000/virtuoso.sock")
 
+    def test_reconfigure_switches_between_tcp_and_socket_in_place(self):
+        client = DesktopApiClient(base_url="https://example.test:9443")
+        self.assertTrue(client.is_https)
+        client.reconfigure("http://127.0.0.1:8000", "/run/user/1000/virtuoso/control.sock")
+        self.assertTrue(client.is_uds)
+        self.assertFalse(client.is_https)
+        self.assertEqual(client.socket_path, "/run/user/1000/virtuoso/control.sock")
+        self.assertEqual(client.base_url, "unix:///run/user/1000/virtuoso/control.sock")
+        client.reconfigure("http://127.0.0.1:8123/", "")
+        self.assertFalse(client.is_uds)
+        self.assertIsNone(client.socket_path)
+        self.assertEqual((client.host, client.port), ("127.0.0.1", 8123))
+        self.assertEqual(client.base_url, "http://127.0.0.1:8123")
+
+    @patch.object(DesktopApiClient, "request")
+    def test_get_operations_policy(self, mock_request):
+        client = DesktopApiClient()
+        mock_request.return_value = {"agent_policy_baseline": "desktop"}
+        self.assertEqual(client.get_operations_policy(), {"agent_policy_baseline": "desktop"})
+        mock_request.assert_called_with("GET", "/operations/policy")
+
     def test_connection_error_on_unreachable_host(self):
         # Choose a port that is guaranteed not to have a server
         client = DesktopApiClient(base_url="http://127.0.0.1:59999", timeout=0.5)

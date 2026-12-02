@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from virtuoso.core.models import BOX_EVIDENCE_NETWORKS, BOX_EVIDENCE_RUNTIMES
 from virtuoso.core.read_only_report import PUBLISH_NOT_APPLICABLE_READ_ONLY
 from virtuoso.core.task_redaction import redact_task_text
 
@@ -88,6 +89,52 @@ def read_only_report_display(detail: Dict[str, Any]) -> Optional[Tuple[str, str]
     else:
         size = f"{len(shown):,} karakter".replace(",", ".")
     return f"{prefix}redakte · {size}", shown
+
+
+# Settings → connect (#113): a short probe so a wrong address fails fast.
+RECONNECT_PROBE_TIMEOUT_SECONDS = 3.0
+
+BOX_EVIDENCE_NONE = "Bu denemede kutu kanıtı yok."
+_BOX_RUNTIMES = BOX_EVIDENCE_RUNTIMES
+_BOX_NETWORKS = BOX_EVIDENCE_NETWORKS
+
+
+def _latest_run(detail: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    runs = [run for run in detail.get("runs") or [] if isinstance(run, dict)]
+    if not runs:
+        return None
+    state = detail.get("state", detail)
+    active = state.get("active_run_id") if isinstance(state, dict) else None
+    for run in runs:
+        if active and run.get("run_id") == active:
+            return run
+
+    def attempt_of(run: Dict[str, Any]) -> int:
+        value = run.get("attempt")
+        return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+    return max(runs, key=attempt_of)
+
+
+def box_evidence_display(detail: Dict[str, Any]) -> Tuple[str, str]:
+    """Badge for the latest run's ``box_evidence`` (#51, #113) as ``(text, color)``.
+
+    Only known enum values are shown, so the badge never carries a path.
+    """
+    run = _latest_run(detail)
+    evidence = run.get("box_evidence") if run else None
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("boxed"), bool):
+        return BOX_EVIDENCE_NONE, "#94a3b8"
+    home = "run home izole" if evidence.get("run_home_isolated") is True else "run home paylaşılan"
+    if evidence["boxed"]:
+        runtime = evidence.get("box_runtime")
+        network = evidence.get("box_network")
+        runtime_text = runtime if runtime in _BOX_RUNTIMES else "?"
+        network_text = network if network in _BOX_NETWORKS else "?"
+        return f"🔒 Kutulu · {runtime_text} · ağ: {network_text} · {home}", "#10b981"
+    return f"⚠ Kutusuz · {home}", "#f59e0b"
+
+
 from .execution_view import ExecutionStudioView, task_error_text
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
@@ -732,11 +779,16 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_timestamps.setWordWrap(True)
         self.lbl_timestamps.setStyleSheet("font-family: Monospace; font-size: 11px; color: #cbd5e1;")
         self.lbl_plan_info = WrapAnywhereLabel("İlişkili plan bulunmuyor.", tech_content, mono=True)
+        self.lbl_box_evidence = QLabel(BOX_EVIDENCE_NONE, tech_content)
+        self.lbl_box_evidence.setWordWrap(True)
+        self.lbl_box_evidence.setAccessibleName("Kutu kanıtı")
+        self.lbl_box_evidence.setStyleSheet("font-size: 11px; color: #94a3b8;")
 
         tech_rows = (
             ("Oturum", self.lbl_session_mode),
             ("Görev ID", self.lbl_task_id),
             ("Run ID", self.lbl_run_id),
+            ("Kutu", self.lbl_box_evidence),
             ("PID", self.lbl_pid),
             ("Heartbeat", self.lbl_heartbeat),
             ("Oluşturma", self.lbl_created),
@@ -880,6 +932,7 @@ class VirtuosoMainWindow(QMainWindow):
         # View 2: Settings View
         self.settings_view = SettingsView(self.client, self.refresh_interval_ms, self)
         self.settings_view.refresh_interval_changed.connect(self._on_refresh_interval_changed)
+        self.settings_view.reconnect_requested.connect(self._on_reconnect_requested)
         self.main_stack.addWidget(self.settings_view)
 
         # Initial view: Projects view for maximum immediate productivity and test readiness
@@ -1137,6 +1190,27 @@ class VirtuosoMainWindow(QMainWindow):
         if dialog.exec() == QDialog.Accepted:
             self.refresh_all()
 
+    def _on_reconnect_requested(self, base_url: str, socket_path: str) -> None:
+        """Settings → connect (#113): probe the new address, then switch in place.
+
+        The current connection stays when the probe fails. All views share
+        ``self.client``, so reconfiguring it moves every view at once.
+        """
+        probe = DesktopApiClient(
+            base_url=base_url,
+            socket_path=socket_path or None,
+            timeout=RECONNECT_PROBE_TIMEOUT_SECONDS,
+        )
+        try:
+            probe.health()
+        except Exception as err:
+            self.settings_view.show_reconnect_result(False, str(err))
+            return
+        self.client.reconfigure(base_url, socket_path or None)
+        target = self.client.socket_path if self.client.is_uds else self.client.base_url
+        self.settings_view.show_reconnect_result(True, str(target))
+        self.refresh_all()
+
     def _on_refresh_interval_changed(self, new_interval: int) -> None:
         self.refresh_interval_ms = new_interval
         if self.timer:
@@ -1254,6 +1328,12 @@ class VirtuosoMainWindow(QMainWindow):
             except Exception:
                 pass
 
+            policy_data = None
+            try:
+                policy_data = self.client.get_operations_policy()
+            except Exception:
+                pass
+
             return (
                 health,
                 projects,
@@ -1268,6 +1348,7 @@ class VirtuosoMainWindow(QMainWindow):
                 sessions_error,
                 supervisor_data,
                 outbox_data,
+                policy_data,
             )
 
         worker = AsyncWorker(fetch)
@@ -1481,6 +1562,7 @@ class VirtuosoMainWindow(QMainWindow):
         sessions_error = result[10] if len(result) > 10 else None
         supervisor_data = result[11] if len(result) > 11 else None
         outbox_data = result[12] if len(result) > 12 else None
+        policy_data = result[13] if len(result) > 13 else None
 
         # Update connection status immediately upon successful API response
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
@@ -1597,6 +1679,7 @@ class VirtuosoMainWindow(QMainWindow):
             supervisor=supervisor_data,
             outbox=outbox_data,
         )
+        self.settings_view.update_policy(policy_data)
 
         # Re-fetch selected task if present
         if self.selected_task_id and self.selected_project:
@@ -2002,8 +2085,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_fingerprint.setText(str(fingerprint))
         self.lbl_worktree.setText(str(worktree))
         self.lbl_branch.setText(str(branch))
+        box_text, box_color = box_evidence_display(detail)
+        self.lbl_box_evidence.setText(box_text)
+        self.lbl_box_evidence.setStyleSheet(f"font-size: 11px; color: {box_color};")
 
-        has_error = error_msg not in ("-", "", None)
+        has_error =error_msg not in ("-", "", None)
         self.lbl_error.setText(str(error_msg) if has_error else "-")
         self.error_section.setVisible(has_error)
 
