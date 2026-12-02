@@ -216,7 +216,74 @@ class TestDesktopV2(unittest.TestCase):
                 agent="codex",
                 required_capabilities="code.modify",
                 preferred_capabilities="",
+                excluded_agents="",
             )
+
+    def test_create_task_dialog_agent_keys_match_registry(self):
+        # The daemon resolves agents by registry key; "claude" was refused (400).
+        import json
+        from pathlib import Path
+
+        config = json.loads((Path(__file__).resolve().parents[1] / "config" / "agents.json").read_text())
+        agents = config.get("agents", config)
+        registry = {
+            item["name"] if isinstance(item, dict) else item
+            for item in (agents if isinstance(agents, list) else agents.keys())
+        }
+        dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"])
+        try:
+            offered = {dialog.agent_combo.itemData(i) for i in range(dialog.agent_combo.count())}
+            self.assertEqual(offered - {"auto"}, registry)
+            self.assertEqual(set(dialog.excluded_checks), registry)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def test_create_task_dialog_excluded_agents_and_read_only_preset(self):
+        self.mock_client.submit_task.return_value = {"project": "p", "task_id": "task_ro"}
+        dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"], default_project="p")
+        try:
+            dialog.desc_input.setPlainText("Depo yapısını analiz et")
+            # The chosen agent cannot also be excluded.
+            dialog.excluded_checks["codex"].setChecked(True)
+            dialog.agent_combo.setCurrentIndex(dialog.agent_combo.findData("codex"))
+            self.assertFalse(dialog.excluded_checks["codex"].isEnabled())
+            self.assertFalse(dialog.excluded_checks["codex"].isChecked())
+            dialog.agent_combo.setCurrentIndex(dialog.agent_combo.findData("auto"))
+            self.assertTrue(dialog.excluded_checks["codex"].isEnabled())
+
+            # Excluding every agent leaves automatic routing nothing to pick.
+            for box in dialog.excluded_checks.values():
+                box.setChecked(True)
+            with patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning") as mock_warn:
+                dialog._validate_and_submit()
+            mock_warn.assert_called_once()
+            self.mock_client.submit_task.assert_not_called()
+            dialog.excluded_checks["codex"].setChecked(False)
+
+            # Read-only preset replaces the required capabilities and restores them after.
+            dialog.req_caps_input.setText("code.modify")
+            dialog.read_only_check.setChecked(True)
+            self.assertEqual(dialog.req_caps_input.text(), "research.perform")
+            self.assertTrue(dialog.req_caps_input.isReadOnly())
+            dialog.read_only_check.setChecked(False)
+            self.assertEqual(dialog.req_caps_input.text(), "code.modify")
+            self.assertFalse(dialog.req_caps_input.isReadOnly())
+            dialog.read_only_check.setChecked(True)
+
+            with patch("virtuoso.ui.desktop.dialogs.QMessageBox.information"):
+                dialog._validate_and_submit()
+            self.mock_client.submit_task.assert_called_once_with(
+                description="Depo yapısını analiz et",
+                project="p",
+                agent="auto",
+                required_capabilities="research.perform",
+                preferred_capabilities="",
+                excluded_agents="claude-code,antigravity",
+            )
+        finally:
+            dialog.close()
+            dialog.deleteLater()
 
     def test_create_task_dialog_shows_daemon_refusal_reason(self):
         # Issue #44: the daemon refuses a project that is not a Git repository;

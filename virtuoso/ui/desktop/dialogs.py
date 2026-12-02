@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from virtuoso.agents.capabilities import AgentTaskCapability
+
 from .api_client import DesktopApiClient, ApiError, DaemonConnectionError
 
 
@@ -397,6 +399,17 @@ class PublishDialog(QDialog):
             QMessageBox.critical(self, "Yayınlama Hatası", f"Yayınlama işlemi başarısız:\n{err}")
 
 
+# Registry keys from config/agents.json; the daemon rejects any other name.
+TASK_AGENT_CHOICES = (
+    ("codex", "Codex (Kod Değişikliği)"),
+    ("claude-code", "Claude Code (Kod & Mimari Analiz)"),
+    ("antigravity", "Antigravity (Orkestrasyon)"),
+)
+# Same capability as Telegram /analyze (#45): a zero-diff run completes
+# instead of failing with no_required_changes.
+READ_ONLY_TASK_CAPABILITY = AgentTaskCapability.RESEARCH_PERFORM.value
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 
@@ -451,10 +464,24 @@ class CreateTaskDialog(QDialog):
         # 2. Agent selection
         self.agent_combo = QComboBox(self)
         self.agent_combo.addItem("Auto (Deterministik Yönlendirme)", "auto")
-        self.agent_combo.addItem("Codex (Kod Değişikliği)", "codex")
-        self.agent_combo.addItem("Claude Code (Kod & Mimari Analiz)", "claude")
-        self.agent_combo.addItem("Antigravity (Orkestrasyon)", "antigravity")
+        for key, label in TASK_AGENT_CHOICES:
+            self.agent_combo.addItem(label, key)
         form.addRow("Hedef Ajan:", self.agent_combo)
+
+        # Agents automatic routing must not pick; the chosen agent cannot be excluded.
+        excluded_row = QHBoxLayout()
+        excluded_row.setSpacing(12)
+        self.excluded_checks = {}
+        for key, label in TASK_AGENT_CHOICES:
+            box = QCheckBox(label.split(" (")[0], self)
+            box.setToolTip(f"Yönlendirme '{key}' ajanını seçmesin")
+            # The theme draws disabled boxes like enabled ones; the chosen agent must look unavailable.
+            box.setStyleSheet("QCheckBox:disabled { color: #64748b; }")
+            self.excluded_checks[key] = box
+            excluded_row.addWidget(box)
+        excluded_row.addStretch()
+        form.addRow("Hariç Tutulan Ajanlar:", excluded_row)
+        self.agent_combo.currentIndexChanged.connect(self._sync_excluded_agents)
 
         # 3. Description (Prompt)
         self.desc_input = QPlainTextEdit(self)
@@ -467,12 +494,22 @@ class CreateTaskDialog(QDialog):
 
         # 4. Advanced capabilities (Optional)
         self.req_caps_input = QLineEdit(self)
+        # Locked by the read-only preset: shown dimmed so it does not look editable.
+        self.req_caps_input.setStyleSheet("QLineEdit[readOnly=\"true\"] { color: #94a3b8; background-color: #111827; }")
         self.req_caps_input.setPlaceholderText("Örn: code.modify, test.write")
         form.addRow("Gerekli Yetenekler:", self.req_caps_input)
 
         self.pref_caps_input = QLineEdit(self)
         self.pref_caps_input.setPlaceholderText("Örn: fast.execution")
         form.addRow("Tercih Edilen Yetenekler:", self.pref_caps_input)
+
+        self.read_only_check = QCheckBox("Salt okuma analizi (kod değişikliği beklenmez)", self)
+        self.read_only_check.setToolTip(
+            f"Gerekli yetenek '{READ_ONLY_TASK_CAPABILITY}' olur; değişiklik üretmeyen çalıştırma "
+            "başarılı sayılır ve sonuç salt okuma raporu olarak görünür (Telegram /analyze ile aynı)."
+        )
+        self.read_only_check.toggled.connect(self._sync_read_only)
+        form.addRow("", self.read_only_check)
 
         layout.addLayout(form)
 
@@ -486,6 +523,24 @@ class CreateTaskDialog(QDialog):
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
+    def _sync_excluded_agents(self) -> None:
+        selected = self.agent_combo.currentData()
+        for key, box in self.excluded_checks.items():
+            if key == selected:
+                box.setChecked(False)
+            box.setEnabled(key != selected)
+
+    def _sync_read_only(self, checked: bool) -> None:
+        if checked:
+            self._typed_required_caps = self.req_caps_input.text()
+            self.req_caps_input.setText(READ_ONLY_TASK_CAPABILITY)
+        else:
+            self.req_caps_input.setText(getattr(self, "_typed_required_caps", ""))
+        self.req_caps_input.setReadOnly(checked)
+
+    def selected_excluded_agents(self) -> str:
+        return ",".join(key for key, box in self.excluded_checks.items() if box.isChecked())
+
     def _validate_and_submit(self) -> None:
         desc = self.desc_input.toPlainText().strip()
         if not desc:
@@ -498,8 +553,18 @@ class CreateTaskDialog(QDialog):
         proj = selected_data if selected_data else (current_text if current_text and current_text != "Yeni Proje (otomatik)" else None)
 
         agent = self.agent_combo.currentData() or "auto"
-        req_caps = self.req_caps_input.text().strip()
+        req_caps = (
+            READ_ONLY_TASK_CAPABILITY
+            if self.read_only_check.isChecked()
+            else self.req_caps_input.text().strip()
+        )
         pref_caps = self.pref_caps_input.text().strip()
+        excluded = self.selected_excluded_agents()
+        if self.excluded_checks and len(excluded.split(",")) == len(self.excluded_checks) and agent == "auto":
+            QMessageBox.warning(
+                self, "Ajan Kalmadı", "Otomatik yönlendirme için en az bir ajanı hariç tutmayın."
+            )
+            return
 
         self.submit_btn.setEnabled(False)
         self.submit_btn.setText("Gönderiliyor...")
@@ -511,6 +576,7 @@ class CreateTaskDialog(QDialog):
                 agent=agent,
                 required_capabilities=req_caps,
                 preferred_capabilities=pref_caps,
+                excluded_agents=excluded,
             )
             self.created_task = res
             task_id = res.get("task_id", "yeni görev")
