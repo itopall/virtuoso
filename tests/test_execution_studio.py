@@ -480,6 +480,32 @@ class TestExecutionStudio(unittest.TestCase):
         slist.search_input.setText("proj_b")
         self.assertEqual(slist.list_widget.count(), 1)
 
+    def test_list_refresh_and_programmatic_select_do_not_emit_selection(self) -> None:
+        """#92: only an operator's click selects a session; rebuilds and syncs stay silent.
+
+        A refresh that re-selected the previous row used to emit
+        ``session_selected``; the main window answered with a detail load and a
+        sessions fetch, whose result refreshed the list again: an endless
+        fetch loop.
+        """
+        slist = self.studio.sessions_list
+        tasks = [
+            {"state": {"id": "task_1", "project": "proj_a", "agent": "codex", "status": "running"}},
+            {"state": {"id": "task_2", "project": "proj_a", "agent": "codex", "status": "failed"}},
+        ]
+        emitted = []
+        slist.session_selected.connect(lambda project, task_id: emitted.append(task_id))
+        slist.update_sessions(tasks=tasks, projects=["proj_a"])
+        emitted.clear()  # the first-row default may announce itself once
+
+        slist.list_widget.setCurrentRow(1)  # operator click
+        self.assertEqual(emitted, ["task_2"])
+
+        slist.update_sessions(tasks=tasks, projects=["proj_a"])  # refresh keeps the selection
+        slist.select_task("task_1")  # main window syncs another view's choice
+        self.assertEqual(emitted, ["task_2"])
+        self.assertEqual(slist.list_widget.currentItem().data(Qt.UserRole)["task_id"], "task_1")
+
     def test_main_window_integration_and_navigation(self) -> None:
         """Verify Execution Studio integration in MainWindow sidebar, tabs, and jump-to-review."""
         client = DesktopApiClient()
