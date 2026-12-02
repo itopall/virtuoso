@@ -151,12 +151,14 @@ class TaskSupervisorTests(unittest.TestCase):
     def test_standby_waits_for_healthy_owner_then_takes_over(self):
         service = self.service(ExecutionResult(True, "fake", 0, stdout="done"))
         submission = service.submit_task("work", project_name="demo")
+        # The owner's lease is long enough that it cannot expire before the
+        # test has observed standby, however slow the machine is.
         active = SupervisorLease(
             service.projects_root / ".virtuoso" / "supervisor.lease",
             owner_id="crashed-active",
-            timeout_seconds=0.15,
+            timeout_seconds=30,
         )
-        active.try_acquire()
+        self.assertTrue(active.try_acquire().acquired)
         standby = TaskSupervisor(
             service,
             poll_interval_seconds=0.01,
@@ -165,22 +167,36 @@ class TaskSupervisorTests(unittest.TestCase):
             standby_poll_seconds=0.01,
         )
         standby.start()
-        self.wait_state(standby, "standby")
-        project = ProjectStore.from_name(service.projects_root, "demo")
-        tasks = TaskStore(project)
-        self.assertEqual(
-            tasks.get_task(submission.task_id).state.status, TaskStatus.QUEUED
-        )
+        try:
+            self.wait_state(standby, "standby", timeout=5)
+            project = ProjectStore.from_name(service.projects_root, "demo")
+            tasks = TaskStore(project)
+            # Several standby polls against the healthy owner must not take
+            # over or claim the queued task.
+            time.sleep(0.1)
+            self.assertEqual(standby.state, "standby")
+            self.assertEqual(
+                tasks.get_task(submission.task_id).state.status, TaskStatus.QUEUED
+            )
 
-        self.wait_state(standby, "active", timeout=2)
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if tasks.get_task(submission.task_id).state.status == TaskStatus.SUCCEEDED:
-                break
-            time.sleep(0.01)
-        else:
-            self.fail("standby takeover did not execute queued task")
-        self.assertTrue(standby.stop())
+            # The owner crashes: its last heartbeat carries a short expiry and
+            # no further renewal follows.
+            active.timeout_seconds = 0.05
+            active.renew()
+
+            self.wait_state(standby, "active", timeout=5)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if tasks.get_task(submission.task_id).state.status == TaskStatus.SUCCEEDED:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("standby takeover did not execute queued task")
+        finally:
+            # Stop before tearDown removes the directory the supervisor writes to.
+            stopped = standby.stop()
+        self.assertTrue(stopped)
+        self.assertEqual(len(list(tasks.iter_runs(submission.task_id))), 1)
         events = standby.runtime.read_events()
         self.assertIn("supervisor.standby", [item["event"] for item in events])
         self.assertIn("supervisor.takeover", [item["event"] for item in events])
