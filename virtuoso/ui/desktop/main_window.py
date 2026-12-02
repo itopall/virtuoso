@@ -257,6 +257,7 @@ def box_evidence_display(detail: Dict[str, Any]) -> Tuple[str, str]:
 
 
 from .execution_view import ExecutionStudioView, task_error_text
+from .goals_view import GoalsView
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
 from .sessions_view import SessionsPanel
@@ -620,6 +621,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.pr_panel = PRReviewPanel(self)
         self.pr_panel.task_selected.connect(self._on_jump_to_task)
         self.pr_panel.refresh_requested.connect(self.refresh_all)
+        self.pr_panel.ci_refresh_requested.connect(self._refresh_pull_request_ci)
         self.reviews_view = ReviewsView(pr_panel=self.pr_panel, parent=self)
         self.reviews_view.accept_requested.connect(self._accept_task)
         self.reviews_view.rework_requested.connect(self._request_rework)
@@ -637,6 +639,11 @@ class VirtuosoMainWindow(QMainWindow):
         self.execution_view.navigate_to_review.connect(self._jump_to_review_studio)
         self.execution_view.refresh_requested.connect(self.refresh_all)
         self.center_tabs.addTab(self.execution_view, "📺 Canlı Yürütme")
+
+        # Tab 5: Goals & plan lifecycle, read-only (#88 P1-3)
+        self.goals_view = GoalsView(self.client, self, thread_pool=self.thread_pool)
+        self.goals_view.task_selected.connect(self._on_jump_to_task)
+        self.center_tabs.addTab(self.goals_view, "🎯 Hedefler && Planlar")
 
         # Center Container (hosts center_tabs + overlay drawer on narrow screens)
         self.center_container = CenterOverlayContainer(self, self)
@@ -1832,6 +1839,8 @@ class VirtuosoMainWindow(QMainWindow):
                 can_replan = bool(self.btn_replan.isEnabled())
         if hasattr(self, "workflows_view"):
             self.workflows_view.set_plan_actions_enabled(can_approve, can_replan, goal_text)
+        if hasattr(self, "goals_view"):
+            self.goals_view.set_project(self.selected_project)
 
         self._populate_tree()
 
@@ -2919,6 +2928,46 @@ class VirtuosoMainWindow(QMainWindow):
             self,
             "Hedef Dal Güncellenemedi",
             f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
+        )
+
+    def _refresh_pull_request_ci(self, pr_record_id: str) -> None:
+        """PR panel: read one created PR's remote state and CI checks again (#88 P2-1)."""
+        project = str(self.selected_project or "")
+        # Act only on the PR that is still selected in the panel.
+        if not (project and pr_record_id) or self.pr_panel.selected_pr_record_id() != pr_record_id:
+            return
+        self.pr_panel.set_ci_refresh_busy(pr_record_id)
+        worker = AsyncWorker(lambda: self.client.refresh_pull_request(project, pr_record_id))
+        worker.signals.result.connect(
+            lambda res: self._on_pull_request_ci_refreshed(project, res)
+        )
+        worker.signals.error.connect(
+            lambda msg, trace: self._on_pull_request_ci_failed(msg)
+        )
+        self.thread_pool.start(worker)
+
+    def _on_pull_request_ci_refreshed(self, project: str, result: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.pr_panel.set_ci_refresh_busy(None)
+        payload = result if isinstance(result, dict) else {}
+        self.status_bar.showMessage(
+            f"PR CI durumu: {payload.get('checks_state') or '?'} · "
+            f"remote: {payload.get('remote_state') or '?'} · "
+            f"{int(payload.get('checks_count') or 0)} check",
+            8000,
+        )
+        if project == self.selected_project:
+            self.refresh_all()
+
+    def _on_pull_request_ci_failed(self, message: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.pr_panel.set_ci_refresh_busy(None)
+        QMessageBox.critical(
+            self,
+            "CI Durumu Yenilenemedi",
+            f"İşlem başarısız:\n{redact_task_text(str(message))}",
         )
 
     def _on_action_success(self, message: str) -> None:

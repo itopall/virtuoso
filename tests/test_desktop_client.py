@@ -1,13 +1,17 @@
 """Unit tests for Virtuoso Desktop API Client."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import env_guards  # noqa: E402
 
 env_guards.require_pyside6_module()
 
-from virtuoso.ui.desktop.api_client import DesktopApiClient, DaemonConnectionError
+from virtuoso.ui.desktop.api_client import (
+    PLAN_GENERATION_TIMEOUT_SECONDS,
+    DaemonConnectionError,
+    DesktopApiClient,
+)
 
 
 class TestDesktopApiClient(unittest.TestCase):
@@ -44,6 +48,18 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.return_value = {"agent_policy_baseline": "desktop"}
         self.assertEqual(client.get_operations_policy(), {"agent_policy_baseline": "desktop"})
         mock_request.assert_called_with("GET", "/operations/policy")
+
+    def test_request_timeout_overrides_the_connection_default(self):
+        client = DesktopApiClient(base_url="http://127.0.0.1:8000", timeout=10.0)
+        conn = MagicMock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b"{}"
+        with patch.object(client, "_get_connection", return_value=conn):
+            client.request("POST", "/x", timeout=900.0)
+            self.assertEqual(conn.timeout, 900.0)
+            conn.timeout = 10.0
+            client.request("GET", "/x")
+            self.assertEqual(conn.timeout, 10.0)
 
     def test_connection_error_on_unreachable_host(self):
         # Choose a port that is guaranteed not to have a server
@@ -193,6 +209,34 @@ class TestDesktopApiClient(unittest.TestCase):
                 client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
         mock_request.assert_not_called()
 
+        # goal list and plan summary (#88 P1-3)
+        mock_request.return_value = {"goals": []}
+        client.list_goals("proj1")
+        mock_request.assert_called_with("GET", "/projects/proj1/goals.json")
+        client.get_goal_summary("proj1", "goal_1")
+        mock_request.assert_called_with("GET", "/goals/proj1/goal_1/summary.json")
+
+        # goal creation and plan generation (#88 P1-3)
+        client.create_goal("proj1", "  Ship  ", "  Do it  ")
+        mock_request.assert_called_with(
+            "POST", "/goals", data={"project": "proj1", "title": "Ship", "description": "Do it"}
+        )
+        client.generate_plan("proj1", "goal_1", "fake")
+        mock_request.assert_called_with(
+            "POST", "/goals/proj1/goal_1/plans", data={"planner_name": "fake"},
+            timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
+        )
+        client.generate_replan("proj1", "goal_1", "req_1", "fake")
+        mock_request.assert_called_with(
+            "POST", "/goals/proj1/goal_1/replans/req_1/plans", data={"planner_name": "fake"},
+            timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
+        )
+        mock_request.reset_mock()
+        for title, description in (("", "x"), ("x", " "), ("x" * 301, "x"), ("x", "x" * 32001)):
+            with self.assertRaises(ValueError):
+                client.create_goal("proj1", title, description)
+        mock_request.assert_not_called()
+
         # artifact view and decisions (#88 P1-2)
         mock_request.return_value = {"artifacts": []}
         client.get_task_artifacts("proj1", "task-s")
@@ -278,6 +322,27 @@ class TestDesktopApiClient(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.sync_target("p", "", "b" * 40)
         mock_request.assert_not_called()
+
+    @patch.object(DesktopApiClient, "request")
+    def test_refresh_pull_request_returns_only_status_fields(self, mock_request):
+        client = DesktopApiClient()
+        mock_request.return_value = {
+            "pr_record_id": "pr_1", "remote_state": "open", "checks_state": "failure",
+            "checks": [{"name": "unit"}, {"name": "lint"}], "body_summary": "uzun gövde",
+        }
+        res = client.refresh_pull_request("proj 1", "pr_1/x")
+        mock_request.assert_called_with(
+            "POST", "/remote/proj%201/pull-requests/pr_1%2Fx/refresh", data={}
+        )
+        self.assertEqual(res, {
+            "pr_record_id": "pr_1", "remote_state": "open",
+            "checks_state": "failure", "checks_count": 2,
+        })
+        mock_request.return_value = "unexpected"
+        self.assertEqual(client.refresh_pull_request("p", "pr_2"), {
+            "pr_record_id": "pr_2", "remote_state": "unknown",
+            "checks_state": "unknown", "checks_count": 0,
+        })
 
     @patch.object(DesktopApiClient, "request")
     def test_get_workspace_diff_uses_json_endpoint_without_html_scraping(self, mock_request):

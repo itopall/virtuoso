@@ -41,7 +41,7 @@ from virtuoso.storage.workspace_store import WorkspaceStore
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import TargetSyncDialog
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
-from virtuoso.ui.desktop.pr_review_view import PRReviewPanel
+from virtuoso.ui.desktop.pr_review_view import PRReviewPanel, ci_refresh_state
 from virtuoso.ui.desktop.sessions_view import SessionsPanel
 from virtuoso.ui.desktop.worktree_view import WorktreePanel
 
@@ -621,6 +621,79 @@ class TestDesktopPRReviewPanel(unittest.TestCase):
         self.assertIn("PR: #42", panel.lbl_pr_details.text())
 
 
+    def _ci_data(self, **changes):
+        data = dict(self.sample_pr_data)
+        pr = dict(data["pull_requests"][0])
+        pr["checks_state"] = "failure"
+        pr["checks"] = [
+            {"name": "unit tests", "workflow": "CI", "outcome": "failure", "state": "failure",
+             "url": "https://github.com/itopall/virtuoso/actions/runs/1"},
+            {"name": "lint", "workflow": "", "outcome": "success", "state": "", "url": None},
+        ]
+        pr.update(changes)
+        data["pull_requests"] = [pr]
+        data["can_refresh_pull_requests"] = True
+        return data
+
+    def test_ci_refresh_state_rules(self):
+        created = {"status": "created", "remote_pr_number": 4}
+        self.assertTrue(ci_refresh_state(created, connected=True, allowed=True)[0])
+        for pr, connected, allowed in (
+            (created, False, True), (created, True, False), (None, True, True),
+            ({"status": "ready", "remote_pr_number": 4}, True, True),
+            ({"status": "created"}, True, True),
+        ):
+            enabled, tip = ci_refresh_state(pr, connected=connected, allowed=allowed)
+            self.assertFalse(enabled)
+            self.assertTrue(tip)
+
+    def test_ci_checks_and_refresh_button(self):
+        panel = PRReviewPanel()
+        self.addCleanup(dispose_widget, panel)
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        self.assertEqual(panel.checks_table.rowCount(), 0)
+        panel.set_pr_data(self._ci_data())
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        panel.pr_table.selectRow(0)
+        self.assertEqual(panel.checks_table.rowCount(), 2)
+        self.assertEqual(panel.checks_table.item(0, 0).text(), "unit tests")
+        self.assertIn("Başarısız", panel.checks_table.item(0, 2).text())
+        self.assertIn("actions/runs/1", panel.checks_table.item(0, 3).text())
+        self.assertEqual(panel.checks_table.item(1, 3).text(), "-")
+        self.assertIn("2 check", panel.lbl_checks.text())
+        self.assertTrue(panel.btn_refresh_ci.isEnabled())
+
+        emitted = []
+        panel.ci_refresh_requested.connect(emitted.append)
+        panel.btn_refresh_ci.click()
+        self.assertEqual(emitted, ["pr_rec_1"])
+
+        panel.set_ci_refresh_busy("pr_rec_1")
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        self.assertEqual(panel.btn_refresh_ci.text(), "Yenileniyor...")
+        panel._on_refresh_ci_clicked()
+        self.assertEqual(emitted, ["pr_rec_1"])
+        panel.set_ci_refresh_busy(None)
+        self.assertTrue(panel.btn_refresh_ci.isEnabled())
+
+        panel.set_connection_status(False)
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        panel.set_connection_status(True)
+        self.assertTrue(panel.btn_refresh_ci.isEnabled())
+
+        no_permission = self._ci_data()
+        no_permission["can_refresh_pull_requests"] = False
+        panel.set_pr_data(no_permission)
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        panel.set_pr_data(self._ci_data(status="ready", checks=[]))
+        self.assertFalse(panel.btn_refresh_ci.isEnabled())
+        self.assertIn("check kaydı yok", panel.lbl_checks.text())
+        panel._on_refresh_ci_clicked()
+        self.assertEqual(emitted, ["pr_rec_1"])
+        panel.pr_table.clearSelection()
+        self.assertIn("bir PR seçin", panel.lbl_checks.text())
+
+
 class TestDesktopMainWindowM2Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -701,6 +774,11 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
             window.thread_pool.waitForDone(5000)
             self.app.processEvents()
 
+    def _drain(self, window):
+        for _ in range(3):
+            window.thread_pool.waitForDone(5000)
+            self.app.processEvents()
+
     @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
     @patch("virtuoso.ui.desktop.main_window.TargetSyncDialog")
     def test_main_window_target_sync_flow(self, mock_dialog, mock_critical):
@@ -767,6 +845,53 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
         self.mock_client.preview_target_sync.reset_mock()
         window._preview_target_sync()
         self.mock_client.preview_target_sync.assert_not_called()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    def test_main_window_refreshes_pull_request_ci(self, mock_critical):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
+        window.selected_project = "proj1"
+        pr_data = {
+            "provider_status": {"available": True},
+            "can_refresh_pull_requests": True,
+            "pull_requests": [{"pr_record_id": "pr_rec_1", "remote_pr_number": 42,
+                               "status": "created", "checks_state": "pending"}],
+            "reviews": [],
+        }
+        # refresh_all after a refresh reloads the same PR; the selection is kept.
+        self.mock_client.get_project_prs_and_reviews.return_value = pr_data
+        window.pr_panel.set_pr_data(pr_data)
+        window.pr_panel.pr_table.selectRow(0)
+        messages = []
+        window.status_bar.showMessage = lambda text, *args: messages.append(text)
+        self.mock_client.refresh_pull_request.return_value = {
+            "pr_record_id": "pr_rec_1", "remote_state": "open",
+            "checks_state": "success", "checks_count": 3,
+        }
+        window.pr_panel.btn_refresh_ci.click()
+        self._drain(window)
+        self.mock_client.refresh_pull_request.assert_called_once_with("proj1", "pr_rec_1")
+        ci_message = next(text for text in messages if text.startswith("PR CI durumu"))
+        self.assertIn("success", ci_message)
+        self.assertIn("3 check", ci_message)
+        self.assertTrue(window.pr_panel.btn_refresh_ci.isEnabled())
+
+        secret = "ghp_" + "K" * 36
+        self.mock_client.refresh_pull_request.side_effect = ApiError(409, f"github_auth_unavailable {secret}")
+        window.pr_panel.btn_refresh_ci.click()
+        self._drain(window)
+        mock_critical.assert_called_once()
+        self.assertIn("github_auth_unavailable", mock_critical.call_args[0][2])
+        self.assertNotIn(secret, mock_critical.call_args[0][2])
+        self.assertTrue(window.pr_panel.btn_refresh_ci.isEnabled())
+
+        # A PR that is no longer selected is not refreshed.
+        self.mock_client.refresh_pull_request.reset_mock()
+        window._refresh_pull_request_ci("pr_other")
+        window.selected_project = None
+        window._refresh_pull_request_ci("pr_rec_1")
+        self._drain(window)
+        self.mock_client.refresh_pull_request.assert_not_called()
 
     def test_main_window_quick_jump_navigation(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
@@ -1157,6 +1282,31 @@ class TestBackendM2Endpoints(unittest.TestCase):
         self.assertEqual(result["reviews"][0]["review_id"], "review_1")
         self.assertNotIn("ghp_12345678901234567890", result["reviews"][0]["reason"])
         self.assertIn("[REDACTED]", result["reviews"][0]["reason"])
+
+    def test_pull_request_listing_has_bounded_redacted_checks(self):
+        from virtuoso.core.remote_delivery import (
+            PullRequestRecord, PullRequestStatus, RemoteCheck,
+        )
+        from virtuoso.storage.remote_delivery_store import RemoteDeliveryStore
+
+        RemoteDeliveryStore(self.project).create_pr(PullRequestRecord(
+            1, "pr_" + "1" * 24, "delivery_1", "fake", "github.com/acme/demo",
+            "virtuoso/feature", "main", "Title", "Body", PullRequestStatus.CREATED,
+            "operator:local", "2026-11-04T12:00:00Z", "a" * 40, remote_pr_number=7,
+            checks=(
+                RemoteCheck("token ghp_12345678901234567890 leak", "failure", "failure", "CI",
+                            "https://github.com/acme/demo/actions/runs/1"),
+                RemoteCheck("lint", "success", "success", "", "javascript:alert(1)"),
+            ),
+        ))
+        result = self.coord.get_project_pr_and_reviews(self.project_name, principal=self.operator)
+        checks = result["pull_requests"][0]["checks"]
+        self.assertEqual(len(checks), 2)
+        self.assertNotIn("ghp_12345678901234567890", checks[0]["name"])
+        self.assertEqual(checks[0]["url"], "https://github.com/acme/demo/actions/runs/1")
+        self.assertIsNone(checks[1]["url"])
+        self.assertEqual(checks[1]["outcome"], "success")
+        self.assertTrue(result["can_refresh_pull_requests"])
 
     def test_web_gateway_sessions_and_pull_requests_endpoints(self):
         app = create_app(settings=self.settings, service=self.coord)

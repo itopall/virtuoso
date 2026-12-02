@@ -723,7 +723,7 @@ class RemoteDeliveryService:
             remote_created_at=record.remote_created_at or now,
             remote_state_observed_at=observed_at or record.remote_state_observed_at,
             remote_state=remote_pr.state, checks_state=remote_pr.checks_state,
-            failure_reason=None, event_id=event_id,
+            checks=tuple(remote_pr.checks), failure_reason=None, event_id=event_id,
         ))
         if emit_created:
             self._event(project, "remote.pr_created", record.pr_record_id,
