@@ -19,8 +19,10 @@ from PySide6.QtWidgets import QApplication, QDialog
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
 from virtuoso.ui.desktop.dialogs import (
     ACCEPT_REASON_MAX_CHARS,
+    DELEGATION_REASON_MAX_CHARS,
     PLAN_REJECT_REASON_MAX_CHARS,
     AcceptDialog,
+    DelegationDecisionDialog,
     PlanRejectDialog,
     PublishDialog,
     ReworkDialog,
@@ -33,6 +35,7 @@ from virtuoso.ui.desktop.main_window import (
     VirtuosoMainWindow,
     box_evidence_display,
     delegation_lines,
+    pending_delegation_choices,
     read_only_report_display,
 )
 from virtuoso.ui.desktop.reviews_view import workspace_action_state
@@ -413,6 +416,106 @@ class TestDesktopUI(unittest.TestCase):
             self._drain_workers(window)
             self.mock_client.get_task_delegations.assert_called_once_with("inventory-proj", "task_p")
             self.assertIn("Onay bekliyor", window.lbl_delegations.text())
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    def test_pending_delegation_choices_need_permission_and_proposed_status(self):
+        summary = dict(self._DELEGATION_SUMMARY, can_decide=True)
+        self.assertEqual(
+            pending_delegation_choices(summary),
+            [("d1", "<b>Araştırma</b> · öneren: codex")],
+        )
+        self.assertEqual(pending_delegation_choices(dict(summary, can_decide=False)), [])
+        self.assertEqual(pending_delegation_choices(self._DELEGATION_SUMMARY), [])
+        self.assertEqual(pending_delegation_choices(None), [])
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_delegation_decision_dialog_rules(self, mock_warning):
+        dialog = DelegationDecisionDialog([("d1", "Araştırma"), ("d3", "Sözleşme")])
+        try:
+            self.assertEqual((dialog.decision(), dialog.selected_delegation_id()), ("approved", "d1"))
+            dialog.allow_parent_check.setChecked(True)
+            self.assertTrue(dialog.allow_parent_agent())
+            # Rejecting clears and locks the parent-agent option and needs a reason.
+            dialog.reject_radio.setChecked(True)
+            self.assertFalse(dialog.allow_parent_check.isChecked())
+            self.assertFalse(dialog.allow_parent_check.isEnabled())
+            self.assertFalse(dialog.allow_parent_agent())
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.reason_text.setPlainText("y" * (DELEGATION_REASON_MAX_CHARS + 1))
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            self.assertEqual(mock_warning.call_count, 2)
+            dialog.proposal_combo.setCurrentIndex(1)
+            dialog.reason_text.setPlainText(" kapsam dışı ")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual(
+                (dialog.decision(), dialog.selected_delegation_id(), dialog.get_reason()),
+                ("rejected", "d3", "kapsam dışı"),
+            )
+        finally:
+            dispose_widget(dialog)
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.DelegationDecisionDialog")
+    def test_drawer_delegation_decision_flow(self, mock_dialog, mock_critical):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            detail = {"id": "task_p", "project": "inventory-proj", "status": "running", "delegation_proposal_count": 2}
+
+            def load(summary):
+                window._handle_task_detail_loaded(
+                    (detail, {"content": ""}, "inventory-proj", "task_p", window._task_request_id, "", (summary, None))
+                )
+
+            load(self._DELEGATION_SUMMARY)  # no decide permission
+            self.assertTrue(window.btn_delegation_decide.isHidden())
+            load(dict(self._DELEGATION_SUMMARY, can_decide=True))
+            self.assertFalse(window.btn_delegation_decide.isHidden())
+
+            window.selected_project, window.selected_task_id = "inventory-proj", "task_p"
+            self.mock_client.get_task.return_value = detail
+            self.mock_client.get_task_logs.return_value = {"content": ""}
+            self.mock_client.get_task_delegations.return_value = dict(self._DELEGATION_SUMMARY, can_decide=True)
+            dialog = mock_dialog.return_value
+            dialog.exec.return_value = QDialog.Rejected
+            window.btn_delegation_decide.click()
+            self._drain_workers(window)
+            self.mock_client.decide_delegation.assert_not_called()
+
+            dialog.exec.return_value = QDialog.Accepted
+            dialog.selected_delegation_id.return_value = "d1"
+            dialog.decision.return_value = "approved"
+            dialog.get_reason.return_value = "uygun"
+            dialog.allow_parent_agent.return_value = False
+            self.mock_client.get_task.reset_mock()
+            window.btn_delegation_decide.click()
+            self._drain_workers(window)
+            mock_dialog.assert_called_with([("d1", "<b>Araştırma</b> · öneren: codex")], window)
+            self.mock_client.decide_delegation.assert_called_once_with(
+                "inventory-proj", "task_p", "d1", "approved", "uygun", allow_parent_agent=False
+            )
+            self.mock_client.get_task.assert_called_once_with("inventory-proj", "task_p")
+            self.assertIn("uzman görev oluşturuldu", window.status_bar.currentMessage())
+
+            secret = "ghp_" + "F" * 36
+            self.mock_client.decide_delegation.side_effect = ApiError(409, f"delegation_already_decided {secret}")
+            window.btn_delegation_decide.click()
+            self._drain_workers(window)
+            mock_critical.assert_called_once()
+            self.assertNotIn(secret, mock_critical.call_args[0][2])
+
+            # Another selected task: the loaded choices are not acted on.
+            self.mock_client.decide_delegation.reset_mock()
+            mock_dialog.reset_mock()
+            window.selected_task_id = "task_other"
+            window._decide_delegation()
+            mock_dialog.assert_not_called()
+            self.mock_client.decide_delegation.assert_not_called()
         finally:
             self._drain_workers(window)
             dispose_widget(window)
