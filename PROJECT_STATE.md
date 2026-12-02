@@ -21,7 +21,8 @@ Execution, review acceptance, publishing, remote delivery, and deployment are se
 | HEAD | `f58eaa58b9ef9e0ac8ad54a489dac5268a3ea086` |
 | HEAD subject | `fix/critic: align Antigravity dependency edge contract` |
 | Full suite | `702/702 PASS`, `215.384s` on 2026-09-14 |
-| Test command | `VIRTUOSO_AUTHORIZATION_CONFIG=config/authorization.json.pre-pilot VIRTUOSO_WEB_PRINCIPAL=operator:local VIRTUOSO_REQUIRE_SOCKET_SMOKE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v` |
+| Test command (2026-09-14, historical) | `VIRTUOSO_AUTHORIZATION_CONFIG=config/authorization.json.pre-pilot VIRTUOSO_WEB_PRINCIPAL=operator:local VIRTUOSO_REQUIRE_SOCKET_SMOKE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v` — do not reuse: `config/authorization.json.pre-pilot` was an untracked local backup and is not in the repository (issue #69) |
+| Test command (current, matches CI) | `QT_QPA_PLATFORM=offscreen python3 -B -m unittest discover -s tests -v` from the repository root, using the tracked `config/authorization.json`; CI runs the same discovery in `.github/workflows/production-tests.yml` |
 | Tracked working-tree diff | 19 modified files; 894 insertions, 96 deletions |
 | Tracked diff SHA-256 | `231090cea05722b4a49a8d24c1f86e1298b4a6b98d5cac87aa53d33562839871` |
 | Staging area | Empty |
