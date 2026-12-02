@@ -116,6 +116,21 @@ class ErrorSummaryView(QPlainTextEdit):
         return self.toPlainText()
 
 
+class ReportTextView(ErrorSummaryView):
+    """Read-only, scrollable agent report text in the neutral drawer palette."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ReportTextView")
+        self.setMinimumHeight(96)
+        self.setMaximumHeight(320)
+        self.setStyleSheet(
+            "QPlainTextEdit#ReportTextView {"
+            " background-color: #0b1220; color: #e2e8f0; border: 1px solid #1f2937;"
+            " border-radius: 6px; padding: 4px; font-family: Monospace; font-size: 11px; }"
+        )
+
+
 class CollapsibleSection(QWidget):
     """Header button that shows/hides a content widget (collapsed by default)."""
 

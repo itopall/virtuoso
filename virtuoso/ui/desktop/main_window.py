@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from virtuoso.core.read_only_report import PUBLISH_NOT_APPLICABLE_READ_ONLY
 from virtuoso.core.task_redaction import redact_task_text
 
 from .agents_view import AgentsView
@@ -43,11 +44,50 @@ from .detail_widgets import (
     TASK_TITLE_ROLE,
     CollapsibleSection,
     ErrorSummaryView,
+    ReportTextView,
     TaskListDelegate,
     WrapAnywhereLabel,
     status_color,
 )
 from .dialogs import AcceptDialog, CreateTaskDialog, PublishDialog, ReworkDialog
+
+# Read-only report (#68, #111): the daemon sends it redacted and bounded to
+# 20,000 chars; the drawer redacts again whole and keeps the same bound.
+READ_ONLY_REPORT_DISPLAY_MAX_CHARS = 20_000
+READ_ONLY_REPORT_MISSING = (
+    "Daemon bu salt okuma görev için rapor döndürmedi. "
+    "Ajanın ham çıktısı için ⋯ Diğer → Logları göster."
+)
+READ_ONLY_REPORT_EMPTY = "Ajan bu denemede çıktı üretmedi."
+
+
+def read_only_report_display(detail: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Drawer content for a task's read-only report as ``(meta, text)``.
+
+    ``None`` hides the section (a task that is not read-only). ``text`` is ""
+    when there is nothing to show; ``meta`` then holds the empty-state message.
+    """
+    report = detail.get("read_only_report")
+    read_only = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+    if report is None and not read_only:
+        return None
+    if not isinstance(report, dict) or not isinstance(report.get("text"), str):
+        return READ_ONLY_REPORT_MISSING, ""
+    raw = report["text"]
+    attempt = report.get("attempt")
+    prefix = f"Deneme {attempt} · " if isinstance(attempt, int) and not isinstance(attempt, bool) else ""
+    if not raw:
+        return prefix + READ_ONLY_REPORT_EMPTY, ""
+    text = redact_task_text(raw) or ""
+    shown = text[:READ_ONLY_REPORT_DISPLAY_MAX_CHARS]
+    total = report.get("total_chars")
+    if not isinstance(total, int) or isinstance(total, bool) or total < len(shown):
+        total = len(text)
+    if len(shown) < len(text) or report.get("truncated") is True or total > len(shown):
+        size = f"ilk {len(shown):,} / {total:,} karakter".replace(",", ".")
+    else:
+        size = f"{len(shown):,} karakter".replace(",", ".")
+    return f"{prefix}redakte · {size}", shown
 from .execution_view import ExecutionStudioView, task_error_text
 from .pr_review_view import PRReviewPanel
 from .reviews_view import ReviewsView
@@ -645,6 +685,26 @@ class VirtuosoMainWindow(QMainWindow):
         self.error_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self.error_section.setVisible(False)
         right_layout.addWidget(self.error_section)
+
+        # ---- Read-only report (#111): shown only for read-only tasks ----
+        self.report_section = QWidget(right_widget)
+        report_layout = QVBoxLayout(self.report_section)
+        report_layout.setContentsMargins(0, 0, 0, 0)
+        report_layout.setSpacing(4)
+        lbl_report_caption = QLabel("SALT OKUMA RAPORU", self.report_section)
+        lbl_report_caption.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8;")
+        report_layout.addWidget(lbl_report_caption)
+        self.lbl_report_meta = QLabel("", self.report_section)
+        self.lbl_report_meta.setWordWrap(True)
+        self.lbl_report_meta.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        report_layout.addWidget(self.lbl_report_meta)
+        self.report_view = ReportTextView(self.report_section)
+        self.report_view.setAccessibleName("Salt okuma raporu")
+        self.report_view.setVisible(False)
+        report_layout.addWidget(self.report_view)
+        self.report_section.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.report_section.setVisible(False)
+        right_layout.addWidget(self.report_section)
 
         # ---- Technical details (collapsed by default) ----
         tech_content = QWidget(right_widget)
@@ -1960,7 +2020,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.btn_rework.setEnabled(is_review_pending)
         self.btn_reject.setEnabled(is_review_pending)
         self._apply_lifecycle_actions(status_norm, str(project), str(task_id))
-        publish_na = detail.get("publish_status") == "publish_not_applicable_read_only"
+        self._apply_read_only_report(detail)
+        publish_na = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
             "Read-only task: nothing to publish"
@@ -1994,6 +2055,19 @@ class VirtuosoMainWindow(QMainWindow):
         self.lbl_logs_title.setText(f"<b>GÖREV LOGLARI</b> · {logs.get('returned_lines', 0)} satır")
         self.lbl_logs_title.setToolTip(f"Görev: {task_id}")
         self._filter_logs()
+
+    def _apply_read_only_report(self, detail: Dict[str, Any]) -> None:
+        display = read_only_report_display(detail)
+        if display is None:
+            self.report_section.setVisible(False)
+            self.lbl_report_meta.setText("")
+            self.report_view.setText("")
+            return
+        meta, text = display
+        self.lbl_report_meta.setText(meta)
+        self.report_view.setText(text)
+        self.report_view.setVisible(bool(text))
+        self.report_section.setVisible(True)
 
     def _filter_logs(self) -> None:
         query = self.log_filter_input.text().strip().lower()

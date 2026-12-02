@@ -22,7 +22,13 @@ from virtuoso.ui.desktop.dialogs import (
     PublishDialog,
     ReworkDialog,
 )
-from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
+from virtuoso.ui.desktop.main_window import (
+    READ_ONLY_REPORT_DISPLAY_MAX_CHARS,
+    READ_ONLY_REPORT_EMPTY,
+    READ_ONLY_REPORT_MISSING,
+    VirtuosoMainWindow,
+    read_only_report_display,
+)
 
 
 class TestDesktopUI(unittest.TestCase):
@@ -585,6 +591,94 @@ class TestDesktopUI(unittest.TestCase):
             self.assertEqual(window.btn_publish.toolTip(), "Yayınlama (publish) penceresini aç")
             self.assertTrue(window.reviews_view.btn_publish.isEnabled())
             self.assertEqual(window.reviews_view.btn_publish.toolTip(), "")
+        finally:
+            dispose_widget(window)
+            if hasattr(window, "thread_pool") and window.thread_pool:
+                window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
+
+    def test_read_only_report_display_states(self):
+        na = {"publish_status": "publish_not_applicable_read_only"}
+        self.assertIsNone(read_only_report_display({"publish_status": None}))
+        self.assertIsNone(read_only_report_display({}))
+        # Read-only task without a report, or with a malformed one: honest empty state.
+        for detail in (
+            na,
+            {**na, "read_only_report": None},
+            {**na, "read_only_report": "text"},
+            {**na, "read_only_report": {"attempt": 1, "text": 42}},
+            {"read_only_report": {"attempt": 1}},
+        ):
+            self.assertEqual(read_only_report_display(detail), (READ_ONLY_REPORT_MISSING, ""))
+        self.assertEqual(
+            read_only_report_display({**na, "read_only_report": {"attempt": 2, "text": ""}}),
+            ("Deneme 2 · " + READ_ONLY_REPORT_EMPTY, ""),
+        )
+        self.assertEqual(
+            read_only_report_display({"read_only_report": {
+                "attempt": 1, "text": "Bulgu: tamam", "truncated": False,
+                "shown_chars": 12, "total_chars": 12,
+            }}),
+            ("Deneme 1 · redakte · 12 karakter", "Bulgu: tamam"),
+        )
+        # The daemon's own truncation is reported with its total.
+        self.assertEqual(
+            read_only_report_display({"read_only_report": {
+                "attempt": True, "text": "abcde", "truncated": True,
+                "shown_chars": 5, "total_chars": 30000,
+            }}),
+            ("redakte · ilk 5 / 30.000 karakter", "abcde"),
+        )
+
+    def test_read_only_report_display_redacts_and_bounds_client_side(self):
+        secret = "ghp_" + "A" * 36
+        meta, text = read_only_report_display({"read_only_report": {
+            "attempt": 1, "text": f"token={secret}\nsonuç", "truncated": False,
+        }})
+        self.assertNotIn(secret, text)
+        self.assertIn("sonuç", text)
+        self.assertTrue(meta.startswith("Deneme 1 · redakte · "))
+
+        long_text = "x" * (READ_ONLY_REPORT_DISPLAY_MAX_CHARS + 50)
+        meta, text = read_only_report_display({"read_only_report": {
+            "attempt": 1, "text": long_text, "truncated": False,
+            "total_chars": len(long_text),
+        }})
+        self.assertEqual(len(text), READ_ONLY_REPORT_DISPLAY_MAX_CHARS)
+        self.assertEqual(meta, "Deneme 1 · redakte · ilk 20.000 / 20.050 karakter")
+
+    def test_drawer_shows_read_only_report_only_for_read_only_tasks(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            base = {
+                "project": "inventory-proj", "status": "succeeded", "agent": "codex",
+                "attempt": 1, "created_at": "2026-11-23T12:00:00Z", "publish": None,
+            }
+
+            def load(detail):
+                window._handle_task_detail_loaded(
+                    (detail, {"content": ""}, "inventory-proj", detail["id"], window._task_request_id, "")
+                )
+
+            self.assertTrue(window.report_section.isHidden())
+            load({**base, "id": "task_ro", "publish_status": "publish_not_applicable_read_only",
+                  "read_only_report": {"attempt": 1, "text": "Analiz sonucu", "truncated": False,
+                                       "shown_chars": 13, "total_chars": 13}})
+            self.assertFalse(window.report_section.isHidden())
+            self.assertFalse(window.report_view.isHidden())
+            self.assertEqual(window.report_view.text(), "Analiz sonucu")
+            self.assertTrue(window.report_view.isReadOnly())
+            self.assertEqual(window.lbl_report_meta.text(), "Deneme 1 · redakte · 13 karakter")
+
+            # The next task's detail never keeps the previous report.
+            load({**base, "id": "task_mut", "publish_status": None})
+            self.assertTrue(window.report_section.isHidden())
+            self.assertEqual(window.report_view.text(), "")
+
+            load({**base, "id": "task_ro2", "publish_status": "publish_not_applicable_read_only"})
+            self.assertFalse(window.report_section.isHidden())
+            self.assertTrue(window.report_view.isHidden())
+            self.assertEqual(window.lbl_report_meta.text(), READ_ONLY_REPORT_MISSING)
         finally:
             dispose_widget(window)
             if hasattr(window, "thread_pool") and window.thread_pool:
