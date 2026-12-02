@@ -2337,14 +2337,67 @@ class VirtuosoMainWindow(QMainWindow):
         project = state.get("project")
         if not (goal_id and plan_id and project):
             return
+        confirm = QMessageBox.question(
+            self,
+            "Planı Onayla",
+            f"Plan '{plan_id}' onaylansın mı?\n\nHedef: {goal_id}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        self._submit_plan_approval(str(project), str(goal_id), str(plan_id), acknowledged=False)
+
+    # Daemon refusal (409) for a replan that changes already-accepted nodes.
+    PLAN_HIGH_IMPACT_ACK_REQUIRED = "accepted_node_change_acknowledgement_required"
+
+    def _submit_plan_approval(self, project: str, goal_id: str, plan_id: str, *, acknowledged: bool) -> None:
+        """Approve a plan; ask separately before acknowledging accepted-node changes."""
+        captured: Dict[str, Any] = {}
 
         def do_approve():
-            return self.client.approve_plan(project, goal_id, plan_id)
+            try:
+                return self.client.approve_plan(
+                    project, goal_id, plan_id, high_impact_acknowledged=acknowledged
+                )
+            except ApiError as error:
+                captured["error"] = error
+                raise
+
+        def on_error(msg: Any, trace: Any) -> None:
+            if getattr(self, "_is_closing", False):
+                return
+            error = captured.get("error")
+            if (
+                not acknowledged
+                and isinstance(error, ApiError)
+                and error.status_code == 409
+                and str(error.detail) == self.PLAN_HIGH_IMPACT_ACK_REQUIRED
+            ):
+                self._confirm_high_impact_plan(project, goal_id, plan_id)
+                return
+            QMessageBox.critical(
+                self, "Plan Onay Hatası", f"İşlem başarısız:\n{redact_task_text(str(msg))}"
+            )
 
         worker = AsyncWorker(do_approve)
         worker.signals.result.connect(lambda res: self._on_action_success("Plan başarıyla onaylandı."))
-        worker.signals.error.connect(lambda msg, trace: QMessageBox.critical(self, "Plan Onay Hatası", f"İşlem başarısız:\n{msg}"))
+        worker.signals.error.connect(on_error)
         self.thread_pool.start(worker)
+
+    def _confirm_high_impact_plan(self, project: str, goal_id: str, plan_id: str) -> None:
+        answer = QMessageBox.warning(
+            self,
+            "Kabul Edilmiş Görevler Değişiyor",
+            "Bu plan revizyonu, daha önce kabul edilmiş görev düğümlerini değiştiriyor "
+            "veya kaldırıyor. Karşılaştırma masaüstünde henüz yok; Web arayüzündeki plan "
+            "karşılaştırma sayfasında inceleyebilirsiniz.\n\n"
+            "Kabul edilmiş düğümlerdeki değişiklikleri onaylayıp planı onaylamak istiyor musunuz?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self._submit_plan_approval(project, goal_id, plan_id, acknowledged=True)
 
     def _request_replan(self) -> None:
         if not self.current_task_detail:

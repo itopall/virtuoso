@@ -142,6 +142,13 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.return_value = {"status": "approved"}
         res = client.approve_plan("proj1", "goal-1", "plan-1")
         self.assertEqual(res, {"status": "approved"})
+        # Accepted-node changes are never acknowledged by default.
+        mock_request.assert_called_with(
+            "POST",
+            "/goals/proj1/goal-1/plans/plan-1/approved",
+            data={"reason": "Approved via Virtuoso Desktop"}
+        )
+        client.approve_plan("proj1", "goal-1", "plan-1", high_impact_acknowledged=True)
         mock_request.assert_called_with(
             "POST",
             "/goals/proj1/goal-1/plans/plan-1/approved",

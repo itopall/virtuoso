@@ -179,6 +179,87 @@ class TestDesktopUI(unittest.TestCase):
         finally:
             dispose_widget(window)
 
+    @staticmethod
+    def _plan_detail():
+        return {"state": {
+            "id": "task_plan", "project": "inventory-proj", "status": "review_pending",
+            "goal_id": "goal_1", "plan_id": "plan_1", "plan_version_id": "v1",
+        }}
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.information")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.warning")
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.question")
+    def test_plan_approval_never_acknowledges_high_impact_unasked(
+        self, mock_question, mock_warning, mock_critical, mock_info
+    ):
+        from PySide6.QtWidgets import QMessageBox
+
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            window.current_task_detail = self._plan_detail()
+            with patch.object(window, "refresh_all"):
+                # Declined confirmation sends nothing.
+                mock_question.return_value = QMessageBox.No
+                window._approve_plan()
+                self._drain_workers(window)
+                self.mock_client.approve_plan.assert_not_called()
+
+                # Plain approval: no acknowledgement is sent.
+                mock_question.return_value = QMessageBox.Yes
+                self.mock_client.approve_plan.return_value = {"decision": {}}
+                window._approve_plan()
+                self._drain_workers(window)
+                self.mock_client.approve_plan.assert_called_once_with(
+                    "inventory-proj", "goal_1", "plan_1", high_impact_acknowledged=False
+                )
+                mock_warning.assert_not_called()
+
+                # Accepted nodes change: the daemon refuses; a second, explicit
+                # question decides; "No" sends nothing more.
+                self.mock_client.approve_plan.reset_mock()
+                self.mock_client.approve_plan.side_effect = ApiError(
+                    409, "accepted_node_change_acknowledgement_required"
+                )
+                mock_warning.return_value = QMessageBox.No
+                window._approve_plan()
+                self._drain_workers(window)
+                self.assertEqual(self.mock_client.approve_plan.call_count, 1)
+                mock_warning.assert_called_once()
+                mock_critical.assert_not_called()
+
+                # "Yes" resends with the acknowledgement, exactly once.
+                self.mock_client.approve_plan.reset_mock()
+                self.mock_client.approve_plan.side_effect = [
+                    ApiError(409, "accepted_node_change_acknowledgement_required"),
+                    {"decision": {}},
+                ]
+                mock_warning.reset_mock()
+                mock_warning.return_value = QMessageBox.Yes
+                window._approve_plan()
+                self._drain_workers(window)
+                self.assertEqual(
+                    [c.kwargs["high_impact_acknowledged"] for c in self.mock_client.approve_plan.call_args_list],
+                    [False, True],
+                )
+                mock_warning.assert_called_once()
+                mock_critical.assert_not_called()
+
+                # Any other refusal is shown redacted, without a second question.
+                secret = "ghp_" + "C" * 36
+                self.mock_client.approve_plan.reset_mock()
+                self.mock_client.approve_plan.side_effect = ApiError(409, f"replan_request_stale {secret}")
+                mock_warning.reset_mock()
+                window._approve_plan()
+                self._drain_workers(window)
+                mock_warning.assert_not_called()
+                mock_critical.assert_called_once()
+                self.assertNotIn(secret, mock_critical.call_args[0][2])
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
     def test_log_filtering(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
         try:
