@@ -17,7 +17,7 @@ from fastapi.responses import (
 
 from virtuoso.bootstrap import create_service
 from virtuoso.configuration import Settings
-from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal
+from virtuoso.core.authorization import AuthorizationDenied, Capability, Principal, PrincipalType
 from virtuoso.agents.capabilities import AgentTaskCapability, requires_workspace_mutation
 from virtuoso.core.models import TaskStatus
 from virtuoso.core.read_only_report import (
@@ -566,6 +566,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             details,
             can_generate=can_generate,
             planners=coordination.planner_names() if can_generate else (),
+            # PlanService.activate/cancel also require an operator principal.
+            can_execute=coordination.can(principal, Capability.PLAN_EXECUTE, project)
+            and principal.principal_type == PrincipalType.OPERATOR,
         )
 
     @application.get("/goals/{project}/{goal_id}/graph")
@@ -3604,7 +3607,12 @@ def _plan_node_view(node, key_by_id) -> dict:
     }
 
 
-def _plan_summary_view(details, *, can_generate: bool = False, planners=()) -> dict:
+# Linked tasks in these states make PlanService.cancel refuse (plan_has_active_nodes).
+PLAN_ACTIVE_NODE_STATES = frozenset({"running", "cancel_requested", "retry_wait"})
+PLAN_CANCELLABLE_STATES = frozenset({"approved", "active", "blocked"})
+
+
+def _plan_summary_view(details, *, can_generate: bool = False, planners=(), can_execute: bool = False) -> dict:
     """Selected, bounded fields of ``get_plan_details``; raw plans and task state stay out."""
     goal = details.get("goal") or {}
     decisions = {
@@ -3633,6 +3641,8 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=()) -> d
         execution = item.get("execution") or {}
         nodes = item.get("nodes") or []
         key_by_id = {node.get("node_id"): node.get("node_key") for node in nodes}
+        execution_status = str(execution.get("status") or "")
+        active_nodes = sum(1 for node in nodes if node.get("derived_status") in PLAN_ACTIVE_NODE_STATES)
         versions.append({
             "version_id": str(item.get("version_id") or ""),
             "version": int(item.get("version") or 0),
@@ -3641,8 +3651,11 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=()) -> d
             "decided_by": str(item.get("decided_by") or "")[:128],
             "approved_at": item.get("approved_at"),
             "summary": _plan_text(item.get("summary")),
-            "execution_status": str(execution.get("status") or ""),
+            "execution_status": execution_status,
             "failure_reason": _plan_text(execution.get("failure_reason")) or None,
+            "active_node_count": active_nodes,
+            "can_activate": can_execute and execution_status == "approved",
+            "can_cancel": can_execute and execution_status in PLAN_CANCELLABLE_STATES and not active_nodes,
             "policy_stale": bool(item.get("policy_stale")),
             "node_count": len(nodes),
             "nodes": [_plan_node_view(node, key_by_id) for node in nodes[:PLAN_NODE_LIMIT]],
@@ -3698,6 +3711,7 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=()) -> d
         "replan_requests": replans,
         "issue_count": len(details.get("issues") or []),
         "can_generate": can_generate,
+        "can_execute": can_execute,
         "planners": [str(name)[:128] for name in list(planners)[:PLAN_LIST_LIMIT]],
     }
 

@@ -88,6 +88,50 @@ class GoalPlanJsonViewTests(unittest.TestCase):
         for raw in ("source_request", "fingerprint", "planner_context", "metadata", "description", "nodes_raw"):
             self.assertNotIn(raw, encoded)
 
+    def test_activate_and_cancel_flags_match_what_the_daemon_accepts(self):
+        app = self._app()
+        summary_view = self.endpoint(app, "/goals/{project}/{goal_id}/summary.json")
+        goal, proposal = self.proposal(dag.plan_json([("a", "Design", "design")]))
+        self.assertTrue(summary_view("demo", goal.goal_id)["can_execute"])
+        _, version = self.service.decide_plan(
+            "demo", goal.goal_id, proposal.plan_id, "approved", principal=self.operator
+        )
+        approved = summary_view("demo", goal.goal_id)["versions"][0]
+        self.assertEqual((approved["can_activate"], approved["can_cancel"], approved["active_node_count"]), (True, True, 0))
+
+        self.service.activate_plan("demo", goal.goal_id, version.version_id, principal=self.operator)
+        active = summary_view("demo", goal.goal_id)["versions"][0]
+        self.assertEqual((active["execution_status"], active["can_activate"], active["can_cancel"]), ("active", False, True))
+
+        self.service.cancel_plan("demo", goal.goal_id, version.version_id, principal=self.operator)
+        summary = summary_view("demo", goal.goal_id)
+        cancelled = summary["versions"][0]
+        self.assertEqual((cancelled["execution_status"], cancelled["can_activate"], cancelled["can_cancel"]), ("cancelled", False, False))
+        self.assertEqual(summary["status"], "cancelled")
+
+    def test_running_nodes_or_missing_operator_rights_block_execution_actions(self):
+        version = {"version_id": "v1", "version": 1, "execution": {"status": "active"},
+                   "nodes": [{"node_id": "n1", "node_key": "a", "derived_status": "running"},
+                             {"node_id": "n2", "node_key": "b", "derived_status": "retry_wait"}]}
+        view = web_module._plan_summary_view({"versions": [version]}, can_execute=True)["versions"][0]
+        self.assertEqual((view["active_node_count"], view["can_cancel"], view["can_activate"]), (2, False, False))
+        approved = dict(version, execution={"status": "approved"}, nodes=[])
+        self.assertTrue(web_module._plan_summary_view({"versions": [approved]}, can_execute=True)["versions"][0]["can_activate"])
+        view = web_module._plan_summary_view({"versions": [approved]}, can_execute=False)
+        self.assertEqual((view["can_execute"], view["versions"][0]["can_activate"], view["versions"][0]["can_cancel"]), (False, False, False))
+
+        from virtuoso.core.authorization import Capability
+        app = self._app()
+        goal, _ = self.proposal(dag.plan_json([("a", "Design", "design")]))
+        real_can = self.service.can
+        with patch.object(
+            self.service, "can",
+            side_effect=lambda principal, capability, *rest: capability != Capability.PLAN_EXECUTE
+            and real_can(principal, capability, *rest),
+        ):
+            summary = self.endpoint(app, "/goals/{project}/{goal_id}/summary.json")("demo", goal.goal_id)
+        self.assertFalse(summary["can_execute"])
+
     def test_views_hide_actions_without_plan_generate(self):
         from virtuoso.core.authorization import Capability
         app = self._app()

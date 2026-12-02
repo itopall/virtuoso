@@ -231,6 +231,10 @@ class TestDesktopApiClient(unittest.TestCase):
             "POST", "/goals/proj1/goal_1/replans/req_1/plans", data={"planner_name": "fake"},
             timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
         )
+        client.activate_plan("proj1", "goal_1", "ver_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/versions/ver_1/activate")
+        client.cancel_plan("proj1", "goal_1", "ver_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/versions/ver_1/cancel")
         mock_request.reset_mock()
         for title, description in (("", "x"), ("x", " "), ("x" * 301, "x"), ("x", "x" * 32001)):
             with self.assertRaises(ValueError):

@@ -16,7 +16,11 @@ from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox  # noqa: E
 
 from qt_cleanup import dispose_widget, drain_workers  # noqa: E402
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient  # noqa: E402
-from virtuoso.ui.desktop.dialogs import CreateGoalDialog, GeneratePlanDialog  # noqa: E402
+from virtuoso.ui.desktop.dialogs import (  # noqa: E402
+    CreateGoalDialog,
+    GeneratePlanDialog,
+    PlanExecutionConfirmDialog,
+)
 from virtuoso.ui.desktop.goals_view import GoalsView  # noqa: E402
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow  # noqa: E402
 
@@ -33,6 +37,7 @@ def summary(goal_id="goal_1", **overrides):
         "revision": 2,
         "issue_count": 1,
         "can_generate": True,
+        "can_execute": True,
         "planners": ["fake", "other"],
         "proposals": [
             {"plan_id": "plan_old", "planner": "fake", "status": "generated", "decision": "approved",
@@ -43,8 +48,12 @@ def summary(goal_id="goal_1", **overrides):
              "warnings": ["thin"], "failure_reason": SECRET},
         ],
         "versions": [
+            {"version_id": "ver_2", "version": 2, "summary": "Second", "execution_status": "approved",
+             "policy_stale": False, "failure_reason": None, "node_count": 0, "nodes": [],
+             "active_node_count": 0, "can_activate": True, "can_cancel": True},
             {"version_id": "ver_1", "version": 1, "summary": "First", "execution_status": "active",
              "policy_stale": True, "failure_reason": None, "node_count": 3,
+             "active_node_count": 1, "can_activate": False, "can_cancel": False,
              "nodes": [
                  {"node_key": "a", "title": "Design", "derived_status": "accepted", "task_id": "task_a", "depends_on": []},
                  {"node_key": "b", "title": "Build", "derived_status": "ready", "task_id": None, "depends_on": ["a"]},
@@ -372,6 +381,109 @@ class GoalsViewActionTests(unittest.TestCase):
         self.assertNotEqual(self.view.selected_goal_id, "goal_z")
 
 
+class GoalsViewExecutionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def setUp(self):
+        self.client = MagicMock(spec=DesktopApiClient)
+        self.client.list_goals.return_value = {"goals": [{"goal_id": "goal_1", "title": "Ship"}], "can_create": True}
+        self.client.get_goal_summary.side_effect = lambda project, goal_id: summary(goal_id)
+        self.view = GoalsView(self.client)
+        self.view.set_project("demo")
+        drain_workers()
+        self.view.goal_list.setCurrentItem(self.view.goal_list.topLevelItem(0))
+        drain_workers()
+
+    def tearDown(self):
+        dispose_widget(self.view)
+
+    def _version_item(self, version_id):
+        tree = self.view.versions_tree
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            if item.toolTip(0) == version_id:
+                return item
+        raise AssertionError(version_id)
+
+    def test_buttons_follow_the_selected_version(self):
+        self.assertFalse(self.view.btn_activate.isEnabled())
+        self.assertIn("sürüm seçin", self.view.btn_activate.toolTip())
+        running = self._version_item("ver_1")
+        self.view.versions_tree.setCurrentItem(running.child(0))  # a node selects its version
+        self.assertFalse(self.view.btn_activate.isEnabled())
+        self.assertFalse(self.view.btn_cancel_plan.isEnabled())
+        self.assertIn("1 düğüm çalışıyor", self.view.btn_cancel_plan.toolTip())
+        self.assertIn("onaylı", self.view.btn_activate.toolTip())
+        with patch("virtuoso.ui.desktop.goals_view.PlanExecutionConfirmDialog") as dialog:
+            self.view._activate_version()
+            self.view._cancel_version()
+        dialog.assert_not_called()
+        self.view.versions_tree.setCurrentItem(self._version_item("ver_2"))
+        self.assertTrue(self.view.btn_activate.isEnabled())
+        self.assertTrue(self.view.btn_cancel_plan.isEnabled())
+
+    def test_without_operator_rights_nothing_is_offered(self):
+        self.client.get_goal_summary.side_effect = lambda p, g: summary(
+            g, can_execute=False,
+            versions=[dict(summary()["versions"][0], can_activate=False, can_cancel=False)],
+        )
+        self.view._load_summary("demo", "goal_1")
+        drain_workers()
+        self.view.versions_tree.setCurrentItem(self.view.versions_tree.topLevelItem(0))
+        self.assertFalse(self.view.btn_activate.isEnabled())
+        self.assertIn("operatöre", self.view.btn_activate.toolTip())
+        self.assertIn("operatöre", self.view.btn_cancel_plan.toolTip())
+
+    def test_activate_confirms_then_reloads_and_keeps_the_notice(self):
+        self.view.versions_tree.setCurrentItem(self._version_item("ver_2"))
+        self.client.activate_plan.return_value = {"status": "active"}
+        self.client.list_goals.reset_mock()
+        with patch("virtuoso.ui.desktop.goals_view.PlanExecutionConfirmDialog", accepted_dialog()) as dialog:
+            self.view._activate_version()
+            drain_workers()
+        self.assertEqual(dialog.call_args.args[0], "activate")
+        self.assertIn("v2 (ver_2)", dialog.call_args.args[1])
+        self.client.activate_plan.assert_called_once_with("demo", "goal_1", "ver_2")
+        self.client.list_goals.assert_called_once_with("demo")
+        self.assertIn("Sürüm aktive edildi", self.view.lbl_status.text())
+        self.assertIn("Aktif", self.view.lbl_status.text())
+        self.assertEqual(self.view.selected_goal_id, "goal_1")
+
+    def test_cancel_refusal_is_shown_redacted_and_declining_sends_nothing(self):
+        self.view.versions_tree.setCurrentItem(self._version_item("ver_2"))
+        declined = MagicMock()
+        declined.return_value.exec.return_value = QDialog.Rejected
+        with patch("virtuoso.ui.desktop.goals_view.PlanExecutionConfirmDialog", declined):
+            self.view._cancel_version()
+        self.client.cancel_plan.assert_not_called()
+
+        self.client.cancel_plan.side_effect = ApiError(409, f"plan_has_active_nodes {SECRET}")
+        with patch("virtuoso.ui.desktop.goals_view.PlanExecutionConfirmDialog", accepted_dialog()) as dialog, \
+                patch("virtuoso.ui.desktop.goals_view.QMessageBox.critical") as critical:
+            self.view._cancel_version()
+            drain_workers()
+        self.assertEqual(dialog.call_args.args[0], "cancel")
+        self.assertIn("plan_has_active_nodes", critical.call_args.args[2])
+        self.assertNotIn(SECRET, critical.call_args.args[2])
+
+        # Result for a project no longer selected: nothing reloads.
+        self.client.cancel_plan.side_effect = None
+        self.view.versions_tree.setCurrentItem(self._version_item("ver_2"))
+
+        def switch_project(*_args):
+            self.view.project = "other"
+            return {"status": "cancelled"}
+
+        self.client.cancel_plan.side_effect = switch_project
+        self.client.list_goals.reset_mock()
+        with patch("virtuoso.ui.desktop.goals_view.PlanExecutionConfirmDialog", accepted_dialog()):
+            self.view._cancel_version()
+            drain_workers()
+        self.client.list_goals.assert_not_called()
+
+
 class GoalDialogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -394,6 +506,21 @@ class GoalDialogTests(unittest.TestCase):
             self.assertEqual(dialog.get_values(), ("Ship", "Do it"))
         finally:
             dispose_widget(dialog)
+
+    def test_execution_dialog_needs_explicit_acknowledgement(self):
+        for action, title in (("activate", "Plan Sürümünü Aktive Et"), ("cancel", "Planı İptal Et")):
+            dialog = PlanExecutionConfirmDialog(action, "Hedef: <b>x</b>")
+            try:
+                self.assertEqual(dialog.windowTitle(), title)
+                self.assertFalse(dialog.ok_button.isEnabled())
+                dialog._accept_if_confirmed()
+                self.assertEqual(dialog.result(), 0)
+                dialog.confirm_check.setChecked(True)
+                self.assertTrue(dialog.ok_button.isEnabled())
+                dialog._accept_if_confirmed()
+                self.assertEqual(dialog.result(), QDialog.Accepted)
+            finally:
+                dispose_widget(dialog)
 
     def test_generate_plan_dialog_lists_planners_as_plain_text(self):
         dialog = GeneratePlanDialog("Hedef: <b>x</b>", ["fake", "other"], replan=True)

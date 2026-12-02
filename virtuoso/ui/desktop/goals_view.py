@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from virtuoso.core.task_redaction import redact_task_text
 
-from .dialogs import CreateGoalDialog, GeneratePlanDialog
+from .dialogs import CreateGoalDialog, GeneratePlanDialog, PlanExecutionConfirmDialog
 from .worker import AsyncWorker
 
 GOAL_STATUS_LABELS = {
@@ -51,6 +51,7 @@ EXECUTION_STATUS_LABELS = {
 }
 
 MUTED_STYLE = "color: #8b949e;"
+VERSION_ROLE = Qt.UserRole + 1
 READ_ONLY_TEXT_STYLE = (
     "QPlainTextEdit { color: #8b949e; background-color: #0d1117; border: 1px solid #21262d; }"
 )
@@ -88,6 +89,7 @@ class GoalsView(QWidget):
         self._can_create = False
         self._summary: Dict[str, Any] = {}
         self._busy = False
+        self._notice = ""
         self._init_ui()
         self._clear_detail()
         self._show_no_project()
@@ -163,6 +165,13 @@ class GoalsView(QWidget):
         self.btn_generate_replan = QPushButton("Seçili Revizyon İçin Plan Üret", detail)
         self.btn_generate_replan.clicked.connect(self._generate_replan)
         actions.addWidget(self.btn_generate_replan)
+        self.btn_activate = QPushButton("Seçili Sürümü Aktive Et", detail)
+        self.btn_activate.clicked.connect(self._activate_version)
+        actions.addWidget(self.btn_activate)
+        self.btn_cancel_plan = QPushButton("Seçili Sürümün Planını İptal Et", detail)
+        self.btn_cancel_plan.setStyleSheet("QPushButton:enabled { color: #f87171; }")
+        self.btn_cancel_plan.clicked.connect(self._cancel_version)
+        actions.addWidget(self.btn_cancel_plan)
         actions.addStretch()
         detail_layout.addLayout(actions)
 
@@ -178,6 +187,7 @@ class GoalsView(QWidget):
         self.versions_tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.versions_tree.itemDoubleClicked.connect(self._on_version_item_activated)
         self.versions_tree.setToolTip("Bir düğüme çift tıklayarak ilgili göreve git")
+        self.versions_tree.itemSelectionChanged.connect(self._sync_actions)
         self.detail_tabs.addTab(self.versions_tree, "Sürümler")
         self.comparisons_table = self._make_table(
             ["Karşılaştırma", "Kaynak sürüm → teklif", "Etki", "Düğüm +/-/~", "Kenar +/-", "Yetenek", "Kabul edilmiş düğüm"]
@@ -267,11 +277,14 @@ class GoalsView(QWidget):
                 reselect = item
         self.goal_list.blockSignals(False)
         if not goals:
-            self.lbl_status.setText("Bu projede görünür hedef yok.")
+            text = "Bu projede görünür hedef yok."
         elif isinstance(data, dict) and data.get("truncated"):
-            self.lbl_status.setText(f"En yeni {len(goals)} hedef gösteriliyor.")
+            text = f"En yeni {len(goals)} hedef gösteriliyor."
         else:
-            self.lbl_status.setText(f"{len(goals)} hedef.")
+            text = f"{len(goals)} hedef."
+        # A just-finished action's result stays visible after the reload.
+        self.lbl_status.setText(f"{self._notice} · {text}" if self._notice else text)
+        self._notice = ""
         if reselect is not None:
             self.goal_list.blockSignals(True)
             self.goal_list.setCurrentItem(reselect)
@@ -393,6 +406,7 @@ class GoalsView(QWidget):
                 f"{int(version.get('node_count') or 0)} düğüm",
             ])
             top.setToolTip(0, str(version.get("version_id") or ""))
+            top.setData(0, VERSION_ROLE, str(version.get("version_id") or ""))
             for node in version.get("nodes") or []:
                 task_id = str(node.get("task_id") or "")
                 child = QTreeWidgetItem([
@@ -477,6 +491,19 @@ class GoalsView(QWidget):
                 return item
         return None
 
+    def _selected_version(self) -> Optional[Dict[str, Any]]:
+        items = self.versions_tree.selectedItems()
+        if not items:
+            return None
+        item = items[0]
+        while item.parent() is not None:
+            item = item.parent()
+        version_id = item.data(0, VERSION_ROLE)
+        for version in self._summary.get("versions") or []:
+            if version_id and str(version.get("version_id") or "") == version_id:
+                return version
+        return None
+
     def _sync_actions(self) -> None:
         """Offer only what the daemon's flags allow; the daemon still decides."""
         busy = " (başka bir işlem sürüyor)" if self._busy else ""
@@ -501,6 +528,32 @@ class GoalsView(QWidget):
             "Seçili revizyon isteği için plan teklifi üret" if can_replan
             else "Revizyon istekleri sekmesinde, kaynağı güncel sürüm olan bir istek seçin" + busy
         )
+        version = self._selected_version() if shown else None
+        can_execute = shown and bool(self._summary.get("can_execute"))
+        can_activate = bool(version and version.get("can_activate")) and not self._busy
+        self.btn_activate.setEnabled(can_activate)
+        if can_activate:
+            tip = "Onaylı sürümün düğümlerini göreve dönüştür"
+        elif not can_execute:
+            tip = "Plan aktivasyonu yalnız PLAN_EXECUTE yetkili operatöre açık"
+        elif version is None:
+            tip = "Sürümler sekmesinden bir sürüm seçin"
+        else:
+            tip = "Yalnız onaylı ve henüz aktive edilmemiş sürüm aktive edilebilir"
+        self.btn_activate.setToolTip(tip + busy)
+        can_cancel = bool(version and version.get("can_cancel")) and not self._busy
+        self.btn_cancel_plan.setEnabled(can_cancel)
+        if can_cancel:
+            tip = "Bu sürümün planını iptal et"
+        elif not can_execute:
+            tip = "Plan iptali yalnız PLAN_EXECUTE yetkili operatöre açık"
+        elif version is None:
+            tip = "Sürümler sekmesinden bir sürüm seçin"
+        elif int(version.get("active_node_count") or 0):
+            tip = f"{int(version['active_node_count'])} düğüm çalışıyor; önce bitmeleri gerekir"
+        else:
+            tip = "Yalnız onaylı, aktif veya engelli sürüm iptal edilebilir"
+        self.btn_cancel_plan.setToolTip(tip + busy)
 
     def _show_action_error(self, title: str, message: str) -> None:
         QMessageBox.critical(self, title, f"İşlem başarısız:\n{_plain(message)}")
@@ -551,6 +604,50 @@ class GoalsView(QWidget):
             created,
             "Hedef Oluşturulamadı",
         )
+
+    def _activate_version(self) -> None:
+        self._execute_version("activate")
+
+    def _cancel_version(self) -> None:
+        self._execute_version("cancel")
+
+    def _execute_version(self, action: str) -> None:
+        project, goal_id, summary = self.project, self.selected_goal_id, self._summary
+        if not (project and goal_id and summary.get("goal_id") == goal_id) or self._busy:
+            return
+        version = self._selected_version()
+        flag = "can_activate" if action == "activate" else "can_cancel"
+        if not (version and version.get(flag)):
+            return
+        version_id = str(version.get("version_id"))
+        context = (
+            f"Hedef: {_plain(summary.get('title')) or goal_id}\n"
+            f"Sürüm: v{int(version.get('version') or 0)} ({version_id})\n"
+            f"Düğüm sayısı: {int(version.get('node_count') or 0)}"
+        )
+        dialog = PlanExecutionConfirmDialog(action, context, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        if action == "activate":
+            call = lambda: self.client.activate_plan(project, goal_id, version_id)  # noqa: E731
+            done_text, busy_text, error_title = (
+                "Sürüm aktive edildi; görevler oluşturuldu.", "Sürüm aktive ediliyor…", "Aktivasyon Başarısız"
+            )
+        else:
+            call = lambda: self.client.cancel_plan(project, goal_id, version_id)  # noqa: E731
+            done_text, busy_text, error_title = (
+                "Plan iptal edildi.", "Plan iptal ediliyor…", "Plan İptali Başarısız"
+            )
+
+        def finished(result):
+            if project != self.project:
+                return
+            status = result.get("status") if isinstance(result, dict) else None
+            # The goal's own status changes too, so reload the list (it reselects the goal).
+            self._notice = f"{done_text} Yürütme durumu: {_status_label(EXECUTION_STATUS_LABELS, status)}"
+            self.refresh()
+
+        self._run_action(busy_text, call, finished, error_title)
 
     def _generate_plan(self) -> None:
         self._start_generation(replan=False)
