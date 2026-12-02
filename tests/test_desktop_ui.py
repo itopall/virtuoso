@@ -610,6 +610,59 @@ class TestDesktopUI(unittest.TestCase):
             window.thread_pool.waitForDone(5000)
             self.app.processEvents()
 
+    def test_task_selection_settles_without_endless_refetch(self):
+        """#92: one selection must not keep the worker pool busy forever.
+
+        The Live Execution list used to re-announce its selection on every
+        refresh, so detail load → sessions fetch → list refresh → detail load
+        never stopped and a closing window always had results in flight.
+        """
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            window._handle_fetch_success(
+                ({"status": "ok"}, ["inventory-proj"], self.mock_client.list_tasks.return_value),
+                silent=True,
+            )
+            self.mock_client.list_sessions.return_value = {
+                "sessions": [], "total": 0, "offset": 0, "limit": 50,
+            }
+            self.mock_client.get_task.reset_mock()
+            window._on_jump_to_task("task_1")
+            for _ in range(8):
+                window.thread_pool.waitForDone(5000)
+                self.app.processEvents()
+            self.assertEqual(window.thread_pool.activeThreadCount(), 0)
+            self.assertLessEqual(self.mock_client.get_task.call_count, 2)
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+
+    def test_closing_window_forgets_workers_the_pool_dropped(self):
+        """#92: workers removed by ``QThreadPool.clear()`` never finish; keep none."""
+        from virtuoso.ui.desktop.worker import AsyncWorker
+
+        ran = AsyncWorker(lambda: None)
+        dropped = AsyncWorker(lambda: None)
+        ran.started_running = True
+        try:
+            AsyncWorker.discard_unstarted()
+            self.assertIn(ran, AsyncWorker._active_workers)
+            self.assertNotIn(dropped, AsyncWorker._active_workers)
+        finally:
+            AsyncWorker._active_workers.discard(ran)
+            AsyncWorker._active_workers.discard(dropped)
+
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            with patch.object(window.thread_pool, "start"):
+                window._async_fetch_data()  # queued but never run
+            pending = [w for w in AsyncWorker._active_workers if not w.started_running]
+            self.assertTrue(pending)
+            window.close()
+            self.assertFalse([w for w in AsyncWorker._active_workers if w in pending])
+        finally:
+            dispose_widget(window)
+
     def _load_lifecycle_detail(self, window, task_id, status):
         detail = {
             "id": task_id,

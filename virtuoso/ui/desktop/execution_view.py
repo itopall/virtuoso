@@ -589,11 +589,14 @@ class ExecutionSessionsList(QWidget):
                 item_to_reselect = item
 
         self.lbl_count.setText(f"{count} oturum")
-        self.list_widget.blockSignals(False)
-
+        # Restoring the previous selection is not an operator choice: keep it
+        # silent. Announcing it made the main window load the task and fetch
+        # sessions again, whose result rebuilt this list: an endless loop (#92).
         if item_to_reselect:
             self.list_widget.setCurrentItem(item_to_reselect)
-        elif self.list_widget.count() > 0 and not self.selected_task_id:
+        self.list_widget.blockSignals(False)
+
+        if not item_to_reselect and self.list_widget.count() > 0 and not self.selected_task_id:
             self.list_widget.setCurrentRow(0)
 
     def _on_item_selected(self) -> None:
@@ -607,12 +610,15 @@ class ExecutionSessionsList(QWidget):
             self.session_selected.emit(data["project"], data["task_id"])
 
     def select_task(self, task_id: str) -> None:
+        """Mirror a selection made elsewhere; silent, like a refresh (#92)."""
         self.selected_task_id = task_id
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             data = item.data(Qt.UserRole)
             if data and data.get("task_id") == task_id:
+                self.list_widget.blockSignals(True)
                 self.list_widget.setCurrentItem(item)
+                self.list_widget.blockSignals(False)
                 break
 
 

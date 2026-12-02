@@ -209,6 +209,9 @@ class VirtuosoMainWindow(QMainWindow):
         if hasattr(self, "thread_pool") and self.thread_pool:
             self.thread_pool.clear()
             self.thread_pool.waitForDone(1000)
+            # After the wait, a worker the pool had already picked up is
+            # marked as running; only the ones clear() dropped are left out.
+            AsyncWorker.discard_unstarted()
         super().closeEvent(event)
 
     def _init_ui(self) -> None:

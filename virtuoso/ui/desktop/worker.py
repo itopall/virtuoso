@@ -24,15 +24,29 @@ class AsyncWorker(QRunnable):
         self.args = args
         self.kwargs = kwargs
         self.signals = WorkerSignals()
+        self.started_running = False
         self.setAutoDelete(True)
 
         # Retain reference to prevent premature Python GC before thread completion
         AsyncWorker._active_workers.add(self)
         self.signals.finished.connect(lambda: AsyncWorker._active_workers.discard(self))
 
+    @classmethod
+    def discard_unstarted(cls) -> None:
+        """Forget workers a ``QThreadPool.clear()`` removed before they ran.
+
+        Such a worker never emits ``finished``, so it would stay in
+        ``_active_workers`` for good, and with auto-delete its C++ object is
+        already gone (#92). Call after ``clear()`` and ``waitForDone()``.
+        """
+        cls._active_workers = {
+            worker for worker in cls._active_workers if worker.started_running
+        }
+
     @Slot()
     def run(self) -> None:
         """Run the provided function in worker thread."""
+        self.started_running = True
         try:
             self.signals.started.emit()
             res = self.fn(*self.args, **self.kwargs)
