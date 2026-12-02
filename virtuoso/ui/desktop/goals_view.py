@@ -31,7 +31,12 @@ from PySide6.QtWidgets import (
 
 from virtuoso.core.task_redaction import redact_task_text
 
-from .dialogs import CreateGoalDialog, GeneratePlanDialog, PlanExecutionConfirmDialog
+from .dialogs import (
+    CreateGoalDialog,
+    CreatePlanIntegrationDialog,
+    GeneratePlanDialog,
+    PlanExecutionConfirmDialog,
+)
 from .worker import AsyncWorker
 
 GOAL_STATUS_LABELS = {
@@ -197,6 +202,7 @@ class GoalsView(QWidget):
         self.replans_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.replans_table.itemSelectionChanged.connect(self._sync_actions)
         self.detail_tabs.addTab(self.replans_table, "Revizyon istekleri")
+        self.detail_tabs.addTab(self._build_publish_tab(detail), "Entegrasyon && Publish")
         detail_layout.addWidget(self.detail_tabs, 1)
 
         splitter.addWidget(self.goal_list)
@@ -204,6 +210,51 @@ class GoalsView(QWidget):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
         layout.addWidget(splitter, 1)
+
+    def _build_publish_tab(self, parent: QWidget) -> QWidget:
+        tab = QWidget(parent)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 6, 0, 0)
+        self.lbl_publish_state = QLabel("", tab)
+        self.lbl_publish_state.setTextFormat(Qt.PlainText)
+        self.lbl_publish_state.setWordWrap(True)
+        self.lbl_publish_state.setStyleSheet(MUTED_STYLE)
+        layout.addWidget(self.lbl_publish_state)
+        integration_actions = QHBoxLayout()
+        self.btn_create_integration = QPushButton("Tamamlanan Sürümden Entegrasyon Oluştur", tab)
+        self.btn_create_integration.clicked.connect(self._create_integration)
+        integration_actions.addWidget(self.btn_create_integration)
+        self.btn_validate_integration = QPushButton("Entegrasyonu Doğrula", tab)
+        self.btn_validate_integration.clicked.connect(self._validate_integration)
+        integration_actions.addWidget(self.btn_validate_integration)
+        self.btn_propose_publish = QPushButton("Publish Teklifi Oluştur", tab)
+        self.btn_propose_publish.clicked.connect(self._propose_publish)
+        integration_actions.addWidget(self.btn_propose_publish)
+        integration_actions.addStretch()
+        layout.addLayout(integration_actions)
+        self.integrations_table = self._make_table(
+            ["Entegrasyon", "Sürüm", "Durum", "Hedef dal", "Commit", "Düğüm", "Hata"]
+        )
+        self.integrations_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.integrations_table.itemSelectionChanged.connect(self._sync_actions)
+        layout.addWidget(self.integrations_table, 1)
+        publish_actions = QHBoxLayout()
+        self.btn_preflight = QPushButton("Preflight", tab)
+        self.btn_preflight.clicked.connect(self._preflight_publish)
+        publish_actions.addWidget(self.btn_preflight)
+        self.btn_publish = QPushButton("Hedef Dala Publish Et", tab)
+        self.btn_publish.setStyleSheet("QPushButton:enabled { color: #f87171; }")
+        self.btn_publish.clicked.connect(self._publish)
+        publish_actions.addWidget(self.btn_publish)
+        publish_actions.addStretch()
+        layout.addLayout(publish_actions)
+        self.publishes_table = self._make_table(
+            ["Publish", "Entegrasyon", "Durum", "Hedef dal", "Kaynak → merge", "Yetkilendiren", "Hata"]
+        )
+        self.publishes_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.publishes_table.itemSelectionChanged.connect(self._sync_actions)
+        layout.addWidget(self.publishes_table, 1)
+        return tab
 
     def _make_table(self, headers: List[str]) -> QTableWidget:
         table = QTableWidget(0, len(headers), self)
@@ -358,6 +409,7 @@ class GoalsView(QWidget):
         self._fill_versions(data.get("versions") or [])
         self._fill_comparisons(data.get("comparisons") or [])
         self._fill_replans(data.get("replan_requests") or [])
+        self._fill_publish(data.get("plan_publish") or {})
         self._sync_actions()
 
     # -------------------------------------------------------------- filling
@@ -456,6 +508,40 @@ class GoalsView(QWidget):
         ]
         self._fill_rows(self.replans_table, rows)
 
+    def _fill_publish(self, publish: Dict[str, Any]) -> None:
+        if not publish.get("available"):
+            state = "Plan publish bu daemon'da yapılandırılmamış ya da yetkiniz yok."
+        elif not publish.get("policy_allows"):
+            state = "Proje politikası plan publish'i kapatıyor (publish.plan_publish_enabled)."
+        else:
+            state = ("Adımlar: tamamlanan sürümden entegrasyon → doğrulama → publish teklifi → "
+                     "preflight → publish. Her adımın son kararı daemon'dadır.")
+        self.lbl_publish_state.setText(state)
+        self._fill_rows(self.integrations_table, [
+            [
+                str(item.get("integration_id") or ""),
+                str(item.get("plan_version_id") or ""),
+                str(item.get("status") or "-"),
+                _plain(item.get("target_branch")) or "-",
+                str(item.get("integration_commit") or "-"),
+                str(int(item.get("node_count") or 0)),
+                _plain(item.get("failure_reason")) or "",
+            ]
+            for item in reversed(publish.get("integrations") or [])
+        ])
+        self._fill_rows(self.publishes_table, [
+            [
+                str(item.get("publish_id") or ""),
+                str(item.get("integration_id") or ""),
+                str(item.get("status") or "-"),
+                _plain(item.get("target_branch")) or "-",
+                f"{item.get('source_commit') or '-'} → {item.get('merge_commit') or '-'}",
+                _plain(item.get("authorized_by")) or "-",
+                _plain(item.get("failure_reason")) or "",
+            ]
+            for item in reversed(publish.get("publishes") or [])
+        ])
+
     def _on_version_item_activated(self, item: QTreeWidgetItem, _column: int) -> None:
         task_id = item.data(0, Qt.UserRole)
         if task_id:
@@ -464,6 +550,9 @@ class GoalsView(QWidget):
     # --------------------------------------------------------------- states
     def _clear_detail(self) -> None:
         self._summary = {}
+        self.lbl_publish_state.setText("")
+        self.integrations_table.setRowCount(0)
+        self.publishes_table.setRowCount(0)
         self.lbl_goal_header.setText("Bir hedef seçin.")
         self.lbl_goal_meta.setText("")
         self.txt_objective.setPlainText("")
@@ -554,6 +643,53 @@ class GoalsView(QWidget):
         else:
             tip = "Yalnız onaylı, aktif veya engelli sürüm iptal edilebilir"
         self.btn_cancel_plan.setToolTip(tip + busy)
+        self._sync_publish_actions(shown, busy)
+
+    def _publish_state(self) -> Dict[str, Any]:
+        return self._summary.get("plan_publish") or {}
+
+    def _selected_row_item(self, table: QTableWidget, key: str, items) -> Optional[Dict[str, Any]]:
+        row = table.currentRow()
+        cell = table.item(row, 0) if row >= 0 and table.selectedItems() else None
+        if cell is None:
+            return None
+        return next((item for item in items if str(item.get(key) or "") == cell.text()), None)
+
+    def _integration_version(self) -> Optional[Dict[str, Any]]:
+        return next((v for v in self._summary.get("versions") or [] if v.get("can_integrate")), None)
+
+    def _sync_publish_actions(self, shown: bool, busy: str) -> None:
+        state = self._publish_state() if shown else {}
+        idle = not self._busy
+        version = self._integration_version() if shown else None
+        enabled = bool(version) and idle
+        self.btn_create_integration.setEnabled(enabled)
+        self.btn_create_integration.setToolTip(
+            "En yeni sürüm tamamlandı; düğümlerini tek entegrasyonda birleştir" if enabled
+            else "Yalnız en yeni ve tamamlanmış (completed) sürüm, plan publish önerme yetkisiyle" + busy
+        )
+        integration = self._selected_row_item(
+            self.integrations_table, "integration_id", state.get("integrations") or []
+        )
+        for button, flag, on_text, off_text in (
+            (self.btn_validate_integration, "can_validate", "Entegrasyonun doğrulama kontrollerini çalıştır",
+             "Doğrulanabilir (composed/validation_failed/ready) güncel bir entegrasyon seçin"),
+            (self.btn_propose_publish, "can_propose_publish", "Hazır entegrasyon için publish teklifi oluştur",
+             "Hazır (ready), henüz teklifi olmayan güncel bir entegrasyon seçin; politika izin vermeli"),
+        ):
+            ok = bool(integration and integration.get(flag)) and idle
+            button.setEnabled(ok)
+            button.setToolTip(on_text if ok else off_text + busy)
+        publish = self._selected_row_item(self.publishes_table, "publish_id", state.get("publishes") or [])
+        for button, flag, on_text, off_text in (
+            (self.btn_preflight, "can_preflight", "Hedef dala karşı birleştirmeyi dene (merge etmez)",
+             "Preflight yapılabilir (proposed/ready/conflicted/failed) güncel bir teklif seçin"),
+            (self.btn_publish, "can_publish", "Preflight'tan geçmiş teklifi hedef dala merge et",
+             "Preflight'tan geçmiş (ready) bir teklif seçin; publish yetkisi ve politika izni gerekir"),
+        ):
+            ok = bool(publish and publish.get(flag)) and idle
+            button.setEnabled(ok)
+            button.setToolTip(on_text if ok else off_text + busy)
 
     def _show_action_error(self, title: str, message: str) -> None:
         QMessageBox.critical(self, title, f"İşlem başarısız:\n{_plain(message)}")
@@ -648,6 +784,114 @@ class GoalsView(QWidget):
             self.refresh()
 
         self._run_action(busy_text, call, finished, error_title)
+
+    def _publish_context(self) -> Optional[tuple]:
+        project, goal_id, summary = self.project, self.selected_goal_id, self._summary
+        if not (project and goal_id and summary.get("goal_id") == goal_id) or self._busy:
+            return None
+        return project, goal_id, summary
+
+    def _run_publish_step(self, busy_text: str, call, done_text: str, error_title: str) -> None:
+        project = self.project
+
+        def finished(result):
+            if project != self.project:
+                return
+            status = result.get("status") if isinstance(result, dict) else None
+            reason = _plain(result.get("failure_reason")) if isinstance(result, dict) else ""
+            self._notice = f"{done_text} Durum: {status or '-'}" + (f" ({reason})" if reason else "")
+            self.refresh()
+
+        self._run_action(busy_text, call, finished, error_title)
+
+    def _create_integration(self) -> None:
+        context = self._publish_context()
+        version = self._integration_version()
+        if not context or not version:
+            return
+        project, goal_id, summary = context
+        version_id = str(version.get("version_id"))
+        dialog = CreatePlanIntegrationDialog(
+            f"Hedef: {_plain(summary.get('title')) or goal_id}\nSürüm: v{int(version.get('version') or 0)} ({version_id})",
+            self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        branch = dialog.get_target_branch()
+        self._run_publish_step(
+            "Entegrasyon oluşturuluyor…",
+            lambda: self.client.create_plan_integration(project, goal_id, version_id, branch),
+            "Entegrasyon oluşturuldu.",
+            "Entegrasyon Oluşturulamadı",
+        )
+
+    def _validate_integration(self) -> None:
+        context = self._publish_context()
+        item = self._selected_row_item(
+            self.integrations_table, "integration_id", self._publish_state().get("integrations") or []
+        )
+        if not context or not (item and item.get("can_validate")):
+            return
+        project, goal_id, _ = context
+        integration_id = str(item["integration_id"])
+        self._run_publish_step(
+            "Entegrasyon doğrulanıyor… (kontroller çalışıyor)",
+            lambda: self.client.validate_plan_integration(project, goal_id, integration_id),
+            "Doğrulama bitti.",
+            "Doğrulama Başarısız",
+        )
+
+    def _propose_publish(self) -> None:
+        context = self._publish_context()
+        item = self._selected_row_item(
+            self.integrations_table, "integration_id", self._publish_state().get("integrations") or []
+        )
+        if not context or not (item and item.get("can_propose_publish")):
+            return
+        project, goal_id, _ = context
+        integration_id = str(item["integration_id"])
+        self._run_publish_step(
+            "Publish teklifi oluşturuluyor…",
+            lambda: self.client.create_plan_publish(project, goal_id, integration_id),
+            "Publish teklifi oluşturuldu.",
+            "Publish Teklifi Oluşturulamadı",
+        )
+
+    def _preflight_publish(self) -> None:
+        context = self._publish_context()
+        item = self._selected_row_item(self.publishes_table, "publish_id", self._publish_state().get("publishes") or [])
+        if not context or not (item and item.get("can_preflight")):
+            return
+        project, goal_id, _ = context
+        publish_id = str(item["publish_id"])
+        self._run_publish_step(
+            "Preflight çalışıyor…",
+            lambda: self.client.preflight_plan_publish(project, goal_id, publish_id),
+            "Preflight bitti.",
+            "Preflight Başarısız",
+        )
+
+    def _publish(self) -> None:
+        context = self._publish_context()
+        item = self._selected_row_item(self.publishes_table, "publish_id", self._publish_state().get("publishes") or [])
+        if not context or not (item and item.get("can_publish")):
+            return
+        project, goal_id, summary = context
+        publish_id = str(item["publish_id"])
+        dialog = PlanExecutionConfirmDialog(
+            "publish",
+            f"Hedef: {_plain(summary.get('title')) or goal_id}\nPublish: {publish_id}\n"
+            f"Hedef dal: {_plain(item.get('target_branch')) or '-'}\nKaynak commit: {item.get('source_commit') or '-'}",
+            self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._run_publish_step(
+            "Hedef dala merge ediliyor…",
+            lambda: self.client.publish_plan(project, goal_id, publish_id),
+            "Publish tamamlandı.",
+            "Publish Başarısız",
+        )
 
     def _generate_plan(self) -> None:
         self._start_generation(replan=False)

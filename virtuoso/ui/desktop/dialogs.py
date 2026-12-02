@@ -1075,6 +1075,12 @@ class PlanExecutionConfirmDialog(QDialog):
             "hedef iptal edilir. Çalışan, iptal bekleyen veya yeniden denemeyi bekleyen düğüm "
             "varsa daemon iptali reddeder; tamamlanmış görevler etkilenmez.",
         ),
+        "publish": (
+            "Planı Publish Et",
+            "Hedef Dala Merge Et",
+            "Preflight'tan geçmiş plan entegrasyonu hedef dala merge edilir. Hedef dal "
+            "preflight'tan sonra ilerlediyse daemon reddeder; yeniden preflight gerekir.",
+        ),
     }
 
     def __init__(self, action: str, context: str, parent=None) -> None:
@@ -1107,3 +1113,42 @@ class PlanExecutionConfirmDialog(QDialog):
     def _accept_if_confirmed(self) -> None:
         if self.confirm_check.isChecked():
             self.accept()
+
+
+class CreatePlanIntegrationDialog(QDialog):
+    """Compose a completed plan version for publishing (#88 P1-3).
+
+    Nothing is merged yet: the daemon builds an integration workspace from the
+    nodes' accepted snapshots; validation, a publish proposal, preflight and
+    publish follow as separate steps.
+    """
+
+    def __init__(self, context: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Plan Entegrasyonu Oluştur")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"{context}\n\nKabul edilmiş düğüm snapshot'ları tek bir entegrasyon çalışma alanında "
+            "birleştirilir; hedef dala henüz bir şey yazılmaz. Bu hedefin önceki sürümlere ait "
+            "entegrasyonları geçersiz sayılır.",
+            self,
+        )
+        info.setTextFormat(Qt.PlainText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        form = QFormLayout()
+        self.branch_edit = QLineEdit(self)
+        self.branch_edit.setMaxLength(255)
+        self.branch_edit.setPlaceholderText("Boş bırakılırsa daemon'un varsayılan hedef dalı")
+        form.addRow("Hedef dal:", self.branch_edit)
+        layout.addLayout(form)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        button_box.button(QDialogButtonBox.Ok).setText("Entegrasyonu Oluştur")
+        button_box.button(QDialogButtonBox.Cancel).setText("İptal")
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def get_target_branch(self) -> str:
+        return self.branch_edit.text().strip()

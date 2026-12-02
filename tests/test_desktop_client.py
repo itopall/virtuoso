@@ -9,6 +9,7 @@ env_guards.require_pyside6_module()
 
 from virtuoso.ui.desktop.api_client import (
     PLAN_GENERATION_TIMEOUT_SECONDS,
+    PLAN_PUBLISH_TIMEOUT_SECONDS,
     DaemonConnectionError,
     DesktopApiClient,
 )
@@ -235,6 +236,23 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.assert_called_with("POST", "/goals/proj1/goal_1/versions/ver_1/activate")
         client.cancel_plan("proj1", "goal_1", "ver_1")
         mock_request.assert_called_with("POST", "/goals/proj1/goal_1/versions/ver_1/cancel")
+
+        # plan integration and publish (#88 P1-3)
+        long = {"timeout": PLAN_PUBLISH_TIMEOUT_SECONDS}
+        client.create_plan_integration("proj1", "goal_1", "ver_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/versions/ver_1/integrations", data={}, **long)
+        client.create_plan_integration("proj1", "goal_1", "ver_1", " main ")
+        mock_request.assert_called_with(
+            "POST", "/goals/proj1/goal_1/versions/ver_1/integrations", data={"target_branch": "main"}, **long
+        )
+        client.validate_plan_integration("proj1", "goal_1", "int_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/integrations/int_1/validate", **long)
+        client.create_plan_publish("proj1", "goal_1", "int_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/integrations/int_1/publishes", **long)
+        client.preflight_plan_publish("proj1", "goal_1", "pub_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/plan-publishes/pub_1/preflight", **long)
+        client.publish_plan("proj1", "goal_1", "pub_1")
+        mock_request.assert_called_with("POST", "/goals/proj1/goal_1/plan-publishes/pub_1/publish", **long)
         mock_request.reset_mock()
         for title, description in (("", "x"), ("x", " "), ("x" * 301, "x"), ("x", "x" * 32001)):
             with self.assertRaises(ValueError):

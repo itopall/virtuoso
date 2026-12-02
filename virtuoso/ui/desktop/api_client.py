@@ -14,6 +14,9 @@ GOAL_DESCRIPTION_MAX_CHARS = 32000
 PLAN_GENERATION_TIMEOUT_SECONDS = 900.0
 """Plan generation runs the planner (and critic) inside the request."""
 
+PLAN_PUBLISH_TIMEOUT_SECONDS = 900.0
+"""Plan integration, validation, preflight and publish run git and checks inside the request."""
+
 
 class DaemonConnectionError(Exception):
     """Raised when the desktop client cannot establish communication with the daemon."""
@@ -406,6 +409,41 @@ class DesktopApiClient:
     def cancel_plan(self, project: str, goal_id: str, version_id: str) -> Dict[str, Any]:
         """Cancel a plan version; the daemon refuses while nodes are running (operator only)."""
         return self.request("POST", f"/goals/{project}/{goal_id}/versions/{version_id}/cancel")
+
+    def create_plan_integration(
+        self, project: str, goal_id: str, version_id: str, target_branch: str = ""
+    ) -> Dict[str, Any]:
+        """Compose a completed plan version's accepted snapshots in one workspace."""
+        data = {"target_branch": target_branch.strip()} if target_branch.strip() else {}
+        return self.request(
+            "POST", f"/goals/{project}/{goal_id}/versions/{version_id}/integrations",
+            data=data, timeout=PLAN_PUBLISH_TIMEOUT_SECONDS,
+        )
+
+    def validate_plan_integration(self, project: str, goal_id: str, integration_id: str) -> Dict[str, Any]:
+        return self.request(
+            "POST", f"/goals/{project}/{goal_id}/integrations/{integration_id}/validate",
+            timeout=PLAN_PUBLISH_TIMEOUT_SECONDS,
+        )
+
+    def create_plan_publish(self, project: str, goal_id: str, integration_id: str) -> Dict[str, Any]:
+        return self.request(
+            "POST", f"/goals/{project}/{goal_id}/integrations/{integration_id}/publishes",
+            timeout=PLAN_PUBLISH_TIMEOUT_SECONDS,
+        )
+
+    def preflight_plan_publish(self, project: str, goal_id: str, publish_id: str) -> Dict[str, Any]:
+        return self.request(
+            "POST", f"/goals/{project}/{goal_id}/plan-publishes/{publish_id}/preflight",
+            timeout=PLAN_PUBLISH_TIMEOUT_SECONDS,
+        )
+
+    def publish_plan(self, project: str, goal_id: str, publish_id: str) -> Dict[str, Any]:
+        """Merge a preflighted plan publish into its target branch (cannot be undone)."""
+        return self.request(
+            "POST", f"/goals/{project}/{goal_id}/plan-publishes/{publish_id}/publish",
+            timeout=PLAN_PUBLISH_TIMEOUT_SECONDS,
+        )
 
     def get_task_artifacts(self, project: str, task_id: str) -> Dict[str, Any]:
         """Bounded, redacted artifact contents of a task (#88 P1-2)."""
