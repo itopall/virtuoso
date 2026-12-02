@@ -25,7 +25,11 @@ from virtuoso.core.read_only_report import (
     ReadOnlyReport,
 )
 from virtuoso.core.redaction import ConservativeContextRedactor
-from virtuoso.core.task_redaction import redact_task_fields, redact_workspace_fields
+from virtuoso.core.task_redaction import (
+    redact_task_fields,
+    redact_task_text,
+    redact_workspace_fields,
+)
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
@@ -1222,6 +1226,23 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @application.get("/tasks/{project}/{task_id}/delegations.json")
+    def task_delegations_json(project: str, task_id: str):
+        """Bounded, redacted delegation summary for API clients (#88 P1-2)."""
+        try:
+            details = coordination.get_delegations(project, task_id, principal=principal)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _delegation_summary_view(
+            details,
+            can_decide=coordination.can(principal, Capability.DELEGATION_DECIDE, project),
+            can_continue=coordination.can(principal, Capability.DELEGATION_CONTINUE, project),
+        )
 
     @application.get("/tasks/{project}/{task_id}/delegations",response_class=HTMLResponse)
     def task_delegations(project:str,task_id:str):
@@ -3366,6 +3387,76 @@ def _artifact_detail_page(artifact):
     payload = html.escape(json.dumps(artifact.get("payload") or {}, indent=2, sort_keys=True, ensure_ascii=False))
     provenance = html.escape(json.dumps(artifact.get("provenance") or {}, indent=2, sort_keys=True, ensure_ascii=False))
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Artifact detail</title><style>body{{font-family:system-ui;max-width:900px;margin:2rem auto;padding:0 1rem}}pre{{white-space:pre-wrap;border:1px solid #94a3b8;padding:1rem}}code{{word-break:break-all}}</style></head><body><h1>{html.escape(str(artifact["title"]))}</h1><p><strong>Type:</strong> {html.escape(str(artifact["artifact_type"]))} · <strong>Status:</strong> {html.escape(str(artifact.get("derived_status") or "draft"))} · <strong>Freshness:</strong> {"fresh" if artifact.get("fresh") else "stale"}</p><p><strong>Source:</strong> task <code>{html.escape(str(artifact["source_task_id"]))}</code>, workspace <code>{html.escape(str(artifact.get("source_workspace_id") or "none"))}</code>, finalized snapshot <code>{html.escape(str(artifact.get("finalized_source_snapshot_commit") or artifact.get("source_snapshot_commit") or "none"))}</code>, agent {html.escape(str(artifact["source_agent"]))}</p><p><strong>Fingerprint:</strong> <code>{html.escape(str(artifact["content_fingerprint"]))}</code></p><h2>Summary</h2><p>{html.escape(str(artifact["summary"]))}</p><h2>Structured payload (read-only)</h2><pre>{payload}</pre><h2>Provenance</h2><pre>{provenance}</pre></body></html>'''
+
+
+# Delegation JSON summary (#88 P1-2): agent-written text is redacted, then bounded.
+DELEGATION_TEXT_LIMIT = 500
+DELEGATION_LIST_LIMIT = 50
+
+
+def _delegation_text(value) -> str:
+    text = redact_task_text(str(value or "")) or ""
+    return text[:DELEGATION_TEXT_LIMIT]
+
+
+def _delegation_names(values) -> list:
+    return [str(item)[:128] for item in list(values or [])[:DELEGATION_LIST_LIMIT]]
+
+
+def _delegation_summary_view(details, *, can_decide: bool, can_continue: bool) -> dict:
+    """Selected, bounded fields of ``get_delegations``; raw task state stays out."""
+    continuations = details.get("continuations") or []
+    items = []
+    for item in (details.get("delegations") or [])[:DELEGATION_LIST_LIMIT]:
+        specialist = item.get("specialist_task") or None
+        decision = item.get("decision") or None
+        artifacts = [
+            {
+                "artifact_id": str(artifact.get("artifact_id") or ""),
+                "artifact_type": str(artifact.get("artifact_type") or ""),
+                "title": _delegation_text(artifact.get("title")),
+                "derived_status": str(artifact.get("derived_status") or ""),
+                "fresh": bool(artifact.get("fresh")),
+            }
+            for artifact in ((specialist or {}).get("artifacts") or [])[:DELEGATION_LIST_LIMIT]
+        ]
+        items.append({
+            "delegation_id": str(item.get("delegation_id") or ""),
+            "derived_status": str(item.get("derived_status") or ""),
+            "title": _delegation_text(item.get("title")),
+            "reason": _delegation_text(item.get("reason")),
+            "proposed_by_agent": str(item.get("proposed_by_agent") or ""),
+            "depth": int(item.get("depth") or 0),
+            "required_capabilities": _delegation_names(item.get("required_capabilities")),
+            "expected_artifact_types": _delegation_names(item.get("expected_artifact_types")),
+            "decision": None if not decision else {
+                "decision": str(decision.get("decision") or ""),
+                "principal": str(decision.get("principal") or ""),
+                "reason": _delegation_text(decision.get("reason")),
+                "created_at": decision.get("created_at"),
+            },
+            "specialist_task": None if not specialist else {
+                "id": str(specialist.get("id") or ""),
+                "status": str(specialist.get("status") or ""),
+                "agent": str(
+                    specialist.get("completed_by")
+                    or specialist.get("selected_agent")
+                    or specialist.get("agent")
+                    or ""
+                ),
+                "human_review_accepted": bool(specialist.get("human_review_accepted")),
+            },
+            "artifacts": artifacts,
+            "continuation_count": sum(
+                1 for entry in continuations if entry.get("delegation_id") == item.get("delegation_id")
+            ),
+        })
+    return {
+        "delegations": items,
+        "issue_count": len(details.get("issues") or []),
+        "can_decide": can_decide,
+        "can_continue": can_continue,
+    }
 
 
 def _delegation_page(project,task_id,details,permissions):

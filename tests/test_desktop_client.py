@@ -166,6 +166,11 @@ class TestDesktopApiClient(unittest.TestCase):
             client.reject_plan("proj1", "goal-1", "plan-1", "   ")
         mock_request.assert_not_called()
 
+        # delegation summary (#88 P1-2)
+        mock_request.return_value = {"delegations": []}
+        client.get_task_delegations("proj1", "task-1")
+        mock_request.assert_called_with("GET", "/tasks/proj1/task-1/delegations.json")
+
         # request_replan
         mock_request.return_value = {"status": "replan_requested"}
         res = client.request_replan("proj1", "goal-1", "v1", "Scope changed")

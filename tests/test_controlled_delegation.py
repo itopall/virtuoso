@@ -14,6 +14,7 @@ from virtuoso.core.models import ExecutionResult,ReviewStatus,TaskStatus
 from virtuoso.core.routing import AgentRouter,RoutingRequest
 from virtuoso.gateways.telegram import _format_task
 from web_legacy_fixture import legacy_create_app as create_app
+import virtuoso.gateways.web as web_module
 from virtuoso.configuration import Settings
 from virtuoso.storage.delegation_store import DelegationStore
 from virtuoso.storage.operation_journal import FilesystemOperationJournal
@@ -134,6 +135,41 @@ class ControlledDelegationTests(unittest.TestCase):
         settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1);app=create_app(settings=settings,service=self.service);page=self.endpoint(app,"/tasks/{project}/{task_id}/delegations")("demo",parent.task_id);self.assertIn("&lt;research&gt;",page);self.assertNotIn("<research>",page)
         q=self.endpoint(app,"/issues/artifacts")();self.assertIn("&lt;script&gt;bad&lt;/script&gt;",q);before=dict(next(x for x in self.service.list_issues() if x["issue_id"]==issue["issue_id"]));self.endpoint(app,"/issues/artifacts/{issue_id}/acknowledge","POST")(issue["issue_id"],"seen");export=self.endpoint(app,"/issues/artifacts/{issue_id}/export")(issue["issue_id"]);self.assertFalse(export["source_record_mutated"]);after=next(x for x in self.service.list_issues() if x["issue_id"]==issue["issue_id"]);self.assertEqual(before["error"],after["error"])
         text=_format_task(self.service.get_task("demo",parent.task_id).to_dict());self.assertIn("Delegations: 1",text)
+
+    # --- Delegation JSON summary for the desktop (#88 P1-2) ---------------
+    def test_delegation_json_summary_tracks_lifecycle_without_raw_state(self):
+        self._install();parent,p=self._execute_parent_proposal()
+        settings=Settings(repository_root=self.root,projects_root=self.projects,agent_config=self.root/"agents.json",plugin_root=self.root/"plugins",telegram_token="x",allowed_user_id=1)
+        app=create_app(settings=settings,service=self.service);view=self.endpoint(app,"/tasks/{project}/{task_id}/delegations.json")
+        summary=view("demo",parent.task_id)
+        # The desktop asks for this summary only when the task detail counts proposals.
+        self.assertEqual(self.endpoint(app,"/tasks/{project}/{task_id}")("demo",parent.task_id)["delegation_proposal_count"],1)
+        self.assertTrue(summary["can_decide"]);self.assertTrue(summary["can_continue"]);self.assertEqual(summary["issue_count"],0)
+        item=summary["delegations"][0]
+        self.assertEqual((item["delegation_id"],item["derived_status"]),(p["delegation_id"],"proposed"))
+        self.assertIsNone(item["decision"]);self.assertIsNone(item["specialist_task"]);self.assertEqual(item["artifacts"],[])
+        _,link=self._approve(parent,p);self._run_specialist(link)
+        item=view("demo",parent.task_id)["delegations"][0]
+        self.assertEqual(item["decision"]["decision"],"approved")
+        self.assertEqual(item["specialist_task"]["id"],link.delegated_task_id)
+        self.assertEqual(item["derived_status"],"awaiting_artifact")
+        self.assertEqual(len(item["artifacts"]),1);self.assertTrue(item["artifacts"][0]["fresh"])
+        # Only selected fields leave the daemon: no raw task state, contexts or reviews.
+        encoded=json.dumps(item)
+        for raw in ("execution_contexts","human_reviews","execution_runs","routing_decisions","description","source_fingerprint"):
+            self.assertNotIn(raw,encoded)
+
+    def test_delegation_summary_view_redacts_and_bounds_agent_text(self):
+        secret="ghp_"+"E"*36
+        details={"delegations":[{"delegation_id":"d1","derived_status":"proposed","title":"x"*5000,"reason":f"token {secret}","proposed_by_agent":"codex","depth":1,"required_capabilities":["research.perform"]*80,"expected_artifact_types":["research_summary"],"decision":{"decision":"rejected","principal":"op","reason":f"see {secret}","created_at":"t"},"specialist_task":{"id":"t2","status":"succeeded","selected_agent":"claude-code","last_error":secret,"artifacts":[{"artifact_id":"a1","artifact_type":"research_summary","title":secret,"derived_status":"validated","fresh":True,"payload":{"body":secret}}]}}],"continuations":[{"delegation_id":"d1"},{"delegation_id":"other"}],"issues":["bad"]}
+        view=web_module._delegation_summary_view(details,can_decide=False,can_continue=False)
+        encoded=json.dumps(view);self.assertNotIn(secret,encoded)
+        item=view["delegations"][0]
+        self.assertEqual(len(item["title"]),web_module.DELEGATION_TEXT_LIMIT)
+        self.assertEqual(len(item["required_capabilities"]),web_module.DELEGATION_LIST_LIMIT)
+        self.assertEqual(item["specialist_task"]["agent"],"claude-code");self.assertEqual(item["continuation_count"],1)
+        self.assertEqual((view["issue_count"],view["can_decide"]),(1,False))
+        self.assertNotIn("payload",item["artifacts"][0])
 
     # --- Artifact manifest contract in the agent prompt (#88) -------------
     def _capture_deliveries(self):

@@ -13,6 +13,7 @@ from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
@@ -31,6 +32,7 @@ from virtuoso.ui.desktop.main_window import (
     READ_ONLY_REPORT_MISSING,
     VirtuosoMainWindow,
     box_evidence_display,
+    delegation_lines,
     read_only_report_display,
 )
 from virtuoso.ui.desktop.reviews_view import workspace_action_state
@@ -336,6 +338,81 @@ class TestDesktopUI(unittest.TestCase):
             mock_dialog.return_value.exec.return_value = QDialog.Rejected
             window.workflows_view.reject_plan_requested.emit()
             mock_dialog.assert_called_once_with("plan_1", "goal_1", window)
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
+            self.app.processEvents()
+
+    _DELEGATION_SUMMARY = {
+        "delegations": [
+            {"delegation_id": "d1", "derived_status": "proposed", "title": "<b>Araştırma</b>",
+             "proposed_by_agent": "codex", "expected_artifact_types": ["research_summary"],
+             "decision": None, "specialist_task": None, "artifacts": []},
+            {"delegation_id": "d2", "derived_status": "awaiting_artifact", "title": "",
+             "proposed_by_agent": "codex", "expected_artifact_types": [],
+             "decision": {"decision": "approved", "reason": "uygun"},
+             "specialist_task": {"id": "task_s", "agent": "claude-code", "status": "succeeded"},
+             "artifacts": [{"artifact_id": "a1", "fresh": True}, {"artifact_id": "a2", "fresh": False}]},
+        ],
+        "issue_count": 2,
+    }
+
+    def test_delegation_lines_are_plain_and_complete(self):
+        self.assertEqual(delegation_lines(None), [])
+        self.assertEqual(delegation_lines({"delegations": ["x"]}), [])
+        lines = delegation_lines(self._DELEGATION_SUMMARY)
+        self.assertEqual(lines[0], "● <b>Araştırma</b> — Onay bekliyor · öneren: codex")
+        self.assertEqual(lines[1], "   Beklenen artifact: research_summary")
+        self.assertEqual(lines[2], "● d2 — İnceleme bekliyor · öneren: codex")
+        self.assertEqual(lines[3], "   Beklenen artifact: yok")
+        self.assertEqual(lines[4], "   Uzman: task_s (claude-code, succeeded) · artifact: 2 (1 güncel)")
+        self.assertEqual(lines[5], "   Karar gerekçesi: uygun")
+        self.assertIn("2 delegasyon kaydı okunamadı", lines[6])
+
+    def test_drawer_delegation_section_follows_proposal_count(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            base = {"id": "task_p", "project": "inventory-proj", "status": "review_pending"}
+
+            def load(detail, delegations=(None, None)):
+                window._handle_task_detail_loaded(
+                    (detail, {"content": ""}, "inventory-proj", detail["id"], window._task_request_id, "", delegations)
+                )
+
+            load({**base, "delegation_proposal_count": 2}, (self._DELEGATION_SUMMARY, None))
+            self.assertFalse(window.delegation_section.isHidden())
+            self.assertEqual(window.lbl_delegations.textFormat(), Qt.PlainText)
+            self.assertIn("<b>Araştırma</b>", window.lbl_delegations.text())
+            self.assertIn("/tasks/inventory-proj/task_p/delegations", window.lbl_delegation_note.text())
+
+            load({**base, "delegation_proposal_count": 1}, (None, "API error (403): denied"))
+            self.assertIn("ayrıntı alınamadı: API error (403)", window.lbl_delegations.text())
+
+            # No proposals: the section hides and keeps nothing from the previous task.
+            load({**base, "id": "task_q", "delegation_proposal_count": 0})
+            self.assertTrue(window.delegation_section.isHidden())
+            self.assertEqual(window.lbl_delegations.text(), "")
+            load({"id": "task_r", "project": "inventory-proj", "status": "queued"})
+            self.assertTrue(window.delegation_section.isHidden())
+        finally:
+            dispose_widget(window)
+            self.app.processEvents()
+
+    def test_detail_fetch_asks_for_delegations_only_when_proposed(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            self.mock_client.get_task_logs.return_value = {"content": ""}
+            self.mock_client.get_task_delegations.reset_mock()
+            self.mock_client.get_task.return_value = {"id": "task_p", "project": "inventory-proj", "delegation_proposal_count": 0}
+            window._async_load_task_detail("inventory-proj", "task_p")
+            self._drain_workers(window)
+            self.mock_client.get_task_delegations.assert_not_called()
+            self.mock_client.get_task.return_value = {"id": "task_p", "project": "inventory-proj", "delegation_proposal_count": 1}
+            self.mock_client.get_task_delegations.return_value = self._DELEGATION_SUMMARY
+            window._async_load_task_detail("inventory-proj", "task_p")
+            self._drain_workers(window)
+            self.mock_client.get_task_delegations.assert_called_once_with("inventory-proj", "task_p")
+            self.assertIn("Onay bekliyor", window.lbl_delegations.text())
         finally:
             self._drain_workers(window)
             dispose_widget(window)
