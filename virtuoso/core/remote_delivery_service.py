@@ -15,6 +15,8 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.publish_store import PublishStore
 from virtuoso.storage.remote_delivery_store import RemoteDeliveryStore
 from virtuoso.storage.task_store import TaskStore
+from virtuoso.git_command import DEFAULT_PROTOCOLS
+from virtuoso.vcs.target_sync import GitTargetSync, TargetSyncError
 
 from .authorization import AuthorizationService, Capability, PrincipalType
 from .models import PublishStatus
@@ -47,6 +49,7 @@ REMOTE_DELIVERY_EVENTS = (
     "remote.pr_state_observed",
     "remote.delivery_cancelled",
     "remote.pr_cancelled",
+    "remote.target_synced",
 )
 
 
@@ -76,6 +79,7 @@ class RemoteDeliveryService:
         default_remote: Optional[str] = None,
         redactor=None,
         policy_service=None,
+        target_sync=None,
     ):
         self.projects_root = Path(projects_root).resolve()
         self.authorization = authorization
@@ -91,6 +95,9 @@ class RemoteDeliveryService:
         self.default_remote = validate_remote_name(default_remote) if default_remote else None
         self.redactor = redactor or ConservativeContextRedactor()
         self.policy_service = policy_service
+        self.target_sync = target_sync or GitTargetSync(
+            protocols=getattr(git_provider, "protocols", DEFAULT_PROTOCOLS)
+        )
         if self.default_remote and self.default_remote not in self.allowed_remotes:
             raise ValueError("default_remote_not_allowed")
 
@@ -400,6 +407,50 @@ class RemoteDeliveryService:
                             **self._pr_payload(updated), "observed_external": True,
                         })
         return updated
+
+    def inspect_target_sync(self, project_name, principal, *, remote_name=None):
+        """Fetch the remote branch of the checked-out target and compare (#88 P2-1).
+
+        Only the remote-tracking ref changes; the branch itself stays as it is.
+        """
+        project, remote = self._target_sync_scope(project_name, principal, remote_name)
+        try:
+            return self.target_sync.inspect(project.project_path, remote["name"])
+        except TargetSyncError as error:
+            raise RemoteDeliveryError(error.reason) from error
+
+    def sync_target(
+        self, project_name, principal, *, expected_local_head, expected_remote_head,
+        remote_name=None,
+    ):
+        """Fast-forward the checked-out target to the remote head the operator saw.
+
+        Fail closed: a dirty tree, a diverged history or a moved head is refused
+        and the branch is left untouched.
+        """
+        project, remote = self._target_sync_scope(project_name, principal, remote_name)
+        try:
+            state = self.target_sync.fast_forward(
+                project.project_path, remote["name"],
+                expected_local_head=expected_local_head,
+                expected_remote_head=expected_remote_head,
+            )
+        except TargetSyncError as error:
+            raise RemoteDeliveryError(error.reason) from error
+        if state.changed:
+            self._event(project, "remote.target_synced", state.branch,
+                        principal.principal_id, _utc_now(), {
+                            "project": project_name, "branch": state.branch,
+                            "remote_name": state.remote_name,
+                            "local_head_before": expected_local_head,
+                            "local_head_after": state.local_head,
+                        })
+        return state
+
+    def _target_sync_scope(self, project_name, principal, remote_name):
+        self._mutation(principal, Capability.PROJECT_TARGET_SYNC, project_name)
+        project = self._project(project_name)
+        return project, self._select_remote(project, remote_name)
 
     def records(self, project_name, principal):
         project = self._project(project_name)

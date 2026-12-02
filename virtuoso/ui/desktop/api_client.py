@@ -239,6 +239,33 @@ class DesktopApiClient:
             "reviews": [],
         }
 
+    def preview_target_sync(self, project: str) -> Dict[str, Any]:
+        """Fetch and compare the project's checked-out target branch (#88 P2-1).
+
+        The daemon changes only the remote-tracking ref; nothing is merged.
+        """
+        res = self.request(
+            "POST", f"/projects/{urllib.parse.quote(project, safe='')}/sync-target/preview", data={}
+        )
+        return res if isinstance(res, dict) else {}
+
+    def sync_target(
+        self, project: str, expected_local_head: str, expected_remote_head: str
+    ) -> Dict[str, Any]:
+        """Fast-forward the target branch to the remote head the operator saw (#88 P2-1)."""
+        if not expected_local_head or not expected_remote_head:
+            raise ValueError("Hedef dal güncellemesi için önce önizleme gerekir.")
+        res = self.request(
+            "POST",
+            f"/projects/{urllib.parse.quote(project, safe='')}/sync-target",
+            data={
+                "confirm": "fast_forward_target",
+                "expected_local_head": expected_local_head,
+                "expected_remote_head": expected_remote_head,
+            },
+        )
+        return res if isinstance(res, dict) else {}
+
     def accept_task(self, project: str, task_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
         """Canonical review action: accept task with an optional human reason.
 

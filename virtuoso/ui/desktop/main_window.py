@@ -59,6 +59,7 @@ from .dialogs import (
     PlanRejectDialog,
     PublishDialog,
     ReworkDialog,
+    TargetSyncDialog,
 )
 
 # Read-only report (#68, #111): the daemon sends it redacted and bounded to
@@ -612,6 +613,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.worktree_panel = WorktreePanel(self)
         self.worktree_panel.task_selected.connect(self._on_jump_to_task)
         self.worktree_panel.refresh_requested.connect(self.refresh_all)
+        self.worktree_panel.sync_target_requested.connect(self._preview_target_sync)
         self.center_tabs.addTab(self.worktree_panel, "📁 Worktree Yönetimi")
 
         # Tab 3: PR Review Panel (M2) & Review Studio (M3)
@@ -1790,6 +1792,7 @@ class VirtuosoMainWindow(QMainWindow):
         else:
             self.worktree_panel.set_workspaces(workspaces_data or [])
             self.worktree_panel.set_connection_status(True)
+        self.worktree_panel.set_sync_project(self.selected_project)
 
         if isinstance(pr_data, dict):
             self.pr_panel.set_pr_data(pr_data)
@@ -2862,6 +2865,60 @@ class VirtuosoMainWindow(QMainWindow):
             self,
             self._WORKSPACE_ACTION_ERRORS[action],
             f"İşlem başarısız:\n{redact_task_text(str(message))}",
+        )
+
+    def _preview_target_sync(self) -> None:
+        """Worktree panel: fetch and show the target branch state before any change (#88 P2-1)."""
+        project = str(self.selected_project or "")
+        if not project:
+            return
+        self.worktree_panel.set_sync_target_busy(True)
+        worker = AsyncWorker(lambda: self.client.preview_target_sync(project))
+        worker.signals.result.connect(lambda res: self._on_target_sync_preview(project, res))
+        worker.signals.error.connect(lambda msg, trace: self._on_target_sync_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_target_sync_preview(self, project: str, state: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.worktree_panel.set_sync_target_busy(False)
+        if project != self.selected_project:
+            return
+        dialog = TargetSyncDialog(project, state if isinstance(state, dict) else {}, self)
+        if dialog.exec() != QDialog.Accepted or not dialog.can_apply:
+            return
+        # The operator may have switched projects while the dialog was open.
+        if project != self.selected_project:
+            return
+        local_head, remote_head = dialog.expected_heads()
+        self.worktree_panel.set_sync_target_busy(True)
+        worker = AsyncWorker(lambda: self.client.sync_target(project, local_head, remote_head))
+        worker.signals.result.connect(lambda res: self._on_target_synced(project, res))
+        worker.signals.error.connect(lambda msg, trace: self._on_target_sync_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_target_synced(self, project: str, state: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.worktree_panel.set_sync_target_busy(False)
+        payload = state if isinstance(state, dict) else {}
+        branch = payload.get("branch") or "?"
+        if payload.get("changed"):
+            message = f"{project}: {branch} fast-forward edildi → {str(payload.get('local_head') or '?')[:12]}"
+        else:
+            message = f"{project}: {branch} zaten güncel ({payload.get('relation') or '?'})"
+        self.status_bar.showMessage(message, 8000)
+        if project == self.selected_project:
+            self.refresh_all()
+
+    def _on_target_sync_failed(self, message: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.worktree_panel.set_sync_target_busy(False)
+        QMessageBox.critical(
+            self,
+            "Hedef Dal Güncellenemedi",
+            f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
         )
 
     def _on_action_success(self, message: str) -> None:

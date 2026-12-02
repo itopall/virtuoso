@@ -14,7 +14,7 @@ from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.configuration import Settings
@@ -38,7 +38,8 @@ from virtuoso.storage.project_store import ProjectStore
 from virtuoso.storage.review_store import ReviewStore
 from virtuoso.storage.task_store import TaskStore
 from virtuoso.storage.workspace_store import WorkspaceStore
-from virtuoso.ui.desktop.api_client import DesktopApiClient
+from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
+from virtuoso.ui.desktop.dialogs import TargetSyncDialog
 from virtuoso.ui.desktop.main_window import VirtuosoMainWindow
 from virtuoso.ui.desktop.pr_review_view import PRReviewPanel
 from virtuoso.ui.desktop.sessions_view import SessionsPanel
@@ -353,6 +354,59 @@ class TestDesktopWorktreePanel(unittest.TestCase):
         self.assertEqual(selected_tasks, ["task_1"])
 
 
+    def test_sync_target_button_rules(self):
+        panel = WorktreePanel()
+        self.addCleanup(dispose_widget, panel)
+        emitted = []
+        panel.sync_target_requested.connect(lambda: emitted.append(True))
+        self.assertFalse(panel.btn_sync_target.isEnabled())
+        self.assertIn("proje", panel.btn_sync_target.toolTip())
+        panel.set_sync_project("proj1")
+        self.assertTrue(panel.btn_sync_target.isEnabled())
+        panel.btn_sync_target.click()
+        self.assertEqual(emitted, [True])
+        panel.set_sync_target_busy(True)
+        self.assertFalse(panel.btn_sync_target.isEnabled())
+        panel._on_sync_target_clicked()
+        self.assertEqual(emitted, [True])
+        panel.set_sync_target_busy(False)
+        panel.set_connection_status(False, "kopuk")
+        self.assertFalse(panel.btn_sync_target.isEnabled())
+        panel.set_connection_status(True)
+        self.assertTrue(panel.btn_sync_target.isEnabled())
+
+
+class TestTargetSyncDialog(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def state(self, **changes):
+        value = {"branch": "master", "remote_name": "origin", "local_head": "a" * 40,
+                 "remote_head": "b" * 40, "relation": "behind", "clean": True,
+                 "changed": False, "can_fast_forward": True}
+        value.update(changes)
+        return value
+
+    def test_only_a_clean_behind_branch_can_be_applied(self):
+        dialog = TargetSyncDialog("proj<1>", self.state())
+        self.addCleanup(dispose_widget, dialog)
+        self.assertTrue(dialog.can_apply)
+        self.assertTrue(dialog.btn_apply.isEnabled())
+        self.assertEqual(dialog.expected_heads(), ("a" * 40, "b" * 40))
+        for changes, text in (
+            ({"relation": "diverged", "can_fast_forward": False}, "AYRILMA"),
+            ({"clean": False, "can_fast_forward": False}, "temiz olmadığı"),
+            ({"relation": "synchronized", "can_fast_forward": False}, "aynı"),
+            ({"relation": "local_ahead", "can_fast_forward": False}, "remote'ta olmayan"),
+            ({"relation": "weird"}, "belirlenemedi"),
+        ):
+            other = TargetSyncDialog("proj1", self.state(**changes))
+            self.addCleanup(dispose_widget, other)
+            self.assertFalse(other.btn_apply.isEnabled(), changes)
+            self.assertIn(text, other.lbl_relation.text())
+
+
 class TestDesktopPRReviewPanel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -641,6 +695,78 @@ class TestDesktopMainWindowM2Integration(unittest.TestCase):
         self.assertIn("Ajan Oturumları", window.center_tabs.tabText(1))
         self.assertIn("Worktree Yönetimi", window.center_tabs.tabText(2))
         self.assertIn("PR && İnceleme", window.center_tabs.tabText(3))
+
+    def _drain_sync(self, window):
+        for _ in range(3):
+            window.thread_pool.waitForDone(5000)
+            self.app.processEvents()
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    @patch("virtuoso.ui.desktop.main_window.TargetSyncDialog")
+    def test_main_window_target_sync_flow(self, mock_dialog, mock_critical):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
+        messages = []
+        window.status_bar.showMessage = lambda text, *args: messages.append(text)
+        window.selected_project = "proj1"
+        window.worktree_panel.set_sync_project("proj1")
+        preview = {"branch": "master", "relation": "behind", "local_head": "a" * 40,
+                   "remote_head": "b" * 40, "clean": True, "can_fast_forward": True}
+        self.mock_client.preview_target_sync.return_value = preview
+        self.mock_client.sync_target.return_value = {
+            "branch": "master", "changed": True, "local_head": "b" * 40, "relation": "synchronized",
+        }
+        dialog = mock_dialog.return_value
+        dialog.exec.return_value = QDialog.Accepted
+        dialog.can_apply = True
+        dialog.expected_heads.return_value = ("a" * 40, "b" * 40)
+
+        window.worktree_panel.btn_sync_target.click()
+        self._drain_sync(window)
+        self.mock_client.preview_target_sync.assert_called_once_with("proj1")
+        mock_dialog.assert_called_once()
+        self.assertEqual(mock_dialog.call_args[0][:2], ("proj1", preview))
+        self.mock_client.sync_target.assert_called_once_with("proj1", "a" * 40, "b" * 40)
+        self.assertTrue(any("fast-forward edildi" in text for text in messages))
+        self.assertTrue(window.worktree_panel.btn_sync_target.isEnabled())
+
+        # Cancelled or not applicable: nothing is changed.
+        self.mock_client.sync_target.reset_mock()
+        dialog.exec.return_value = QDialog.Rejected
+        window.worktree_panel.btn_sync_target.click()
+        self._drain_sync(window)
+        dialog.exec.return_value = QDialog.Accepted
+        dialog.can_apply = False
+        window.worktree_panel.btn_sync_target.click()
+        self._drain_sync(window)
+        self.mock_client.sync_target.assert_not_called()
+
+        # Up to date result.
+        dialog.can_apply = True
+        self.mock_client.sync_target.return_value = {"branch": "master", "changed": False,
+                                                      "relation": "local_ahead"}
+        window.worktree_panel.btn_sync_target.click()
+        self._drain_sync(window)
+        self.assertTrue(any("zaten güncel" in text for text in messages))
+
+        # Refusal is shown redacted and the button comes back.
+        secret = "ghp_" + "Z" * 36
+        self.mock_client.sync_target.side_effect = ApiError(409, f"target_sync_diverged {secret}")
+        window.worktree_panel.btn_sync_target.click()
+        self._drain_sync(window)
+        mock_critical.assert_called_once()
+        self.assertIn("target_sync_diverged", mock_critical.call_args[0][2])
+        self.assertNotIn(secret, mock_critical.call_args[0][2])
+        self.assertTrue(window.worktree_panel.btn_sync_target.isEnabled())
+
+        # Another project selected before the preview returns: no dialog.
+        mock_dialog.reset_mock()
+        window._on_target_sync_preview("proj-other", preview)
+        mock_dialog.assert_not_called()
+        window.selected_project = None
+        self.mock_client.preview_target_sync.reset_mock()
+        window._preview_target_sync()
+        self.mock_client.preview_target_sync.assert_not_called()
 
     def test_main_window_quick_jump_navigation(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)

@@ -1898,6 +1898,43 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (RemoteDeliveryError, ValueError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    @application.post("/projects/{project}/sync-target/preview")
+    def preview_target_sync(project: str, remote_name: Optional[str] = Form(None)):
+        """Fetch and compare the checked-out target branch; nothing is merged (#88 P2-1)."""
+        try:
+            state = coordination.inspect_target_sync(
+                project, principal=principal, remote_name=remote_name or None
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return _target_sync_view(state)
+
+    @application.post("/projects/{project}/sync-target")
+    def sync_target(
+        project: str,
+        confirm: str = Form(...),
+        expected_local_head: str = Form(...),
+        expected_remote_head: str = Form(...),
+        remote_name: Optional[str] = Form(None),
+    ):
+        """Fast-forward-only update of the checked-out target branch (#88 P2-1)."""
+        if confirm != "fast_forward_target":
+            raise HTTPException(status_code=400, detail="Fast-forward confirmation is required")
+        try:
+            state = coordination.sync_target(
+                project, principal=principal,
+                expected_local_head=expected_local_head,
+                expected_remote_head=expected_remote_head,
+                remote_name=remote_name or None,
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except (RemoteDeliveryError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return _target_sync_view(state)
+
     @application.post("/remote/{project}/reconcile")
     def reconcile_remote_delivery(project: str, confirm: str = Form(...)):
         if confirm != "reconcile_forward_only":
@@ -3495,6 +3532,20 @@ def _artifact_payload_view(payload) -> dict:
         else:
             view[name] = _artifact_text(value, ARTIFACT_ITEM_LIMIT)
     return view
+
+
+def _target_sync_view(state) -> dict:
+    """Selected fields of a ``TargetSyncState``; no paths, URLs or git output."""
+    return {
+        "branch": str(state.branch),
+        "remote_name": str(state.remote_name),
+        "local_head": state.local_head,
+        "remote_head": state.remote_head,
+        "relation": str(state.relation),
+        "clean": bool(state.clean),
+        "changed": bool(state.changed),
+        "can_fast_forward": bool(state.can_fast_forward),
+    }
 
 
 def _artifact_list_view(details, *, can_decide: bool) -> dict:
