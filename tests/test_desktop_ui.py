@@ -29,6 +29,7 @@ from virtuoso.ui.desktop.main_window import (
     VirtuosoMainWindow,
     read_only_report_display,
 )
+from virtuoso.ui.desktop.reviews_view import workspace_action_state
 
 
 class TestDesktopUI(unittest.TestCase):
@@ -595,6 +596,118 @@ class TestDesktopUI(unittest.TestCase):
             dispose_widget(window)
             if hasattr(window, "thread_pool") and window.thread_pool:
                 window.thread_pool.waitForDone(1000)
+            self.app.processEvents()
+
+    @staticmethod
+    def _review_detail(task_id="task_ws", *, ws_status="completed", review_status="pending",
+                       validation_status="passed", snapshot=None, workspace=True):
+        detail = {
+            "id": task_id, "project": "inventory-proj", "status": "review_pending",
+            "agent": "codex", "attempt": 1, "created_at": "2026-12-02T10:00:00Z",
+            "review": {"status": review_status, "snapshot_commit": None},
+            "validation": {"status": validation_status, "checks": []},
+        }
+        if workspace:
+            detail["workspace"] = {
+                "workspace_id": f"ws_{task_id}", "status": ws_status,
+                "snapshot_commit": snapshot, "base_revision": "abc", "branch": "b",
+            }
+        return detail
+
+    def test_workspace_action_state_mirrors_daemon_preconditions(self):
+        d = self._review_detail
+        cases = {
+            "pending review, passed": (d(), (True, True)),
+            "in_review": (d(review_status="in_review"), (True, True)),
+            "validation not_required": (d(validation_status="not_required"), (True, True)),
+            "validation failed": (d(validation_status="failed"), (True, False)),
+            "validation running": (d(validation_status="running"), (True, False)),
+            "workspace in use": (d(ws_status="in_use"), (False, True)),
+            "review accepted": (d(review_status="accepted"), (False, True)),
+            "snapshot taken": (d(snapshot="deadbeef"), (False, False)),
+            "no workspace": (d(workspace=False), (False, False)),
+        }
+        for name, (detail, expected) in cases.items():
+            with self.subTest(name):
+                state = workspace_action_state(detail)
+                self.assertEqual((state["revalidate"][0], state["snapshot"][0]), expected)
+                for enabled, tip in state.values():
+                    self.assertTrue(tip)
+        review_snapshot = d()
+        review_snapshot["review"]["snapshot_commit"] = "cafe"
+        state = workspace_action_state(review_snapshot)
+        self.assertEqual((state["revalidate"][0], state["snapshot"][0]), (False, False))
+        self.assertEqual(
+            workspace_action_state({"workspace": "x", "review": "y"})["snapshot"][0], False
+        )
+
+    @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
+    def test_review_studio_workspace_actions_call_daemon_and_reload(self, mock_critical):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        panel = window.reviews_view.studio_panel
+        try:
+            self.assertFalse(panel.btn_revalidate.isEnabled())
+            self.assertFalse(panel.btn_snapshot.isEnabled())
+
+            detail = self._review_detail("task_ws")
+            window.selected_project, window.selected_task_id = "inventory-proj", "task_ws"
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_ws", window._task_request_id, "")
+            )
+            self.assertTrue(panel.btn_revalidate.isEnabled())
+            self.assertTrue(panel.btn_snapshot.isEnabled())
+
+            # Busy: both buttons off until the daemon answers.
+            panel.set_workspace_action_busy("snapshot")
+            self.assertFalse(panel.btn_revalidate.isEnabled())
+            self.assertFalse(panel.btn_snapshot.isEnabled())
+            self.assertEqual(panel.btn_snapshot.text(), "Alınıyor…")
+            panel.set_workspace_action_busy(None)
+            self.assertEqual(panel.btn_snapshot.text(), "Snapshot al")
+            self.assertTrue(panel.btn_snapshot.isEnabled())
+
+            self.mock_client.revalidate_workspace.return_value = {"status": "passed"}
+            self.mock_client.snapshot_workspace.return_value = {"commit": "0123456789abcdef", "created": True}
+            # The reload after each action returns the same reviewable task.
+            self.mock_client.get_task.reset_mock()
+            self.mock_client.get_task.return_value = detail
+            self.mock_client.get_task_logs.return_value = {"content": ""}
+            self.mock_client.get_workspace_diff.return_value = ""
+            panel.btn_revalidate.click()
+            self._drain_workers(window)
+            panel.btn_snapshot.click()
+            self._drain_workers(window)
+            self.mock_client.revalidate_workspace.assert_called_once_with("inventory-proj", "ws_task_ws")
+            self.mock_client.snapshot_workspace.assert_called_once_with("inventory-proj", "ws_task_ws")
+            # Each success reloads the still-selected task so the card shows the result.
+            self.assertGreaterEqual(self.mock_client.get_task.call_count, 2)
+            self.assertIn("Snapshot alındı: 0123456789ab", window.status_bar.currentMessage())
+            mock_critical.assert_not_called()
+
+            # A daemon refusal is shown redacted and the buttons come back.
+            secret = "ghp_" + "B" * 36
+            self.mock_client.snapshot_workspace.side_effect = ApiError(
+                409, f"validation_stale {secret}", {"detail": "validation_stale"}
+            )
+            window._handle_task_detail_loaded(
+                (detail, {"content": ""}, "inventory-proj", "task_ws", window._task_request_id, "")
+            )
+            panel.btn_snapshot.click()
+            self._drain_workers(window)
+            mock_critical.assert_called_once()
+            self.assertEqual(mock_critical.call_args[0][1], "Snapshot Alınamadı")
+            self.assertNotIn(secret, mock_critical.call_args[0][2])
+            self.assertTrue(panel.btn_snapshot.isEnabled())
+
+            # A task that is no longer selected is not acted on.
+            self.mock_client.revalidate_workspace.reset_mock()
+            window.selected_task_id = "other_task"
+            window._run_workspace_action("revalidate")
+            self._drain_workers(window)
+            self.mock_client.revalidate_workspace.assert_not_called()
+        finally:
+            self._drain_workers(window)
+            dispose_widget(window)
             self.app.processEvents()
 
     def test_read_only_report_display_states(self):

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -568,11 +569,60 @@ class DiffUnifiedTable(QTableWidget):
         self.setUpdatesEnabled(True)
 
 
+# Workspace review actions (#112). They mirror the daemon's preconditions in
+# CoordinationService.revalidate_workspace / snapshot_workspace so a button is
+# offered only when the daemon would accept it; the daemon still decides.
+_REVIEW_OPEN_STATUSES = {"pending", "in_review"}
+_VALIDATION_PROGRESS_STATUSES = {"passed", "not_required"}
+WORKSPACE_ACTION_TIPS = {
+    "revalidate": "Doğrulama hattını bu workspace üzerinde yeniden çalıştırır.",
+    "snapshot": "Doğrulanmış workspace'i değişmez bir snapshot commit'i olarak dondurur.",
+}
+
+
+def workspace_action_state(task_detail: Dict[str, Any]) -> Dict[str, Tuple[bool, str]]:
+    """``{"revalidate"|"snapshot": (enabled, tooltip)}`` for a loaded task detail."""
+    workspace = task_detail.get("workspace")
+    if not isinstance(workspace, dict) or not workspace.get("workspace_id"):
+        reason = "Bu görevin workspace kaydı yok."
+        return {"revalidate": (False, reason), "snapshot": (False, reason)}
+    review = task_detail.get("review")
+    review = review if isinstance(review, dict) else {}
+    validation = task_detail.get("validation")
+    validation = validation if isinstance(validation, dict) else {}
+    if workspace.get("snapshot_commit") or review.get("snapshot_commit"):
+        reason = "Snapshot zaten alındı; yeniden doğrulama ve yeni snapshot yapılamaz."
+        return {"revalidate": (False, reason), "snapshot": (False, reason)}
+
+    if str(workspace.get("status") or "").lower() != "completed":
+        revalidate = (False, "Workspace henüz tamamlanmadı.")
+    elif str(review.get("status") or "").lower() not in _REVIEW_OPEN_STATUSES:
+        revalidate = (False, "Yalnızca bekleyen bir inceleme yeniden doğrulanabilir.")
+    else:
+        revalidate = (True, WORKSPACE_ACTION_TIPS["revalidate"])
+
+    if str(validation.get("status") or "").lower() in _VALIDATION_PROGRESS_STATUSES:
+        snapshot = (True, WORKSPACE_ACTION_TIPS["snapshot"])
+    else:
+        snapshot = (False, "Snapshot için doğrulamanın geçmiş olması gerekir.")
+    return {"revalidate": revalidate, "snapshot": snapshot}
+
+
 class ReviewStudioPanel(QWidget):
     """Integrated Code Review Studio combining file list, validation & snapshot metadata, and diff viewer."""
 
+    revalidate_requested = Signal()
+    snapshot_requested = Signal()
+
+    _ACTION_LABELS = {
+        "revalidate": ("Yeniden doğrula", "Doğrulanıyor…"),
+        "snapshot": ("Snapshot al", "Alınıyor…"),
+    }
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._task_detail: Dict[str, Any] = {}
+        self._busy_action: Optional[str] = None
         self.all_files: List[DiffFile] = []
         self.current_filtered_files: List[DiffFile] = []
         self.selected_file_index: int = 0  # 0 is All Files
@@ -676,6 +726,28 @@ class ReviewStudioPanel(QWidget):
         self.lbl_branch = QLabel("Branch: –", val_group)
         self.lbl_branch.setStyleSheet("color: #94a3b8; font-size: 10px;")
         val_layout.addWidget(self.lbl_branch)
+
+        # Workspace review actions: rerun validation, then freeze the snapshot.
+        # Stacked full-width: the card is often only ~230px wide.
+        ws_actions = QVBoxLayout()
+        ws_actions.setSpacing(4)
+        action_qss = (
+            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;"
+            " border-radius: 4px; padding: 5px 6px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover:enabled { background-color: #334155; }"
+            "QPushButton:disabled { color: #64748b; border-color: #1f2937; }"
+        )
+        self.btn_revalidate = QPushButton(self._ACTION_LABELS["revalidate"][0], val_group)
+        self.btn_revalidate.clicked.connect(self.revalidate_requested.emit)
+        self.btn_snapshot = QPushButton(self._ACTION_LABELS["snapshot"][0], val_group)
+        self.btn_snapshot.clicked.connect(self.snapshot_requested.emit)
+        for btn in (self.btn_revalidate, self.btn_snapshot):
+            btn.setStyleSheet(action_qss)
+            btn.setEnabled(False)
+            btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            ws_actions.addWidget(btn)
+        val_layout.addLayout(ws_actions)
+        self._apply_workspace_actions()
 
         lbl_checks_header = QLabel("Doğrulama Adımları:", val_group)
         lbl_checks_header.setStyleSheet("color: #64748b; font-size: 10px; font-weight: bold;")
@@ -888,7 +960,27 @@ class ReviewStudioPanel(QWidget):
         # 3. Populate File List
         self._rebuild_file_list()
 
+    def set_workspace_action_busy(self, action: Optional[str]) -> None:
+        """Mark ``action`` running (both buttons off) or, with ``None``, idle again."""
+        self._busy_action = action
+        self._apply_workspace_actions()
+
+    def _apply_workspace_actions(self) -> None:
+        state = workspace_action_state(self._task_detail)
+        buttons = {"revalidate": self.btn_revalidate, "snapshot": self.btn_snapshot}
+        for action, btn in buttons.items():
+            idle_label, busy_label = self._ACTION_LABELS[action]
+            enabled, tip = state[action]
+            if self._busy_action is not None:
+                enabled = False
+                tip = "Önceki işlem sürüyor."
+            btn.setText(busy_label if self._busy_action == action else idle_label)
+            btn.setEnabled(enabled)
+            btn.setToolTip(tip)
+
     def _update_validation_panel(self, task_detail: Dict[str, Any]) -> None:
+        self._task_detail = task_detail if isinstance(task_detail, dict) else {}
+        self._apply_workspace_actions()
         workspace = task_detail.get("workspace") or {}
         val = task_detail.get("validation") or {}
 
@@ -1055,6 +1147,8 @@ class ReviewsView(QWidget):
     reject_requested = Signal()
     publish_requested = Signal()
     refresh_requested = Signal()
+    revalidate_requested = Signal()
+    snapshot_requested = Signal()
     task_selected = Signal(str)
 
     def __init__(self, pr_panel: QWidget, parent=None) -> None:
@@ -1152,6 +1246,8 @@ class ReviewsView(QWidget):
 
         # Tab 0: Code Review Studio
         self.studio_panel = ReviewStudioPanel(self)
+        self.studio_panel.revalidate_requested.connect(self.revalidate_requested.emit)
+        self.studio_panel.snapshot_requested.connect(self.snapshot_requested.emit)
         self.sub_tabs.addTab(self.studio_panel, "📝 Kod İnceleme & Diff")
 
         # Tab 1: PR & Advisory Reviews

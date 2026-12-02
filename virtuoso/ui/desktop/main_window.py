@@ -453,6 +453,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.reviews_view.reject_requested.connect(self._reject_task)
         self.reviews_view.publish_requested.connect(self._open_publish_dialog)
         self.reviews_view.refresh_requested.connect(self.refresh_all)
+        self.reviews_view.revalidate_requested.connect(lambda: self._run_workspace_action("revalidate"))
+        self.reviews_view.snapshot_requested.connect(lambda: self._run_workspace_action("snapshot"))
         self.reviews_view.task_selected.connect(self._on_jump_to_task)
         self.center_tabs.addTab(self.reviews_view, "🔀 PR && İnceleme")
 
@@ -2288,6 +2290,65 @@ class VirtuosoMainWindow(QMainWindow):
         dialog = PublishDialog(self.client, self.selected_project, self.selected_task_id, self)
         dialog.exec()
         self.refresh_all()
+
+    _WORKSPACE_ACTION_ERRORS = {
+        "revalidate": "Yeniden Doğrulama Başarısız",
+        "snapshot": "Snapshot Alınamadı",
+    }
+
+    def _run_workspace_action(self, action: str) -> None:
+        """Review Studio: revalidate or snapshot the loaded task's workspace (#112)."""
+        detail = self.current_task_detail or {}
+        state = detail.get("state", detail)
+        project = str(state.get("project") or "")
+        task_id = str(state.get("id") or "")
+        workspace = detail.get("workspace")
+        workspace_id = str(workspace.get("workspace_id") or "") if isinstance(workspace, dict) else ""
+        if not (project and task_id and workspace_id):
+            return
+        # Act only on the task that is still selected; the panel shows its state.
+        if (project, task_id) != (self.selected_project, self.selected_task_id):
+            return
+        call = (
+            self.client.revalidate_workspace
+            if action == "revalidate"
+            else self.client.snapshot_workspace
+        )
+        panel = self.reviews_view.studio_panel
+        panel.set_workspace_action_busy(action)
+        worker = AsyncWorker(lambda: call(project, workspace_id))
+        worker.signals.result.connect(
+            lambda res: self._on_workspace_action_done(action, project, task_id, res)
+        )
+        worker.signals.error.connect(
+            lambda msg, trace: self._on_workspace_action_failed(action, msg)
+        )
+        self.thread_pool.start(worker)
+
+    def _on_workspace_action_done(self, action: str, project: str, task_id: str, result: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.reviews_view.studio_panel.set_workspace_action_busy(None)
+        payload = result if isinstance(result, dict) else {}
+        if action == "revalidate":
+            status = str(payload.get("status") or "?").upper()
+            message = f"Doğrulama yeniden çalıştı: {status}"
+        else:
+            commit = str(payload.get("commit") or "")[:12] or "?"
+            message = f"Snapshot alındı: {commit}"
+        self.status_bar.showMessage(f"{task_id} · {message}", 8000)
+        if (project, task_id) == (self.selected_project, self.selected_task_id):
+            self._async_load_task_detail(project, task_id)
+
+    def _on_workspace_action_failed(self, action: str, message: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.reviews_view.studio_panel.set_workspace_action_busy(None)
+        QMessageBox.critical(
+            self,
+            self._WORKSPACE_ACTION_ERRORS[action],
+            f"İşlem başarısız:\n{redact_task_text(str(message))}",
+        )
 
     def _on_action_success(self, message: str) -> None:
         if getattr(self, "_is_closing", False):

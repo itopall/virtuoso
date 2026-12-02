@@ -253,6 +253,14 @@ class DesktopApiClient:
             raise ValueError("Red gerekçesi zorunludur.")
         return self.request("POST", f"/tasks/{project}/{task_id}/reject", data={"reason": reason.strip()})
 
+    def snapshot_workspace(self, project: str, workspace_id: str) -> Dict[str, Any]:
+        """Review: freeze a validated workspace as an immutable snapshot commit."""
+        return self.request("POST", f"/workspaces/{project}/{workspace_id}/snapshot", data={})
+
+    def revalidate_workspace(self, project: str, workspace_id: str) -> Dict[str, Any]:
+        """Review: rerun the validation pipeline on a pending review's workspace."""
+        return self.request("POST", f"/workspaces/{project}/{workspace_id}/revalidate", data={})
+
     def cancel_task(self, project: str, task_id: str) -> Dict[str, Any]:
         """Task lifecycle: request cancellation of a running task."""
         return self.request("POST", f"/tasks/{project}/{task_id}/cancel", data={})
