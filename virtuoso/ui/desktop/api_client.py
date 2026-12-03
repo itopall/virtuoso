@@ -14,6 +14,9 @@ GOAL_DESCRIPTION_MAX_CHARS = 32000
 # The daemon keeps at most this much of a runtime issue resolution reason (ADR 0033).
 ISSUE_RESOLVE_REASON_MAX_CHARS = 2000
 
+ADVISORY_REVIEW_TIMEOUT_SECONDS = 330.0
+"""The reviewer runs inside the request; a reviewer timeout is at most 300 s."""
+
 PLAN_GENERATION_TIMEOUT_SECONDS = 900.0
 """Plan generation runs the planner (and critic) inside the request."""
 
@@ -408,6 +411,34 @@ class DesktopApiClient:
         if not reason or not reason.strip():
             raise ValueError("Red gerekçesi zorunludur.")
         return self.request("POST", f"/tasks/{project}/{task_id}/reject", data={"reason": reason.strip()})
+
+    def get_advisory_reviews(self, project: str, task_id: str) -> Dict[str, Any]:
+        """Bounded, redacted advisory review evidence and the daemon's run gate."""
+        return self.request("GET", f"/tasks/{project}/{task_id}/advisory-reviews.json")
+
+    def run_advisory_review(
+        self,
+        project: str,
+        task_id: str,
+        reviewer_name: Optional[str] = None,
+        excluded_reviewers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Generate immutable advisory evidence for the review snapshot.
+
+        The result is advisory only; the human accept/rework/reject decision
+        stays separate. The daemon checks permission, policy and snapshot.
+        """
+        data: Dict[str, Any] = {
+            "excluded_reviewers": ",".join(
+                name.strip() for name in (excluded_reviewers or []) if name.strip()
+            ),
+        }
+        if reviewer_name and reviewer_name.strip():
+            data["reviewer_name"] = reviewer_name.strip()
+        return self.request(
+            "POST", f"/tasks/{project}/{task_id}/advisory-reviews",
+            data=data, timeout=ADVISORY_REVIEW_TIMEOUT_SECONDS,
+        )
 
     def snapshot_workspace(self, project: str, workspace_id: str) -> Dict[str, Any]:
         """Review: freeze a validated workspace as an immutable snapshot commit."""

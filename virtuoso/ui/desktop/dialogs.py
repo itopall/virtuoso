@@ -1936,3 +1936,112 @@ class IssuesDialog(QDialog):
             dialog.deleteLater()
         if accepted and reason:
             self.resolve_requested.emit(str(issue.get("issue_id") or ""), reason)
+
+
+# Gate reasons from GET /tasks/{p}/{id}/advisory-reviews.json (#88).
+ADVISORY_BLOCKED_TEXT = {
+    "permission_denied": "Bu kullanıcının review.advisory.run yetkisi yok.",
+    "review_not_pending": "Advisory review yalnız inceleme bekleyen görevde çalışır.",
+    "snapshot_required": "Önce çalışma alanının snapshot commit'i alınmalı.",
+    "no_reviewers": "Daemon'da tanımlı reviewer yok.",
+}
+ADVISORY_DEFAULT_REVIEWER = "Varsayılan (daemon seçer)"
+
+
+def advisory_review_text(view: dict) -> str:
+    """Plain text of the daemon's redacted, bounded advisory evidence."""
+    lines = []
+    for item in view.get("suggestions") or []:
+        if not isinstance(item, dict):
+            continue
+        state = "güncel" if item.get("fresh") else str(item.get("effective_status") or "-")
+        lines.append(
+            f"[{item.get('reviewer') or '-'}] {item.get('verdict') or '-'}"
+            f" · güven %{float(item.get('confidence') or 0.0) * 100:.0f}"
+            f" · {state} · snapshot {item.get('snapshot_commit') or '-'}"
+        )
+        for text in (item.get("summary"), item.get("failure_reason")):
+            if text:
+                lines.append(f"  {text}")
+        for finding in item.get("findings") or []:
+            if isinstance(finding, dict):
+                line = finding.get("line_start")
+                place = f"{finding.get('file') or '-'}:{line if line is not None else '-'}"
+                lines.append(
+                    f"  - {finding.get('severity') or '-'} {place}: "
+                    f"{finding.get('title') or '-'} — {finding.get('message') or ''}"
+                )
+        hidden = int(item.get("finding_count") or 0) - len(item.get("findings") or [])
+        if hidden > 0:
+            lines.append(f"  (+{hidden} bulgu gösterilmiyor)")
+        lines.append("")
+    total = int(view.get("suggestion_count") or 0)
+    shown = len(view.get("suggestions") or [])
+    if total > shown:
+        lines.append(f"Yalnız son {shown} kayıt gösteriliyor (toplam {total}).")
+    return "\n".join(lines).strip() or "Henüz advisory review kaydı yok."
+
+
+class AdvisoryReviewDialog(QDialog):
+    """Show advisory evidence and ask to run a new advisory review (#88).
+
+    The daemon's ``can_run`` enables the run button; the daemon still decides.
+    The result is advisory only: Accept / Rework / Reject stays separate.
+    """
+
+    def __init__(self, task_id: str, view: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Advisory İnceleme - {task_id}")
+        self.resize(640, 480)
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Sonuç yalnızca tavsiyedir; Kabul / Rework / Ret kararı ayrı kalır.", self
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self.evidence = QPlainTextEdit(self)
+        self.evidence.setReadOnly(True)
+        self.evidence.setPlainText(advisory_review_text(view))
+        layout.addWidget(self.evidence, 1)
+
+        form = QFormLayout()
+        self.reviewer_combo = QComboBox(self)
+        self.reviewer_combo.addItem(ADVISORY_DEFAULT_REVIEWER, "")
+        for name in view.get("reviewers") or []:
+            self.reviewer_combo.addItem(str(name), str(name))
+        form.addRow("Reviewer:", self.reviewer_combo)
+        self.excluded_edit = QLineEdit(self)
+        self.excluded_edit.setPlaceholderText("İsteğe bağlı, virgülle ayrılmış reviewer adları")
+        form.addRow("Hariç tut:", self.excluded_edit)
+        layout.addLayout(form)
+
+        self.can_run = bool(view.get("can_run"))
+        reason = str(view.get("blocked_reason") or "")
+        self.blocked_label = QLabel(
+            ADVISORY_BLOCKED_TEXT.get(reason, "Daemon advisory review çalıştırmaya izin vermiyor."),
+            self,
+        )
+        self.blocked_label.setTextFormat(Qt.PlainText)
+        self.blocked_label.setWordWrap(True)
+        self.blocked_label.setVisible(not self.can_run)
+        layout.addWidget(self.blocked_label)
+        for widget in (self.reviewer_combo, self.excluded_edit):
+            widget.setEnabled(self.can_run)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        self.run_btn = buttons.addButton("Advisory Review Çalıştır", QDialogButtonBox.AcceptRole)
+        self.run_btn.setEnabled(self.can_run)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self) -> None:
+        if self.can_run:
+            super().accept()
+
+    def selected_reviewer(self) -> Optional[str]:
+        return str(self.reviewer_combo.currentData() or "") or None
+
+    def excluded_reviewers(self) -> list[str]:
+        return [name.strip() for name in self.excluded_edit.text().split(",") if name.strip()]

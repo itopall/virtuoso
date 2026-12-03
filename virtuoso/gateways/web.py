@@ -1608,6 +1608,27 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except (KeyError, ValueError, WorkspaceError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
+    @application.get("/tasks/{project}/{task_id}/advisory-reviews.json")
+    def task_advisory_reviews_json(project: str, task_id: str):
+        """Bounded, redacted advisory review state for API clients (#88)."""
+        try:
+            _require(
+                coordination, principal, Capability.REVIEW_ADVISORY_READ, project,
+                resource_type="advisory_review", resource_id=task_id,
+            )
+            details = coordination.get_task(project, task_id)
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except TaskNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Task not found") from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _advisory_review_view(
+            _task_payload(details),
+            can_run=coordination.can(principal, Capability.REVIEW_ADVISORY_RUN, project),
+            reviewer_names=coordination.reviewer_names(),
+        )
+
     @application.post("/tasks/{project}/{task_id}/publishes")
     def create_publish_proposal(
         project: str,
@@ -4354,6 +4375,80 @@ def _advisory_review_rows(task, permissions, reviewer_names):
             "<td>Human Accept / Rework / Reject remains separate</td></tr>"
         )
     return "".join(rows)
+
+
+# Advisory review JSON (#88): bounds applied after redaction, newest records kept.
+ADVISORY_VIEW_MAX_SUGGESTIONS = 20
+ADVISORY_VIEW_MAX_FINDINGS = 20
+ADVISORY_VIEW_SUMMARY_CHARS = 2000
+ADVISORY_VIEW_FINDING_CHARS = 1000
+ADVISORY_VIEW_NAME_CHARS = 120
+
+
+def _advisory_text(value, limit: int) -> str:
+    return (redact_task_text(str(value or "")) or "")[:limit]
+
+
+def _advisory_review_view(task, *, can_run: bool, reviewer_names) -> dict:
+    """Advisory evidence plus the run gate the Web form uses (`_advisory_review_rows`).
+
+    The daemon still decides at run time (project policy, worktree mode,
+    second-opinion rule); `blocked_reason` only explains a closed gate.
+    """
+    review = task.get("review") or {}
+    workspace = task.get("workspace") or {}
+    reviewers = [str(name)[:ADVISORY_VIEW_NAME_CHARS] for name in reviewer_names]
+    if not can_run:
+        blocked = "permission_denied"
+    elif review.get("status") != "pending":
+        blocked = "review_not_pending"
+    elif not workspace.get("snapshot_commit"):
+        blocked = "snapshot_required"
+    elif not reviewers:
+        blocked = "no_reviewers"
+    else:
+        blocked = None
+    records = list(task.get("advisory_reviews") or [])
+    suggestions = []
+    for item in records[-ADVISORY_VIEW_MAX_SUGGESTIONS:]:
+        findings = list(item.get("findings") or [])
+        suggestions.append({
+            "suggestion_id": _advisory_text(item.get("suggestion_id"), ADVISORY_VIEW_NAME_CHARS),
+            "reviewer": _advisory_text(item.get("reviewer"), ADVISORY_VIEW_NAME_CHARS),
+            "verdict": _advisory_text(item.get("verdict"), ADVISORY_VIEW_NAME_CHARS),
+            "confidence": float(item.get("confidence") or 0.0),
+            "effective_status": _advisory_text(
+                item.get("effective_status"), ADVISORY_VIEW_NAME_CHARS
+            ),
+            "fresh": bool(item.get("fresh")),
+            "snapshot_commit": str(item.get("snapshot_commit") or "")[:12],
+            "summary": _advisory_text(item.get("summary"), ADVISORY_VIEW_SUMMARY_CHARS),
+            "failure_reason": _advisory_text(
+                item.get("failure_reason"), ADVISORY_VIEW_SUMMARY_CHARS
+            ),
+            "finding_count": len(findings),
+            "findings": [
+                {
+                    "severity": _advisory_text(finding.get("severity"), ADVISORY_VIEW_NAME_CHARS),
+                    "file": _advisory_text(finding.get("file"), ADVISORY_VIEW_FINDING_CHARS),
+                    "line_start": (
+                        finding.get("line_start")
+                        if isinstance(finding.get("line_start"), int) else None
+                    ),
+                    "title": _advisory_text(finding.get("title"), ADVISORY_VIEW_FINDING_CHARS),
+                    "message": _advisory_text(finding.get("message"), ADVISORY_VIEW_FINDING_CHARS),
+                }
+                for finding in findings[:ADVISORY_VIEW_MAX_FINDINGS]
+                if isinstance(finding, Mapping)
+            ],
+        })
+    return {
+        "can_run": blocked is None,
+        "blocked_reason": blocked,
+        "reviewers": reviewers if can_run else [],
+        "suggestion_count": len(records),
+        "suggestions": suggestions,
+    }
 
 
 def _csv(value):
