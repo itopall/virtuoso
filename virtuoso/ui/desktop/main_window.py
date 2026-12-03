@@ -53,6 +53,7 @@ from .detail_widgets import (
 from .dialogs import (
     AcceptDialog,
     ArtifactDecisionDialog,
+    CleanupDialog,
     ContinuationDialog,
     CreateTaskDialog,
     DelegationDecisionDialog,
@@ -619,6 +620,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.worktree_panel.task_selected.connect(self._on_jump_to_task)
         self.worktree_panel.refresh_requested.connect(self.refresh_all)
         self.worktree_panel.sync_target_requested.connect(self._preview_target_sync)
+        self.worktree_panel.cleanup_requested.connect(self._open_cleanup)
         self.center_tabs.addTab(self.worktree_panel, "📁 Worktree Yönetimi")
 
         # Tab 3: PR Review Panel (M2) & Review Studio (M3)
@@ -850,6 +852,7 @@ class VirtuosoMainWindow(QMainWindow):
         self.act_remote_delivery.triggered.connect(self._open_remote_delivery)
         self._remote_publish: Optional[Tuple[str, str, str]] = None
         self._remote_dialog: Optional[RemoteDeliveryDialog] = None
+        self._cleanup_dialog: Optional[CleanupDialog] = None
 
         self.task_more_menu.aboutToShow.connect(self._sync_lifecycle_actions)
         self.task_more_menu.addSection("Görev")
@@ -3027,6 +3030,95 @@ class VirtuosoMainWindow(QMainWindow):
             "Hedef Dal Güncellenemedi",
             f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
         )
+
+    def _open_cleanup(self) -> None:
+        """Worktree panel: show cleanup candidates and plans of the selected project (#88 P2-3)."""
+        project = str(self.selected_project or "")
+        if not project or self._cleanup_dialog is not None:
+            return
+        self.worktree_panel.set_cleanup_busy(True)
+        worker = AsyncWorker(lambda: self.client.get_cleanup_state(project))
+        worker.signals.result.connect(lambda state: self._on_cleanup_state_for_dialog(project, state))
+        worker.signals.error.connect(lambda msg, trace: self._on_cleanup_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_cleanup_state_for_dialog(self, project: str, state: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.worktree_panel.set_cleanup_busy(False)
+        if project != self.selected_project or self._cleanup_dialog is not None:
+            return
+        dialog = CleanupDialog(project, state if isinstance(state, dict) else {}, self)
+        dialog.plan_requested.connect(lambda: self._run_cleanup_step(project, "plan", ""))
+        dialog.execute_requested.connect(lambda plan_id: self._run_cleanup_step(project, "execute", plan_id))
+        dialog.refresh_requested.connect(lambda: self._run_cleanup_step(project, "refresh", ""))
+        self._cleanup_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._cleanup_dialog = None
+            dialog.deleteLater()
+            self.refresh_all()
+
+    def _run_cleanup_step(self, project: str, step: str, plan_id: str) -> None:
+        """Run one cleanup request, then read the state again; the daemon decides."""
+        dialog = self._cleanup_dialog
+        if dialog is None or dialog.project != project:
+            return
+        calls = {
+            "plan": lambda: self.client.create_cleanup_plan(project),
+            "execute": lambda: self.client.execute_cleanup_plan(project, plan_id),
+            "refresh": lambda: {},
+        }
+        call = calls[step]
+        dialog.set_busy(True)
+
+        def run():
+            result = call()
+            return result, self.client.get_cleanup_state(project)
+
+        worker = AsyncWorker(run)
+        worker.signals.result.connect(lambda res: self._on_cleanup_step_done(dialog, step, res))
+        worker.signals.error.connect(lambda msg, trace: self._on_cleanup_failed(msg, dialog))
+        self.thread_pool.start(worker)
+
+    def _on_cleanup_step_done(self, dialog: CleanupDialog, step: str, result: Any) -> None:
+        if getattr(self, "_is_closing", False) or self._cleanup_dialog is not dialog:
+            return
+        outcome, state = result if isinstance(result, tuple) and len(result) == 2 else ({}, {})
+        outcome = outcome if isinstance(outcome, dict) else {}
+        if step == "plan":
+            self.status_bar.showMessage(
+                f"Temizlik planı oluşturuldu: {len(outcome.get('actions') or [])} eylem", 8000
+            )
+        elif step == "execute":
+            status = str(outcome.get("status") or "?")
+            message = f"Temizlik planı: {status}"
+            if outcome.get("failure_reason"):
+                message += f" ({redact_task_text(str(outcome.get('failure_reason')))})"
+            self.status_bar.showMessage(message, 8000)
+        dialog.set_busy(False)
+        dialog.set_state(state if isinstance(state, dict) else {})
+
+    def _on_cleanup_failed(self, message: Any, dialog: Optional[CleanupDialog] = None) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.worktree_panel.set_cleanup_busy(False)
+        if dialog is not None and self._cleanup_dialog is dialog:
+            dialog.set_busy(False)
+        QMessageBox.critical(
+            self,
+            "Temizlik İşlemi Başarısız",
+            f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
+        )
+        if dialog is not None and self._cleanup_dialog is dialog:
+            # A refused execute may have marked the plan failed; show the daemon's state.
+            project = dialog.project
+            worker = AsyncWorker(lambda: self.client.get_cleanup_state(project))
+            worker.signals.result.connect(
+                lambda state: dialog.set_state(state) if self._cleanup_dialog is dialog else None
+            )
+            self.thread_pool.start(worker)
 
     def _refresh_pull_request_ci(self, pr_record_id: str) -> None:
         """PR panel: read one created PR's remote state and CI checks again (#88 P2-1)."""

@@ -1705,6 +1705,26 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    @application.get("/cleanup/{project}/state.json")
+    def cleanup_state_json(project: str):
+        """Bounded, redacted cleanup candidates and plans for API clients (#88 P2-3)."""
+        try:
+            candidates = coordination.discover_cleanup_candidates(
+                project, principal=principal
+            )
+            plans, issues = coordination.list_cleanup_plans(
+                project, principal=principal
+            )
+        except AuthorizationDenied as error:
+            raise _forbidden(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return _cleanup_state_view(
+            candidates, plans, [error for _, error in issues],
+            can_plan=coordination.can(principal, Capability.CLEANUP_PLAN, project),
+            can_execute=coordination.can(principal, Capability.CLEANUP_EXECUTE, project),
+        )
+
     @application.post("/cleanup/{project}/plans/{plan_id}/execute")
     def execute_cleanup_plan(project: str, plan_id: str):
         try:
@@ -3665,6 +3685,80 @@ def _target_sync_view(state) -> dict:
         "clean": bool(state.clean),
         "changed": bool(state.changed),
         "can_fast_forward": bool(state.can_fast_forward),
+    }
+
+
+CLEANUP_CANDIDATE_LIMIT = 200
+CLEANUP_PLAN_LIMIT = 20
+CLEANUP_ACTION_LIMIT = 200
+CLEANUP_WARNING_LIMIT = 20
+CLEANUP_TEXT_LIMIT = 300
+# A plan in these states is the one ``execute_cleanup_plan`` would run.
+CLEANUP_EXECUTABLE_STATUSES = frozenset({"ready", "authorized"})
+
+
+def _cleanup_texts(values, limit: int) -> list:
+    return [_artifact_text(item, CLEANUP_TEXT_LIMIT) for item in list(values or [])[:limit]]
+
+
+def _cleanup_state_view(candidates, plans, issues, *, can_plan: bool, can_execute: bool) -> dict:
+    """Selected cleanup fields; ``expected`` git state and hashes stay out.
+
+    ``can`` says what the daemon would accept from this principal, and a plan's
+    ``can_execute`` adds its own state; the daemon re-checks both on execute.
+    Paths and free text are redacted and bounded.
+    """
+    ordered = sorted(plans, key=lambda item: str(item.created_at or ""), reverse=True)
+    plan_views = []
+    for plan in ordered[:CLEANUP_PLAN_LIMIT]:
+        status = plan.status.value
+        plan_views.append({
+            "plan_id": str(plan.plan_id),
+            "status": status,
+            "created_at": str(plan.created_at or ""),
+            "created_by": str(plan.created_by or ""),
+            "authorized_by": plan.authorized_by,
+            "executed_at": plan.executed_at,
+            "action_count": len(plan.actions),
+            "actions": [{
+                "action_id": str(action.action_id),
+                "action_type": action.action_type.value,
+                "resource_id": str(action.resource_id),
+                "task_id": str(action.task_id),
+                "category": str(action.category),
+                "path": _artifact_text(action.path, CLEANUP_TEXT_LIMIT),
+                "branch": action.branch,
+                "status": action.status.value,
+                "result_reason": _artifact_text(action.result_reason, CLEANUP_TEXT_LIMIT) or None,
+                "estimated_reclaim_bytes": int(action.estimated_reclaim_bytes or 0),
+            } for action in plan.actions[:CLEANUP_ACTION_LIMIT]],
+            "warnings": _cleanup_texts(plan.warnings, CLEANUP_WARNING_LIMIT),
+            "estimated_reclaim_bytes": int(plan.estimated_reclaim_bytes or 0),
+            "actual_reclaim_bytes": int(plan.actual_reclaim_bytes or 0),
+            "failure_reason": _artifact_text(plan.failure_reason, CLEANUP_TEXT_LIMIT) or None,
+            "can_execute": bool(can_execute) and status in CLEANUP_EXECUTABLE_STATUSES and bool(plan.actions),
+        })
+    return {
+        "can": {"plan": bool(can_plan), "execute": bool(can_execute)},
+        "candidates": [{
+            "candidate_id": str(item.candidate_id),
+            "action_type": item.action_type.value,
+            "resource_id": str(item.resource_id),
+            "task_id": str(item.task_id),
+            "category": str(item.category),
+            "path": _artifact_text(item.path, CLEANUP_TEXT_LIMIT),
+            "branch": item.branch,
+            "age_seconds": int(item.age_seconds or 0),
+            "eligible": bool(item.eligible),
+            "reason": _artifact_text(item.reason, CLEANUP_TEXT_LIMIT),
+            "estimated_reclaim_bytes": int(item.estimated_reclaim_bytes or 0),
+            "warnings": _cleanup_texts(item.warnings, CLEANUP_WARNING_LIMIT),
+        } for item in list(candidates)[:CLEANUP_CANDIDATE_LIMIT]],
+        "candidate_count": len(candidates),
+        "plans": plan_views,
+        "plan_count": len(plans),
+        "issues": _cleanup_texts(issues, CLEANUP_WARNING_LIMIT),
+        "issue_count": len(issues),
     }
 
 
