@@ -13,6 +13,7 @@ if not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -70,8 +71,7 @@ class TestDesktopV2Readability(unittest.TestCase):
         self.win = VirtuosoMainWindow(api_client=client, refresh_interval_ms=0, auto_fetch=False)
 
     def tearDown(self):
-        self.win.close()
-        self.win.deleteLater()
+        dispose_widget(self.win)
         self.app.processEvents()
 
     def _load(self, detail):

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -181,8 +182,7 @@ class ErrorTextRedactionTests(unittest.TestCase):
             window._handle_task_detail_loaded((_detail(), {"attempts": []}))
             self.assertEqual(window.lbl_error.text(), "-")
         finally:
-            window.close()
-            window.deleteLater()
+            dispose_widget(window)
             QApplication.processEvents()
 
 

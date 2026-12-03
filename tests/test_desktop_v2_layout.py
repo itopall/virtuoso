@@ -20,6 +20,7 @@ if not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -93,7 +94,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             # 4. Center tabs take full remaining width
             self.assertGreaterEqual(win.center_tabs.width(), 800)
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_right_drawer_toggle_on_demand(self):
         """Right detail panel opens smoothly as a drawer when requested and closes on toggle."""
@@ -121,7 +122,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             self.assertFalse(win.right_scroll.isVisible())
             self.assertFalse(win.btn_toggle_drawer.isChecked())
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_narrow_screen_overlay_drawer_preserves_canvas_size_and_zoom(self):
         """On narrow screens (< 1600px), right drawer is an overlay and preserves canvas size, zoom, and pan."""
@@ -171,7 +172,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             self.assertEqual(close_matrix.m11(), initial_matrix.m11())
             self.assertEqual(close_matrix.dx(), initial_matrix.dx())
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_left_panel_collapsible_and_adjustable(self):
         """Left project list can be collapsed and uncollapsed with clear button."""
@@ -198,7 +199,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             self.assertTrue(win.left_widget.isVisible())
             self.assertTrue(win.btn_toggle_left.isChecked())
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_bottom_logs_toggle_and_close_button(self):
         """Bottom log panel can be opened and closed on demand."""
@@ -223,7 +224,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
             self.assertFalse(win.bottom_widget.isVisible())
             self.assertFalse(win.btn_toggle_logs.isChecked())
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_studios_fill_entire_center_space(self):
         """Switching to dedicated studios (workflows, agents, execution, reviews) gives them full area."""
@@ -252,7 +253,7 @@ class TestDesktopV2LayoutCriticalFix(unittest.TestCase):
                 self.assertEqual(sizes[2], 0, f"{view_key}: right size must be 0")
                 self.assertGreaterEqual(sizes[1], 1000, f"{view_key}: center size must fill area")
         finally:
-            win.close()
+            dispose_widget(win)
 
     def test_agent_control_center_zero_text_overlap(self):
         """Verify AgentFleetCard labels have zero bounding box overlap across tested widths."""
