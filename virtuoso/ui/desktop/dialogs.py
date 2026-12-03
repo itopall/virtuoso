@@ -1,6 +1,7 @@
 """Dialogs for Virtuoso Desktop: Rework and Protected Publish."""
 
 import html
+import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -26,8 +28,10 @@ from PySide6.QtWidgets import (
 
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.delegation import DelegationLimits
+from virtuoso.core.task_redaction import redact_task_text
 
 from .api_client import (
+    ATTACHMENT_READ_LIMIT_BYTES,
     GOAL_DESCRIPTION_MAX_CHARS,
     GOAL_TITLE_MAX_CHARS,
     ISSUE_RESOLVE_REASON_MAX_CHARS,
@@ -1464,6 +1468,19 @@ class CleanupDialog(QDialog):
             self.execute_requested.emit(str(plan.get("plan_id") or ""))
 
 
+TASK_ATTACHMENT_NONE = "Ek yok"
+TASK_ATTACHMENT_FILTER = "Tüm dosyalar (*);;Görseller (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"
+
+
+def attachment_size_text(size: int) -> str:
+    """Human-readable size of an attachment."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 
@@ -1565,6 +1582,22 @@ class CreateTaskDialog(QDialog):
         self.read_only_check.toggled.connect(self._sync_read_only)
         form.addRow("", self.read_only_check)
 
+        # 5. One file or image, sent like the Web form's "Dosya" field.
+        self.attachment_path: Optional[str] = None
+        attachment_row = QHBoxLayout()
+        self.attachment_label = QLabel(TASK_ATTACHMENT_NONE, self)
+        self.attachment_label.setTextFormat(Qt.PlainText)
+        self.attachment_label.setWordWrap(True)
+        self.attach_btn = QPushButton("Dosya Seç…", self)
+        self.attach_btn.clicked.connect(self._choose_attachment)
+        self.clear_attachment_btn = QPushButton("Kaldır", self)
+        self.clear_attachment_btn.clicked.connect(lambda: self.set_attachment(None))
+        self.clear_attachment_btn.setEnabled(False)
+        attachment_row.addWidget(self.attachment_label, 1)
+        attachment_row.addWidget(self.attach_btn)
+        attachment_row.addWidget(self.clear_attachment_btn)
+        form.addRow("Ek Dosya/Görsel:", attachment_row)
+
         layout.addLayout(form)
 
         # Buttons
@@ -1591,6 +1624,41 @@ class CreateTaskDialog(QDialog):
         else:
             self.req_caps_input.setText(getattr(self, "_typed_required_caps", ""))
         self.req_caps_input.setReadOnly(checked)
+
+    def _choose_attachment(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Göreve Dosya veya Görsel Ekle", "", TASK_ATTACHMENT_FILTER)
+        if path:
+            self.set_attachment(path)
+
+    def set_attachment(self, path: Optional[str]) -> bool:
+        """Select one attachment (``None`` clears it); refuses what cannot be sent."""
+        if not path:
+            self.attachment_path = None
+            self.attachment_label.setText(TASK_ATTACHMENT_NONE)
+            self.clear_attachment_btn.setEnabled(False)
+            return True
+        try:
+            size = os.path.getsize(path)
+        except OSError as err:
+            QMessageBox.warning(self, "Ek Okunamadı", f"Dosya okunamadı:\n{redact_task_text(str(err))}")
+            return False
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Ek Geçersiz", "Yalnızca tek bir dosya eklenebilir.")
+            return False
+        if size > ATTACHMENT_READ_LIMIT_BYTES:
+            QMessageBox.warning(
+                self,
+                "Ek Çok Büyük",
+                f"Dosya {ATTACHMENT_READ_LIMIT_BYTES // (1024 * 1024)} MiB sınırını aşıyor.",
+            )
+            return False
+        self.attachment_path = path
+        self.attachment_label.setText(
+            f"{os.path.basename(path)} ({attachment_size_text(size)}) · "
+            "sınırı daemon belirler (varsayılan 10 MiB)"
+        )
+        self.clear_attachment_btn.setEnabled(True)
+        return True
 
     def selected_excluded_agents(self) -> str:
         return ",".join(key for key, box in self.excluded_checks.items() if box.isChecked())
@@ -1623,15 +1691,18 @@ class CreateTaskDialog(QDialog):
         self.submit_btn.setEnabled(False)
         self.submit_btn.setText("Gönderiliyor...")
 
+        submission = dict(
+            description=desc,
+            project=proj,
+            agent=agent,
+            required_capabilities=req_caps,
+            preferred_capabilities=pref_caps,
+            excluded_agents=excluded,
+        )
+        if self.attachment_path:
+            submission["attachment_path"] = self.attachment_path
         try:
-            res = self.client.submit_task(
-                description=desc,
-                project=proj,
-                agent=agent,
-                required_capabilities=req_caps,
-                preferred_capabilities=pref_caps,
-                excluded_agents=excluded,
-            )
+            res = self.client.submit_task(**submission)
             self.created_task = res
             task_id = res.get("task_id", "yeni görev")
             target_proj = res.get("project", proj or "otomatik")
@@ -1645,7 +1716,11 @@ class CreateTaskDialog(QDialog):
             # A refusal from the daemon (e.g. a project that is not a Git
             # repository, #44) carries a readable reason; show it as is.
             reason = err.detail if isinstance(err, ApiError) and err.detail else err
-            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{reason}")
+            if isinstance(err, ApiError) and err.status_code == 413:
+                reason = "Ek dosya daemon'un yükleme sınırını aşıyor."
+            QMessageBox.critical(
+                self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{redact_task_text(str(reason))}"
+            )
             self.submit_btn.setEnabled(True)
             self.submit_btn.setText("Görevi Başlat (Submit)")
 
