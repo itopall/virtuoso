@@ -56,6 +56,7 @@ from .dialogs import (
     ContinuationDialog,
     CreateTaskDialog,
     DelegationDecisionDialog,
+    IssuesDialog,
     PlanRejectDialog,
     PublishDialog,
     RemoteDeliveryDialog,
@@ -491,6 +492,8 @@ class VirtuosoMainWindow(QMainWindow):
         self.dashboard_view.navigate_requested.connect(self._set_active_view)
         self.dashboard_view.task_selected.connect(self._on_jump_to_task)
         self.dashboard_view.new_task_requested.connect(self._open_create_task_dialog)
+        self.dashboard_view.issues_requested.connect(self._open_runtime_issues)
+        self._issues_dialog: Optional[IssuesDialog] = None
         self.main_stack.addWidget(self.dashboard_view)
 
         # View 1: Projects & Operations View (Holds existing core Unified Operator Screen)
@@ -3063,6 +3066,70 @@ class VirtuosoMainWindow(QMainWindow):
             self,
             "CI Durumu Yenilenemedi",
             f"İşlem başarısız:\n{redact_task_text(str(message))}",
+        )
+
+    def _open_runtime_issues(self) -> None:
+        """Dashboard: show the daemon's runtime issues (#88 P2-3)."""
+        if self._issues_dialog is not None:
+            return
+        self.dashboard_view.btn_runtime_issues.setEnabled(False)
+        worker = AsyncWorker(self.client.get_runtime_issues)
+        worker.signals.result.connect(self._on_runtime_issues_for_dialog)
+        worker.signals.error.connect(lambda msg, trace: self._on_runtime_issues_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_runtime_issues_for_dialog(self, state: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.dashboard_view.btn_runtime_issues.setEnabled(True)
+        if self._issues_dialog is not None:
+            return
+        dialog = IssuesDialog(state if isinstance(state, dict) else {}, self)
+        dialog.resolve_requested.connect(
+            lambda issue_id, reason: self._run_runtime_issue_step(dialog, issue_id, reason)
+        )
+        dialog.refresh_requested.connect(lambda: self._run_runtime_issue_step(dialog, "", ""))
+        self._issues_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._issues_dialog = None
+            dialog.deleteLater()
+
+    def _run_runtime_issue_step(self, dialog: IssuesDialog, issue_id: str, reason: str) -> None:
+        """Resolve one issue (when ``issue_id`` is set) and read the list again."""
+        if self._issues_dialog is not dialog:
+            return
+        dialog.set_busy(True)
+
+        def run():
+            if issue_id:
+                self.client.resolve_runtime_issue(issue_id, reason)
+            return self.client.get_runtime_issues()
+
+        worker = AsyncWorker(run)
+        worker.signals.result.connect(lambda state: self._on_runtime_issue_step_done(dialog, issue_id, state))
+        worker.signals.error.connect(lambda msg, trace: self._on_runtime_issues_failed(msg, dialog))
+        self.thread_pool.start(worker)
+
+    def _on_runtime_issue_step_done(self, dialog: IssuesDialog, issue_id: str, state: Any) -> None:
+        if getattr(self, "_is_closing", False) or self._issues_dialog is not dialog:
+            return
+        if issue_id:
+            self.status_bar.showMessage("Sorun çözüldü olarak işaretlendi.", 8000)
+        dialog.set_busy(False)
+        dialog.set_state(state if isinstance(state, dict) else {})
+
+    def _on_runtime_issues_failed(self, message: Any, dialog: Optional[IssuesDialog] = None) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        self.dashboard_view.btn_runtime_issues.setEnabled(True)
+        if dialog is not None and self._issues_dialog is dialog:
+            dialog.set_busy(False)
+        QMessageBox.critical(
+            self,
+            "Çalışma Zamanı Sorunları",
+            f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
         )
 
     def _on_action_success(self, message: str) -> None:

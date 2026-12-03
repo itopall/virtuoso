@@ -11,6 +11,9 @@ GOAL_TITLE_MAX_CHARS = 300
 GOAL_DESCRIPTION_MAX_CHARS = 32000
 """The daemon refuses longer goal titles and descriptions (``PlanService.create_goal``)."""
 
+# The daemon keeps at most this much of a runtime issue resolution reason (ADR 0033).
+ISSUE_RESOLVE_REASON_MAX_CHARS = 2000
+
 PLAN_GENERATION_TIMEOUT_SECONDS = 900.0
 """Plan generation runs the planner (and critic) inside the request."""
 
@@ -259,6 +262,23 @@ class DesktopApiClient:
         params = {"publish_id": publish_id} if publish_id else None
         res = self.request(
             "GET", f"/remote/{urllib.parse.quote(project, safe='')}/state.json", params=params
+        )
+        return res if isinstance(res, dict) else {}
+
+    def get_runtime_issues(self) -> Dict[str, Any]:
+        """Bounded, redacted runtime issues and the resolve right (#88 P2-3)."""
+        res = self.request("GET", "/issues.json")
+        return res if isinstance(res, dict) else {}
+
+    def resolve_runtime_issue(self, issue_id: str, reason: str) -> Dict[str, Any]:
+        """Mark one runtime issue resolved (ADR 0033); the record is kept and reopens on recurrence."""
+        reason = (reason or "").strip()
+        if not issue_id or not reason:
+            raise ValueError("issue id and a resolution reason are required")
+        if len(reason) > ISSUE_RESOLVE_REASON_MAX_CHARS:
+            raise ValueError("resolution reason is too long")
+        res = self.request(
+            "POST", f"/issues/{urllib.parse.quote(issue_id, safe='')}/resolve", data={"reason": reason}
         )
         return res if isinstance(res, dict) else {}
 
