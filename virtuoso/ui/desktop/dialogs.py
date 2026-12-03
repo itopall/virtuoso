@@ -4,6 +4,7 @@ import html
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -12,10 +13,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -1014,6 +1018,307 @@ class TargetSyncDialog(QDialog):
 
     def expected_heads(self) -> tuple:
         return str(self.state.get("local_head") or ""), str(self.state.get("remote_head") or "")
+
+
+CLEANUP_ACTION_LABELS = {
+    "remove_task_worktree": "Görev worktree'sini sil",
+    "remove_integration_worktree": "Entegrasyon worktree'sini sil",
+    "delete_task_branch": "Görev dalını sil",
+}
+
+
+def format_bytes(value) -> str:
+    try:
+        size = float(value or 0)
+    except (TypeError, ValueError):
+        size = 0.0
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return "0 B"  # pragma: no cover - the loop always returns
+
+
+def _cleanup_action_line(action: dict) -> str:
+    kind = CLEANUP_ACTION_LABELS.get(str(action.get("action_type")), str(action.get("action_type") or "?"))
+    line = f"• {kind}: {action.get('path') or '-'}"
+    if action.get("branch"):
+        line += f" (dal: {action.get('branch')})"
+    line += f" · görev {action.get('task_id') or '-'} · {action.get('category') or '-'}"
+    if action.get("status") and action.get("status") != "pending":
+        line += f" · {action.get('status')}"
+    if action.get("result_reason"):
+        line += f" · {action.get('result_reason')}"
+    return line
+
+
+def cleanup_plan_text(plan: dict) -> str:
+    """Plain-text summary of one cleanup plan from ``/cleanup/{p}/state.json``."""
+    plan = plan if isinstance(plan, dict) else {}
+    lines = [
+        f"Plan: {plan.get('plan_id') or '-'} · durum {plan.get('status') or '?'}",
+        f"Oluşturan: {plan.get('created_by') or '-'} · {plan.get('created_at') or '-'}",
+        f"Eylem: {int(plan.get('action_count') or 0)} · tahmini kazanç "
+        f"{format_bytes(plan.get('estimated_reclaim_bytes'))}",
+    ]
+    if plan.get("authorized_by"):
+        lines.append(f"Yetkilendiren: {plan.get('authorized_by')}")
+    if plan.get("executed_at"):
+        lines.append(f"Çalıştırıldı: {plan.get('executed_at')} · gerçek kazanç "
+                     f"{format_bytes(plan.get('actual_reclaim_bytes'))}")
+    if plan.get("failure_reason"):
+        lines.append(f"Hata: {plan.get('failure_reason')}")
+    actions = plan.get("actions") if isinstance(plan.get("actions"), list) else []
+    if actions:
+        lines.append("")
+        lines.extend(_cleanup_action_line(item) for item in actions if isinstance(item, dict))
+    warnings = plan.get("warnings") if isinstance(plan.get("warnings"), list) else []
+    if warnings:
+        lines.append("")
+        lines.append("Uyarılar:")
+        lines.extend(f"- {item}" for item in warnings)
+    return "\n".join(lines)
+
+
+class CleanupExecuteConfirmDialog(QDialog):
+    """Separate, explicit confirmation before a cleanup plan deletes anything (#88 P2-3)."""
+
+    def __init__(self, project: str, plan: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.plan = dict(plan or {})
+        self.setWindowTitle(f"Temizliği Çalıştır - {project}")
+        self.setMinimumWidth(640)
+        layout = QVBoxLayout(self)
+        warning = QLabel(
+            "<b>GERİ ALINAMAZ İŞLEM.</b> Aşağıdaki worktree dizinleri diskten silinir ve listelenen "
+            "dallar silinir. Daemon her eylemi çalıştırmadan önce yeniden denetler; plan "
+            "eskimişse hiçbir şey silinmeden reddedilir.",
+            self,
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet(
+            "background-color: #f8d7da; color: #842029; padding: 8px; border-radius: 4px;"
+        )
+        layout.addWidget(warning)
+
+        self.details = QPlainTextEdit(self)
+        self.details.setReadOnly(True)
+        self.details.setMinimumHeight(180)
+        self.details.setPlainText(cleanup_plan_text(self.plan))
+        layout.addWidget(self.details)
+
+        self.confirm = QCheckBox(
+            f"{int(self.plan.get('action_count') or 0)} eylemin geri alınamaz olduğunu anlıyorum "
+            "ve bu planın çalıştırılmasını onaylıyorum.",
+            self,
+        )
+        self.confirm.toggled.connect(self._apply)
+        layout.addWidget(self.confirm)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel, self)
+        self.btn_execute = buttons.addButton("Kalıcı Olarak Sil", QDialogButtonBox.AcceptRole)
+        self.btn_execute.setStyleSheet("QPushButton:disabled { color: #64748b; }")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._apply()
+
+    def _apply(self) -> None:
+        self.btn_execute.setEnabled(
+            bool(self.plan.get("can_execute")) and self.confirm.isChecked()
+        )
+
+    def _on_accept(self) -> None:
+        if self.btn_execute.isEnabled():
+            self.accept()
+
+
+class CleanupDialog(QDialog):
+    """Cleanup candidates and plans of one project, plan creation and execution (#88 P2-3).
+
+    The dialog never calls the daemon: it asks through signals and the main
+    window runs each request in a worker, then hands the new state back with
+    ``set_state``. Buttons follow the daemon's ``can`` flags; the daemon decides.
+    """
+
+    plan_requested = Signal()
+    execute_requested = Signal(str)
+    refresh_requested = Signal()
+
+    CANDIDATE_COLUMNS = ("Kaynak", "Eylem", "Kategori", "Uygun", "Neden", "Yaş (gün)", "Alan")
+
+    def __init__(self, project: str, state: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.project = project
+        self.state: dict = {}
+        self._busy = False
+        self.setWindowTitle(f"Worktree Temizliği - {project}")
+        self.setMinimumSize(820, 560)
+        layout = QVBoxLayout(self)
+        notice = QLabel(
+            "Plan oluşturmak hiçbir şey silmez; yalnızca uygun adayları kaydeder. "
+            "Çalıştırma ayrı pencerede açık onay ister ve geri alınamaz.",
+            self,
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet("background-color: #fff3cd; color: #664d03; padding: 8px; border-radius: 4px;")
+        layout.addWidget(notice)
+
+        self.lbl_summary = QLabel("", self)
+        self.lbl_summary.setTextFormat(Qt.PlainText)
+        self.lbl_summary.setWordWrap(True)
+        layout.addWidget(self.lbl_summary)
+
+        self.candidates = QTableWidget(0, len(self.CANDIDATE_COLUMNS), self)
+        self.candidates.setHorizontalHeaderLabels(list(self.CANDIDATE_COLUMNS))
+        self.candidates.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.candidates.setSelectionMode(QAbstractItemView.NoSelection)
+        self.candidates.verticalHeader().setVisible(False)
+        self.candidates.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.candidates, 2)
+
+        plans_row = QHBoxLayout()
+        self.plans = QListWidget(self)
+        self.plans.currentRowChanged.connect(self._on_plan_selected)
+        plans_row.addWidget(self.plans, 1)
+        self.plan_details = QPlainTextEdit(self)
+        self.plan_details.setReadOnly(True)
+        plans_row.addWidget(self.plan_details, 2)
+        layout.addLayout(plans_row, 2)
+
+        row = QHBoxLayout()
+        self.btn_plan = QPushButton("Temizlik Planı Oluştur", self)
+        self.btn_plan.clicked.connect(self._on_plan_clicked)
+        row.addWidget(self.btn_plan)
+        self.btn_execute = QPushButton("Seçili Planı Çalıştır…", self)
+        self.btn_execute.setStyleSheet("QPushButton:enabled { color: #b02a37; font-weight: bold; }"
+                                       " QPushButton:disabled { color: #64748b; }")
+        self.btn_execute.clicked.connect(self._on_execute_clicked)
+        row.addWidget(self.btn_execute)
+        row.addStretch(1)
+        self.btn_refresh = QPushButton("Yenile", self)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
+        row.addWidget(self.btn_refresh)
+        close_btn = QPushButton("Kapat", self)
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.set_state(state)
+
+    def _can(self) -> dict:
+        can = self.state.get("can")
+        return can if isinstance(can, dict) else {}
+
+    def _candidate_list(self) -> list:
+        items = self.state.get("candidates")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def _plan_list(self) -> list:
+        items = self.state.get("plans")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def set_state(self, state: dict) -> None:
+        # Keep the operator's plan selection across a refresh.
+        selected = self.selected_plan_id()
+        self.state = dict(state) if isinstance(state, dict) else {}
+        candidates = self._candidate_list()
+        eligible = sum(1 for item in candidates if item.get("eligible"))
+        total = int(self.state.get("candidate_count") or len(candidates))
+        summary = (f"Aday: {total} (uygun: {eligible}) · Plan: "
+                   f"{int(self.state.get('plan_count') or len(self._plan_list()))}")
+        if len(candidates) < total:
+            summary += f" · ilk {len(candidates)} aday gösteriliyor"
+        issues = self.state.get("issues") if isinstance(self.state.get("issues"), list) else []
+        if issues:
+            summary += f" · okunamayan plan kaydı: {int(self.state.get('issue_count') or len(issues))}"
+            summary += "\n" + "\n".join(str(item) for item in issues[:5])
+        self.lbl_summary.setText(summary)
+
+        self.candidates.setRowCount(len(candidates))
+        for row, item in enumerate(candidates):
+            values = (
+                str(item.get("resource_id") or "-"),
+                CLEANUP_ACTION_LABELS.get(str(item.get("action_type")), str(item.get("action_type") or "-")),
+                str(item.get("category") or "-"),
+                "evet" if item.get("eligible") else "hayır",
+                str(item.get("reason") or "-"),
+                f"{int(item.get('age_seconds') or 0) / 86400:.1f}",
+                format_bytes(item.get("estimated_reclaim_bytes")),
+            )
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(str(item.get("path") or ""))
+                self.candidates.setItem(row, column, cell)
+        self.candidates.resizeColumnsToContents()
+
+        self.plans.blockSignals(True)
+        self.plans.clear()
+        for plan in self._plan_list():
+            self.plans.addItem(
+                f"{plan.get('status') or '?'} · {int(plan.get('action_count') or 0)} eylem · "
+                f"{plan.get('created_at') or '-'}"
+            )
+        self.plans.blockSignals(False)
+        ids = [str(plan.get("plan_id") or "") for plan in self._plan_list()]
+        self.plans.setCurrentRow(ids.index(selected) if selected in ids else (0 if ids else -1))
+        self._on_plan_selected(self.plans.currentRow())
+
+    def selected_plan(self) -> Optional[dict]:
+        plans = self._plan_list()
+        row = self.plans.currentRow()
+        return plans[row] if 0 <= row < len(plans) else None
+
+    def selected_plan_id(self) -> str:
+        plan = self.selected_plan()
+        return str(plan.get("plan_id") or "") if plan else ""
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._apply()
+
+    def _on_plan_selected(self, _row: int) -> None:
+        plan = self.selected_plan()
+        self.plan_details.setPlainText(cleanup_plan_text(plan) if plan else "Henüz temizlik planı yok.")
+        self._apply()
+
+    def _apply(self) -> None:
+        can = self._can()
+        eligible = any(item.get("eligible") for item in self._candidate_list())
+        self.btn_plan.setEnabled(bool(can.get("plan")) and eligible and not self._busy)
+        self.btn_plan.setToolTip(
+            "Bu kullanıcının cleanup.plan yetkisi yok." if not can.get("plan")
+            else "Uygun aday yok." if not eligible
+            else "Uygun adaylardan plan kaydı oluşturur; hiçbir şey silmez."
+        )
+        plan = self.selected_plan()
+        executable = bool(plan and plan.get("can_execute"))
+        self.btn_execute.setEnabled(executable and not self._busy)
+        self.btn_execute.setToolTip(
+            "Bu kullanıcının cleanup.execute yetkisi yok." if not can.get("execute")
+            else "Seçili plan çalıştırılabilir durumda değil." if not executable
+            else "Ayrı onay penceresi açar."
+        )
+        self.btn_refresh.setEnabled(not self._busy)
+
+    def _on_plan_clicked(self) -> None:
+        if self.btn_plan.isEnabled():
+            self.plan_requested.emit()
+
+    def _on_refresh_clicked(self) -> None:
+        if not self._busy:
+            self.refresh_requested.emit()
+
+    def _on_execute_clicked(self) -> None:
+        plan = self.selected_plan()
+        if self._busy or not plan or not plan.get("can_execute"):
+            return
+        confirm = CleanupExecuteConfirmDialog(self.project, plan, self)
+        try:
+            accepted = confirm.exec() == QDialog.Accepted
+        finally:
+            confirm.deleteLater()
+        if accepted:
+            self.execute_requested.emit(str(plan.get("plan_id") or ""))
 
 
 class CreateTaskDialog(QDialog):

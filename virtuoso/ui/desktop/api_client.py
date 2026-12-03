@@ -262,6 +262,28 @@ class DesktopApiClient:
         )
         return res if isinstance(res, dict) else {}
 
+    def get_cleanup_state(self, project: str) -> Dict[str, Any]:
+        """Bounded cleanup candidates, plans and the allowed actions (#88 P2-3)."""
+        res = self.request("GET", f"/cleanup/{urllib.parse.quote(project, safe='')}/state.json")
+        return res if isinstance(res, dict) else {}
+
+    def create_cleanup_plan(self, project: str) -> Dict[str, Any]:
+        """Record a cleanup plan from the currently eligible candidates; deletes nothing."""
+        res = self.request("POST", f"/cleanup/{urllib.parse.quote(project, safe='')}/plans", data={})
+        return res if isinstance(res, dict) else {}
+
+    def execute_cleanup_plan(self, project: str, plan_id: str) -> Dict[str, Any]:
+        """Run one cleanup plan; the daemon re-checks every action before removing it."""
+        if not plan_id:
+            raise ValueError("cleanup plan id is required")
+        res = self.request(
+            "POST",
+            f"/cleanup/{urllib.parse.quote(project, safe='')}/plans/"
+            f"{urllib.parse.quote(plan_id, safe='')}/execute",
+            data={},
+        )
+        return res if isinstance(res, dict) else {}
+
     # step -> (path template, form data); {p} project, {s} subject id.
     _REMOTE_STEPS = {
         "propose_delivery": ("/remote/{p}/deliveries", None),
