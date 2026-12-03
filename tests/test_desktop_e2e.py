@@ -79,6 +79,7 @@ class TestDesktopRealBackendE2E(unittest.TestCase):
             agent_registry=AgentRegistry.from_file(default_agent_config_path()),
             authorization=AuthorizationService(auth_store),
         )
+        self.coordination = coordination
         fastapi_app = create_app(settings=settings, service=coordination)
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -105,6 +106,32 @@ class TestDesktopRealBackendE2E(unittest.TestCase):
         self.server.should_exit = True
         self.server_thread.join(timeout=2)
         self.temp_dir.cleanup()
+
+    def test_task_attachment_reaches_the_daemon_as_the_web_file_field(self):
+        # The desktop's multipart body must parse like the Web form's "Dosya" field (#88).
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        attachment = self.root / 'görsel "ek".png'
+        content = b"\x89PNG\r\n--virtuoso-not-a-boundary\r\n\x00\xff"
+        attachment.write_bytes(content)
+        submitted = SimpleNamespace(task_id="task_upload", project=self.project_name)
+        with patch.object(self.coordination, "submit_task", return_value=submitted) as submit:
+            result = self.client.submit_task(
+                description="Ekteki ekran görüntüsünü incele",
+                project=self.project_name,
+                agent="codex",
+                required_capabilities="code.modify",
+                attachment_path=str(attachment),
+            )
+        self.assertEqual((result["task_id"], result["project"]), ("task_upload", self.project_name))
+        args, kwargs = submit.call_args
+        self.assertEqual(args[0], "Ekteki ekran görüntüsünü incele")
+        self.assertEqual(kwargs["project_name"], self.project_name)
+        self.assertEqual(kwargs["agent"], "codex")
+        self.assertEqual(list(kwargs["required_capabilities"]), ["code.modify"])
+        self.assertEqual(kwargs["asset_name"], "görsel _ek_.png")
+        self.assertEqual(kwargs["asset_content"], content)
 
     def test_real_backend_end_to_end_read_only(self):
         # 1. Health check
