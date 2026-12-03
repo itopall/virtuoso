@@ -71,6 +71,7 @@ class DashboardView(QWidget):
     navigate_requested = Signal(str)  # "projects", "workflows", "agents", "reviews", "settings"
     task_selected = Signal(str)       # task_id
     new_task_requested = Signal()
+    issues_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -204,6 +205,11 @@ class DashboardView(QWidget):
         btn_nav_settings = QPushButton("⚙️ Sistem Ayarları & Bağlantı", self)
         btn_nav_settings.clicked.connect(lambda: self.navigate_requested.emit("settings"))
         right_layout.addWidget(btn_nav_settings)
+
+        self.btn_runtime_issues = QPushButton("🩺 Çalışma Zamanı Sorunları", self)
+        self.btn_runtime_issues.setToolTip("Daemon'un kaydettiği okunamayan kayıtlar ve bekleyen teslimatlar.")
+        self.btn_runtime_issues.clicked.connect(self.issues_requested.emit)
+        right_layout.addWidget(self.btn_runtime_issues)
 
         right_layout.addStretch()
         splitter.addWidget(right_frame)

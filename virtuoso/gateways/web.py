@@ -827,6 +827,18 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         )
         return {"issues": coordination.list_issues()}
 
+    @application.get("/issues.json")
+    def data_issues_json():
+        """Bounded, redacted runtime issues and the resolve right for API clients (#88 P2-3)."""
+        _require(
+            coordination, principal, Capability.ISSUES_READ,
+            resource_type="issues", resource_id="all",
+        )
+        return _runtime_issues_view(
+            coordination.list_issues(),
+            can_resolve=coordination.can(principal, Capability.QUARANTINE_ACKNOWLEDGE),
+        )
+
     @application.get("/issues/reviewer-routing")
     def reviewer_routing_issues():
         _require(coordination,principal,Capability.ISSUES_READ,resource_type="issues",resource_id="reviewer-routing")
@@ -3747,6 +3759,47 @@ def _cleanup_state_view(candidates, plans, issues, *, can_plan: bool, can_execut
         "plan_count": len(plans),
         "issues": _cleanup_texts(issues, CLEANUP_WARNING_LIMIT),
         "issue_count": len(issues),
+    }
+
+
+RUNTIME_ISSUE_LIMIT = 200
+RUNTIME_ISSUE_TEXT_LIMIT = 500
+RUNTIME_ISSUE_PATH_LIMIT = 300
+
+
+def _runtime_issue_resolvable(item: dict) -> bool:
+    """Only stored runtime issues resolve here (ADR 0033): artifact quarantine
+    has its own acknowledge flow and outbox rows are derived, not stored."""
+    issue_id = str(item.get("issue_id") or "")
+    record_type = str(item.get("record_type") or "")
+    return bool(issue_id) and not issue_id.startswith("outbox:") and not record_type.startswith("artifact_")
+
+
+def _runtime_issues_view(issues, *, can_resolve: bool) -> dict:
+    """Selected runtime issue fields, newest first; paths and errors redacted and bounded."""
+    items = [item for item in (issues or []) if isinstance(item, dict)]
+    views = []
+    for item in items[:RUNTIME_ISSUE_LIMIT]:
+        resolved = bool(item.get("resolved_at"))
+        views.append({
+            "issue_id": str(item.get("issue_id") or ""),
+            "project": str(item.get("project") or ""),
+            "record_type": str(item.get("record_type") or ""),
+            "path": _artifact_text(item.get("path"), RUNTIME_ISSUE_PATH_LIMIT),
+            "error": _artifact_text(item.get("error"), RUNTIME_ISSUE_TEXT_LIMIT),
+            "first_seen_at": str(item.get("first_seen_at") or ""),
+            "last_seen_at": str(item.get("last_seen_at") or ""),
+            "resolved": resolved,
+            "resolved_at": item.get("resolved_at") or None,
+            "resolved_by": item.get("resolved_by") or None,
+            "resolution_reason": _artifact_text(item.get("resolution_reason"), RUNTIME_ISSUE_PATH_LIMIT) or None,
+            "can_resolve": bool(can_resolve) and not resolved and _runtime_issue_resolvable(item),
+        })
+    return {
+        "issues": views,
+        "count": len(items),
+        "open_count": sum(1 for item in items if not item.get("resolved_at")),
+        "can_resolve": bool(can_resolve),
     }
 
 

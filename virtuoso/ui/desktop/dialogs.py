@@ -29,6 +29,7 @@ from virtuoso.agents.capabilities import AgentTaskCapability
 from .api_client import (
     GOAL_DESCRIPTION_MAX_CHARS,
     GOAL_TITLE_MAX_CHARS,
+    ISSUE_RESOLVE_REASON_MAX_CHARS,
     ApiError,
     DaemonConnectionError,
     DesktopApiClient,
@@ -1704,3 +1705,234 @@ class CreatePlanIntegrationDialog(QDialog):
 
     def get_target_branch(self) -> str:
         return self.branch_edit.text().strip()
+
+
+ISSUE_TYPE_HINTS = {
+    "event_delivery": "Outbox teslimatı bekliyor; olay yeniden denenince kaybolur.",
+}
+
+
+def runtime_issue_text(issue: dict) -> str:
+    """Plain-text details of one runtime issue from ``/issues.json``."""
+    issue = issue if isinstance(issue, dict) else {}
+    record_type = str(issue.get("record_type") or "")
+    lines = [
+        f"Sorun: {issue.get('issue_id') or '-'}",
+        f"Proje: {issue.get('project') or '-'} · tür {record_type or '-'}",
+        f"Kayıt: {issue.get('path') or '-'}",
+        f"İlk görülme: {issue.get('first_seen_at') or '-'} · son görülme: {issue.get('last_seen_at') or '-'}",
+        "",
+        f"Hata: {issue.get('error') or '-'}",
+    ]
+    if issue.get("resolved"):
+        lines += ["", f"Çözüldü: {issue.get('resolved_at') or '-'} · {issue.get('resolved_by') or '-'}",
+                  f"Gerekçe: {issue.get('resolution_reason') or '-'}"]
+    if record_type.startswith("artifact_"):
+        lines += ["", "Artifact karantinası kendi onay akışını kullanır (Web: /issues/artifacts)."]
+    elif record_type in ISSUE_TYPE_HINTS:
+        lines += ["", ISSUE_TYPE_HINTS[record_type]]
+    return "\n".join(lines)
+
+
+class IssueResolveDialog(QDialog):
+    """Required reason for marking a runtime issue resolved (ADR 0033)."""
+
+    def __init__(self, issue: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.issue = dict(issue or {})
+        self.setWindowTitle("Sorunu Çözüldü Olarak İşaretle")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            "Kayıt silinmez; çözüldü olarak işaretlenir ve denetim olayı yazılır. "
+            "Aynı sorun yeniden oluşursa kayıt tekrar açılır. Gerekçe zorunludur.",
+            self,
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        summary = QLabel(
+            f"{self.issue.get('project') or '-'} · {self.issue.get('record_type') or '-'}", self
+        )
+        summary.setTextFormat(Qt.PlainText)
+        layout.addWidget(summary)
+        self.reason_text = QPlainTextEdit(self)
+        self.reason_text.setPlaceholderText(
+            f"Gerekçe (zorunlu, en fazla {ISSUE_RESOLVE_REASON_MAX_CHARS} karakter)"
+        )
+        self.reason_text.textChanged.connect(self._apply)
+        layout.addWidget(self.reason_text)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel, self)
+        self.btn_resolve = buttons.addButton("Çözüldü Olarak İşaretle", QDialogButtonBox.AcceptRole)
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._apply()
+
+    def get_reason(self) -> str:
+        return self.reason_text.toPlainText().strip()
+
+    def _apply(self) -> None:
+        reason = self.get_reason()
+        self.btn_resolve.setEnabled(0 < len(reason) <= ISSUE_RESOLVE_REASON_MAX_CHARS)
+
+    def _on_accept(self) -> None:
+        if self.btn_resolve.isEnabled():
+            self.accept()
+
+
+class IssuesDialog(QDialog):
+    """Runtime issues (``/issues``) with an optional resolve step (#88 P2-3).
+
+    The dialog never calls the daemon: it asks through signals and the main
+    window runs each request in a worker, then hands the new state back with
+    ``set_state``. The resolve button follows the daemon's ``can_resolve``.
+    """
+
+    resolve_requested = Signal(str, str)
+    refresh_requested = Signal()
+
+    COLUMNS = ("Son görülme", "Proje", "Tür", "Durum", "Hata")
+
+    def __init__(self, state: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.state: dict = {}
+        self._busy = False
+        self._rows: list = []
+        self.setWindowTitle("Çalışma Zamanı Sorunları")
+        self.setMinimumSize(860, 560)
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.lbl_summary = QLabel("", self)
+        self.lbl_summary.setTextFormat(Qt.PlainText)
+        top.addWidget(self.lbl_summary, 1)
+        self.show_resolved = QCheckBox("Çözülenleri göster", self)
+        self.show_resolved.toggled.connect(lambda _checked: self._render())
+        top.addWidget(self.show_resolved)
+        layout.addLayout(top)
+
+        self.table = QTableWidget(0, len(self.COLUMNS), self)
+        self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        layout.addWidget(self.table, 3)
+
+        self.details = QPlainTextEdit(self)
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details, 2)
+
+        row = QHBoxLayout()
+        self.btn_resolve = QPushButton("Çözüldü Olarak İşaretle…", self)
+        self.btn_resolve.setStyleSheet("QPushButton:disabled { color: #64748b; }")
+        self.btn_resolve.clicked.connect(self._on_resolve_clicked)
+        row.addWidget(self.btn_resolve)
+        row.addStretch(1)
+        self.btn_refresh = QPushButton("Yenile", self)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
+        row.addWidget(self.btn_refresh)
+        close_btn = QPushButton("Kapat", self)
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.set_state(state)
+
+    def _issues(self) -> list:
+        items = self.state.get("issues")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def set_state(self, state: dict) -> None:
+        self.state = dict(state) if isinstance(state, dict) else {}
+        issues = self._issues()
+        total = int(self.state.get("count") or len(issues))
+        open_count = int(self.state.get("open_count") or sum(1 for i in issues if not i.get("resolved")))
+        summary = f"Toplam: {total} · açık: {open_count}"
+        if len(issues) < total:
+            summary += f" · en yeni {len(issues)} kayıt gösteriliyor"
+        if not self.state.get("can_resolve"):
+            summary += " · çözme yetkiniz yok (quarantine.acknowledge)"
+        self.lbl_summary.setText(summary)
+        self._render()
+
+    def _render(self) -> None:
+        selected = self.selected_issue_id()
+        show_resolved = self.show_resolved.isChecked()
+        self._rows = [item for item in self._issues() if show_resolved or not item.get("resolved")]
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(len(self._rows))
+        for row, item in enumerate(self._rows):
+            values = (
+                str(item.get("last_seen_at") or "-"),
+                str(item.get("project") or "-"),
+                str(item.get("record_type") or "-"),
+                "çözüldü" if item.get("resolved") else "açık",
+                str(item.get("error") or "-").replace("\n", " ")[:200],
+            )
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(value))
+        self.table.resizeColumnsToContents()
+        ids = [str(item.get("issue_id") or "") for item in self._rows]
+        if selected in ids:
+            self.table.selectRow(ids.index(selected))
+        elif ids:
+            self.table.selectRow(0)
+        self.table.blockSignals(False)
+        self._on_selection_changed()
+
+    def selected_issue(self) -> Optional[dict]:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        row = rows[0].row() if rows else -1
+        return self._rows[row] if 0 <= row < len(self._rows) else None
+
+    def selected_issue_id(self) -> str:
+        issue = self.selected_issue() if self._rows else None
+        return str(issue.get("issue_id") or "") if issue else ""
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._apply()
+
+    def _on_selection_changed(self) -> None:
+        issue = self.selected_issue()
+        if issue:
+            self.details.setPlainText(runtime_issue_text(issue))
+        else:
+            self.details.setPlainText(
+                "Gösterilecek kayıt yok." if self.show_resolved.isChecked()
+                else "Açık çalışma zamanı sorunu yok."
+            )
+        self._apply()
+
+    def _apply(self) -> None:
+        issue = self.selected_issue()
+        allowed = bool(issue and issue.get("can_resolve"))
+        self.btn_resolve.setEnabled(allowed and not self._busy)
+        if not self.state.get("can_resolve"):
+            tip = "Bu kullanıcının quarantine.acknowledge yetkisi yok."
+        elif not allowed:
+            tip = "Seçili kayıt buradan çözülemez (çözülmüş, artifact karantinası veya outbox)."
+        else:
+            tip = "Gerekçe isteyen ayrı pencere açar."
+        self.btn_resolve.setToolTip(tip)
+        self.btn_refresh.setEnabled(not self._busy)
+
+    def _on_refresh_clicked(self) -> None:
+        if not self._busy:
+            self.refresh_requested.emit()
+
+    def _on_resolve_clicked(self) -> None:
+        issue = self.selected_issue()
+        if self._busy or not issue or not issue.get("can_resolve"):
+            return
+        dialog = IssueResolveDialog(issue, self)
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+            reason = dialog.get_reason()
+        finally:
+            dialog.deleteLater()
+        if accepted and reason:
+            self.resolve_requested.emit(str(issue.get("issue_id") or ""), reason)
