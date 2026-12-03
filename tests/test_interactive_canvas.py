@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -173,6 +174,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_dag_panel_renders_3_dependent_tasks_with_correct_nodes_and_edges(self):
         """Verify canvas generates exactly 3 nodes and 2 directed edges from 3 dependent tasks."""
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = self.project_name
 
         graph = window._build_orchestration_graph(self.project_name, None, self.real_tasks)
@@ -199,6 +201,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_node_displays_agent_status_attempt_and_validation(self):
         """Verify node shows agent, status, attempt count, and validation status."""
         _panel = DagPanel()  # keep the widget alive for the rest of the test
+        self.addCleanup(dispose_widget, _panel)
         node = DagNodeItem(
             node_id="task_transform",
             title="Transform Telemetry Data",
@@ -232,6 +235,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_node_click_selects_node_and_synchronizes_details(self):
         """Verify clicking a node highlights it, highlights edges, and opens details drawer."""
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = self.project_name
         window._set_active_view("workflows")
 
@@ -266,6 +270,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_zoom_pan_fit_and_automatic_node_layout(self):
         """Verify zoom, pan, fit, and automatic layered topological node layout."""
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         graph = {
             "project": "sample",
             "nodes": [
@@ -313,6 +318,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_live_task_status_updates_via_api(self):
         """Verify canvas reflects live status and validation changes from the API."""
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        self.addCleanup(dispose_widget, window)
         window.selected_project = self.project_name
 
         # Initial graph
@@ -366,6 +372,7 @@ class TestInteractiveWorkflowCanvas(unittest.TestCase):
     def test_empty_canvas_explanatory_onboarding_view(self):
         """Verify empty project renders the explanatory onboarding card and guidance."""
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         panel.set_graph_data({"project": "empty-proj", "nodes": [], "edges": []})
 
         self.assertEqual(len(panel.node_items), 0)

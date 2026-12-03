@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -528,8 +529,7 @@ class TestExecutionStudio(unittest.TestCase):
             self.assertTrue(win.btn_side_reviews.isChecked())
             self.assertEqual(win.center_tabs.currentIndex(), 3)
         finally:
-            win.close()
-            win.deleteLater()
+            dispose_widget(win)
 
     def test_uptime_calculation(self) -> None:
         """Verify uptime formatting and active state calculation."""
@@ -659,8 +659,7 @@ class TestExecutionStudio(unittest.TestCase):
             self.assertNotIn("Başlatılıyor", win.status_indicator.text())
             self.assertIn("tester", win.lbl_principal.text())
         finally:
-            win.close()
-            win.deleteLater()
+            dispose_widget(win)
 
 
 if __name__ == "__main__":

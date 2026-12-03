@@ -82,6 +82,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_dag_panel_renders_nodes_and_edges(self):
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         panel.set_graph_data(self.sample_dag)
 
         self.assertIn("2 düğüm", panel.lbl_stats.text())
@@ -107,6 +108,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_dag_panel_empty_plan_safe(self):
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         panel.set_graph_data({"project": "empty-proj", "nodes": [], "edges": []})
 
         self.assertEqual(len(panel.node_items), 0)
@@ -115,6 +117,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_dag_panel_missing_node_safe(self):
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         missing_dag = {
             "project": "proj",
             "has_cycle": False,
@@ -136,6 +139,7 @@ class TestDesktopM1b(unittest.TestCase):
 
     def test_dag_panel_cycle_detection_safe(self):
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         cyclic_dag = {
             "project": "proj-cycle",
             "has_cycle": True,
@@ -439,6 +443,7 @@ class TestDesktopGatewayM1b(unittest.TestCase):
 
         # Render on PySide6 DAG panel
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
         panel.set_graph_data(dag)
         self.assertEqual(len(panel.node_items), 120)
         self.assertIn("120 düğüm", panel.lbl_stats.text())
@@ -558,6 +563,7 @@ class TestDesktopGatewayM1b(unittest.TestCase):
 
     def test_ui_dag_error_visibility_on_forbidden_or_failure(self):
         panel = DagPanel()
+        self.addCleanup(dispose_widget, panel)
 
         # 1. Successful empty plan displays normal empty plan message
         panel.set_graph_data({"nodes": [], "edges": [], "empty": True})

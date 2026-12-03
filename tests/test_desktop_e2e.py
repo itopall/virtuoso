@@ -14,6 +14,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import uvicorn
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -147,7 +148,7 @@ class TestDesktopRealBackendE2E(unittest.TestCase):
         self.assertIn("token=[REDACTED]", log_text)
         self.assertNotIn("live_secret_xyz123", log_text)
 
-        window.close()
+        dispose_widget(window)
 
 
 if __name__ == "__main__":

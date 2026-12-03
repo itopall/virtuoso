@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import env_guards  # noqa: E402
+from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
@@ -119,7 +120,7 @@ class TestDesktopV2(unittest.TestCase):
             window.btn_side_settings.click()
             self.assertEqual(window.main_stack.currentIndex(), 2)
         finally:
-            window.close()
+            dispose_widget(window)
 
     def test_dashboard_metrics_and_recent_tasks(self):
         window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
@@ -157,7 +158,7 @@ class TestDesktopV2(unittest.TestCase):
             self.assertEqual(window.dashboard_view.tasks_table.item(1, 1).text(), "task_2")
             self.assertEqual(window.dashboard_view.tasks_table.item(2, 1).text(), "task_3")
         finally:
-            window.close()
+            dispose_widget(window)
 
     def test_dashboard_supervisor_card_never_reports_active_without_data(self):
         # A failed or empty /supervisor response must read as unknown, not as a healthy daemon.
