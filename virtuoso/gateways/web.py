@@ -569,6 +569,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             # PlanService.activate/cancel also require an operator principal.
             can_execute=coordination.can(principal, Capability.PLAN_EXECUTE, project)
             and principal.principal_type == PrincipalType.OPERATOR,
+            publish_rights=_plan_publish_rights(coordination, principal, project),
         )
 
     @application.get("/goals/{project}/{goal_id}/graph")
@@ -3735,7 +3736,89 @@ PLAN_ACTIVE_NODE_STATES = frozenset({"running", "cancel_requested", "retry_wait"
 PLAN_CANCELLABLE_STATES = frozenset({"approved", "active", "blocked"})
 
 
-def _plan_summary_view(details, *, can_generate: bool = False, planners=(), can_execute: bool = False) -> dict:
+PLAN_PUBLISH_POLICY_RULE = "publish.plan_publish_enabled"
+# States PlanPublishService accepts for each step (it still decides).
+PLAN_INTEGRATION_VALIDATABLE = frozenset({"composed", "validation_failed", "ready"})
+PLAN_PUBLISH_PREFLIGHTABLE = frozenset({"proposed", "ready", "conflicted", "failed"})
+PLAN_PUBLISH_PUBLISHABLE = frozenset({"ready", "authorized"})
+
+
+def _plan_publish_rights(coordination, principal, project) -> dict:
+    """What the plan publish steps would let this principal do in ``project``."""
+    if getattr(coordination, "plan_publish_service", None) is None:
+        return {}
+    policy = getattr(coordination, "policy_service", None)
+    return {
+        "propose": coordination.can(principal, Capability.PLAN_PUBLISH_PROPOSE, project),
+        "preflight": coordination.can(principal, Capability.PLAN_PUBLISH_PREFLIGHT, project),
+        "execute": coordination.can(principal, Capability.PLAN_PUBLISH_EXECUTE, project),
+        "policy_allows": policy is None or bool(policy.explain(project, PLAN_PUBLISH_POLICY_RULE).allowed),
+    }
+
+
+def _short_commit(value) -> Optional[str]:
+    return str(value)[:12] if value else None
+
+
+def _plan_publish_view(details, rights: dict, latest_version_id: str) -> dict:
+    """Integrations and plan publishes with the step each one is ready for."""
+    available = bool(rights)
+    policy_allows = bool(rights.get("policy_allows"))
+    publishes = details.get("plan_publishes") or []
+    open_publish_for = {
+        str(item.get("integration_id")) for item in publishes if item.get("status") != "cancelled"
+    }
+    integrations = []
+    for item in (details.get("integrations") or [])[-PLAN_LIST_LIMIT:]:
+        status = str(item.get("status") or "")
+        current = str(item.get("plan_version_id") or "") == latest_version_id
+        integration_id = str(item.get("integration_id") or "")
+        integrations.append({
+            "integration_id": integration_id,
+            "plan_version_id": str(item.get("plan_version_id") or ""),
+            "status": status,
+            "target_branch": str(item.get("base_target_branch") or "")[:128],
+            "target_head": _short_commit(item.get("base_target_head")),
+            "integration_commit": _short_commit(item.get("integration_commit")),
+            "node_count": len(item.get("node_snapshots") or []),
+            "created_at": item.get("created_at"),
+            "failure_reason": _plan_text(item.get("failure_reason")) or None,
+            "can_validate": bool(rights.get("preflight")) and current and status in PLAN_INTEGRATION_VALIDATABLE,
+            "can_propose_publish": bool(rights.get("propose")) and policy_allows and current
+            and status == "ready" and bool(item.get("integration_commit"))
+            and integration_id not in open_publish_for,
+        })
+    publish_views = []
+    for item in publishes[-PLAN_LIST_LIMIT:]:
+        status = str(item.get("status") or "")
+        current = str(item.get("plan_version_id") or "") == latest_version_id
+        publish_views.append({
+            "publish_id": str(item.get("publish_id") or ""),
+            "integration_id": str(item.get("integration_id") or ""),
+            "status": status,
+            "target_branch": str(item.get("target_branch") or "")[:128],
+            "source_commit": _short_commit(item.get("source_commit")),
+            "merge_commit": _short_commit(item.get("merge_commit")),
+            "authorized_by": str(item.get("authorized_by") or "")[:128] or None,
+            "published_at": item.get("published_at"),
+            "failure_reason": _plan_text(item.get("failure_reason")) or None,
+            "can_preflight": bool(rights.get("preflight")) and current and status in PLAN_PUBLISH_PREFLIGHTABLE,
+            "can_publish": bool(rights.get("execute")) and policy_allows and current
+            and status in PLAN_PUBLISH_PUBLISHABLE and bool(item.get("preflight_fingerprint")),
+        })
+    return {
+        "available": available,
+        "policy_allows": policy_allows,
+        "can_propose": bool(rights.get("propose")),
+        "integrations": integrations,
+        "publishes": publish_views,
+    }
+
+
+def _plan_summary_view(
+    details, *, can_generate: bool = False, planners=(), can_execute: bool = False,
+    publish_rights: Optional[dict] = None,
+) -> dict:
     """Selected, bounded fields of ``get_plan_details``; raw plans and task state stay out."""
     goal = details.get("goal") or {}
     decisions = {
@@ -3779,6 +3862,7 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=(), can_
             "active_node_count": active_nodes,
             "can_activate": can_execute and execution_status == "approved",
             "can_cancel": can_execute and execution_status in PLAN_CANCELLABLE_STATES and not active_nodes,
+            "can_integrate": bool((publish_rights or {}).get("propose")) and execution_status == "completed",
             "policy_stale": bool(item.get("policy_stale")),
             "node_count": len(nodes),
             "nodes": [_plan_node_view(node, key_by_id) for node in nodes[:PLAN_NODE_LIMIT]],
@@ -3809,6 +3893,9 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=(), can_
         default=None,
     )
     latest_version_id = str((latest_version or {}).get("version_id") or "")
+    for version in versions:
+        # PlanPublishService only integrates the newest version (plan_version_superseded).
+        version["can_integrate"] = version["can_integrate"] and version["version_id"] == latest_version_id
     replans = [
         {
             "request_id": str(item.get("request_id") or ""),
@@ -3836,6 +3923,7 @@ def _plan_summary_view(details, *, can_generate: bool = False, planners=(), can_
         "can_generate": can_generate,
         "can_execute": can_execute,
         "planners": [str(name)[:128] for name in list(planners)[:PLAN_LIST_LIMIT]],
+        "plan_publish": _plan_publish_view(details, publish_rights or {}, latest_version_id),
     }
 
 
