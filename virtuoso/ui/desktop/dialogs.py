@@ -1296,3 +1296,61 @@ class GeneratePlanDialog(QDialog):
 
     def get_planner(self) -> str:
         return str(self.planner_combo.currentData() or "")
+
+
+class PlanExecutionConfirmDialog(QDialog):
+    """Confirm activating or cancelling a plan version (#88 P1-3).
+
+    Both are final: activation turns the nodes into tasks, cancellation blocks
+    the plan's waiting tasks and closes the goal. The button stays disabled
+    until the operator ticks that they understand it cannot be undone.
+    """
+
+    TEXTS = {
+        "activate": (
+            "Plan Sürümünü Aktive Et",
+            "Sürümü Aktive Et",
+            "Onaylı DAG'ın düğümleri göreve dönüştürülür ve sırası gelen görevler kuyruğa girer. "
+            "Bu sürüm bir revizyonsa önceki sürümün bekleyen görevleri engellenir ve o sürümün "
+            "yerini bu sürüm alır. Önceki sürümde çalışan veya inceleme bekleyen düğüm varsa "
+            "daemon aktivasyonu reddeder.",
+        ),
+        "cancel": (
+            "Planı İptal Et",
+            "Planı İptal Et",
+            "Planın kuyruktaki ve engelli görevleri plan_cancelled gerekçesiyle engellenir, "
+            "hedef iptal edilir. Çalışan, iptal bekleyen veya yeniden denemeyi bekleyen düğüm "
+            "varsa daemon iptali reddeder; tamamlanmış görevler etkilenmez.",
+        ),
+    }
+
+    def __init__(self, action: str, context: str, parent=None) -> None:
+        super().__init__(parent)
+        title, button, warning = self.TEXTS[action]
+        self.setWindowTitle(title)
+        self.setMinimumWidth(500)
+        layout = QVBoxLayout(self)
+        info = QLabel(f"{context}\n\n{warning}", self)
+        info.setTextFormat(Qt.PlainText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        alert = QLabel("Bu işlem geri alınamaz.", self)
+        alert.setTextFormat(Qt.PlainText)
+        alert.setStyleSheet("color: #f87171; font-weight: 600;")
+        layout.addWidget(alert)
+        self.confirm_check = QCheckBox("Bu işlemin geri alınamayacağını anlıyorum", self)
+        self.confirm_check.setStyleSheet("QCheckBox:disabled { color: #64748b; }")
+        layout.addWidget(self.confirm_check)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        self.ok_button = button_box.button(QDialogButtonBox.Ok)
+        self.ok_button.setText(button)
+        self.ok_button.setEnabled(False)
+        button_box.button(QDialogButtonBox.Cancel).setText("Vazgeç")
+        self.confirm_check.toggled.connect(self.ok_button.setEnabled)
+        button_box.accepted.connect(self._accept_if_confirmed)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def _accept_if_confirmed(self) -> None:
+        if self.confirm_check.isChecked():
+            self.accept()

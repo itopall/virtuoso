@@ -489,6 +489,14 @@ class DesktopApiClient:
             timeout=PLAN_GENERATION_TIMEOUT_SECONDS,
         )
 
+    def activate_plan(self, project: str, goal_id: str, version_id: str) -> Dict[str, Any]:
+        """Materialize an approved plan version's nodes as tasks (operator only)."""
+        return self.request("POST", f"/goals/{project}/{goal_id}/versions/{version_id}/activate")
+
+    def cancel_plan(self, project: str, goal_id: str, version_id: str) -> Dict[str, Any]:
+        """Cancel a plan version; the daemon refuses while nodes are running (operator only)."""
+        return self.request("POST", f"/goals/{project}/{goal_id}/versions/{version_id}/cancel")
+
     def get_task_artifacts(self, project: str, task_id: str) -> Dict[str, Any]:
         """Bounded, redacted artifact contents of a task (#88 P1-2)."""
         return self.request("GET", f"/tasks/{project}/{task_id}/artifacts.json")
