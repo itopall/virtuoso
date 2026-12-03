@@ -1,6 +1,7 @@
 """Dialogs for Virtuoso Desktop: Rework and Protected Publish."""
 
 import html
+import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -25,8 +27,11 @@ from PySide6.QtWidgets import (
 )
 
 from virtuoso.agents.capabilities import AgentTaskCapability
+from virtuoso.core.delegation import DelegationLimits
+from virtuoso.core.task_redaction import redact_task_text
 
 from .api_client import (
+    ATTACHMENT_READ_LIMIT_BYTES,
     GOAL_DESCRIPTION_MAX_CHARS,
     GOAL_TITLE_MAX_CHARS,
     ISSUE_RESOLVE_REASON_MAX_CHARS,
@@ -138,19 +143,46 @@ class PlanRejectDialog(QDialog):
 DELEGATION_REASON_MAX_CHARS = 2000
 """The daemon keeps at most this many characters of a delegation decision reason."""
 
+_DELEGATION_LIMITS = DelegationLimits()
+DELEGATION_EDIT_TEXT_LIMITS = {
+    "title": _DELEGATION_LIMITS.max_title_chars,
+    "description": _DELEGATION_LIMITS.max_description_chars,
+    "reason": _DELEGATION_LIMITS.max_reason_chars,
+}
+"""The daemon's own limits for a modified delegation's text fields."""
+DELEGATION_EDIT_LISTS = (
+    "required_capabilities", "preferred_capabilities", "preferred_roles", "expected_artifact_types",
+)
+_DELEGATION_FIELD_LABELS = {
+    "title": "Başlık",
+    "description": "Açıklama",
+    "reason": "Öneri gerekçesi",
+    "required_capabilities": "Gerekli yetenekler",
+    "preferred_capabilities": "Tercih edilen yetenekler",
+    "preferred_roles": "Tercih edilen roller",
+    "expected_artifact_types": "Beklenen artifact türleri",
+}
+
+
+def _split_names(text: str) -> list:
+    return [part.strip() for part in text.split(",") if part.strip()]
+
 
 class DelegationDecisionDialog(QDialog):
-    """Approve or reject one proposed delegation (#88 P1-2).
+    """Approve, modify-and-approve or reject one proposed delegation (#88).
 
     ``proposals`` are ``(delegation_id, label)`` pairs of delegations still
-    waiting for a decision. Rejection needs a reason; approval creates the
+    waiting for a decision. ``editable`` maps a delegation id to the daemon's
+    redacted, bounded proposal fields; without them a proposal can only be
+    approved or rejected as is. Rejection needs a reason; approval creates the
     specialist support task.
     """
 
-    def __init__(self, proposals, parent=None) -> None:
+    def __init__(self, proposals, parent=None, editable=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Delegasyon Kararı")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
+        self._editable = {k: v for k, v in (editable or {}).items() if isinstance(v, dict)}
         layout = QVBoxLayout(self)
         info = QLabel(
             "Onay, öneriden bir uzman destek görevi oluşturur; yönlendirme ve yürütme ayrıca işler. "
@@ -168,9 +200,11 @@ class DelegationDecisionDialog(QDialog):
 
         decision_row = QHBoxLayout()
         self.approve_radio = QRadioButton("Onayla", self)
+        self.modify_radio = QRadioButton("Değiştirerek onayla", self)
         self.reject_radio = QRadioButton("Reddet", self)
         self.approve_radio.setChecked(True)
         decision_row.addWidget(self.approve_radio)
+        decision_row.addWidget(self.modify_radio)
         decision_row.addWidget(self.reject_radio)
         decision_row.addStretch()
         form.addRow("Karar:", decision_row)
@@ -186,14 +220,45 @@ class DelegationDecisionDialog(QDialog):
 
         self.reason_text = QPlainTextEdit(self)
         self.reason_text.setPlaceholderText(
-            f"Gerekçe (redde zorunlu, en fazla {DELEGATION_REASON_MAX_CHARS} karakter)"
+            f"Karar gerekçesi (redde zorunlu, en fazla {DELEGATION_REASON_MAX_CHARS} karakter)"
         )
-        self.reason_text.setMaximumHeight(120)
-        form.addRow("Gerekçe:", self.reason_text)
+        self.reason_text.setMaximumHeight(100)
+        form.addRow("Karar gerekçesi:", self.reason_text)
         layout.addLayout(form)
 
+        # Fields of the Web "Modify & Approve" form; only changed ones are sent.
+        self.edit_panel = QWidget(self)
+        edit_form = QFormLayout(self.edit_panel)
+        edit_form.setContentsMargins(0, 0, 0, 0)
+        self.altered_label = QLabel(self.edit_panel)
+        self.altered_label.setTextFormat(Qt.PlainText)
+        self.altered_label.setWordWrap(True)
+        self.altered_label.setStyleSheet("color: #f59e0b;")
+        edit_form.addRow(self.altered_label)
+        self.edit_title = QLineEdit(self.edit_panel)
+        self.edit_title.setMaxLength(DELEGATION_EDIT_TEXT_LIMITS["title"])
+        self.edit_description = QPlainTextEdit(self.edit_panel)
+        self.edit_description.setMaximumHeight(140)
+        self.edit_reason = QPlainTextEdit(self.edit_panel)
+        self.edit_reason.setMaximumHeight(80)
+        self.edit_fields = {
+            "title": self.edit_title,
+            "description": self.edit_description,
+            "reason": self.edit_reason,
+        }
+        for name in DELEGATION_EDIT_LISTS:
+            field = QLineEdit(self.edit_panel)
+            field.setPlaceholderText("virgülle ayrılmış")
+            self.edit_fields[name] = field
+        for name, widget in self.edit_fields.items():
+            edit_form.addRow(f"{_DELEGATION_FIELD_LABELS[name]}:", widget)
+        layout.addWidget(self.edit_panel)
+
+        self.proposal_combo.currentIndexChanged.connect(self._load_editable)
+        self.approve_radio.toggled.connect(self._sync_decision)
+        self.modify_radio.toggled.connect(self._sync_decision)
         self.reject_radio.toggled.connect(self._sync_decision)
-        self._sync_decision()
+        self._load_editable()
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
         button_box.button(QDialogButtonBox.Ok).setText("Kararı Gönder")
@@ -202,14 +267,54 @@ class DelegationDecisionDialog(QDialog):
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
+    def _current_editable(self) -> Optional[dict]:
+        return self._editable.get(self.selected_delegation_id())
+
+    def _load_editable(self) -> None:
+        """Fill the edit fields with the selected proposal as the daemon showed it."""
+        values = self._current_editable() or {}
+        for name, widget in self.edit_fields.items():
+            if name in DELEGATION_EDIT_LISTS:
+                raw = values.get(name)
+                text = ", ".join(str(x) for x in raw) if isinstance(raw, list) else ""
+            else:
+                text = str(values.get(name) or "")
+            if isinstance(widget, QPlainTextEdit):
+                widget.setPlainText(text)
+            else:
+                widget.setText(text)
+        altered = [
+            _DELEGATION_FIELD_LABELS[name]
+            for name in values.get("altered_fields") or []
+            if name in _DELEGATION_FIELD_LABELS
+        ]
+        self.altered_label.setText(
+            "Redakte edilmiş veya kısaltılmış: "
+            + ", ".join(altered)
+            + ". Bu alanı değiştirirseniz özgün metnin yerine burada gördüğünüz metin kaydedilir."
+            if altered
+            else ""
+        )
+        self.altered_label.setVisible(bool(altered))
+        if values:
+            self.modify_radio.setEnabled(True)
+        else:
+            if self.modify_radio.isChecked():
+                self.approve_radio.setChecked(True)
+            self.modify_radio.setEnabled(False)
+        self._sync_decision()
+
     def _sync_decision(self) -> None:
         rejecting = self.reject_radio.isChecked()
         if rejecting:
             self.allow_parent_check.setChecked(False)
         self.allow_parent_check.setEnabled(not rejecting)
+        self.edit_panel.setVisible(self.modify_radio.isChecked())
 
     def decision(self) -> str:
-        return "rejected" if self.reject_radio.isChecked() else "approved"
+        if self.reject_radio.isChecked():
+            return "rejected"
+        return "modified" if self.modify_radio.isChecked() else "approved"
 
     def selected_delegation_id(self) -> str:
         return str(self.proposal_combo.currentData() or "")
@@ -218,7 +323,43 @@ class DelegationDecisionDialog(QDialog):
         return self.reason_text.toPlainText().strip()
 
     def allow_parent_agent(self) -> bool:
-        return self.decision() == "approved" and self.allow_parent_check.isChecked()
+        return self.decision() != "rejected" and self.allow_parent_check.isChecked()
+
+    def _field_value(self, name: str):
+        widget = self.edit_fields[name]
+        text = widget.toPlainText() if isinstance(widget, QPlainTextEdit) else widget.text()
+        return _split_names(text) if name in DELEGATION_EDIT_LISTS else text.strip()
+
+    def modified_fields(self) -> dict:
+        """Proposal fields the operator changed, in the Web form's JSON shape."""
+        original = self._current_editable() or {}
+        changed = {}
+        for name in self.edit_fields:
+            value = self._field_value(name)
+            before = original.get(name)
+            if name in DELEGATION_EDIT_LISTS:
+                before = [str(x) for x in before] if isinstance(before, list) else []
+            else:
+                before = str(before or "").strip()
+            if value != before:
+                changed[name] = value
+        return changed
+
+    def _modified_problem(self) -> Optional[str]:
+        changed = self.modified_fields()
+        if not changed:
+            return "Değiştirerek onay için en az bir alanı değiştirin ya da doğrudan onaylayın."
+        for name, limit in DELEGATION_EDIT_TEXT_LIMITS.items():
+            if name not in changed:
+                continue
+            if not changed[name]:
+                return f"{_DELEGATION_FIELD_LABELS[name]} boş olamaz."
+            if len(changed[name]) > limit:
+                return (
+                    f"{_DELEGATION_FIELD_LABELS[name]} en fazla {limit} karakter olabilir "
+                    f"(şu an {len(changed[name])})."
+                )
+        return None
 
     def _validate_and_accept(self) -> None:
         reason = self.get_reason()
@@ -235,6 +376,11 @@ class DelegationDecisionDialog(QDialog):
                 f"Gerekçe en fazla {DELEGATION_REASON_MAX_CHARS} karakter olabilir (şu an {len(reason)}).",
             )
             return
+        if self.decision() == "modified":
+            problem = self._modified_problem()
+            if problem:
+                QMessageBox.warning(self, "Değişiklik Geçersiz", problem)
+                return
         self.accept()
 
 
@@ -1322,6 +1468,19 @@ class CleanupDialog(QDialog):
             self.execute_requested.emit(str(plan.get("plan_id") or ""))
 
 
+TASK_ATTACHMENT_NONE = "Ek yok"
+TASK_ATTACHMENT_FILTER = "Tüm dosyalar (*);;Görseller (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"
+
+
+def attachment_size_text(size: int) -> str:
+    """Human-readable size of an attachment."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 
@@ -1423,6 +1582,22 @@ class CreateTaskDialog(QDialog):
         self.read_only_check.toggled.connect(self._sync_read_only)
         form.addRow("", self.read_only_check)
 
+        # 5. One file or image, sent like the Web form's "Dosya" field.
+        self.attachment_path: Optional[str] = None
+        attachment_row = QHBoxLayout()
+        self.attachment_label = QLabel(TASK_ATTACHMENT_NONE, self)
+        self.attachment_label.setTextFormat(Qt.PlainText)
+        self.attachment_label.setWordWrap(True)
+        self.attach_btn = QPushButton("Dosya Seç…", self)
+        self.attach_btn.clicked.connect(self._choose_attachment)
+        self.clear_attachment_btn = QPushButton("Kaldır", self)
+        self.clear_attachment_btn.clicked.connect(lambda: self.set_attachment(None))
+        self.clear_attachment_btn.setEnabled(False)
+        attachment_row.addWidget(self.attachment_label, 1)
+        attachment_row.addWidget(self.attach_btn)
+        attachment_row.addWidget(self.clear_attachment_btn)
+        form.addRow("Ek Dosya/Görsel:", attachment_row)
+
         layout.addLayout(form)
 
         # Buttons
@@ -1449,6 +1624,41 @@ class CreateTaskDialog(QDialog):
         else:
             self.req_caps_input.setText(getattr(self, "_typed_required_caps", ""))
         self.req_caps_input.setReadOnly(checked)
+
+    def _choose_attachment(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Göreve Dosya veya Görsel Ekle", "", TASK_ATTACHMENT_FILTER)
+        if path:
+            self.set_attachment(path)
+
+    def set_attachment(self, path: Optional[str]) -> bool:
+        """Select one attachment (``None`` clears it); refuses what cannot be sent."""
+        if not path:
+            self.attachment_path = None
+            self.attachment_label.setText(TASK_ATTACHMENT_NONE)
+            self.clear_attachment_btn.setEnabled(False)
+            return True
+        try:
+            size = os.path.getsize(path)
+        except OSError as err:
+            QMessageBox.warning(self, "Ek Okunamadı", f"Dosya okunamadı:\n{redact_task_text(str(err))}")
+            return False
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Ek Geçersiz", "Yalnızca tek bir dosya eklenebilir.")
+            return False
+        if size > ATTACHMENT_READ_LIMIT_BYTES:
+            QMessageBox.warning(
+                self,
+                "Ek Çok Büyük",
+                f"Dosya {ATTACHMENT_READ_LIMIT_BYTES // (1024 * 1024)} MiB sınırını aşıyor.",
+            )
+            return False
+        self.attachment_path = path
+        self.attachment_label.setText(
+            f"{os.path.basename(path)} ({attachment_size_text(size)}) · "
+            "sınırı daemon belirler (varsayılan 10 MiB)"
+        )
+        self.clear_attachment_btn.setEnabled(True)
+        return True
 
     def selected_excluded_agents(self) -> str:
         return ",".join(key for key, box in self.excluded_checks.items() if box.isChecked())
@@ -1481,15 +1691,18 @@ class CreateTaskDialog(QDialog):
         self.submit_btn.setEnabled(False)
         self.submit_btn.setText("Gönderiliyor...")
 
+        submission = dict(
+            description=desc,
+            project=proj,
+            agent=agent,
+            required_capabilities=req_caps,
+            preferred_capabilities=pref_caps,
+            excluded_agents=excluded,
+        )
+        if self.attachment_path:
+            submission["attachment_path"] = self.attachment_path
         try:
-            res = self.client.submit_task(
-                description=desc,
-                project=proj,
-                agent=agent,
-                required_capabilities=req_caps,
-                preferred_capabilities=pref_caps,
-                excluded_agents=excluded,
-            )
+            res = self.client.submit_task(**submission)
             self.created_task = res
             task_id = res.get("task_id", "yeni görev")
             target_proj = res.get("project", proj or "otomatik")
@@ -1503,7 +1716,11 @@ class CreateTaskDialog(QDialog):
             # A refusal from the daemon (e.g. a project that is not a Git
             # repository, #44) carries a readable reason; show it as is.
             reason = err.detail if isinstance(err, ApiError) and err.detail else err
-            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{reason}")
+            if isinstance(err, ApiError) and err.status_code == 413:
+                reason = "Ek dosya daemon'un yükleme sınırını aşıyor."
+            QMessageBox.critical(
+                self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{redact_task_text(str(reason))}"
+            )
             self.submit_btn.setEnabled(True)
             self.submit_btn.setText("Görevi Başlat (Submit)")
 

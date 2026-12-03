@@ -151,6 +151,21 @@ def pending_delegation_choices(summary: Any) -> List[Tuple[str, str]]:
     return choices
 
 
+def delegation_editable_fields(summary: Any) -> Dict[str, Dict[str, Any]]:
+    """Daemon-redacted proposal fields per delegation id, for modify-and-approve."""
+    if not isinstance(summary, dict) or summary.get("can_decide") is not True:
+        return {}
+    fields: Dict[str, Dict[str, Any]] = {}
+    for item in summary.get("delegations") or []:
+        if not isinstance(item, dict) or item.get("derived_status") != "proposed":
+            continue
+        delegation_id = str(item.get("delegation_id") or "")
+        editable = item.get("editable")
+        if delegation_id and isinstance(editable, dict):
+            fields[delegation_id] = editable
+    return fields
+
+
 def delegation_lines(summary: Any) -> List[str]:
     """Plain-text lines for the drawer's delegation section (#88 P1-2).
 
@@ -2362,6 +2377,7 @@ class VirtuosoMainWindow(QMainWindow):
     def _apply_delegations(self, detail: Dict[str, Any], delegations: Any) -> None:
         count = detail.get("delegation_proposal_count")
         self._delegation_choices: List[Tuple[str, str]] = []
+        self._delegation_editable: Dict[str, Dict[str, Any]] = {}
         self._delegation_target: Optional[Tuple[str, str]] = None
         self.btn_delegation_decide.setVisible(False)
         self._artifact_specialists: List[str] = []
@@ -2375,6 +2391,7 @@ class VirtuosoMainWindow(QMainWindow):
         summary, error = delegations if isinstance(delegations, tuple) and len(delegations) == 2 else (None, None)
         state = detail.get("state", detail)
         self._delegation_choices = pending_delegation_choices(summary)
+        self._delegation_editable = delegation_editable_fields(summary)
         self._delegation_target = (str(state.get("project") or ""), str(state.get("id") or ""))
         self.btn_delegation_decide.setVisible(bool(self._delegation_choices))
         self._artifact_specialists = specialists_with_undecided_artifacts(summary)
@@ -2503,7 +2520,7 @@ class VirtuosoMainWindow(QMainWindow):
         # Act only on the task whose summary offered the choices, while still selected.
         if not choices or target is None or target != (self.selected_project, self.selected_task_id):
             return
-        dialog = DelegationDecisionDialog(choices, self)
+        dialog = DelegationDecisionDialog(choices, self, editable=getattr(self, "_delegation_editable", {}))
         if dialog.exec() != QDialog.Accepted:
             return
         project, task_id = target
@@ -2511,8 +2528,14 @@ class VirtuosoMainWindow(QMainWindow):
         decision = dialog.decision()
         reason = dialog.get_reason()
         allow_parent = dialog.allow_parent_agent()
+        modified = dialog.modified_fields() if decision == "modified" else None
 
         def do_decide():
+            if modified is not None:
+                return self.client.decide_delegation(
+                    project, task_id, delegation_id, decision, reason,
+                    allow_parent_agent=allow_parent, modified=modified,
+                )
             return self.client.decide_delegation(
                 project, task_id, delegation_id, decision, reason, allow_parent_agent=allow_parent
             )
@@ -2520,7 +2543,10 @@ class VirtuosoMainWindow(QMainWindow):
         def on_success(res: Any) -> None:
             if getattr(self, "_is_closing", False):
                 return
-            text = "Delegasyon onaylandı; uzman görev oluşturuldu." if decision == "approved" else "Delegasyon reddedildi."
+            text = {
+                "approved": "Delegasyon onaylandı; uzman görev oluşturuldu.",
+                "modified": "Delegasyon değiştirilerek onaylandı; uzman görev oluşturuldu.",
+            }.get(decision, "Delegasyon reddedildi.")
             self.status_bar.showMessage(f"{task_id} · {text}", 8000)
             if (project, task_id) == (self.selected_project, self.selected_task_id):
                 self._async_load_task_detail(project, task_id)

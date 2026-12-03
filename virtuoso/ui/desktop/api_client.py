@@ -2,9 +2,12 @@
 
 import http.client
 import json
+import mimetypes
+import os
 import socket
 import urllib.parse
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
 
 
 GOAL_TITLE_MAX_CHARS = 300
@@ -22,6 +25,63 @@ PLAN_GENERATION_TIMEOUT_SECONDS = 900.0
 
 PLAN_PUBLISH_TIMEOUT_SECONDS = 900.0
 """Plan integration, validation, preflight and publish run git and checks inside the request."""
+
+
+ATTACHMENT_READ_LIMIT_BYTES = 64 * 1024 * 1024
+"""The desktop never reads a bigger task attachment into memory.
+
+The daemon's own upload limit (``max_upload_bytes``, 10 MiB by default) is
+smaller and decides; it refuses a larger file with HTTP 413.
+"""
+
+UPLOAD_TIMEOUT_SECONDS = 120.0
+"""A task with an attachment sends the whole file inside the request."""
+
+# One uploaded file: (file name, content, media type).
+UploadFile = Tuple[str, bytes, str]
+
+
+def read_attachment(path: str) -> UploadFile:
+    """Read one task attachment for ``POST /upload`` within the desktop's read limit."""
+    name = os.path.basename(path)
+    if not name:
+        raise ValueError("Ek dosyanın adı yok.")
+    with open(path, "rb") as handle:
+        content = handle.read(ATTACHMENT_READ_LIMIT_BYTES + 1)
+    if len(content) > ATTACHMENT_READ_LIMIT_BYTES:
+        raise ValueError(
+            f"Ek dosya {ATTACHMENT_READ_LIMIT_BYTES // (1024 * 1024)} MiB sınırını aşıyor."
+        )
+    media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return name, content, media_type
+
+
+def _header_value(text: str) -> str:
+    """A form-data header value: quotes and line breaks cannot end the header."""
+    return "".join("_" if ch in '"\\\r\n' else ch for ch in text)
+
+
+def multipart_body(data: Dict[str, Any], files: Dict[str, UploadFile]) -> Tuple[bytes, str]:
+    """``multipart/form-data`` body and content type for form fields plus files."""
+    boundary = f"virtuoso-{uuid.uuid4().hex}"
+    parts: List[bytes] = []
+    for key, value in data.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{_header_value(str(key))}"\r\n\r\n'.encode("utf-8")
+            + str(value).encode("utf-8")
+            + b"\r\n"
+        )
+    for key, (name, content, media_type) in files.items():
+        parts.append(
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{_header_value(str(key))}"; '
+                f'filename="{_header_value(name)}"\r\nContent-Type: {_header_value(media_type)}\r\n\r\n'
+            ).encode("utf-8")
+            + content
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 class DaemonConnectionError(Exception):
@@ -107,6 +167,7 @@ class DesktopApiClient:
         json_body: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = None,
+        files: Optional[Dict[str, UploadFile]] = None,
     ) -> Any:
         conn = self._get_connection()
         if timeout is not None:
@@ -117,7 +178,10 @@ class DesktopApiClient:
         request_path = f"{path}?{query}" if query else path
 
         body = None
-        if data is not None:
+        if files:
+            body, content_type = multipart_body(data or {}, files)
+            req_headers.setdefault("Content-Type", content_type)
+        elif data is not None:
             body = urllib.parse.urlencode(data).encode("utf-8")
             req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         elif json_body is not None:
@@ -507,18 +571,25 @@ class DesktopApiClient:
         reason: str = "",
         *,
         allow_parent_agent: bool = False,
+        modified: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Approve or reject a delegation proposal (#88 P1-2).
+        """Approve, modify-and-approve or reject a delegation proposal (#88).
 
         ``allow_parent_agent`` is sent only when the operator ticked it; the
-        project policy may still exclude the parent agent.
+        project policy may still exclude the parent agent. ``modified`` holds
+        the proposal fields the operator changed; it is sent as the Web form's
+        ``modified_output`` JSON and the daemon validates every field.
         """
-        if decision not in {"approved", "rejected"}:
-            raise ValueError("Delegasyon kararı approved veya rejected olmalı.")
+        if decision not in {"approved", "rejected", "modified"}:
+            raise ValueError("Delegasyon kararı approved, modified veya rejected olmalı.")
         if decision == "rejected" and not reason.strip():
             raise ValueError("Delegasyon reddi için gerekçe zorunludur.")
+        if decision == "modified" and not modified:
+            raise ValueError("Değiştirerek onay için en az bir alan değişmeli.")
         data = {"reason": reason.strip()}
-        if decision == "approved" and allow_parent_agent:
+        if decision == "modified":
+            data["modified_output"] = json.dumps(modified, ensure_ascii=False, sort_keys=True)
+        if decision != "rejected" and allow_parent_agent:
             data["allow_parent_agent"] = "true"
         return self.request(
             "POST",
@@ -723,8 +794,13 @@ class DesktopApiClient:
         required_capabilities: str = "",
         preferred_capabilities: str = "",
         excluded_agents: str = "",
+        attachment_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Submit a new task to Virtuoso orchestration."""
+        """Submit a new task to Virtuoso orchestration.
+
+        ``attachment_path`` adds one file or image as the Web form's ``file``
+        field (multipart); the daemon applies its own size limit.
+        """
         data: Dict[str, Any] = {
             "description": description.strip(),
             "agent": agent.strip() or "auto",
@@ -737,5 +813,11 @@ class DesktopApiClient:
             data["preferred_capabilities"] = preferred_capabilities.strip()
         if excluded_agents:
             data["excluded_agents"] = excluded_agents.strip()
+        if attachment_path:
+            return self.request(
+                "POST", "/upload", data=data,
+                files={"file": read_attachment(attachment_path)},
+                timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
         return self.request("POST", "/upload", data=data)
 

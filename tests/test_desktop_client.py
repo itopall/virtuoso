@@ -8,6 +8,9 @@ import env_guards  # noqa: E402
 env_guards.require_pyside6_module()
 
 from virtuoso.ui.desktop.api_client import (
+    UPLOAD_TIMEOUT_SECONDS,
+    multipart_body,
+    read_attachment,
     PLAN_GENERATION_TIMEOUT_SECONDS,
     PLAN_PUBLISH_TIMEOUT_SECONDS,
     DaemonConnectionError,
@@ -61,6 +64,73 @@ class TestDesktopApiClient(unittest.TestCase):
             conn.timeout = 10.0
             client.request("GET", "/x")
             self.assertEqual(conn.timeout, 10.0)
+
+    def test_multipart_body_carries_fields_and_one_file(self):
+        from email.parser import BytesParser
+        from email.policy import HTTP
+
+        body, content_type = multipart_body(
+            {"description": "Görev", "agent": "auto"},
+            {"file": ('a"b\r\nc.png', b"\x00\r\n--x", "image/png")},
+        )
+        message = BytesParser(policy=HTTP).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode() + body
+        )
+        parts = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+        self.assertEqual(parts["description"].get_payload(decode=True).decode(), "Görev")
+        self.assertEqual(parts["agent"].get_payload(decode=True), b"auto")
+        upload = parts["file"]
+        self.assertEqual(upload.get_filename(), "a_b__c.png")
+        self.assertEqual(upload.get_content_type(), "image/png")
+        self.assertEqual(upload.get_payload(decode=True), b"\x00\r\n--x")
+
+    def test_request_sends_files_as_multipart(self):
+        client = DesktopApiClient(base_url="http://127.0.0.1:8000")
+        conn = MagicMock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b"{}"
+        with patch.object(client, "_get_connection", return_value=conn):
+            client.request("POST", "/upload", data={"agent": "auto"}, files={"file": ("a.txt", b"x", "text/plain")})
+        headers = conn.request.call_args.kwargs["headers"]
+        self.assertTrue(headers["Content-Type"].startswith("multipart/form-data; boundary=virtuoso-"))
+        self.assertIn(b'filename="a.txt"', conn.request.call_args.kwargs["body"])
+
+    def test_read_attachment_names_type_and_limit(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "ekran.png"
+            image.write_bytes(b"12345")
+            self.assertEqual(read_attachment(str(image)), ("ekran.png", b"12345", "image/png"))
+            blob = Path(tmp) / "veri"
+            blob.write_bytes(b"x")
+            self.assertEqual(read_attachment(str(blob))[2], "application/octet-stream")
+            with patch("virtuoso.ui.desktop.api_client.ATTACHMENT_READ_LIMIT_BYTES", 4):
+                with self.assertRaises(ValueError):
+                    read_attachment(str(image))
+            with self.assertRaises(ValueError):
+                read_attachment(tmp + "/")
+            with self.assertRaises(OSError):
+                read_attachment(str(Path(tmp) / "yok.png"))
+
+    @patch.object(DesktopApiClient, "request")
+    def test_submit_task_with_attachment_uses_the_web_file_field(self, mock_request):
+        import tempfile
+        from pathlib import Path
+
+        client = DesktopApiClient()
+        mock_request.return_value = {"task_id": "t"}
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "ekran.png"
+            image.write_bytes(b"png")
+            client.submit_task("  incele ", project="p", attachment_path=str(image))
+        mock_request.assert_called_once_with(
+            "POST", "/upload",
+            data={"description": "incele", "agent": "auto", "selected_project": "p"},
+            files={"file": ("ekran.png", b"png", "image/png")},
+            timeout=UPLOAD_TIMEOUT_SECONDS,
+        )
 
     def test_connection_error_on_unreachable_host(self):
         # Choose a port that is guaranteed not to have a server
@@ -204,10 +274,25 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.assert_called_with(
             "POST", "/tasks/proj1/task-1/delegations/del-1/rejected", data={"reason": "kapsam dışı"}
         )
+        # Modify-and-approve sends the Web form's fields: modified_output JSON, reason, flag.
+        client.decide_delegation(
+            "proj1", "task-1", "del-1", "modified", " daralt ",
+            allow_parent_agent=True, modified={"title": "Yeni başlık", "preferred_roles": []},
+        )
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/modified",
+            data={
+                "reason": "daralt",
+                "modified_output": '{"preferred_roles": [], "title": "Yeni başlık"}',
+                "allow_parent_agent": "true",
+            },
+        )
         mock_request.reset_mock()
         for decision, reason in (("rejected", "  "), ("modified", "x"), ("continuations", "x")):
             with self.assertRaises(ValueError):
                 client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
+        with self.assertRaises(ValueError):
+            client.decide_delegation("proj1", "task-1", "del-1", "modified", "x", modified={})
         mock_request.assert_not_called()
 
         # goal list and plan summary (#88 P1-3)
