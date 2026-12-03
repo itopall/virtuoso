@@ -2,7 +2,7 @@
 
 import html
 from typing import Optional
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -756,6 +756,180 @@ class PublishDialog(QDialog):
                 )
         except (ApiError, DaemonConnectionError, Exception) as err:
             QMessageBox.critical(self, "Yayınlama Hatası", f"Yayınlama işlemi başarısız:\n{err}")
+
+
+def _latest(items):
+    live = [item for item in items if isinstance(item, dict) and item.get("status") != "cancelled"]
+    return max(live, key=lambda item: str(item.get("created_at") or "")) if live else None
+
+
+def remote_next_step(view: dict, publish_id: str) -> dict:
+    """The one remote delivery step the daemon would accept next for ``publish_id``.
+
+    Returns ``step`` (None when there is nothing to do), ``subject_id``, a
+    button ``label``, ``enabled``, a ``tip`` and ``outward`` (the step writes
+    to the remote: push of the exact commit or PR creation).
+    """
+    view = view if isinstance(view, dict) else {}
+    can = view.get("can") if isinstance(view.get("can"), dict) else {}
+
+    def step(name, subject, label, allowed, tip, outward=False):
+        return {"step": name if allowed else None, "subject_id": subject, "label": label,
+                "enabled": bool(allowed), "tip": tip, "outward": outward}
+
+    def idle(label, tip):
+        return {"step": None, "subject_id": "", "label": label, "enabled": False,
+                "tip": tip, "outward": False}
+
+    if not view.get("enabled"):
+        return idle("Remote teslim kapalı", "Remote delivery daemon ayarlarında devre dışı.")
+    deliveries = [d for d in view.get("deliveries") or [] if d.get("source_publish_id") == publish_id]
+    delivery = _latest(deliveries)
+    if delivery is None:
+        return step("propose_delivery", publish_id, "1. Teslim Önerisi Oluştur", can.get("propose"),
+                    "Yalnızca yerel öneri kaydı oluşturur; remote'a dokunmaz.")
+    delivery_id = str(delivery.get("delivery_id") or "")
+    status = str(delivery.get("status") or "")
+    if status in {"proposed", "failed"}:
+        return step("preflight_delivery", delivery_id, "2. Remote Preflight", can.get("preflight"),
+                    "Remote dalları okur (ls-remote); yazma yapmaz.")
+    if status == "ready":
+        return step("deliver", delivery_id, "3. Commit'i Remote'a Push Et", can.get("deliver"),
+                    "Yalnızca bu commit'i ayrılmış virtuoso/ dalına push eder; force yok.",
+                    outward=True)
+    if status in {"checking", "authorized"}:
+        return idle("İşlem sürüyor", f"Teslim durumu: {status}. Yenileyip tekrar bakın.")
+    if status != "pushed":
+        return idle("Adım yok", f"Teslim durumu: {status or 'bilinmiyor'}.")
+    if not view.get("github_pr_enabled"):
+        return idle("PR kapalı", "GitHub PR entegrasyonu devre dışı.")
+    prs = [p for p in view.get("pull_requests") or [] if p.get("delivery_id") == delivery_id]
+    pr = _latest(prs)
+    if pr is None:
+        return step("propose_pr", delivery_id, "4. PR Önerisi Oluştur", can.get("pr_propose"),
+                    "Yalnızca yerel PR önerisi oluşturur.")
+    pr_id = str(pr.get("pr_record_id") or "")
+    pr_status = str(pr.get("status") or "")
+    if pr_status in {"proposed", "failed"}:
+        return step("preflight_pr", pr_id, "5. PR Preflight", can.get("pr_propose"),
+                    "Sağlayıcıyı ve mevcut PR'ı kontrol eder; PR açmaz.")
+    if pr_status == "ready":
+        return step("create_pr", pr_id, "6. PR'ı GitHub'da Oluştur", can.get("pr_create"),
+                    "GitHub'da PR açar. Merge yapılmaz.", outward=True)
+    if pr_status == "created":
+        return idle("PR oluşturuldu", str(pr.get("remote_pr_url") or "PR remote'ta açık."))
+    return idle("İşlem sürüyor", f"PR durumu: {pr_status or 'bilinmiyor'}.")
+
+
+class RemoteDeliveryDialog(QDialog):
+    """Step-by-step remote delivery and PR creation for one published task (#88 P2-1).
+
+    The dialog never calls the daemon: it asks for one step through
+    ``step_requested`` and the main window runs it in a worker, then hands the
+    new state back with ``set_state``.
+    """
+
+    step_requested = Signal(str, str)
+
+    def __init__(self, project: str, task_id: str, publish_id: str, view: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.project, self.task_id, self.publish_id = project, task_id, publish_id
+        self.next_step: dict = {}
+        self._busy = False
+        self.setWindowTitle(f"Remote Teslim ve PR - {project} / {task_id}")
+        self.setMinimumWidth(620)
+        layout = QVBoxLayout(self)
+        notice = QLabel(
+            "Adımlar sırayla ve tek tek çalışır. <b>Push</b> ve <b>PR oluşturma</b> remote'a yazar; "
+            "her biri ayrı onay ister. Virtuoso merge yapmaz.", self,
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet("background-color: #fff3cd; color: #664d03; padding: 8px; border-radius: 4px;")
+        layout.addWidget(notice)
+
+        self.summary = QPlainTextEdit(self)
+        self.summary.setReadOnly(True)
+        self.summary.setMinimumHeight(150)
+        layout.addWidget(self.summary)
+
+        self.confirm_outward = QCheckBox(
+            "Bu adımın remote'a yazacağını (push / PR açma) biliyorum ve onaylıyorum.", self
+        )
+        self.confirm_outward.setStyleSheet("QCheckBox:disabled { color: #64748b; }")
+        self.confirm_outward.toggled.connect(self._apply)
+        layout.addWidget(self.confirm_outward)
+
+        row = QHBoxLayout()
+        self.btn_step = QPushButton("", self)
+        self.btn_step.setStyleSheet("QPushButton:disabled { color: #64748b; }")
+        self.btn_step.clicked.connect(self._on_step_clicked)
+        row.addWidget(self.btn_step, 1)
+        close_btn = QPushButton("Kapat", self)
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.set_state(view)
+
+    def set_state(self, view: dict) -> None:
+        view = view if isinstance(view, dict) else {}
+        self.next_step = remote_next_step(view, self.publish_id)
+        lines = [f"Publish: {self.publish_id}"]
+        delivery = _latest([d for d in view.get("deliveries") or []
+                            if d.get("source_publish_id") == self.publish_id])
+        if delivery:
+            lines += [
+                f"Teslim: {delivery.get('delivery_id')} · durum {delivery.get('status')}",
+                f"Remote: {delivery.get('remote_name')} {delivery.get('remote_url') or ''}".rstrip(),
+                f"Dal: {delivery.get('remote_branch')} → {delivery.get('target_branch')}",
+                f"Commit: {str(delivery.get('source_commit') or '-')[:12]}"
+                f" · ayrılma: {delivery.get('divergence') or '-'}",
+            ]
+            if delivery.get("failure_reason"):
+                lines.append(f"Teslim hatası: {delivery.get('failure_reason')}")
+            pr = _latest([p for p in view.get("pull_requests") or []
+                          if p.get("delivery_id") == delivery.get("delivery_id")])
+            if pr:
+                lines.append(f"PR: {pr.get('pr_record_id')} · durum {pr.get('status')}"
+                             f" · {pr.get('remote_pr_url') or 'henüz remote yok'}")
+                if pr.get("failure_reason"):
+                    lines.append(f"PR hatası: {pr.get('failure_reason')}")
+        else:
+            lines.append("Henüz teslim kaydı yok.")
+        lines.append(f"Sonraki adım: {self.next_step['label']} — {self.next_step['tip']}")
+        self.summary.setPlainText("\n".join(lines))
+        self.confirm_outward.setChecked(False)
+        self._apply()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._apply()
+
+    def _apply(self) -> None:
+        outward = bool(self.next_step.get("outward"))
+        self.confirm_outward.setEnabled(outward and not self._busy)
+        enabled = bool(self.next_step.get("enabled")) and not self._busy
+        if outward and not self.confirm_outward.isChecked():
+            enabled = False
+        self.btn_step.setText("Çalışıyor..." if self._busy else str(self.next_step.get("label") or ""))
+        self.btn_step.setEnabled(enabled)
+        self.btn_step.setToolTip(str(self.next_step.get("tip") or ""))
+
+    def _on_step_clicked(self) -> None:
+        current = dict(self.next_step)
+        if self._busy or not current.get("enabled") or not current.get("step"):
+            return
+        if current.get("outward"):
+            if not self.confirm_outward.isChecked():
+                return
+            answer = QMessageBox.question(
+                self, "Remote'a Yazma Onayı",
+                f"{current['label']}\n\n{current['tip']}\n\nBu işlem remote'ta görünür ve geri alınması "
+                "elle yapılır. Devam edilsin mi?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self.step_requested.emit(str(current["step"]), str(current["subject_id"]))
 
 
 # Registry keys from config/agents.json; the daemon rejects any other name.

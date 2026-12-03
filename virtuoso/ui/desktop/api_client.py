@@ -251,6 +251,48 @@ class DesktopApiClient:
             "reviews": [],
         }
 
+    def get_remote_delivery_state(self, project: str, publish_id: Optional[str] = None) -> Dict[str, Any]:
+        """Bounded remote delivery / PR records and the allowed steps (#88 P2-1)."""
+        params = {"publish_id": publish_id} if publish_id else None
+        res = self.request(
+            "GET", f"/remote/{urllib.parse.quote(project, safe='')}/state.json", params=params
+        )
+        return res if isinstance(res, dict) else {}
+
+    # step -> (path template, form data); {p} project, {s} subject id.
+    _REMOTE_STEPS = {
+        "propose_delivery": ("/remote/{p}/deliveries", None),
+        "preflight_delivery": ("/remote/{p}/deliveries/{s}/preflight", {}),
+        "deliver": ("/remote/{p}/deliveries/{s}/push", {"confirm": "push_exact_commit"}),
+        "propose_pr": ("/remote/{p}/deliveries/{s}/pull-requests", {}),
+        "preflight_pr": ("/remote/{p}/pull-requests/{s}/preflight", {}),
+        "create_pr": ("/remote/{p}/pull-requests/{s}/create", {"confirm": "create_pull_request"}),
+    }
+
+    def run_remote_step(self, project: str, step: str, subject_id: str) -> Dict[str, Any]:
+        """Run one remote delivery step and return only the record's status fields.
+
+        ``deliver`` (push of the exact commit) and ``create_pr`` reach the
+        remote; their confirmation values are sent only for those two steps.
+        ``propose_delivery`` takes the publish id, the PR steps the PR record
+        id and the others the delivery id.
+        """
+        if step not in self._REMOTE_STEPS or not subject_id:
+            raise ValueError("Bilinmeyen remote teslim adımı.")
+        template, data = self._REMOTE_STEPS[step]
+        path = template.format(
+            p=urllib.parse.quote(project, safe=""), s=urllib.parse.quote(subject_id, safe="")
+        )
+        if data is None:
+            data = {"subject_type": "task_publish", "source_publish_id": subject_id}
+        res = self.request("POST", path, data=dict(data))
+        record = res if isinstance(res, dict) else {}
+        return {
+            "status": str(record.get("status") or "unknown"),
+            "failure_reason": record.get("failure_reason"),
+            "remote_pr_url": record.get("remote_pr_url"),
+        }
+
     def preview_target_sync(self, project: str) -> Dict[str, Any]:
         """Fetch and compare the project's checked-out target branch (#88 P2-1).
 

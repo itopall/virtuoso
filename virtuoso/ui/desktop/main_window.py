@@ -58,6 +58,7 @@ from .dialogs import (
     DelegationDecisionDialog,
     PlanRejectDialog,
     PublishDialog,
+    RemoteDeliveryDialog,
     ReworkDialog,
     TargetSyncDialog,
 )
@@ -839,10 +840,19 @@ class VirtuosoMainWindow(QMainWindow):
         self.act_resume_task.setEnabled(False)
         self.act_resume_task.triggered.connect(lambda: self._run_lifecycle_action("resume"))
 
+        # Remote delivery and PR creation for a published task (#88 P2-1).
+        self.act_remote_delivery = QAction("🌐 Remote Teslim ve PR…", self)
+        self.act_remote_delivery.setEnabled(False)
+        self.act_remote_delivery.setToolTip("Yalnızca yayınlanmış (published) görev için.")
+        self.act_remote_delivery.triggered.connect(self._open_remote_delivery)
+        self._remote_publish: Optional[Tuple[str, str, str]] = None
+        self._remote_dialog: Optional[RemoteDeliveryDialog] = None
+
         self.task_more_menu.aboutToShow.connect(self._sync_lifecycle_actions)
         self.task_more_menu.addSection("Görev")
         for act in (self.act_cancel_task, self.act_retry_task, self.act_resume_task):
             self.task_more_menu.addAction(act)
+        self.task_more_menu.addAction(self.act_remote_delivery)
         self.task_more_menu.addSection("Geçiş")
         for act in (self.btn_nav_execution, self.btn_nav_dag, self.btn_nav_session,
                     self.btn_nav_worktree, self.btn_nav_pr, self.act_show_logs):
@@ -2296,6 +2306,7 @@ class VirtuosoMainWindow(QMainWindow):
         delegations = result[6] if len(result) > 6 else (None, None)
         self._apply_delegations(detail, delegations)
         publish_na = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+        self._apply_remote_delivery_action(detail, str(project), str(task_id))
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
             "Read-only task: nothing to publish"
@@ -2641,6 +2652,90 @@ class VirtuosoMainWindow(QMainWindow):
         self._lifecycle_status = status_norm.rsplit(".", 1)[-1]
         self._lifecycle_target = (project, task_id) if project and task_id else None
         self._sync_lifecycle_actions()
+
+    def _apply_remote_delivery_action(self, detail: Dict[str, Any], project: str, task_id: str) -> None:
+        """Offer remote delivery only for a task whose latest publish is published."""
+        publish = detail.get("publish") if isinstance(detail.get("publish"), dict) else {}
+        publish_id = str(publish.get("publish_id") or "")
+        if publish_id and publish.get("status") == "published" and project and task_id:
+            self._remote_publish = (project, task_id, publish_id)
+        else:
+            self._remote_publish = None
+        self.act_remote_delivery.setEnabled(self._remote_publish is not None)
+
+    def _current_remote_publish(self) -> Optional[Tuple[str, str, str]]:
+        target = self._remote_publish
+        if target is None or target[:2] != (self.selected_project, self.selected_task_id):
+            return None
+        return target
+
+    def _open_remote_delivery(self) -> None:
+        target = self._current_remote_publish()
+        if target is None:
+            return
+        project, _, publish_id = target
+        worker = AsyncWorker(lambda: self.client.get_remote_delivery_state(project, publish_id))
+        worker.signals.result.connect(lambda view: self._on_remote_state_for_dialog(target, view))
+        worker.signals.error.connect(lambda msg, trace: self._on_remote_step_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_remote_state_for_dialog(self, target: Tuple[str, str, str], view: Any) -> None:
+        if getattr(self, "_is_closing", False) or self._current_remote_publish() != target:
+            return
+        project, task_id, publish_id = target
+        dialog = RemoteDeliveryDialog(project, task_id, publish_id, view if isinstance(view, dict) else {}, self)
+        dialog.step_requested.connect(lambda step, subject: self._run_remote_step(target, step, subject))
+        self._remote_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._remote_dialog = None
+            self.refresh_all()
+
+    def _run_remote_step(self, target: Tuple[str, str, str], step: str, subject_id: str) -> None:
+        dialog = self._remote_dialog
+        # The task may have been deselected while the dialog was open.
+        if dialog is None or self._current_remote_publish() != target:
+            return
+        project, _, publish_id = target
+        dialog.set_busy(True)
+
+        def run():
+            result = self.client.run_remote_step(project, step, subject_id)
+            return result, self.client.get_remote_delivery_state(project, publish_id)
+
+        worker = AsyncWorker(run)
+        worker.signals.result.connect(lambda res: self._on_remote_step_done(step, res))
+        worker.signals.error.connect(lambda msg, trace: self._on_remote_step_failed(msg, target))
+        self.thread_pool.start(worker)
+
+    def _on_remote_step_done(self, step: str, result: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        outcome, view = result if isinstance(result, tuple) and len(result) == 2 else ({}, {})
+        status = str((outcome or {}).get("status") or "?")
+        self.status_bar.showMessage(f"Remote adım {step}: {status}", 8000)
+        if self._remote_dialog is not None:
+            self._remote_dialog.set_busy(False)
+            self._remote_dialog.set_state(view if isinstance(view, dict) else {})
+
+    def _on_remote_step_failed(self, message: Any, target: Optional[Tuple[str, str, str]] = None) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        dialog = self._remote_dialog
+        if dialog is not None:
+            dialog.set_busy(False)
+        QMessageBox.critical(
+            self, "Remote Teslim Adımı Başarısız",
+            f"İşlem başarısız:\n{redact_task_text(str(message))}",
+        )
+        if dialog is not None and target is not None:
+            project, _, publish_id = target
+            worker = AsyncWorker(lambda: self.client.get_remote_delivery_state(project, publish_id))
+            worker.signals.result.connect(
+                lambda view: self._remote_dialog.set_state(view) if self._remote_dialog is dialog else None
+            )
+            self.thread_pool.start(worker)
 
     def _current_lifecycle_target(self) -> Optional[Tuple[str, str]]:
         """The loaded task, only while it is still the selected task."""
