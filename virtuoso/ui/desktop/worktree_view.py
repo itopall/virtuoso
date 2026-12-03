@@ -22,6 +22,7 @@ class WorktreePanel(QWidget):
     task_selected = Signal(str)
     refresh_requested = Signal()
     sync_target_requested = Signal()
+    cleanup_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -33,6 +34,7 @@ class WorktreePanel(QWidget):
         self.is_connected: bool = True
         self.sync_project: Optional[str] = None
         self._sync_busy: bool = False
+        self._cleanup_busy: bool = False
 
         self._init_ui()
         self._apply_sync_target_state()
@@ -82,6 +84,14 @@ class WorktreePanel(QWidget):
         )
         self.btn_sync_target.clicked.connect(self._on_sync_target_clicked)
         top_bar.addWidget(self.btn_sync_target)
+
+        self.btn_cleanup = QPushButton("Temizlik…", self)
+        self.btn_cleanup.setMaximumHeight(26)
+        self.btn_cleanup.setStyleSheet(
+            "QPushButton:disabled { color: #64748b; border-color: #1f2937; }"
+        )
+        self.btn_cleanup.clicked.connect(self._on_cleanup_clicked)
+        top_bar.addWidget(self.btn_cleanup)
 
         self.btn_refresh = QPushButton("Yenile", self)
         self.btn_refresh.setMaximumHeight(26)
@@ -199,6 +209,33 @@ class WorktreePanel(QWidget):
             )
         self.btn_sync_target.setEnabled(enabled)
         self.btn_sync_target.setToolTip(tip)
+        self._apply_cleanup_state()
+
+    def set_cleanup_busy(self, busy: bool) -> None:
+        self._cleanup_busy = bool(busy)
+        self._apply_cleanup_state()
+
+    def _apply_cleanup_state(self) -> None:
+        # Built after the sync button; the first sync-state pass runs before it exists.
+        if not hasattr(self, "btn_cleanup"):
+            return
+        if self._cleanup_busy:
+            enabled, tip = False, "Temizlik verisi alınıyor..."
+        elif not self.is_connected:
+            enabled, tip = False, "Daemon bağlantısı yok."
+        elif not self.sync_project:
+            enabled, tip = False, "Önce bir proje seçin."
+        else:
+            enabled, tip = True, (
+                f"{self.sync_project}: temizlik adaylarını ve planlarını gösterir. "
+                "Silme ayrı onayla yapılır."
+            )
+        self.btn_cleanup.setEnabled(enabled)
+        self.btn_cleanup.setToolTip(tip)
+
+    def _on_cleanup_clicked(self) -> None:
+        if self.is_connected and self.sync_project and not self._cleanup_busy:
+            self.cleanup_requested.emit()
 
     def _on_sync_target_clicked(self) -> None:
         if self.is_connected and self.sync_project and not self._sync_busy:
