@@ -33,7 +33,7 @@ from virtuoso.core.task_redaction import (
 from virtuoso.core.plan_service import InvalidPlanTransition
 from virtuoso.core.plan_publish import InvalidPlanPublishTransition
 from virtuoso.core.artifacts import ArtifactTransitionError
-from virtuoso.core.delegation import DelegationTransitionError
+from virtuoso.core.delegation import DelegationLimits, DelegationTransitionError
 from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
@@ -3539,6 +3539,40 @@ def _delegation_names(values) -> list:
     return [str(item)[:128] for item in list(values or [])[:DELEGATION_LIST_LIMIT]]
 
 
+# Editable proposal text keeps the daemon's own delegation limits, so nothing is cut
+# that the operator could send back.
+_DELEGATION_LIMITS = DelegationLimits()
+DELEGATION_EDITABLE_TEXT_LIMITS = (
+    ("title", _DELEGATION_LIMITS.max_title_chars),
+    ("description", _DELEGATION_LIMITS.max_description_chars),
+    ("reason", _DELEGATION_LIMITS.max_reason_chars),
+)
+DELEGATION_EDITABLE_LISTS = (
+    "required_capabilities", "preferred_capabilities", "preferred_roles", "expected_artifact_types",
+)
+
+
+def _delegation_editable_view(item) -> dict:
+    """Fields the Web "Modify & Approve" form edits, redacted and bounded (#88).
+
+    ``altered_fields`` names the text fields whose shown value differs from the
+    stored proposal (redaction or the limit changed it); sending such a field
+    back replaces the original with what the operator sees.
+    """
+    view: dict = {}
+    altered = []
+    for name, limit in DELEGATION_EDITABLE_TEXT_LIMITS:
+        raw = str(item.get(name) or "")
+        shown = (redact_task_text(raw) or "")[:limit]
+        if shown != raw:
+            altered.append(name)
+        view[name] = shown
+    for name in DELEGATION_EDITABLE_LISTS:
+        view[name] = _delegation_names(item.get(name))
+    view["altered_fields"] = altered
+    return view
+
+
 def _delegation_summary_view(details, *, can_decide: bool, can_continue: bool) -> dict:
     """Selected, bounded fields of ``get_delegations``; raw task state stays out."""
     continuations = details.get("continuations") or []
@@ -3587,6 +3621,9 @@ def _delegation_summary_view(details, *, can_decide: bool, can_continue: bool) -
                 1 for entry in continuations if entry.get("delegation_id") == item.get("delegation_id")
             ),
         })
+        # Only an operator who may decide sees the full proposal text to modify it.
+        if can_decide and item.get("derived_status") == "proposed":
+            items[-1]["editable"] = _delegation_editable_view(item)
     return {
         "delegations": items,
         "issue_count": len(details.get("issues") or []),

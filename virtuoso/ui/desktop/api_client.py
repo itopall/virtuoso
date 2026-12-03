@@ -540,18 +540,25 @@ class DesktopApiClient:
         reason: str = "",
         *,
         allow_parent_agent: bool = False,
+        modified: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Approve or reject a delegation proposal (#88 P1-2).
+        """Approve, modify-and-approve or reject a delegation proposal (#88).
 
         ``allow_parent_agent`` is sent only when the operator ticked it; the
-        project policy may still exclude the parent agent.
+        project policy may still exclude the parent agent. ``modified`` holds
+        the proposal fields the operator changed; it is sent as the Web form's
+        ``modified_output`` JSON and the daemon validates every field.
         """
-        if decision not in {"approved", "rejected"}:
-            raise ValueError("Delegasyon kararı approved veya rejected olmalı.")
+        if decision not in {"approved", "rejected", "modified"}:
+            raise ValueError("Delegasyon kararı approved, modified veya rejected olmalı.")
         if decision == "rejected" and not reason.strip():
             raise ValueError("Delegasyon reddi için gerekçe zorunludur.")
+        if decision == "modified" and not modified:
+            raise ValueError("Değiştirerek onay için en az bir alan değişmeli.")
         data = {"reason": reason.strip()}
-        if decision == "approved" and allow_parent_agent:
+        if decision == "modified":
+            data["modified_output"] = json.dumps(modified, ensure_ascii=False, sort_keys=True)
+        if decision != "rejected" and allow_parent_agent:
             data["allow_parent_agent"] = "true"
         return self.request(
             "POST",

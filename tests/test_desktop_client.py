@@ -274,10 +274,25 @@ class TestDesktopApiClient(unittest.TestCase):
         mock_request.assert_called_with(
             "POST", "/tasks/proj1/task-1/delegations/del-1/rejected", data={"reason": "kapsam dışı"}
         )
+        # Modify-and-approve sends the Web form's fields: modified_output JSON, reason, flag.
+        client.decide_delegation(
+            "proj1", "task-1", "del-1", "modified", " daralt ",
+            allow_parent_agent=True, modified={"title": "Yeni başlık", "preferred_roles": []},
+        )
+        mock_request.assert_called_with(
+            "POST", "/tasks/proj1/task-1/delegations/del-1/modified",
+            data={
+                "reason": "daralt",
+                "modified_output": '{"preferred_roles": [], "title": "Yeni başlık"}',
+                "allow_parent_agent": "true",
+            },
+        )
         mock_request.reset_mock()
         for decision, reason in (("rejected", "  "), ("modified", "x"), ("continuations", "x")):
             with self.assertRaises(ValueError):
                 client.decide_delegation("proj1", "task-1", "del-1", decision, reason)
+        with self.assertRaises(ValueError):
+            client.decide_delegation("proj1", "task-1", "del-1", "modified", "x", modified={})
         mock_request.assert_not_called()
 
         # goal list and plan summary (#88 P1-3)
