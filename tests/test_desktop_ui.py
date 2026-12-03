@@ -43,6 +43,7 @@ from virtuoso.ui.desktop.main_window import (
     delegation_lines,
     continuation_choices,
     pending_delegation_choices,
+    delegation_editable_fields,
     specialists_with_undecided_artifacts,
     read_only_report_display,
 )
@@ -468,6 +469,75 @@ class TestDesktopUI(unittest.TestCase):
         finally:
             dispose_widget(dialog)
 
+    _EDITABLE = {
+        "title": "Araştırma", "description": "Kısıtları incele", "reason": "Belirsizlik",
+        "required_capabilities": ["research.perform"], "preferred_capabilities": [],
+        "preferred_roles": ["researcher"], "expected_artifact_types": ["research_summary"],
+        "altered_fields": ["description"],
+    }
+
+    def test_delegation_editable_fields_need_permission_and_proposed_status(self):
+        delegations = [
+            dict(self._DELEGATION_SUMMARY["delegations"][0], editable=self._EDITABLE),
+            dict(self._DELEGATION_SUMMARY["delegations"][1], editable=self._EDITABLE),
+            {"delegation_id": "d4", "derived_status": "proposed", "editable": "x"},
+            "bozuk",
+        ]
+        summary = {"delegations": delegations, "can_decide": True}
+        self.assertEqual(delegation_editable_fields(summary), {"d1": self._EDITABLE})
+        self.assertEqual(delegation_editable_fields(dict(summary, can_decide=False)), {})
+        self.assertEqual(delegation_editable_fields(None), {})
+
+    @patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning")
+    def test_delegation_dialog_modify_sends_only_changed_fields(self, mock_warning):
+        dialog = DelegationDecisionDialog(
+            [("d1", "Araştırma"), ("d3", "Sözleşme")], editable={"d1": self._EDITABLE, "d9": "x"}
+        )
+        try:
+            # The edit panel shows only for modify, prefilled with the daemon's view.
+            self.assertTrue(dialog.modify_radio.isEnabled())
+            self.assertTrue(dialog.edit_panel.isHidden())
+            dialog.modify_radio.setChecked(True)
+            self.assertFalse(dialog.edit_panel.isHidden())
+            self.assertEqual(dialog.decision(), "modified")
+            self.assertEqual(dialog.edit_title.text(), "Araştırma")
+            self.assertEqual(dialog.edit_fields["preferred_roles"].text(), "researcher")
+            self.assertIn("Açıklama", dialog.altered_label.text())
+            self.assertEqual(dialog.altered_label.textFormat(), Qt.PlainText)
+
+            # Nothing changed: refused, the operator should approve as is.
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.edit_title.setText("  ")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            dialog.edit_reason.setPlainText("r" * 2001)
+            dialog.edit_title.setText("Dar kapsam")
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), 0)
+            self.assertEqual(mock_warning.call_count, 3)
+
+            dialog.edit_reason.setPlainText(" Belirsizlik ")
+            dialog.edit_fields["preferred_roles"].setText("researcher, architect ,")
+            dialog.allow_parent_check.setChecked(True)
+            self.assertEqual(
+                dialog.modified_fields(),
+                {"title": "Dar kapsam", "preferred_roles": ["researcher", "architect"]},
+            )
+            self.assertTrue(dialog.allow_parent_agent())
+            dialog._validate_and_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+
+            # A proposal without daemon fields cannot be modified; the choice falls back.
+            dialog.proposal_combo.setCurrentIndex(1)
+            self.assertFalse(dialog.modify_radio.isEnabled())
+            self.assertEqual(dialog.decision(), "approved")
+            self.assertTrue(dialog.edit_panel.isHidden())
+            self.assertEqual(dialog.edit_title.text(), "")
+            self.assertTrue(dialog.altered_label.isHidden())
+        finally:
+            dispose_widget(dialog)
+
     @patch("virtuoso.ui.desktop.main_window.QMessageBox.critical")
     @patch("virtuoso.ui.desktop.main_window.DelegationDecisionDialog")
     def test_drawer_delegation_decision_flow(self, mock_dialog, mock_critical):
@@ -503,12 +573,24 @@ class TestDesktopUI(unittest.TestCase):
             self.mock_client.get_task.reset_mock()
             window.btn_delegation_decide.click()
             self._drain_workers(window)
-            mock_dialog.assert_called_with([("d1", "<b>Araştırma</b> · öneren: codex")], window)
+            mock_dialog.assert_called_with([("d1", "<b>Araştırma</b> · öneren: codex")], window, editable={})
             self.mock_client.decide_delegation.assert_called_once_with(
                 "inventory-proj", "task_p", "d1", "approved", "uygun", allow_parent_agent=False
             )
             self.mock_client.get_task.assert_called_once_with("inventory-proj", "task_p")
             self.assertIn("uzman görev oluşturuldu", window.status_bar.currentMessage())
+
+            # Modify-and-approve passes only the changed fields on to the client.
+            self.mock_client.decide_delegation.reset_mock()
+            dialog.decision.return_value = "modified"
+            dialog.modified_fields.return_value = {"title": "Dar kapsam"}
+            window.btn_delegation_decide.click()
+            self._drain_workers(window)
+            self.mock_client.decide_delegation.assert_called_once_with(
+                "inventory-proj", "task_p", "d1", "modified", "uygun",
+                allow_parent_agent=False, modified={"title": "Dar kapsam"},
+            )
+            self.assertIn("değiştirilerek onaylandı", window.status_bar.currentMessage())
 
             secret = "ghp_" + "F" * 36
             self.mock_client.decide_delegation.side_effect = ApiError(409, f"delegation_already_decided {secret}")

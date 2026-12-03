@@ -148,6 +148,11 @@ class ControlledDelegationTests(unittest.TestCase):
         item=summary["delegations"][0]
         self.assertEqual((item["delegation_id"],item["derived_status"]),(p["delegation_id"],"proposed"))
         self.assertIsNone(item["decision"]);self.assertIsNone(item["specialist_task"]);self.assertEqual(item["artifacts"],[])
+        # A deciding operator gets the proposal's editable fields for modify-and-approve (#88).
+        editable=item["editable"]
+        self.assertEqual((editable["title"],editable["description"],editable["reason"]),(p["title"],p["description"],p["reason"]))
+        self.assertEqual(editable["required_capabilities"],p["required_capabilities"]);self.assertEqual(editable["preferred_roles"],p["preferred_roles"])
+        self.assertEqual(editable["altered_fields"],[])
         _,link=self._approve(parent,p);self._run_specialist(link)
         item=view("demo",parent.task_id)["delegations"][0]
         self.assertEqual(item["decision"]["decision"],"approved")
@@ -158,6 +163,22 @@ class ControlledDelegationTests(unittest.TestCase):
         encoded=json.dumps(item)
         for raw in ("execution_contexts","human_reviews","execution_runs","routing_decisions","description","source_fingerprint"):
             self.assertNotIn(raw,encoded)
+
+    def test_delegation_json_editable_fields_are_redacted_bounded_and_gated(self):
+        from virtuoso.gateways.web import _delegation_summary_view
+        secret="ghp_"+"A"*36
+        proposal={"delegation_id":"d1","derived_status":"proposed","title":"T"*400,"description":f"use {secret} here","reason":"ok",
+                  "required_capabilities":["research.perform"],"preferred_capabilities":[],"preferred_roles":["researcher"],"expected_artifact_types":["research_summary"]}
+        decided=dict(proposal,delegation_id="d2",derived_status="awaiting_artifact")
+        view=_delegation_summary_view({"delegations":[proposal,decided]},can_decide=True,can_continue=False)
+        editable=view["delegations"][0]["editable"]
+        self.assertEqual(len(editable["title"]),300);self.assertNotIn(secret,json.dumps(view))
+        self.assertEqual(editable["altered_fields"],["title","description"]);self.assertEqual(editable["reason"],"ok")
+        self.assertEqual(editable["preferred_capabilities"],[]);self.assertEqual(editable["expected_artifact_types"],["research_summary"])
+        # Decided proposals and operators without the decide right get no editable text.
+        self.assertNotIn("editable",view["delegations"][1])
+        hidden=_delegation_summary_view({"delegations":[proposal]},can_decide=False,can_continue=False)
+        self.assertNotIn("editable",hidden["delegations"][0]);self.assertNotIn("description",json.dumps(hidden))
 
     def test_delegation_json_maps_refusals_to_http_status(self):
         from unittest.mock import MagicMock,patch
