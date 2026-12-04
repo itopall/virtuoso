@@ -2746,10 +2746,15 @@ class VirtuosoMainWindow(QMainWindow):
             return
         project, task_id = target
         dialog = AdvisoryReviewDialog(task_id, view if isinstance(view, dict) else {}, self)
+        dialog.preview_requested.connect(
+            lambda reviewer: self._run_reviewer_preview(dialog, project, task_id, reviewer)
+        )
+        self._advisory_dialog = dialog
         try:
             accepted = dialog.exec() == QDialog.Accepted
             reviewer, excluded = dialog.selected_reviewer(), dialog.excluded_reviewers()
         finally:
+            self._advisory_dialog = None
             dialog.deleteLater()
         if not accepted:
             return
@@ -2760,6 +2765,31 @@ class VirtuosoMainWindow(QMainWindow):
         worker.signals.result.connect(self._on_advisory_done)
         worker.signals.error.connect(lambda msg, trace: self._on_advisory_failed(msg))
         self.thread_pool.start(worker)
+
+    def _run_reviewer_preview(
+        self, dialog: AdvisoryReviewDialog, project: str, task_id: str, reviewer: str
+    ) -> None:
+        """Read-only reviewer routing preview; answers only the dialog still open."""
+        worker = AsyncWorker(
+            lambda: self.client.preview_reviewer_routing(project, task_id, reviewer)
+        )
+        worker.signals.result.connect(
+            lambda res: self._on_reviewer_preview(dialog, res, None)
+        )
+        worker.signals.error.connect(
+            lambda msg, trace: self._on_reviewer_preview(dialog, None, msg)
+        )
+        self.thread_pool.start(worker)
+
+    def _on_reviewer_preview(
+        self, dialog: AdvisoryReviewDialog, result: Any, error: Optional[str]
+    ) -> None:
+        if getattr(self, "_is_closing", False) or getattr(self, "_advisory_dialog", None) is not dialog:
+            return
+        if error is not None:
+            dialog.set_preview_error(error)
+        else:
+            dialog.set_preview(result)
 
     def _on_advisory_done(self, result: Any) -> None:
         if getattr(self, "_is_closing", False):
