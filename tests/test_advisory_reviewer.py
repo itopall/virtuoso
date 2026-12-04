@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fakes import FakeAdapter
+from fastapi import HTTPException
 from virtuoso.agents.base import AgentCapability
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
@@ -853,6 +854,56 @@ class AdvisoryReviewerTests(unittest.TestCase):
         )
         telegram = _format_task(detail)
         self.assertIn("AI review: generated · needs_changes", telegram)
+
+    def test_advisory_json_gate_run_and_redacted_evidence(self):
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.projects,
+            agent_config=self.root / "unused-agents.json",
+            plugin_root=self.root / "plugins",
+        )
+        app = create_app(settings=settings, service=self.service)
+        state = self.endpoint(app, "/tasks/{project}/{task_id}/advisory-reviews.json")
+        run = self.endpoint(app, "/tasks/{project}/{task_id}/advisory-reviews", "POST")
+
+        submission, _ = self.execute()
+        view = state("demo", submission.task_id)
+        self.assertFalse(view["can_run"])
+        self.assertEqual(view["blocked_reason"], "snapshot_required")
+        self.assertEqual(view["suggestions"], [])
+
+        submission, _ = self.snapshotted()
+        view = state("demo", submission.task_id)
+        self.assertTrue(view["can_run"])
+        self.assertIsNone(view["blocked_reason"])
+        self.assertEqual(view["reviewers"], list(self.reviewers.keys()))
+
+        secret = "ghp_" + "A" * 36
+        self.cross.outputs.append(
+            reviewer_output(
+                "needs_changes",
+                findings=(finding(message=f"leaked {secret}"),),
+                summary=f"Token {secret} in config",
+            )
+        )
+        result = run(
+            "demo", submission.task_id,
+            reviewer_name="claude-reviewer", excluded_reviewers="",
+        )
+        view = state("demo", submission.task_id)
+        self.assertEqual(view["suggestion_count"], 1)
+        item = view["suggestions"][-1]
+        self.assertEqual(item["suggestion_id"], result["suggestion_id"])
+        self.assertEqual(item["reviewer"], result["reviewer"])
+        self.assertEqual(item["verdict"], "needs_changes")
+        self.assertTrue(item["fresh"])
+        self.assertEqual(item["finding_count"], 1)
+        self.assertEqual(item["findings"][0]["line_start"], 1)
+        self.assertNotIn(secret, json.dumps(view))
+
+        with self.assertRaises(HTTPException) as missing:
+            state("demo", "task_missing")
+        self.assertEqual(missing.exception.status_code, 404)
 
     def test_orphan_decision_and_missing_review_link_are_visible_issues(self):
         submission = self.service.submit_task("queued", project_name="demo", agent="codex")
