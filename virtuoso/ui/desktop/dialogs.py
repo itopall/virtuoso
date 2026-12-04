@@ -1702,6 +1702,10 @@ class CreateTaskDialog(QDialog):
             idx = self.project_combo.findData(self.default_project)
             if idx >= 0:
                 self.project_combo.setCurrentIndex(idx)
+        self.project_combo.setToolTip(
+            "Listeden bir proje seçin ya da yeni projenin adını yazın "
+            "(küçük harf, rakam ve tire). Boş bırakılırsa ad görev açıklamasından türetilir."
+        )
 
         form.addRow("Proje:", self.project_combo)
 
@@ -1925,6 +1929,11 @@ class CreateTaskDialog(QDialog):
             preferred_capabilities=pref_caps,
             excluded_agents=excluded,
         )
+        if proj and proj not in self.projects:
+            # A typed name that is not a listed project asks the daemon to
+            # create a project under that name (#179); it validates the name.
+            submission["project"] = None
+            submission["new_project"] = proj
         if self.attachment_path:
             submission["attachment_path"] = self.attachment_path
         try:

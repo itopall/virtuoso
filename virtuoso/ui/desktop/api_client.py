@@ -865,17 +865,23 @@ class DesktopApiClient:
         preferred_capabilities: str = "",
         excluded_agents: str = "",
         attachment_path: Optional[str] = None,
+        new_project: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Submit a new task to Virtuoso orchestration.
 
         ``attachment_path`` adds one file or image as the Web form's ``file``
         field (multipart); the daemon applies its own size limit.
+        ``new_project`` names a project the daemon creates for this task
+        (#179); it is sent instead of ``project``, and the daemon validates
+        the name and refuses one that already exists.
         """
         data: Dict[str, Any] = {
             "description": description.strip(),
             "agent": agent.strip() or "auto",
         }
-        if project and project.strip():
+        if new_project and new_project.strip():
+            data["new_project"] = new_project.strip()
+        elif project and project.strip():
             data["selected_project"] = project.strip()
         if required_capabilities:
             data["required_capabilities"] = required_capabilities.strip()
