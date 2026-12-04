@@ -554,17 +554,24 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = connection
 
 
+HEALTH_PATH = "/health"
+
+
 def _probe(env_values: Mapping[str, str]) -> int:
-    """HTTP status of GET / on the configured control API."""
+    """HTTP status of the control API's light health route.
+
+    Not the dashboard page ``/``: it reads every project and can outlast the
+    per-request timeout on a cold start while the service is healthy (#185).
+    """
     if web_bind(env_values) == "unix":
         connection = _UnixHTTPConnection(env_values["VIRTUOSO_WEB_SOCKET"], timeout=3)
         try:
-            connection.request("GET", "/")
+            connection.request("GET", HEALTH_PATH)
             return connection.getresponse().status
         finally:
             connection.close()
     port = env_values.get("VIRTUOSO_WEB_PORT", str(DEFAULT_PORT))
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as response:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=3) as response:
         return response.status
 
 
