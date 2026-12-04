@@ -24,7 +24,7 @@ QFrame#SidebarFrame {
 
 QPushButton.NavBtn {
     text-align: left;
-    padding: 10px 10px;
+    padding: 10px 8px;
     border: none;
     border-radius: 6px;
     background-color: transparent;
@@ -43,6 +43,7 @@ QPushButton.NavBtn:checked, QPushButton.NavBtn[active="true"] {
     color: #38bdf8;
     font-weight: 600;
     border-left: 3px solid #38bdf8;
+    padding-left: 5px;
 }
 
 /* Top Header Bar */

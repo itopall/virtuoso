@@ -1248,10 +1248,10 @@ class ReviewsView(QWidget):
         self.studio_panel = ReviewStudioPanel(self)
         self.studio_panel.revalidate_requested.connect(self.revalidate_requested.emit)
         self.studio_panel.snapshot_requested.connect(self.snapshot_requested.emit)
-        self.sub_tabs.addTab(self.studio_panel, "📝 Kod İnceleme & Diff")
+        self.sub_tabs.addTab(self.studio_panel, "📝 Kod İnceleme && Diff")
 
         # Tab 1: PR & Advisory Reviews
-        self.sub_tabs.addTab(self.pr_panel, "🔀 PR & Danışman İncelemeleri")
+        self.sub_tabs.addTab(self.pr_panel, "🔀 PR && Danışman İncelemeleri")
 
         layout.addWidget(self.sub_tabs, 1)
 

@@ -560,29 +560,43 @@ class DagPanel(QWidget):
 
     def _render_empty_state_view(self) -> None:
         """Render rich explanatory empty state when no nodes or tasks are present."""
+        no_project = self.graph_data.get("project") is None and bool(self.graph_data.get("empty"))
+        if no_project:
+            title = "⚡ Proje Seçilmedi"
+            subtitle = (
+                "İş akışı grafiği proje bazında gösterilir.\n"
+                "Grafiği görmek için üstteki 'Proje' menüsünden bir proje seçin."
+            )
+        else:
+            title = "⚡ Bağımlılık Grafiği Boş (Henüz Görev Tanımlanmadı)"
+            subtitle = (
+                "Bu projede henüz bir görev veya iş akışı grafiği bulunmuyor.\n"
+                "Kanvasta iş akışı oluşturmak için üst menüden '＋ Yeni Görev' butonunu kullanabilirsiniz."
+            )
+
         card = QGraphicsRectItem(0, 0, 560, 240)
         card.setPos(40, 40)
         card.setBrush(QBrush(QColor("#111827")))
         card.setPen(QPen(QColor("#1f2937"), 1.5))
         self.scene.addItem(card)
 
+        text_items = []
+
         # Title
-        title_item = QGraphicsSimpleTextItem("⚡ Bağımlılık Grafiği Boş (Henüz Görev Tanımlanmadı)", card)
+        title_item = QGraphicsSimpleTextItem(title, card)
         title_font = QFont("SansSerif", 12, QFont.Bold)
         title_item.setFont(title_font)
         title_item.setBrush(QBrush(QColor("#38bdf8")))
         title_item.setPos(20, 20)
+        text_items.append(title_item)
 
         # Subtitle
-        sub_item = QGraphicsSimpleTextItem(
-            "Bu projede henüz bir görev veya iş akışı grafiği bulunmuyor.\n"
-            "Kanvasta iş akışı oluşturmak için üst menüden '＋ Yeni Görev' butonunu kullanabilirsiniz.",
-            card,
-        )
+        sub_item = QGraphicsSimpleTextItem(subtitle, card)
         sub_font = QFont("SansSerif", 9)
         sub_item.setFont(sub_font)
         sub_item.setBrush(QBrush(QColor("#94a3b8")))
         sub_item.setPos(20, 55)
+        text_items.append(sub_item)
 
         # Feature bullet points
         bullets = [
@@ -598,10 +612,21 @@ class DagPanel(QWidget):
             b_item.setFont(b_font)
             b_item.setBrush(QBrush(QColor("#cbd5e1")))
             b_item.setPos(20, y_off)
+            text_items.append(b_item)
             y_off += 26
 
-        self.scene.setSceneRect(0, 0, 640, 320)
-        self.view.setSceneRect(0, 0, 640, 320)
+        # Size the card from the rendered text so no line escapes its border
+        # (font metrics differ per platform/DPI; a fixed 560px card overflowed on X11).
+        content_w = max(item.pos().x() + item.boundingRect().width() for item in text_items)
+        content_h = max(item.pos().y() + item.boundingRect().height() for item in text_items)
+        card_w = max(560.0, content_w + 20)
+        card_h = max(240.0, content_h + 20)
+        card.setRect(0, 0, card_w, card_h)
+
+        scene_w = card_w + 80
+        scene_h = card_h + 80
+        self.scene.setSceneRect(0, 0, scene_w, scene_h)
+        self.view.setSceneRect(0, 0, scene_w, scene_h)
 
     def auto_layout(self) -> None:
         """Deterministically recalculate layered positions for all nodes and refresh edges."""
