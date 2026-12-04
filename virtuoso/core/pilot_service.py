@@ -1,11 +1,12 @@
 """Human-controlled pilot maintenance and readiness application boundary."""
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from virtuoso.storage.pilot_store import PilotStateStore
 
-from .authorization import Capability, PrincipalType
+from .authorization import AuthorizationDenied, Capability, PrincipalType
 from .pilot import (
     MaintenanceState,
     PilotCheckStatus,
@@ -46,9 +47,11 @@ class PilotOperationsService:
         return self.store.maintenance()
 
     def set_maintenance(self, enabled: bool, reason: str, *, principal) -> MaintenanceState:
-        self.authorization.require(principal, Capability.OPERATIONS_MAINTENANCE)
+        decision = self.authorization.require(principal, Capability.OPERATIONS_MAINTENANCE)
         if principal.principal_type != PrincipalType.OPERATOR:
-            raise PermissionError("maintenance_requires_human_operator")
+            raise AuthorizationDenied(
+                replace(decision, allowed=False, reason="maintenance_requires_human_operator")
+            )
         event_id = f"event_{uuid.uuid4().hex}"
         record = MaintenanceState(
             1, bool(enabled), utc_now(), principal.principal_id, reason, event_id
