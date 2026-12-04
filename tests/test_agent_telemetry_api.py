@@ -1,17 +1,21 @@
 """Agent telemetry and CLI probe live behind the daemon API, redacted (#91)."""
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import test_reviews_snapshot as _review_fixture
 from test_web_live_task_view import SECRETS
+from virtuoso.agents.environment import AgentEnvironmentPolicy
 from virtuoso.configuration import Settings
 from virtuoso.core.agent_telemetry import (
     QUOTA_SHORT_MAX_CHARS,
     TaskTelemetryInput,
     aggregate_agent_telemetry,
+    apply_run_home_login,
     probe_agent_cli,
 )
 from virtuoso.core.authorization import (
@@ -84,6 +88,66 @@ class AggregateTelemetryTests(unittest.TestCase):
         ])
         _assert_no_secret(self, payload)
         self.assertEqual(payload["quota_events"], [])
+
+
+class RunHomeLoginProbeTests(unittest.TestCase):
+    """#172: the host CLI may read a keyring login a run home never gets."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.home = self.base / "home"
+        (self.home / ".codex").mkdir(parents=True)
+        (self.home / ".codex" / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+        self.host_logged_in = {
+            "available": True, "logged_in": True, "auth_desc": "Logged in using ChatGPT",
+            "auth_status": "Logged in using ChatGPT", "status_badge": "CLI HAZIR (Oturum Açık)",
+        }
+
+    def policy(self, **changes):
+        values: dict = dict(path="/usr/bin", home=str(self.home),
+                      run_homes_root=str(self.base / "agent-homes"))
+        values.update(changes)
+        return AgentEnvironmentPolicy(**values)
+
+    def test_keyring_only_login_is_not_a_login_for_run_homes(self):
+        result = apply_run_home_login(self.host_logged_in, "codex", self.policy())
+        self.assertFalse(result["logged_in"])
+        self.assertFalse(result["run_home_login"])
+        self.assertIn("keyring", result["auth_desc"])
+        self.assertEqual(result["status_badge"], "OTURUM GEREKİYOR (Ajan)")
+        self.assertTrue(self.host_logged_in["logged_in"], "the input was changed")
+
+    def test_a_file_login_keeps_the_host_answer(self):
+        (self.home / ".codex" / "auth.json").write_text("{}")
+        result = apply_run_home_login(self.host_logged_in, "codex", self.policy())
+        self.assertTrue(result["logged_in"])
+        self.assertTrue(result["run_home_login"])
+
+    def test_a_configured_api_key_is_a_login(self):
+        policy = self.policy(credentials=(("codex", ("OPENAI_API_KEY",)),))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": "configured"}):
+            result = apply_run_home_login(self.host_logged_in, "codex", policy)
+        self.assertTrue(result["run_home_login"])
+
+    def test_a_configured_but_unset_credential_is_no_login(self):
+        (self.home / ".codex" / "auth.json").write_text("{}")
+        policy = self.policy(credentials=(("codex", ("OPENAI_API_KEY",)),))
+        with mock.patch.dict("os.environ", {}, clear=True):
+            result = apply_run_home_login(self.host_logged_in, "codex", policy)
+        self.assertFalse(result["logged_in"])
+
+    def test_unchanged_without_run_homes_or_for_other_agents(self):
+        for agent, policy in (
+            ("codex", self.policy(run_homes_root=None)),
+            ("codex", None),
+            ("antigravity", self.policy()),
+        ):
+            self.assertEqual(apply_run_home_login(self.host_logged_in, agent, policy),
+                             self.host_logged_in)
+        missing = {"available": False, "logged_in": False}
+        self.assertEqual(apply_run_home_login(missing, "codex", self.policy()), missing)
 
 
 class ProbeAgentCliTests(unittest.TestCase):
@@ -172,6 +236,17 @@ class AgentTelemetryApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"agent": "codex", **fake})
         probe.assert_called_once_with("codex")
+
+    def test_probe_endpoint_applies_the_run_home_login_check(self):
+        fake = {"available": True, "logged_in": True}
+        checked = {"available": True, "logged_in": False, "run_home_login": False}
+        with mock.patch("virtuoso.core.agent_telemetry.probe_agent_cli", return_value=fake), \
+                mock.patch("virtuoso.core.agent_telemetry.apply_run_home_login",
+                           return_value=checked) as check:
+            response = self.client().get("/agents/codex/probe")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"agent": "codex", **checked})
+        self.assertEqual(check.call_args.args[:2], (fake, "codex"))
 
     def test_probe_endpoint_rejects_unknown_agent(self):
         with mock.patch("virtuoso.core.agent_telemetry.probe_agent_cli") as probe:

@@ -31,7 +31,9 @@ from virtuoso.agent_box import (
     AgentBoxUnavailable,
     box_environment,
 )
-from virtuoso.agent_home import AgentHomeError, RunHome, home_profile
+from virtuoso.agent_home import (
+    AGENT_CREDENTIALS_MISSING, AgentCredentialsMissing, AgentHomeError, RunHome, home_profile,
+)
 from virtuoso.agent_network import box_launcher
 from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from virtuoso.core.models import BOX_RUNTIME_BWRAP, BoxEvidence, ExecutionResult
@@ -120,6 +122,11 @@ class BoxedProcessRunner(ProcessRunner):
                 run_home_isolated=run_home is not None,
             )
             return result
+        except AgentCredentialsMissing as error:
+            refused = self._refused(actor, str(error))
+            refused.stderr = f"Agent login missing: {error}"
+            refused.error_type = AGENT_CREDENTIALS_MISSING
+            return refused
         except (AgentBoxUnavailable, AgentHomeError) as error:
             return self._refused(
                 actor, str(error), run_home_isolated=run_home is not None

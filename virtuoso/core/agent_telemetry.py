@@ -371,3 +371,61 @@ def probe_agent_cli(
         "last_check": now,
         "data_source": "Yok",
     }
+
+
+# Probe key -> (run home profile, credential kind) of the CLIs whose run
+# needs a login carried into its run home (virtuoso/agent_home.py).
+RUN_HOME_LOGIN_PROFILES = {
+    "claude": ("claude", "claude"),
+    "claude-code": ("claude", "claude"),
+    "codex": ("codex", "codex"),
+    "openai-codex": ("codex", "codex"),
+}
+
+
+def apply_run_home_login(result: Dict[str, Any], agent_key: str, policy: Any) -> Dict[str, Any]:
+    """With run homes on, a host login the run home cannot carry is no login.
+
+    The host CLI may read a login from a keyring (Secret Service) that never
+    reaches a run home or the agent box (#172). So when ``policy`` gives
+    agents run homes, the probe reports logged in only when a run would get
+    a login: a credential file at the persistent home or a configured login
+    variable. Only names and file types are inspected, never values.
+    """
+    from virtuoso.agent_home import home_profile, login_source
+    from virtuoso.agents.environment import AgentEnvironmentError
+
+    key = (agent_key or "").lower().replace("_", "-")
+    entry = RUN_HOME_LOGIN_PROFILES.get(key)
+    if (
+        entry is None
+        or policy is None
+        or not getattr(policy, "run_homes_root", None)
+        or not result.get("available")
+    ):
+        return result
+    profile_name, kind = entry
+    profile = home_profile(profile_name)
+    if profile is None or not profile.login_required:
+        return result
+    try:
+        environment = policy.build_for_agent(kind, include_credentials=True)
+    except AgentEnvironmentError:
+        environment = None
+    found = environment is not None and login_source(profile, environment) is not None
+    updated = dict(result)
+    updated["run_home_login"] = found
+    if not found:
+        description = (
+            "Ajan için oturum yok: run home'a taşınacak kimlik dosyası veya "
+            "yapılandırılmış kimlik değişkeni bulunamadı (keyring'deki oturum ajana taşınmaz)"
+        )
+        updated.update(
+            logged_in=False,
+            auth_desc=description,
+            auth_status=description,
+            status_badge="OTURUM GEREKİYOR (Ajan)",
+            badge_color="#f59e0b",
+        )
+    return updated
+

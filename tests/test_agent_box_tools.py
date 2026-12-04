@@ -12,6 +12,7 @@ from unittest import mock
 from env_guards import require_bwrap, require_slirp
 
 from virtuoso.agent_box import AgentBoxPolicy, BoxAvailability, unboxed
+from virtuoso.agent_home import AGENT_CREDENTIALS_MISSING
 from virtuoso.agents.environment import AgentEnvironmentError, AgentEnvironmentPolicy
 from virtuoso.boxed_runner import AGENT_BOX_UNAVAILABLE, BoxedProcessRunner
 from virtuoso.core.models import Event, ExecutionResult, ValidationStatus, WorkspaceState
@@ -130,6 +131,19 @@ class BoxedRunnerUnitTests(unittest.TestCase):
         runner = BoxedProcessRunner(box_policy, self.layout.environment(), base=base)
         result = runner.run(["make"], actor="x", cwd=self.layout.workspace)
         self.assertEqual(result.error_type, AGENT_BOX_UNAVAILABLE)
+        self.assertEqual(base.calls, [])
+
+    def test_a_model_cli_without_a_login_is_refused_before_the_box(self):
+        # #172: no codex auth.json at the persistent home and no configured
+        # OPENAI_API_KEY (a keyring login cannot reach the box).
+        base = Recording()
+        runner = BoxedProcessRunner(self.layout.box(available=True), self.layout.environment(),
+                                    workspace=None, base=base)
+        with mock.patch.dict(os.environ, DAEMON, clear=True):
+            result = runner.run(["/usr/bin/codex", "exec", "x"], actor="reviewer:x")
+        self.assertEqual(result.error_type, AGENT_CREDENTIALS_MISSING)
+        self.assertIn("Agent login missing", result.stderr)
+        self.assertFalse(result.box_evidence.boxed)
         self.assertEqual(base.calls, [])
 
     @require_bwrap
