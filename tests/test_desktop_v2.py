@@ -12,6 +12,7 @@ from qt_cleanup import dispose_widget  # noqa: E402
 
 env_guards.require_pyside6_module()
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 
 from virtuoso.ui.desktop.api_client import ApiError, DesktopApiClient
@@ -285,6 +286,75 @@ class TestDesktopV2(unittest.TestCase):
         finally:
             dialog.close()
             dialog.deleteLater()
+
+    def test_create_task_dialog_attachment_is_chosen_sent_and_refused(self):
+        import tempfile
+        from pathlib import Path
+
+        self.mock_client.submit_task.return_value = {"project": "p", "task_id": "task_att"}
+        dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"], default_project="p")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                image = Path(tmp) / "<b>ekran.png"
+                image.write_bytes(b"x" * 2048)
+                self.assertEqual(dialog.attachment_label.textFormat(), Qt.PlainText)
+                self.assertFalse(dialog.clear_attachment_btn.isEnabled())
+
+                # Cancelling the file picker keeps no attachment.
+                with patch("virtuoso.ui.desktop.dialogs.QFileDialog.getOpenFileName", return_value=("", "")):
+                    dialog.attach_btn.click()
+                self.assertIsNone(dialog.attachment_path)
+                with patch("virtuoso.ui.desktop.dialogs.QFileDialog.getOpenFileName", return_value=(str(image), "")):
+                    dialog.attach_btn.click()
+                self.assertEqual(dialog.attachment_path, str(image))
+                self.assertIn("<b>ekran.png (2.0 KiB)", dialog.attachment_label.text())
+                self.assertTrue(dialog.clear_attachment_btn.isEnabled())
+
+                # Directories, missing and oversize files are refused before sending.
+                with patch("virtuoso.ui.desktop.dialogs.QMessageBox.warning") as mock_warn:
+                    self.assertFalse(dialog.set_attachment(tmp))
+                    self.assertFalse(dialog.set_attachment(str(Path(tmp) / "yok.png")))
+                    with patch("virtuoso.ui.desktop.dialogs.ATTACHMENT_READ_LIMIT_BYTES", 1024):
+                        self.assertFalse(dialog.set_attachment(str(image)))
+                self.assertEqual(mock_warn.call_count, 3)
+                self.assertEqual(dialog.attachment_path, str(image))
+
+                dialog.desc_input.setPlainText("Ekteki görseli incele")
+                with patch("virtuoso.ui.desktop.dialogs.QMessageBox.information"):
+                    dialog._validate_and_submit()
+                self.mock_client.submit_task.assert_called_once_with(
+                    description="Ekteki görseli incele",
+                    project="p",
+                    agent="auto",
+                    required_capabilities="",
+                    preferred_capabilities="",
+                    excluded_agents="",
+                    attachment_path=str(image),
+                )
+                dialog.clear_attachment_btn.click()
+                self.assertIsNone(dialog.attachment_path)
+                self.assertEqual(dialog.attachment_label.text(), "Ek yok")
+        finally:
+            dispose_widget(dialog)
+
+    def test_create_task_dialog_explains_daemon_upload_limit_and_redacts(self):
+        secret = "ghp_" + "K" * 36
+        dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"], default_project="p")
+        try:
+            dialog.desc_input.setPlainText("Ekle")
+            for error, expected in (
+                (ApiError(413, "Dosya boyutu limiti aşıldı"), "yükleme sınırını aşıyor"),
+                (ApiError(400, f"bad token {secret}"), "bad token"),
+            ):
+                self.mock_client.submit_task.side_effect = error
+                with patch("virtuoso.ui.desktop.dialogs.QMessageBox.critical") as mock_critical:
+                    dialog._validate_and_submit()
+                shown = mock_critical.call_args.args[2]
+                self.assertIn(expected, shown)
+                self.assertNotIn(secret, shown)
+                self.assertIsNone(dialog.created_task)
+        finally:
+            dispose_widget(dialog)
 
     def test_create_task_dialog_shows_daemon_refusal_reason(self):
         # Issue #44: the daemon refuses a project that is not a Git repository;

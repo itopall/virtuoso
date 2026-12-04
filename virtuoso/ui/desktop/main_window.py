@@ -52,6 +52,7 @@ from .detail_widgets import (
 )
 from .dialogs import (
     AcceptDialog,
+    AdvisoryReviewDialog,
     ArtifactDecisionDialog,
     CleanupDialog,
     ContinuationDialog,
@@ -875,12 +876,20 @@ class VirtuosoMainWindow(QMainWindow):
         self._remote_dialog: Optional[RemoteDeliveryDialog] = None
         self._cleanup_dialog: Optional[CleanupDialog] = None
 
+        # Advisory review evidence and trigger (#88): offered only when the
+        # daemon returned advisory records, i.e. the reader may see them.
+        self.act_advisory_review = QAction("🧪 Advisory İnceleme…", self)
+        self.act_advisory_review.setEnabled(False)
+        self.act_advisory_review.triggered.connect(self._open_advisory_review)
+        self._advisory_target: Optional[Tuple[str, str]] = None
+
         self.task_more_menu.aboutToShow.connect(self._sync_lifecycle_actions)
         self.task_more_menu.addSection("Görev")
         for act in (self.act_cancel_task, self.act_retry_task, self.act_resume_task,
                     self.act_cancel_publish):
             self.task_more_menu.addAction(act)
         self.task_more_menu.addAction(self.act_remote_delivery)
+        self.task_more_menu.addAction(self.act_advisory_review)
         self.task_more_menu.addSection("Geçiş")
         for act in (self.btn_nav_execution, self.btn_nav_dag, self.btn_nav_session,
                     self.btn_nav_worktree, self.btn_nav_pr, self.act_show_logs):
@@ -2336,6 +2345,7 @@ class VirtuosoMainWindow(QMainWindow):
         self._apply_publish_cancel_action(detail, str(project), str(task_id))
         publish_na =detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
         self._apply_remote_delivery_action(detail, str(project), str(task_id))
+        self._apply_advisory_review_action(detail, str(project), str(task_id))
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
             "Read-only task: nothing to publish"
@@ -2708,6 +2718,77 @@ class VirtuosoMainWindow(QMainWindow):
         if target is None or target[:2] != (self.selected_project, self.selected_task_id):
             return None
         return target
+
+    def _apply_advisory_review_action(self, detail: Dict[str, Any], project: str, task_id: str) -> None:
+        """The daemon drops ``advisory_reviews`` for a reader without advisory access."""
+        visible = "advisory_reviews" in detail and bool(project and task_id)
+        self._advisory_target = (project, task_id) if visible else None
+        self.act_advisory_review.setEnabled(visible)
+
+    def _current_advisory_target(self) -> Optional[Tuple[str, str]]:
+        target = self._advisory_target
+        if target is None or target != (self.selected_project, self.selected_task_id):
+            return None
+        return target
+
+    def _open_advisory_review(self) -> None:
+        target = self._current_advisory_target()
+        if target is None:
+            return
+        project, task_id = target
+        worker = AsyncWorker(lambda: self.client.get_advisory_reviews(project, task_id))
+        worker.signals.result.connect(lambda view: self._on_advisory_view(target, view))
+        worker.signals.error.connect(lambda msg, trace: self._on_advisory_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_advisory_view(self, target: Tuple[str, str], view: Any) -> None:
+        if getattr(self, "_is_closing", False) or self._current_advisory_target() != target:
+            return
+        project, task_id = target
+        dialog = AdvisoryReviewDialog(task_id, view if isinstance(view, dict) else {}, self)
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+            reviewer, excluded = dialog.selected_reviewer(), dialog.excluded_reviewers()
+        finally:
+            dialog.deleteLater()
+        if not accepted:
+            return
+        self.status_bar.showMessage("Advisory review çalışıyor…", 8000)
+        worker = AsyncWorker(
+            lambda: self.client.run_advisory_review(project, task_id, reviewer, excluded)
+        )
+        worker.signals.result.connect(self._on_advisory_done)
+        worker.signals.error.connect(lambda msg, trace: self._on_advisory_failed(msg))
+        self.thread_pool.start(worker)
+
+    def _on_advisory_done(self, result: Any) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        outcome = result if isinstance(result, dict) else {}
+        summary = redact_task_text(str(outcome.get("summary") or outcome.get("failure_reason") or ""))
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Advisory Review")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(
+            f"Durum: {redact_task_text(str(outcome.get('status') or '-'))}"
+            f" · Karar önerisi: {redact_task_text(str(outcome.get('verdict') or '-'))}"
+            f" · Bulgu: {len(outcome.get('findings') or [])}\n\n"
+            f"{(summary or '-')[:2000]}\n\n"
+            "Bu sonuç tavsiyedir; Kabul / Rework / Ret kararı ayrıca verilir."
+        )
+        box.exec()
+        box.deleteLater()
+        self.refresh_all()
+
+    def _on_advisory_failed(self, message: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        QMessageBox.critical(
+            self,
+            "Advisory Review",
+            f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(message))}",
+        )
 
     def _open_remote_delivery(self) -> None:
         target = self._current_remote_publish()

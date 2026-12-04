@@ -1,6 +1,7 @@
 """Dialogs for Virtuoso Desktop: Rework and Protected Publish."""
 
 import html
+import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -26,8 +28,10 @@ from PySide6.QtWidgets import (
 
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.core.delegation import DelegationLimits
+from virtuoso.core.task_redaction import redact_task_text
 
 from .api_client import (
+    ATTACHMENT_READ_LIMIT_BYTES,
     GOAL_DESCRIPTION_MAX_CHARS,
     GOAL_TITLE_MAX_CHARS,
     ISSUE_RESOLVE_REASON_MAX_CHARS,
@@ -1561,6 +1565,19 @@ class CleanupDialog(QDialog):
             self.execute_requested.emit(str(plan.get("plan_id") or ""))
 
 
+TASK_ATTACHMENT_NONE = "Ek yok"
+TASK_ATTACHMENT_FILTER = "Tüm dosyalar (*);;Görseller (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"
+
+
+def attachment_size_text(size: int) -> str:
+    """Human-readable size of an attachment."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 
@@ -1662,6 +1679,22 @@ class CreateTaskDialog(QDialog):
         self.read_only_check.toggled.connect(self._sync_read_only)
         form.addRow("", self.read_only_check)
 
+        # 5. One file or image, sent like the Web form's "Dosya" field.
+        self.attachment_path: Optional[str] = None
+        attachment_row = QHBoxLayout()
+        self.attachment_label = QLabel(TASK_ATTACHMENT_NONE, self)
+        self.attachment_label.setTextFormat(Qt.PlainText)
+        self.attachment_label.setWordWrap(True)
+        self.attach_btn = QPushButton("Dosya Seç…", self)
+        self.attach_btn.clicked.connect(self._choose_attachment)
+        self.clear_attachment_btn = QPushButton("Kaldır", self)
+        self.clear_attachment_btn.clicked.connect(lambda: self.set_attachment(None))
+        self.clear_attachment_btn.setEnabled(False)
+        attachment_row.addWidget(self.attachment_label, 1)
+        attachment_row.addWidget(self.attach_btn)
+        attachment_row.addWidget(self.clear_attachment_btn)
+        form.addRow("Ek Dosya/Görsel:", attachment_row)
+
         layout.addLayout(form)
 
         # Buttons
@@ -1688,6 +1721,41 @@ class CreateTaskDialog(QDialog):
         else:
             self.req_caps_input.setText(getattr(self, "_typed_required_caps", ""))
         self.req_caps_input.setReadOnly(checked)
+
+    def _choose_attachment(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Göreve Dosya veya Görsel Ekle", "", TASK_ATTACHMENT_FILTER)
+        if path:
+            self.set_attachment(path)
+
+    def set_attachment(self, path: Optional[str]) -> bool:
+        """Select one attachment (``None`` clears it); refuses what cannot be sent."""
+        if not path:
+            self.attachment_path = None
+            self.attachment_label.setText(TASK_ATTACHMENT_NONE)
+            self.clear_attachment_btn.setEnabled(False)
+            return True
+        try:
+            size = os.path.getsize(path)
+        except OSError as err:
+            QMessageBox.warning(self, "Ek Okunamadı", f"Dosya okunamadı:\n{redact_task_text(str(err))}")
+            return False
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Ek Geçersiz", "Yalnızca tek bir dosya eklenebilir.")
+            return False
+        if size > ATTACHMENT_READ_LIMIT_BYTES:
+            QMessageBox.warning(
+                self,
+                "Ek Çok Büyük",
+                f"Dosya {ATTACHMENT_READ_LIMIT_BYTES // (1024 * 1024)} MiB sınırını aşıyor.",
+            )
+            return False
+        self.attachment_path = path
+        self.attachment_label.setText(
+            f"{os.path.basename(path)} ({attachment_size_text(size)}) · "
+            "sınırı daemon belirler (varsayılan 10 MiB)"
+        )
+        self.clear_attachment_btn.setEnabled(True)
+        return True
 
     def selected_excluded_agents(self) -> str:
         return ",".join(key for key, box in self.excluded_checks.items() if box.isChecked())
@@ -1720,15 +1788,18 @@ class CreateTaskDialog(QDialog):
         self.submit_btn.setEnabled(False)
         self.submit_btn.setText("Gönderiliyor...")
 
+        submission = dict(
+            description=desc,
+            project=proj,
+            agent=agent,
+            required_capabilities=req_caps,
+            preferred_capabilities=pref_caps,
+            excluded_agents=excluded,
+        )
+        if self.attachment_path:
+            submission["attachment_path"] = self.attachment_path
         try:
-            res = self.client.submit_task(
-                description=desc,
-                project=proj,
-                agent=agent,
-                required_capabilities=req_caps,
-                preferred_capabilities=pref_caps,
-                excluded_agents=excluded,
-            )
+            res = self.client.submit_task(**submission)
             self.created_task = res
             task_id = res.get("task_id", "yeni görev")
             target_proj = res.get("project", proj or "otomatik")
@@ -1742,7 +1813,11 @@ class CreateTaskDialog(QDialog):
             # A refusal from the daemon (e.g. a project that is not a Git
             # repository, #44) carries a readable reason; show it as is.
             reason = err.detail if isinstance(err, ApiError) and err.detail else err
-            QMessageBox.critical(self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{reason}")
+            if isinstance(err, ApiError) and err.status_code == 413:
+                reason = "Ek dosya daemon'un yükleme sınırını aşıyor."
+            QMessageBox.critical(
+                self, "Görev Oluşturma Hatası", f"Görev iletilemedi:\n{redact_task_text(str(reason))}"
+            )
             self.submit_btn.setEnabled(True)
             self.submit_btn.setText("Görevi Başlat (Submit)")
 
@@ -2175,3 +2250,112 @@ class IssuesDialog(QDialog):
             dialog.deleteLater()
         if accepted and reason:
             self.resolve_requested.emit(str(issue.get("issue_id") or ""), reason)
+
+
+# Gate reasons from GET /tasks/{p}/{id}/advisory-reviews.json (#88).
+ADVISORY_BLOCKED_TEXT = {
+    "permission_denied": "Bu kullanıcının review.advisory.run yetkisi yok.",
+    "review_not_pending": "Advisory review yalnız inceleme bekleyen görevde çalışır.",
+    "snapshot_required": "Önce çalışma alanının snapshot commit'i alınmalı.",
+    "no_reviewers": "Daemon'da tanımlı reviewer yok.",
+}
+ADVISORY_DEFAULT_REVIEWER = "Varsayılan (daemon seçer)"
+
+
+def advisory_review_text(view: dict) -> str:
+    """Plain text of the daemon's redacted, bounded advisory evidence."""
+    lines = []
+    for item in view.get("suggestions") or []:
+        if not isinstance(item, dict):
+            continue
+        state = "güncel" if item.get("fresh") else str(item.get("effective_status") or "-")
+        lines.append(
+            f"[{item.get('reviewer') or '-'}] {item.get('verdict') or '-'}"
+            f" · güven %{float(item.get('confidence') or 0.0) * 100:.0f}"
+            f" · {state} · snapshot {item.get('snapshot_commit') or '-'}"
+        )
+        for text in (item.get("summary"), item.get("failure_reason")):
+            if text:
+                lines.append(f"  {text}")
+        for finding in item.get("findings") or []:
+            if isinstance(finding, dict):
+                line = finding.get("line_start")
+                place = f"{finding.get('file') or '-'}:{line if line is not None else '-'}"
+                lines.append(
+                    f"  - {finding.get('severity') or '-'} {place}: "
+                    f"{finding.get('title') or '-'} — {finding.get('message') or ''}"
+                )
+        hidden = int(item.get("finding_count") or 0) - len(item.get("findings") or [])
+        if hidden > 0:
+            lines.append(f"  (+{hidden} bulgu gösterilmiyor)")
+        lines.append("")
+    total = int(view.get("suggestion_count") or 0)
+    shown = len(view.get("suggestions") or [])
+    if total > shown:
+        lines.append(f"Yalnız son {shown} kayıt gösteriliyor (toplam {total}).")
+    return "\n".join(lines).strip() or "Henüz advisory review kaydı yok."
+
+
+class AdvisoryReviewDialog(QDialog):
+    """Show advisory evidence and ask to run a new advisory review (#88).
+
+    The daemon's ``can_run`` enables the run button; the daemon still decides.
+    The result is advisory only: Accept / Rework / Reject stays separate.
+    """
+
+    def __init__(self, task_id: str, view: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Advisory İnceleme - {task_id}")
+        self.resize(640, 480)
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Sonuç yalnızca tavsiyedir; Kabul / Rework / Ret kararı ayrı kalır.", self
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self.evidence = QPlainTextEdit(self)
+        self.evidence.setReadOnly(True)
+        self.evidence.setPlainText(advisory_review_text(view))
+        layout.addWidget(self.evidence, 1)
+
+        form = QFormLayout()
+        self.reviewer_combo = QComboBox(self)
+        self.reviewer_combo.addItem(ADVISORY_DEFAULT_REVIEWER, "")
+        for name in view.get("reviewers") or []:
+            self.reviewer_combo.addItem(str(name), str(name))
+        form.addRow("Reviewer:", self.reviewer_combo)
+        self.excluded_edit = QLineEdit(self)
+        self.excluded_edit.setPlaceholderText("İsteğe bağlı, virgülle ayrılmış reviewer adları")
+        form.addRow("Hariç tut:", self.excluded_edit)
+        layout.addLayout(form)
+
+        self.can_run = bool(view.get("can_run"))
+        reason = str(view.get("blocked_reason") or "")
+        self.blocked_label = QLabel(
+            ADVISORY_BLOCKED_TEXT.get(reason, "Daemon advisory review çalıştırmaya izin vermiyor."),
+            self,
+        )
+        self.blocked_label.setTextFormat(Qt.PlainText)
+        self.blocked_label.setWordWrap(True)
+        self.blocked_label.setVisible(not self.can_run)
+        layout.addWidget(self.blocked_label)
+        for widget in (self.reviewer_combo, self.excluded_edit):
+            widget.setEnabled(self.can_run)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        self.run_btn = buttons.addButton("Advisory Review Çalıştır", QDialogButtonBox.AcceptRole)
+        self.run_btn.setEnabled(self.can_run)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self) -> None:
+        if self.can_run:
+            super().accept()
+
+    def selected_reviewer(self) -> Optional[str]:
+        return str(self.reviewer_combo.currentData() or "") or None
+
+    def excluded_reviewers(self) -> list[str]:
+        return [name.strip() for name in self.excluded_edit.text().split(",") if name.strip()]
