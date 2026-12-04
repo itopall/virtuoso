@@ -7,7 +7,7 @@ Bu depo Proje Pusulası panelinde izlenir. Bu talimat, depoda çalışan yapay z
 - Kullanıcının istediği işi uygula; kapsamı yalnızca paneli doldurmak için genişletme.
 
 ## İş ilerlerken
-- Yapılacak somut işleri GitHub issue ile takip et. Doğrulanmış hata, eksik, engel veya risk için `bug`, `hata`, `eksik`, `blocked`, `engel` ya da `risk` etiketi kullan. Planlanan hedef için `roadmap`, `hedef` veya `milestone` etiketi ya da açık milestone kullan. Etiket yoksa ve yetki varsa oluştur; yoksa PROJECT_STATUS.md içinde doğru başlık altında belirt.
+- Yapılacak somut işleri GitHub issue ile takip et. Doğrulanmış hata, eksik, engel veya risk için `bug`, `hata`, `eksik`, `blocked`, `engel` ya da `risk` etiketi kullan. Planlanan hedef için `roadmap`, `hedef` veya `milestone` etiketi ya da açık milestone kullan. Uygun etiket yoksa maddeyi PROJECT_STATUS.md içinde doğru başlık altında belirt; yeni etiket oluşturmak, yeniden adlandırmak veya silmek kullanıcı onayı gerektirir.
 - İnceleme veya birleştirme gerektiren değişiklikleri PR'da tut. Commit ve PR açıklamalarında ne değiştiğini, nedenini ve doğrulama sonucunu açıkça yaz.
 - Branch adı `<type>/<issue>-<slug>` biçimindedir; slug değişikliğin ne yaptığını 3–6 sade, küçük harfli, tireyle bağlı kelimeyle ve 50 karakterin altında anlatır: `fix/6-xid-gate` yerine `fix/6-xid-check-reads-log-file`. Yerleşik adlar (`xid`, `yolo`) olduğu gibi kalır, diğer kelimeler açık yazılır.
 - Yapılan işi test et veya uygun başka yolla doğrula. Doğrulanmayan bir sonucu tamamlandı diye sunma.
