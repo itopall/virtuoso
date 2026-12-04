@@ -8,7 +8,6 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 - [ ] Operatör: master dal korumasında `unittest` (iki matris ayağı), `typecheck` ve `invariants` zorunlu kontrol olsun
 - [ ] Operatör: Dependabot haftalık güncelleme (`github-actions` ve `pip` / `requirements-ci.txt`)
 - [ ] Operatör: kurulu serviste codex için ayrı `CODEX_HOME` login'i (`CODEX_HOME=<dizin> codex login`, servis ortamına `CODEX_HOME` ve `VIRTUOSO_AGENT_CREDENTIALS_CODEX=CODEX_HOME`); yapılana kadar kutudaki codex görevleri `agent_credentials_missing` ile biter (#172)
-- [ ] Operatör: kurulu serviste `e2e-deneme-depo-kokune` için kalan iki eski `filesystem_operation_ambiguous` runtime kaydını (tamamlanmış `remote_delivery_push` / `remote_pr_create`, #180'in yanlış pozitifi) masaüstü çalışma zamanı sorunları ekranından çöz
 
 ## Eksik
 
