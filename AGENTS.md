@@ -25,6 +25,7 @@ Depo private; Actions ücretsiz kotası (aylık 2.000 dk) sınırlıdır. Tek bi
 - Push'tan önce ilgili testleri, `ruff` ve `pyright`'ı yerelde çalıştır. CI'ı hata ayıklama aracı olarak kullanma.
 - Küçük commit'leri tek push'ta topla. Aynı PR'a art arda push, her seferinde yeni bir CI çalışması demektir.
 - PR'ı önce **taslak (draft)** aç. Taslak PR'da `production-tests.yml` atlanır. Yerel doğrulama bitince "ready for review" yap; CI o anda tam olarak çalışır.
+- Aynı dosyalara dokunan PR'ları sırayla ilerlet: birini ready yap ve merge et, sonra master'ı diğerine merge et (rebase değil) ve onu ready yap. Birlikte ready yapılırsa ikincisi merge'den sonra CI'ı bir kez daha koşturur.
 - Master'a doğrudan push atma; master için tam matrix haftalık `schedule` ile koşar.
 - Workflow değiştirirken tetikleyicileri (`on:`) ve matrix boyutunu genişletme. Gerekçesiz yeni tetikleyici veya yeni varyant ekleme.
 
