@@ -304,6 +304,34 @@ class ProjectHasNoCommits(ValueError):
         self.project_name = project_name
 
 
+# Same shape generate_project_slug produces: lowercase ASCII letters, digits
+# and inner hyphens, at most 64 characters (issue #179).
+NEW_PROJECT_NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+
+
+class InvalidNewProjectName(ValueError):
+    """An operator-chosen name for a new project is not a valid slug (#179)."""
+
+    def __init__(self, project_name: str) -> None:
+        super().__init__(
+            f"Yeni proje adı geçersiz: {project_name!r}. Ad yalnız küçük harf "
+            "(a-z), rakam ve aradaki tirelerden oluşmalı, harf veya rakamla "
+            "başlayıp bitmeli ve en fazla 64 karakter olmalı."
+        )
+        self.project_name = project_name
+
+
+class NewProjectAlreadyExists(ValueError):
+    """An operator asked for a new project under a name already taken (#179)."""
+
+    def __init__(self, project_name: str) -> None:
+        super().__init__(
+            f"'{project_name}' adında bir proje zaten var; görev oluşturulmadı. "
+            "Var olan projeyi seçin ya da başka bir ad verin."
+        )
+        self.project_name = project_name
+
+
 @dataclass(frozen=True)
 class TaskSubmission:
     project: str
@@ -1310,6 +1338,20 @@ class CoordinationService:
         for name in names:
             ProjectStore.from_name(self.projects_root, name)
         return names
+
+    def validate_new_project_name(self, project_name: str) -> str:
+        """Return ``project_name`` stripped if it may name a new project.
+
+        Refuses a name that is not a slug or that is already taken by any
+        entry under the projects root, so an operator-named project never
+        silently reuses an existing one (#179).
+        """
+        name = project_name.strip()
+        if not NEW_PROJECT_NAME_PATTERN.fullmatch(name):
+            raise InvalidNewProjectName(name)
+        if (self.projects_root / name).exists():
+            raise NewProjectAlreadyExists(name)
+        return name
 
     def _require_project_repository_root(self, project_path: Path, project_name: str) -> None:
         """Refuse an existing project that is not the root of its own Git

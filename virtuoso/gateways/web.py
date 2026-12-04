@@ -402,9 +402,24 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
         excluded_agents: str = Form(""),
         file: Optional[UploadFile] = File(None),
         response_mode: Optional[str] = Form(None),
+        new_project: Optional[str] = Form(None),
     ):
         project = selected_project.strip() if selected_project else None
-        if project and project not in coordination.list_projects():
+        # A direct call that omits the field leaves FastAPI's Form() default.
+        requested_new = new_project.strip() if isinstance(new_project, str) else None
+        if project and requested_new:
+            raise HTTPException(
+                status_code=400,
+                detail="Ya var olan bir projeyi seçin ya da yeni proje adı verin; ikisi birden olmaz.",
+            )
+        if requested_new:
+            # #179: the operator names the new project; the slug derived from
+            # the description stays the default when no name is given.
+            try:
+                project = coordination.validate_new_project_name(requested_new)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+        elif project and project not in coordination.list_projects():
             raise HTTPException(status_code=400, detail="Geçersiz proje seçimi")
         asset_content = None
         asset_name = None

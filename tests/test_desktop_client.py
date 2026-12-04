@@ -132,6 +132,17 @@ class TestDesktopApiClient(unittest.TestCase):
             timeout=UPLOAD_TIMEOUT_SECONDS,
         )
 
+    @patch.object(DesktopApiClient, "request")
+    def test_submit_task_with_new_project_sends_only_the_new_name(self, mock_request):
+        # #179: a named new project goes as new_project, never as selected_project.
+        client = DesktopApiClient()
+        mock_request.return_value = {"task_id": "t", "project": "yeni-proje"}
+        client.submit_task("ekle", project="ignored", new_project=" yeni-proje ")
+        mock_request.assert_called_once_with(
+            "POST", "/upload",
+            data={"description": "ekle", "agent": "auto", "new_project": "yeni-proje"},
+        )
+
     def test_connection_error_on_unreachable_host(self):
         # Choose a port that is guaranteed not to have a server
         client = DesktopApiClient(base_url="http://127.0.0.1:59999", timeout=0.5)

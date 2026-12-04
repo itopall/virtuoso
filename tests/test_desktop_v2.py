@@ -241,6 +241,30 @@ class TestDesktopV2(unittest.TestCase):
             dialog.close()
             dialog.deleteLater()
 
+    def test_create_task_dialog_sends_a_typed_name_as_new_project(self):
+        # #179: a typed name that is not a listed project names a new project.
+        self.mock_client.submit_task.return_value = {"project": "yeni-proje", "task_id": "t1"}
+        dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"])
+        try:
+            dialog.desc_input.setPlainText("Dosya ekle")
+            dialog.project_combo.setEditText("yeni-proje")
+            with patch("virtuoso.ui.desktop.dialogs.QMessageBox.information"):
+                dialog._validate_and_submit()
+            kwargs = self.mock_client.submit_task.call_args.kwargs
+            self.assertIsNone(kwargs["project"])
+            self.assertEqual(kwargs["new_project"], "yeni-proje")
+
+            # Picking a listed project still sends it as the selected project.
+            self.mock_client.submit_task.reset_mock()
+            dialog.project_combo.setCurrentIndex(dialog.project_combo.findData("p"))
+            with patch("virtuoso.ui.desktop.dialogs.QMessageBox.information"):
+                dialog._validate_and_submit()
+            kwargs = self.mock_client.submit_task.call_args.kwargs
+            self.assertEqual(kwargs["project"], "p")
+            self.assertNotIn("new_project", kwargs)
+        finally:
+            dispose_widget(dialog)
+
     def test_create_task_dialog_excluded_agents_and_read_only_preset(self):
         self.mock_client.submit_task.return_value = {"project": "p", "task_id": "task_ro"}
         dialog = CreateTaskDialog(api_client=self.mock_client, projects=["p"], default_project="p")
