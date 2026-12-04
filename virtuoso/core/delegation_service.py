@@ -23,6 +23,7 @@ DELEGATION_PROPOSED="delegation.proposed";DELEGATION_APPROVED="delegation.approv
 _COMMIT=re.compile(r"[0-9a-f]{40,64}")
 DELEGATION_EVENTS=(DELEGATION_PROPOSED,DELEGATION_APPROVED,DELEGATION_REJECTED,DELEGATION_MATERIALIZED,DELEGATION_CONTINUATION_CREATED)
 class DelegationService:
+    JOURNAL_OPERATION_TYPES=frozenset({"delegation_materialization","parent_continuation"})
     def __init__(self,*,projects_root,authorization,dispatcher_factory,artifact_service,limits=DelegationLimits(),policy_service=None):
         self.projects_root=projects_root;self.authorization=authorization;self.dispatcher_factory=dispatcher_factory;self.artifact_service=artifact_service;self.limits=limits;self.validator=DelegationValidator(limits);self.policy_service=policy_service
     def create_from_manifest(self,project_name,parent_task_id,manifest,*,source_agent,internal=False):
@@ -128,7 +129,8 @@ class DelegationService:
     def reconcile_project(self,project_name):
         project=ProjectStore.from_name(self.projects_root,project_name);journal=FilesystemOperationJournal(project);records,issues=journal.scan();result=[]
         for op in records:
-            if op.status=="committed":continue
+            # Remote delivery and policy activation share this journal and reconcile their own operations (#180).
+            if op.status=="committed" or op.operation_type not in self.JOURNAL_OPERATION_TYPES:continue
             try:
                 if self._reconcile_operation(project,op):result.append(op.operation_id)
             except Exception as e:issues.append((journal.root/op.operation_id,"filesystem_operation_ambiguous",str(e)))
