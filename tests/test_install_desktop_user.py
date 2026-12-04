@@ -445,10 +445,12 @@ class HelperTests(unittest.TestCase):
             server.bind(path)
             server.listen(1)
 
+            requests = []
+
             def answer():
                 connection, _ = server.accept()
                 with connection:
-                    connection.recv(4096)
+                    requests.append(connection.recv(4096))
                     connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
             thread = threading.Thread(target=answer)
@@ -459,6 +461,18 @@ class HelperTests(unittest.TestCase):
                 thread.join(5)
                 server.close()
         self.assertEqual(status, 200)
+        # The light health route, not the dashboard page, which can outlast
+        # the per-request timeout on a cold start (#185).
+        self.assertTrue(requests[0].startswith(b"GET /health HTTP/1.1\r\n"), requests)
+
+    def test_wait_healthy_fails_on_server_error_and_passes_on_200(self):
+        values = {"VIRTUOSO_WEB_BIND": "unix", "VIRTUOSO_WEB_SOCKET": "/s"}
+        with mock.patch.object(installer, "_probe", return_value=500), \
+                mock.patch.object(installer.time, "sleep"):
+            with self.assertRaisesRegex(installer.InstallError, "HTTP 500"):
+                installer.wait_healthy(values, timeout=0.05)
+        with mock.patch.object(installer, "_probe", return_value=200):
+            installer.wait_healthy(values, timeout=1)
 
     def test_unit_paths_with_unsafe_characters_are_refused(self):
         layout = installer.Layout.for_user({"HOME": "/home/x", "XDG_DATA_HOME": "/home/x/da$ta"})
