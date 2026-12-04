@@ -736,7 +736,7 @@ class UsageQuotaTelemetryPanel(QWidget):
         layout.addWidget(top_group)
 
         # 2. Recorded Quota Errors Log
-        quota_group = QGroupBox("Kayıtlı Kota Hataları ve Uyarılar (Quota Errors & Alerts Log)", self)
+        quota_group = QGroupBox("Kayıtlı Kota Hataları ve Uyarılar (Quota Errors && Alerts Log)", self)
         quota_group.setStyleSheet("QGroupBox { font-weight: bold; color: #f59e0b; border: 1px solid #1f2937; border-radius: 6px; margin-top: 6px; padding-top: 10px; }")
         qg_layout = QVBoxLayout(quota_group)
         qg_layout.setContentsMargins(8, 8, 8, 8)
@@ -921,7 +921,7 @@ class AgentsView(QWidget):
         self.lbl_summary_kpi.setStyleSheet("background-color: #161e2e; color: #38bdf8; padding: 5px 12px; border-radius: 6px; font-size: 11px; border: 1px solid #243047;")
         top_bar.addWidget(self.lbl_summary_kpi)
 
-        self.btn_refresh = QPushButton("⟳ Durum & CLI Denetle", self)
+        self.btn_refresh = QPushButton("⟳ Durum && CLI Denetle", self)
         self.btn_refresh.setStyleSheet("background-color: #0284c7; color: white; font-weight: 600; padding: 6px 14px; border-radius: 4px;")
         self.btn_refresh.clicked.connect(lambda: self.refresh_telemetry(silent=False, probe=True))
         top_bar.addWidget(self.btn_refresh)
@@ -1003,7 +1003,7 @@ class AgentsView(QWidget):
         """)
 
         # Tab 0: Sessions Panel (embedded)
-        self.tabs.addTab(self.sessions_panel, "📋 Ajan Oturumları (Sessions & History)")
+        self.tabs.addTab(self.sessions_panel, "📋 Ajan Oturumları (Sessions && History)")
 
         # Tab 1: Fallback & Routing Decisions
         routing_scroll = QScrollArea(self)
@@ -1023,11 +1023,11 @@ class AgentsView(QWidget):
         rt_layout.addWidget(self.routing_panel, 1)
 
         routing_scroll.setWidget(routing_widget)
-        self.tabs.addTab(routing_scroll, "🔀 Fallback Sırası & Yönlendirme (Routing & Fallback)")
+        self.tabs.addTab(routing_scroll, "🔀 Fallback Sırası && Yönlendirme (Routing && Fallback)")
 
         # Tab 2: Token & Quota Telemetry
         self.telemetry_panel = UsageQuotaTelemetryPanel(self)
-        self.tabs.addTab(self.telemetry_panel, "📊 Token & Kota Telemetrisi (Usage & Quotas)")
+        self.tabs.addTab(self.telemetry_panel, "📊 Token && Kota Telemetrisi (Usage && Quotas)")
 
         # Splitter housing Cards + Tabs
         self.v_splitter = QSplitter(Qt.Vertical, self)

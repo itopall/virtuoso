@@ -194,7 +194,7 @@ class DashboardView(QWidget):
         btn_nav_workflows.clicked.connect(lambda: self.navigate_requested.emit("workflows"))
         right_layout.addWidget(btn_nav_workflows)
 
-        btn_nav_agents = QPushButton("🤖 Ajan Filosu & Oturumlar", self)
+        btn_nav_agents = QPushButton("🤖 Ajan Filosu && Oturumlar", self)
         btn_nav_agents.clicked.connect(lambda: self.navigate_requested.emit("agents"))
         right_layout.addWidget(btn_nav_agents)
 
@@ -202,7 +202,7 @@ class DashboardView(QWidget):
         btn_nav_reviews.clicked.connect(lambda: self.navigate_requested.emit("reviews"))
         right_layout.addWidget(btn_nav_reviews)
 
-        btn_nav_settings = QPushButton("⚙️ Sistem Ayarları & Bağlantı", self)
+        btn_nav_settings = QPushButton("⚙️ Sistem Ayarları && Bağlantı", self)
         btn_nav_settings.clicked.connect(lambda: self.navigate_requested.emit("settings"))
         right_layout.addWidget(btn_nav_settings)
 

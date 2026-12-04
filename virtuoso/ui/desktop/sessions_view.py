@@ -41,13 +41,15 @@ class SessionsPanel(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(6)
 
-        # 1. Top Controls Bar
+        # 1. Top Controls: title row (title + actions) and filter row.
+        # A single row overflowed the panel at 1366x768 and clipped the title/filter.
+        title_row = QHBoxLayout()
         top_bar = QHBoxLayout()
 
         self.lbl_title = QLabel("<b>AJAN OTURUMLARI</b> (0 oturum)", self)
-        top_bar.addWidget(self.lbl_title)
+        title_row.addWidget(self.lbl_title)
+        title_row.addStretch()
 
-        top_bar.addSpacing(10)
         top_bar.addWidget(QLabel("Ajan:", self))
         self.agent_filter_combo = QComboBox(self)
         self.agent_filter_combo.addItems(["Tüm Ajanlar", "codex", "claude", "antigravity"])
@@ -79,13 +81,14 @@ class SessionsPanel(QWidget):
         self.btn_jump_to_task.setStyleSheet("font-weight: bold; background-color: #e2e8f0;")
         self.btn_jump_to_task.setEnabled(False)
         self.btn_jump_to_task.clicked.connect(self._on_jump_clicked)
-        top_bar.addWidget(self.btn_jump_to_task)
+        title_row.addWidget(self.btn_jump_to_task)
 
         self.btn_refresh = QPushButton("Yenile", self)
         self.btn_refresh.setMaximumHeight(26)
         self.btn_refresh.clicked.connect(self.refresh_requested.emit)
-        top_bar.addWidget(self.btn_refresh)
+        title_row.addWidget(self.btn_refresh)
 
+        layout.addLayout(title_row)
         layout.addLayout(top_bar)
 
         # 2. Offline / Disconnect Banner
@@ -204,7 +207,9 @@ class SessionsPanel(QWidget):
         self.current_page = 1
         self.current_offset = 0
         if task_id:
-            self.lbl_task_filter.setText(f"Filtre: {task_id}")
+            short_id = task_id if len(task_id) <= 14 else task_id[:13] + "…"
+            self.lbl_task_filter.setText(f"Filtre: {short_id}")
+            self.lbl_task_filter.setToolTip(f"Görev filtresi: {task_id}")
             self.lbl_task_filter.setVisible(True)
             self.btn_clear_task_filter.setVisible(True)
         else:
@@ -260,9 +265,10 @@ class SessionsPanel(QWidget):
         active_count = sum(1 for s in self.filtered_sessions if s.get("is_active"))
         finished_count = len(self.filtered_sessions) - active_count
 
-        filter_note = f" (Görev: {self.selected_task_id})" if self.selected_task_id else ""
+        # The task filter is shown by lbl_task_filter; repeating the full id here
+        # forced the header wider than the panel at 1366x768 and clipped it.
         self.lbl_title.setText(
-            f"<b>AJAN OTURUMLARI</b>{filter_note} — {active_count} aktif, {finished_count} sonlanmış (Toplam {total_items})"
+            f"<b>AJAN OTURUMLARI</b> — {active_count} aktif, {finished_count} sonlanmış (Toplam {total_items})"
         )
 
         total_pages = max(1, (total_items + self.page_size - 1) // self.page_size)
