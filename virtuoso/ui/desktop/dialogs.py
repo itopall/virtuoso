@@ -968,6 +968,77 @@ def remote_next_step(view: dict, publish_id: str) -> dict:
     return idle("İşlem sürüyor", f"PR durumu: {pr_status or 'bilinmiyor'}.")
 
 
+# RemoteDeliveryService.cancel_delivery / cancel_pull_request accept only these.
+REMOTE_LOCALLY_CANCELLABLE = frozenset({"proposed", "ready"})
+
+
+def remote_cancel_target(view: dict, publish_id: str) -> Optional[dict]:
+    """The local proposal of ``publish_id`` the daemon would let this principal cancel.
+
+    Returns ``kind`` (``delivery`` or ``pr``), ``subject_id`` and a ``label``,
+    or None. Mirrors the Web gate: delivery needs ``can.propose``, PR
+    ``can.pr_propose``; only ``proposed`` / ``ready`` records qualify.
+    """
+    view = view if isinstance(view, dict) else {}
+    can = view.get("can") if isinstance(view.get("can"), dict) else {}
+    delivery = _latest([d for d in view.get("deliveries") or []
+                        if isinstance(d, dict) and d.get("source_publish_id") == publish_id])
+    if delivery is None:
+        return None
+    delivery_id = str(delivery.get("delivery_id") or "")
+    if delivery.get("status") in REMOTE_LOCALLY_CANCELLABLE:
+        if can.get("propose") and delivery_id:
+            return {"kind": "delivery", "subject_id": delivery_id,
+                    "label": f"teslim önerisi {delivery_id}"}
+        return None
+    pr = _latest([p for p in view.get("pull_requests") or []
+                  if isinstance(p, dict) and p.get("delivery_id") == delivery_id])
+    pr_id = str((pr or {}).get("pr_record_id") or "")
+    if pr and pr.get("status") in REMOTE_LOCALLY_CANCELLABLE and can.get("pr_propose") and pr_id:
+        return {"kind": "pr", "subject_id": pr_id, "label": f"PR önerisi {pr_id}"}
+    return None
+
+
+class RemoteCancelDialog(QDialog):
+    """Ask for the mandatory reason before cancelling a local remote proposal."""
+
+    def __init__(self, label: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Yerel Öneriyi İptal Et")
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"İptal edilecek: {label}\n\nRemote'a dokunulmaz; yalnızca yerel öneri kaydı "
+            "iptal edilir ve geri alınamaz. Gerekirse yeni öneri oluşturulur.",
+            self,
+        )
+        info.setTextFormat(Qt.PlainText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        self.reason_input = QPlainTextEdit(self)
+        self.reason_input.setPlaceholderText("İptal gerekçesi (zorunlu)")
+        layout.addWidget(self.reason_input)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel, self)
+        self.confirm_btn = buttons.addButton("İptal Et", QDialogButtonBox.AcceptRole)
+        self.confirm_btn.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.reason_input.textChanged.connect(self._sync)
+
+    def get_reason(self) -> str:
+        return self.reason_input.toPlainText().strip()
+
+    def _valid(self) -> bool:
+        return 0 < len(self.get_reason()) <= DesktopApiClient.REMOTE_CANCEL_REASON_MAX_CHARS
+
+    def _sync(self) -> None:
+        self.confirm_btn.setEnabled(self._valid())
+
+    def accept(self) -> None:
+        if self._valid():
+            super().accept()
+
+
 class RemoteDeliveryDialog(QDialog):
     """Step-by-step remote delivery and PR creation for one published task (#88 P2-1).
 
@@ -977,11 +1048,14 @@ class RemoteDeliveryDialog(QDialog):
     """
 
     step_requested = Signal(str, str)
+    # kind ("delivery" / "pr"), subject id, operator reason
+    cancel_requested = Signal(str, str, str)
 
     def __init__(self, project: str, task_id: str, publish_id: str, view: dict, parent=None) -> None:
         super().__init__(parent)
         self.project, self.task_id, self.publish_id = project, task_id, publish_id
         self.next_step: dict = {}
+        self.cancel_target: Optional[dict] = None
         self._busy = False
         self.setWindowTitle(f"Remote Teslim ve PR - {project} / {task_id}")
         self.setMinimumWidth(620)
@@ -1011,6 +1085,9 @@ class RemoteDeliveryDialog(QDialog):
         self.btn_step.setStyleSheet("QPushButton:disabled { color: #64748b; }")
         self.btn_step.clicked.connect(self._on_step_clicked)
         row.addWidget(self.btn_step, 1)
+        self.btn_cancel_proposal = QPushButton("Yerel Öneriyi İptal Et…", self)
+        self.btn_cancel_proposal.clicked.connect(self._on_cancel_clicked)
+        row.addWidget(self.btn_cancel_proposal)
         close_btn = QPushButton("Kapat", self)
         close_btn.clicked.connect(self.reject)
         row.addWidget(close_btn)
@@ -1020,6 +1097,7 @@ class RemoteDeliveryDialog(QDialog):
     def set_state(self, view: dict) -> None:
         view = view if isinstance(view, dict) else {}
         self.next_step = remote_next_step(view, self.publish_id)
+        self.cancel_target = remote_cancel_target(view, self.publish_id)
         lines = [f"Publish: {self.publish_id}"]
         delivery = _latest([d for d in view.get("deliveries") or []
                             if d.get("source_publish_id") == self.publish_id])
@@ -1060,6 +1138,25 @@ class RemoteDeliveryDialog(QDialog):
         self.btn_step.setText("Çalışıyor..." if self._busy else str(self.next_step.get("label") or ""))
         self.btn_step.setEnabled(enabled)
         self.btn_step.setToolTip(str(self.next_step.get("tip") or ""))
+        target = self.cancel_target
+        self.btn_cancel_proposal.setEnabled(target is not None and not self._busy)
+        self.btn_cancel_proposal.setToolTip(
+            f"Yerel {target['label']} iptal edilir; remote'a dokunulmaz."
+            if target else "İptal edilebilir (proposed/ready) yerel öneri yok veya yetki yok."
+        )
+
+    def _on_cancel_clicked(self) -> None:
+        target = self.cancel_target
+        if self._busy or target is None:
+            return
+        dialog = RemoteCancelDialog(str(target["label"]), self)
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+            reason = dialog.get_reason()
+        finally:
+            dialog.deleteLater()
+        if accepted and reason and self.cancel_target == target:
+            self.cancel_requested.emit(str(target["kind"]), str(target["subject_id"]), reason)
 
     def _on_step_clicked(self) -> None:
         current = dict(self.next_step)

@@ -859,6 +859,12 @@ class VirtuosoMainWindow(QMainWindow):
         self.act_resume_task = QAction("▶ Devam Ettir", self)
         self.act_resume_task.setEnabled(False)
         self.act_resume_task.triggered.connect(lambda: self._run_lifecycle_action("resume"))
+        # Publish proposal cancellation (#88): enabled by the daemon's
+        # can_cancel_publish flag for the loaded task's latest publish.
+        self.act_cancel_publish = QAction("✕ Publish Teklifini İptal Et", self)
+        self.act_cancel_publish.setEnabled(False)
+        self.act_cancel_publish.triggered.connect(self._cancel_publish)
+        self._publish_cancel_target: Optional[Tuple[str, str, str]] = None
 
         # Remote delivery and PR creation for a published task (#88 P2-1).
         self.act_remote_delivery = QAction("🌐 Remote Teslim ve PR…", self)
@@ -871,7 +877,8 @@ class VirtuosoMainWindow(QMainWindow):
 
         self.task_more_menu.aboutToShow.connect(self._sync_lifecycle_actions)
         self.task_more_menu.addSection("Görev")
-        for act in (self.act_cancel_task, self.act_retry_task, self.act_resume_task):
+        for act in (self.act_cancel_task, self.act_retry_task, self.act_resume_task,
+                    self.act_cancel_publish):
             self.task_more_menu.addAction(act)
         self.task_more_menu.addAction(self.act_remote_delivery)
         self.task_more_menu.addSection("Geçiş")
@@ -2326,7 +2333,8 @@ class VirtuosoMainWindow(QMainWindow):
         self._apply_read_only_report(detail)
         delegations = result[6] if len(result) > 6 else (None, None)
         self._apply_delegations(detail, delegations)
-        publish_na = detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
+        self._apply_publish_cancel_action(detail, str(project), str(task_id))
+        publish_na =detail.get("publish_status") == PUBLISH_NOT_APPLICABLE_READ_ONLY
         self._apply_remote_delivery_action(detail, str(project), str(task_id))
         self.btn_publish.setEnabled(not publish_na)
         self.btn_publish.setToolTip(
@@ -2717,6 +2725,9 @@ class VirtuosoMainWindow(QMainWindow):
         project, task_id, publish_id = target
         dialog = RemoteDeliveryDialog(project, task_id, publish_id, view if isinstance(view, dict) else {}, self)
         dialog.step_requested.connect(lambda step, subject: self._run_remote_step(target, step, subject))
+        dialog.cancel_requested.connect(
+            lambda kind, subject, reason: self._run_remote_cancel(target, kind, subject, reason)
+        )
         self._remote_dialog = dialog
         try:
             dialog.exec()
@@ -2768,6 +2779,58 @@ class VirtuosoMainWindow(QMainWindow):
                 lambda view: self._remote_dialog.set_state(view) if self._remote_dialog is dialog else None
             )
             self.thread_pool.start(worker)
+
+    def _run_remote_cancel(
+        self, target: Tuple[str, str, str], kind: str, subject_id: str, reason: str
+    ) -> None:
+        """Cancel the local delivery/PR proposal the dialog showed; nothing reaches the remote."""
+        dialog = self._remote_dialog
+        if dialog is None or self._current_remote_publish() != target:
+            return
+        project, _, publish_id = target
+        dialog.set_busy(True)
+
+        def run():
+            result = self.client.cancel_remote_record(project, kind, subject_id, reason)
+            return result, self.client.get_remote_delivery_state(project, publish_id)
+
+        worker = AsyncWorker(run)
+        worker.signals.result.connect(lambda res: self._on_remote_step_done(f"cancel_{kind}", res))
+        worker.signals.error.connect(lambda msg, trace: self._on_remote_step_failed(msg, target))
+        self.thread_pool.start(worker)
+
+    def _apply_publish_cancel_action(self, detail: Dict[str, Any], project: str, task_id: str) -> None:
+        """Offer cancellation only when the daemon says this principal may cancel the latest publish."""
+        publish = detail.get("publish") if isinstance(detail.get("publish"), dict) else {}
+        publish_id = str(publish.get("publish_id") or "")
+        allowed = detail.get("can_cancel_publish") is True and bool(publish_id and project and task_id)
+        self._publish_cancel_target = (project, task_id, publish_id) if allowed else None
+        self.act_cancel_publish.setEnabled(allowed)
+
+    def _cancel_publish(self) -> None:
+        target = self._publish_cancel_target
+        if target is None or target[:2] != (self.selected_project, self.selected_task_id):
+            return
+        project, task_id, publish_id = target
+        confirm = QMessageBox.question(
+            self,
+            "Publish Teklifini İptal Et",
+            f"Görev '{task_id}' için publish teklifi '{publish_id}' iptal edilsin mi?\n\n"
+            "İptal geri alınamaz; hedef dal değişmez. Yayınlamak için yeni teklif ve preflight gerekir.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        worker = AsyncWorker(lambda: self.client.cancel_publish(project, task_id, publish_id))
+        worker.signals.result.connect(lambda res: self._on_action_success("Publish teklifi iptal edildi."))
+        worker.signals.error.connect(
+            lambda msg, trace: QMessageBox.critical(
+                self, "Publish İptal Hatası",
+                f"İşlem reddedildi veya başarısız:\n{redact_task_text(str(msg))}",
+            )
+        )
+        self.thread_pool.start(worker)
 
     def _current_lifecycle_target(self) -> Optional[Tuple[str, str]]:
         """The loaded task, only while it is still the selected task."""

@@ -1070,6 +1070,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             report = coordination.get_read_only_report(details, principal=principal)
             if report is not None:
                 payload["read_only_report"] = _read_only_report_view(report)
+            publish = payload.get("publish") or {}
+            payload["can_cancel_publish"] = bool(
+                publish.get("status") in PUBLISH_CANCELLABLE_STATUSES
+                and coordination.can(principal, Capability.PUBLISH_CANCEL, project)
+            )
             return payload
         except AuthorizationDenied as error:
             raise _forbidden(error) from error
@@ -2191,6 +2196,11 @@ def _publish_operation(
 
 
 _PUBLISH_STAGES = ("Proposal", "Preflight", "Authorization", "Publish")
+# A publish the Web and API clients offer to cancel; authorized and published
+# ones are refused by the service (PublishService.cancel).
+PUBLISH_CANCELLABLE_STATUSES = frozenset(
+    {"proposed", "ready", "conflicted", "validation_failed", "failed"}
+)
 _PUBLISH_REACHED = {"proposed": 0, "checking": 0, "ready": 1, "authorized": 2, "published": 3}
 
 
@@ -2957,9 +2967,9 @@ def _task_row(task, permissions=None):
             f'{_BROWSER_FORM_FIELD}'
             '<button type="submit">Publish</button></form>'
         )
-    if publish_status in {
-        "proposed", "ready", "conflicted", "validation_failed", "failed"
-    } and _has(permissions, Capability.PUBLISH_CANCEL):
+    if publish_status in PUBLISH_CANCELLABLE_STATUSES and _has(
+        permissions, Capability.PUBLISH_CANCEL
+    ):
         buttons += (
             f'<form method="post" action="/publishes/{project}/{task_id}/'
             f'{publish_id}/cancel" '

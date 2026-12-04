@@ -338,6 +338,35 @@ class DesktopApiClient:
             "remote_pr_url": record.get("remote_pr_url"),
         }
 
+    # RemoteDeliveryService._cancel_reason refuses a blank or longer reason.
+    REMOTE_CANCEL_REASON_MAX_CHARS = 2000
+    _REMOTE_CANCEL_PATHS = {
+        "delivery": "/remote/{p}/deliveries/{s}/cancel",
+        "pr": "/remote/{p}/pull-requests/{s}/cancel",
+    }
+
+    def cancel_remote_record(
+        self, project: str, kind: str, subject_id: str, reason: str
+    ) -> Dict[str, Any]:
+        """Cancel a local remote delivery or PR proposal (``proposed`` / ``ready``).
+
+        Nothing reaches the remote; the daemon records the cancellation and
+        refuses one that is no longer locally cancellable.
+        """
+        if kind not in self._REMOTE_CANCEL_PATHS or not subject_id:
+            raise ValueError("Bilinmeyen remote iptal kaydı.")
+        text = (reason or "").strip()
+        if not text or len(text) > self.REMOTE_CANCEL_REASON_MAX_CHARS:
+            raise ValueError(
+                f"İptal gerekçesi 1-{self.REMOTE_CANCEL_REASON_MAX_CHARS} karakter olmalı."
+            )
+        path = self._REMOTE_CANCEL_PATHS[kind].format(
+            p=urllib.parse.quote(project, safe=""), s=urllib.parse.quote(subject_id, safe="")
+        )
+        res = self.request("POST", path, data={"reason": text})
+        record = res if isinstance(res, dict) else {}
+        return {"status": str(record.get("status") or "unknown")}
+
     def preview_target_sync(self, project: str) -> Dict[str, Any]:
         """Fetch and compare the project's checked-out target branch (#88 P2-1).
 
@@ -677,6 +706,10 @@ class DesktopApiClient:
     ) -> Dict[str, Any]:
         """Execute publish with explicit approval."""
         return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/publish", data={})
+
+    def cancel_publish(self, project: str, task_id: str, publish_id: str) -> Dict[str, Any]:
+        """Cancel a publish proposal; the daemon refuses an authorized or published one."""
+        return self.request("POST", f"/publishes/{project}/{task_id}/{publish_id}/cancel", data={})
 
     def get_supervisor(self) -> Dict[str, Any]:
         """Fetch supervisor health and active runtime state."""
