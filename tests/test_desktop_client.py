@@ -53,6 +53,13 @@ class TestDesktopApiClient(unittest.TestCase):
         self.assertEqual(client.get_operations_policy(), {"agent_policy_baseline": "desktop"})
         mock_request.assert_called_with("GET", "/operations/policy")
 
+    @patch.object(DesktopApiClient, "request")
+    def test_get_operations_release(self, mock_request):
+        client = DesktopApiClient()
+        mock_request.return_value = {"installed": False}
+        self.assertEqual(client.get_operations_release(), {"installed": False})
+        mock_request.assert_called_with("GET", "/operations/release")
+
     def test_request_timeout_overrides_the_connection_default(self):
         client = DesktopApiClient(base_url="http://127.0.0.1:8000", timeout=10.0)
         conn = MagicMock()

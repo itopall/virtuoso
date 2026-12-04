@@ -851,6 +851,10 @@ class DesktopApiClient:
         """Fetch the agent policy baseline and deployment profile (ADR 0032)."""
         return self.request("GET", "/operations/policy")
 
+    def get_operations_release(self) -> Dict[str, Any]:
+        """Fetch the installed release and how far the source checkout is ahead (#189)."""
+        return self.request("GET", "/operations/release")
+
     def get_outbox(self, project: Optional[str] = None) -> Dict[str, Any]:
         """Fetch outbox health and event queue status."""
         params = {"project": project} if project else None
