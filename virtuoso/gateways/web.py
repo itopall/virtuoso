@@ -38,6 +38,9 @@ from virtuoso.core.remote_delivery_service import RemoteDeliveryError
 from virtuoso.core.project_policy import PolicyDenied, PolicyValidationError
 from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.core.task_service import CoordinationService
+from pathlib import Path
+
+from virtuoso.installed_release import installed_release_report
 from virtuoso.pilot_operations import run_host_preflight, validate_pilot_configuration
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.publish_store import InvalidPublishTransition
@@ -833,6 +836,17 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:8px;b
             "deployment_profile": selected_settings.deployment_profile,
             "agent_box": selected_settings.agent_box,
         }
+
+    @application.get("/operations/release")
+    def operations_release():
+        # Read-only: which commit this daemon was installed from and whether
+        # the source checkout is ahead of it (#189). Commit ids and counts
+        # only; upgrade and rollback stay in scripts/install_desktop_user.py.
+        _require(
+            coordination, principal, Capability.OBSERVABILITY_READ,
+            resource_type="pilot_operations", resource_id="release",
+        )
+        return installed_release_report(Path(__file__).resolve().parents[2])
 
     @application.get("/issues")
     def data_issues():

@@ -49,6 +49,13 @@ def connection_target(url: str, socket_path: str) -> Tuple[str, Optional[str]]:
     return url, None
 
 
+def _commit_text(value: Any, length: int = 12) -> str:
+    """A commit id as shown: lowercase hex only, anything else reads as unknown."""
+    if isinstance(value, str) and 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value):
+        return value[:length]
+    return POLICY_UNKNOWN
+
+
 def policy_display(policy: Optional[Dict[str, Any]]) -> Dict[str, str]:
     """Shown values for the policy rows; anything unexpected reads as unknown."""
     shown = {}
@@ -145,7 +152,23 @@ class SettingsView(QWidget):
         policy_layout.addRow("", self.lbl_policy_note)
         layout.addWidget(policy_group)
 
-        # 4. System Diagnostics Group
+        # 4. Installed release (#189, read-only; upgrade stays in the CLI)
+        release_group = QGroupBox("KURULU SÜRÜM", self)
+        release_layout = QFormLayout(release_group)
+        release_layout.setSpacing(10)
+        self.lbl_release_version = QLabel(POLICY_UNKNOWN, self)
+        self.lbl_release_previous = QLabel(POLICY_UNKNOWN, self)
+        self.lbl_release_head = QLabel(POLICY_UNKNOWN, self)
+        release_layout.addRow("Kurulu sürüm:", self.lbl_release_version)
+        release_layout.addRow("Önceki sürüm:", self.lbl_release_previous)
+        release_layout.addRow("Kaynak HEAD:", self.lbl_release_head)
+        self.lbl_release_note = QLabel("Daemon'dan henüz okunmadı.", self)
+        self.lbl_release_note.setWordWrap(True)
+        self.lbl_release_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        release_layout.addRow("", self.lbl_release_note)
+        layout.addWidget(release_group)
+
+        # 5. System Diagnostics Group
         diag_group = QGroupBox("SİSTEM VE SERVİS TEŞHİS BİLGİLERİ", self)
         diag_layout = QVBoxLayout(diag_group)
 
@@ -212,6 +235,43 @@ class SettingsView(QWidget):
             )
         else:
             self.lbl_policy_note.setText("")
+
+    def update_release(self, release: Optional[Dict[str, Any]]) -> None:
+        """Show the installed release; only commit ids and counts are rendered."""
+        for label in (self.lbl_release_version, self.lbl_release_previous, self.lbl_release_head):
+            label.setText(POLICY_UNKNOWN)
+        self.lbl_release_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        if not isinstance(release, dict):
+            self.lbl_release_note.setText("Daemon sürüm bilgisini döndürmedi.")
+            return
+        if release.get("error"):
+            text = redact_task_text(str(release["error"])) or "bilinmeyen hata"
+            self.lbl_release_note.setText(f"Sürüm okunamadı: {text[:200]}")
+            return
+        if not release.get("installed"):
+            self.lbl_release_note.setText(
+                "Kurulu release yok: daemon depodan çalışıyor (kurulum betiğiyle kurulmamış)."
+            )
+            return
+        previous = release.get("previous")
+        self.lbl_release_version.setText(_commit_text(release.get("version")))
+        self.lbl_release_previous.setText(
+            _commit_text(previous.get("version")) if isinstance(previous, dict) else "yok"
+        )
+        self.lbl_release_head.setText(_commit_text(release.get("source_head"), 12))
+        behind = release.get("behind")
+        count = release.get("commits_behind")
+        if behind is True:
+            suffix = f" ({count} commit)" if isinstance(count, int) else ""
+            self.lbl_release_note.setText(
+                f"⚠ Kurulu sürüm kaynak HEAD'in geride{suffix}. Yükseltme için "
+                "scripts/install_desktop_user.py kullanın."
+            )
+            self.lbl_release_note.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: bold;")
+        elif behind is False:
+            self.lbl_release_note.setText("Kurulu sürüm kaynak HEAD ile güncel.")
+        else:
+            self.lbl_release_note.setText("Kaynak HEAD ile karşılaştırılamadı.")
 
     def _apply_interval(self) -> None:
         val = self.spin_interval.value()

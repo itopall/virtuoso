@@ -1556,6 +1556,12 @@ class VirtuosoMainWindow(QMainWindow):
             except Exception:
                 pass
 
+            release_data = None
+            try:
+                release_data = self.client.get_operations_release()
+            except Exception as err:
+                release_data = {"error": str(err)}
+
             return (
                 health,
                 projects,
@@ -1571,6 +1577,7 @@ class VirtuosoMainWindow(QMainWindow):
                 supervisor_data,
                 outbox_data,
                 policy_data,
+                release_data,
             )
 
         worker = AsyncWorker(fetch)
@@ -1785,6 +1792,7 @@ class VirtuosoMainWindow(QMainWindow):
         supervisor_data = result[11] if len(result) > 11 else None
         outbox_data = result[12] if len(result) > 12 else None
         policy_data = result[13] if len(result) > 13 else None
+        release_data = result[14] if len(result) > 14 else None
 
         # Update connection status immediately upon successful API response
         target_str = self.client.socket_path if self.client.is_uds else self.client.base_url
@@ -1905,6 +1913,7 @@ class VirtuosoMainWindow(QMainWindow):
             outbox=outbox_data,
         )
         self.settings_view.update_policy(policy_data)
+        self.settings_view.update_release(release_data)
 
         # Re-fetch selected task if present
         if self.selected_task_id and self.selected_project:

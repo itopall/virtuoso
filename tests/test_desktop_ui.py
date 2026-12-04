@@ -1561,6 +1561,50 @@ class TestDesktopUI(unittest.TestCase):
         finally:
             dispose_widget(window)
 
+    def test_settings_shows_release_from_refresh_and_warns_when_behind(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            view = window.settings_view
+            head = "c" * 40
+            release = {"installed": True, "commit": "a" * 40, "version": "a" * 12,
+                       "previous": {"commit": "9" * 40, "version": "9" * 12},
+                       "source_head": head, "behind": True, "commits_behind": 3}
+            result = ({"status": "ok"}, ["inventory-proj"], [], {}, None, None, {}, window._refresh_generation,
+                      None, None, None, None, None, None, release)
+            window._handle_fetch_success(result, silent=True)
+            self.assertEqual(view.lbl_release_version.text(), "a" * 12)
+            self.assertEqual(view.lbl_release_previous.text(), "9" * 12)
+            self.assertEqual(view.lbl_release_head.text(), "c" * 12)
+            self.assertIn("geride (3 commit)", view.lbl_release_note.text())
+
+            view.update_release({**release, "behind": False, "commits_behind": 0, "previous": None})
+            self.assertEqual(view.lbl_release_previous.text(), "yok")
+            self.assertIn("güncel", view.lbl_release_note.text())
+            view.update_release({**release, "behind": None, "source_head": None})
+            self.assertIn("karşılaştırılamadı", view.lbl_release_note.text())
+            view.update_release({"installed": False})
+            self.assertIn("Kurulu release yok", view.lbl_release_note.text())
+            self.assertEqual(view.lbl_release_version.text(), POLICY_UNKNOWN)
+            view.update_release(None)
+            self.assertIn("döndürmedi", view.lbl_release_note.text())
+            view.update_release({"installed": True, "version": "/home/someone/x", "source_head": "zz"})
+            self.assertEqual(view.lbl_release_version.text(), POLICY_UNKNOWN)
+
+            window._handle_fetch_success(result[:14], silent=True)
+            self.assertIn("döndürmedi", view.lbl_release_note.text())
+        finally:
+            dispose_widget(window)
+
+    def test_settings_release_error_is_redacted(self):
+        window = VirtuosoMainWindow(api_client=self.mock_client, refresh_interval_ms=0, auto_fetch=False)
+        try:
+            view = window.settings_view
+            view.update_release({"error": "HTTP 404 token=sk-ant-abcdefghijklmnopqrstuvwxyz0123"})
+            self.assertIn("Sürüm okunamadı", view.lbl_release_note.text())
+            self.assertNotIn("sk-ant-abcdefghijklmnopqrstuvwxyz0123", view.lbl_release_note.text())
+        finally:
+            dispose_widget(window)
+
     def test_settings_reconnect_switches_client_after_successful_probe(self):
         self.mock_client.reconfigure.side_effect = lambda url, sock: (
             setattr(self.mock_client, "socket_path", sock),
