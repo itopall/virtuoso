@@ -1578,6 +1578,82 @@ def attachment_size_text(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MiB"
 
 
+# Read-only routing previews (#88): the daemon routes from declared metadata,
+# never task prose; text is still redacted and bounded before it is shown.
+ROUTING_PREVIEW_MAX_CANDIDATES = 10
+ROUTING_PREVIEW_NAME_CHARS = 120
+ROUTING_PREVIEW_REASON_CHARS = 300
+ROUTING_PREVIEW_ERROR_CHARS = 500
+ROUTING_PREVIEW_EMPTY = "Seçimi görmek için \"Yönlendirmeyi Önizle\"ye basın."
+ROUTING_PREVIEW_STALE = "Girdiler değişti; önizlemeyi yenileyin."
+ROUTING_PREVIEW_NEEDS_PROJECT = (
+    "Önizleme için mevcut bir proje seçin; yeni proje görev gönderilince oluşur."
+)
+REVIEWER_PREVIEW_EMPTY = "Seçilecek reviewer'ı görmek için \"Reviewer Seçimini Önizle\"ye basın."
+REVIEWER_PREVIEW_STALE = "Reviewer değişti; önizlemeyi yenileyin."
+REVIEWER_PREVIEW_PENDING = "Önizleme alınıyor…"
+
+
+def _preview_value(value, limit: int = ROUTING_PREVIEW_NAME_CHARS) -> str:
+    text = redact_task_text("" if value is None else str(value)) or ""
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text or "-"
+
+
+def _preview_candidates(candidates, name_key: str) -> list:
+    rows = [item for item in candidates or [] if isinstance(item, dict)]
+    lines = ["Adaylar:"] if rows else []
+    for item in rows[:ROUTING_PREVIEW_MAX_CANDIDATES]:
+        state = "uygun" if item.get("eligible") else "uygun değil"
+        lines.append(
+            f"- {_preview_value(item.get(name_key))} · {state}"
+            f" · puan {_preview_value(item.get('score'))}"
+            f" · {_preview_value(item.get('reason'), ROUTING_PREVIEW_REASON_CHARS)}"
+        )
+    if len(rows) > ROUTING_PREVIEW_MAX_CANDIDATES:
+        lines.append(f"(+{len(rows) - ROUTING_PREVIEW_MAX_CANDIDATES} aday gösterilmiyor)")
+    return lines
+
+
+def routing_preview_text(preview: dict) -> str:
+    """Plain text of GET /routing/{p}/preview: who would be picked, and why."""
+    routing = preview.get("routing") if isinstance(preview.get("routing"), dict) else {}
+    selected = routing.get("selected_agent")
+    lines = [
+        f"Seçilecek ajan: {_preview_value(selected) if selected else 'yok (uygun ajan bulunamadı)'}",
+        f"Mod: {_preview_value(routing.get('mode'))}",
+        f"Gerekçe: {_preview_value(routing.get('reason'), ROUTING_PREVIEW_REASON_CHARS)}",
+    ]
+    lines += _preview_candidates(routing.get("candidate_scores"), "agent")
+    lines.append("Önizleme kaydedilmez; görev gönderildiğinde daemon yeniden yönlendirir.")
+    return "\n".join(lines)
+
+
+def reviewer_preview_text(preview: dict) -> str:
+    """Plain text of GET /reviewer-routing/{p}/{id}/preview."""
+    selected = preview.get("selected_reviewer")
+    lines = [
+        f"Seçilecek reviewer: {_preview_value(selected) if selected else 'yok (uygun reviewer bulunamadı)'}",
+        f"Mod: {_preview_value(preview.get('mode'))}"
+        f" · uygulayan ajan: {_preview_value(preview.get('implementing_agent'))}",
+        f"Gerekçe: {_preview_value(preview.get('reason'), ROUTING_PREVIEW_REASON_CHARS)}",
+    ]
+    lines += _preview_candidates(preview.get("candidate_scores"), "reviewer")
+    lines.append(
+        "Önizleme kaydedilmez ve yalnız proje politikasındaki hariç tutmaları uygular; "
+        "\"Hariç tut\" alanı çalıştırmada ayrıca eklenir."
+    )
+    return "\n".join(lines)
+
+
+def preview_error_text(error) -> str:
+    """Redacted, bounded reason a preview failed (ApiError detail when present)."""
+    reason = error.detail if isinstance(error, ApiError) and error.detail else error
+    return f"Önizleme alınamadı: {_preview_value(reason, ROUTING_PREVIEW_ERROR_CHARS)}"
+
+
 class CreateTaskDialog(QDialog):
     """Modern Task Creation Dialog for Virtuoso Desktop V2."""
 
@@ -1697,6 +1773,27 @@ class CreateTaskDialog(QDialog):
 
         layout.addLayout(form)
 
+        # 6. Read-only routing preview: which agent the daemon would pick now.
+        preview_row = QHBoxLayout()
+        self.preview_btn = QPushButton("Yönlendirmeyi Önizle", self)
+        self.preview_btn.setToolTip("Görevi göndermeden hangi ajanın seçileceğini gösterir; hiçbir şey kaydedilmez.")
+        self.preview_btn.clicked.connect(self.preview_routing)
+        preview_row.addWidget(self.preview_btn)
+        preview_row.addStretch()
+        layout.addLayout(preview_row)
+        self.routing_preview = QPlainTextEdit(self)
+        self.routing_preview.setReadOnly(True)
+        self.routing_preview.setMaximumHeight(140)
+        self.routing_preview.setPlainText(ROUTING_PREVIEW_EMPTY)
+        layout.addWidget(self.routing_preview)
+        self._preview_shown = False
+        self.project_combo.currentTextChanged.connect(self._mark_preview_stale)
+        self.agent_combo.currentIndexChanged.connect(self._mark_preview_stale)
+        self.req_caps_input.textChanged.connect(self._mark_preview_stale)
+        self.pref_caps_input.textChanged.connect(self._mark_preview_stale)
+        for box in self.excluded_checks.values():
+            box.toggled.connect(self._mark_preview_stale)
+
         # Buttons
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
         self.submit_btn = button_box.button(QDialogButtonBox.Ok)
@@ -1760,23 +1857,55 @@ class CreateTaskDialog(QDialog):
     def selected_excluded_agents(self) -> str:
         return ",".join(key for key, box in self.excluded_checks.items() if box.isChecked())
 
+    def selected_project(self) -> Optional[str]:
+        """The chosen or typed project; ``None`` asks the daemon to create one."""
+        selected_data = self.project_combo.currentData()
+        current_text = self.project_combo.currentText().replace("📁 ", "").strip()
+        return selected_data if selected_data else (current_text if current_text and current_text != "Yeni Proje (otomatik)" else None)
+
+    def selected_required_capabilities(self) -> str:
+        return (
+            READ_ONLY_TASK_CAPABILITY
+            if self.read_only_check.isChecked()
+            else self.req_caps_input.text().strip()
+        )
+
+    def _mark_preview_stale(self, *_args) -> None:
+        if self._preview_shown:
+            self.routing_preview.setPlainText(ROUTING_PREVIEW_STALE)
+            self._preview_shown = False
+
+    def preview_routing(self) -> None:
+        """Ask the daemon which agent it would pick; read-only, nothing is sent."""
+        project = self.selected_project()
+        if not project:
+            self.routing_preview.setPlainText(ROUTING_PREVIEW_NEEDS_PROJECT)
+            self._preview_shown = False
+            return
+        try:
+            result = self.client.preview_routing(
+                project,
+                agent=self.agent_combo.currentData() or "auto",
+                required_capabilities=self.selected_required_capabilities(),
+                preferred_capabilities=self.pref_caps_input.text().strip(),
+                excluded_agents=self.selected_excluded_agents(),
+            )
+        except (ApiError, DaemonConnectionError, Exception) as err:
+            self.routing_preview.setPlainText(preview_error_text(err))
+            self._preview_shown = False
+            return
+        self.routing_preview.setPlainText(routing_preview_text(result if isinstance(result, dict) else {}))
+        self._preview_shown = True
+
     def _validate_and_submit(self) -> None:
         desc = self.desc_input.toPlainText().strip()
         if not desc:
             QMessageBox.warning(self, "Eksik Açıklama", "Lütfen görev açıklamasını giriniz.")
             return
 
-        # Selected project
-        selected_data = self.project_combo.currentData()
-        current_text = self.project_combo.currentText().replace("📁 ", "").strip()
-        proj = selected_data if selected_data else (current_text if current_text and current_text != "Yeni Proje (otomatik)" else None)
-
+        proj = self.selected_project()
         agent = self.agent_combo.currentData() or "auto"
-        req_caps = (
-            READ_ONLY_TASK_CAPABILITY
-            if self.read_only_check.isChecked()
-            else self.req_caps_input.text().strip()
-        )
+        req_caps = self.selected_required_capabilities()
         pref_caps = self.pref_caps_input.text().strip()
         excluded = self.selected_excluded_agents()
         if self.excluded_checks and len(excluded.split(",")) == len(self.excluded_checks) and agent == "auto":
@@ -2301,7 +2430,11 @@ class AdvisoryReviewDialog(QDialog):
 
     The daemon's ``can_run`` enables the run button; the daemon still decides.
     The result is advisory only: Accept / Rework / Reject stays separate.
+    ``preview_requested`` carries the requested reviewer ("auto" for the
+    default); the caller answers with ``set_preview`` / ``set_preview_error``.
     """
+
+    preview_requested = Signal(str)
 
     def __init__(self, task_id: str, view: dict, parent=None) -> None:
         super().__init__(parent)
@@ -2343,6 +2476,24 @@ class AdvisoryReviewDialog(QDialog):
         for widget in (self.reviewer_combo, self.excluded_edit):
             widget.setEnabled(self.can_run)
 
+        # Read-only reviewer preview; the daemon needs the review snapshot.
+        preview_row = QHBoxLayout()
+        self.preview_btn = QPushButton("Reviewer Seçimini Önizle", self)
+        self.preview_btn.setToolTip("Hangi reviewer'ın seçileceğini gösterir; hiçbir şey kaydedilmez.")
+        self.preview_btn.setEnabled(reason != "snapshot_required")
+        self.preview_btn.clicked.connect(self._on_preview_clicked)
+        preview_row.addWidget(self.preview_btn)
+        preview_row.addStretch()
+        layout.addLayout(preview_row)
+        self.preview_output = QPlainTextEdit(self)
+        self.preview_output.setReadOnly(True)
+        self.preview_output.setMaximumHeight(120)
+        self.preview_output.setPlainText(
+            REVIEWER_PREVIEW_EMPTY if self.preview_btn.isEnabled() else ADVISORY_BLOCKED_TEXT["snapshot_required"]
+        )
+        layout.addWidget(self.preview_output)
+        self.reviewer_combo.currentIndexChanged.connect(self._mark_preview_stale)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
         self.run_btn = buttons.addButton("Advisory Review Çalıştır", QDialogButtonBox.AcceptRole)
         self.run_btn.setEnabled(self.can_run)
@@ -2356,6 +2507,23 @@ class AdvisoryReviewDialog(QDialog):
 
     def selected_reviewer(self) -> Optional[str]:
         return str(self.reviewer_combo.currentData() or "") or None
+
+    def _on_preview_clicked(self) -> None:
+        self.preview_btn.setEnabled(False)
+        self.preview_output.setPlainText(REVIEWER_PREVIEW_PENDING)
+        self.preview_requested.emit(self.selected_reviewer() or "auto")
+
+    def _mark_preview_stale(self, *_args) -> None:
+        if self.preview_output.toPlainText() not in (REVIEWER_PREVIEW_EMPTY, REVIEWER_PREVIEW_PENDING):
+            self.preview_output.setPlainText(REVIEWER_PREVIEW_STALE)
+
+    def set_preview(self, result) -> None:
+        self.preview_output.setPlainText(reviewer_preview_text(result if isinstance(result, dict) else {}))
+        self.preview_btn.setEnabled(True)
+
+    def set_preview_error(self, message) -> None:
+        self.preview_output.setPlainText(preview_error_text(message))
+        self.preview_btn.setEnabled(True)
 
     def excluded_reviewers(self) -> list[str]:
         return [name.strip() for name in self.excluded_edit.text().split(",") if name.strip()]

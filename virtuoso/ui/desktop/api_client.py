@@ -533,6 +533,43 @@ class DesktopApiClient:
             data=data, timeout=ADVISORY_REVIEW_TIMEOUT_SECONDS,
         )
 
+    def preview_routing(
+        self,
+        project: str,
+        agent: str = "auto",
+        required_capabilities: str = "",
+        preferred_capabilities: str = "",
+        excluded_agents: str = "",
+    ) -> Dict[str, Any]:
+        """Read-only: the agent routing would pick now for these inputs.
+
+        Nothing is persisted; the daemon routes again when the task is sent.
+        """
+        return self.request(
+            "GET",
+            f"/routing/{urllib.parse.quote(project, safe='')}/preview",
+            params={
+                "agent": agent or "auto",
+                "required_capabilities": required_capabilities,
+                "preferred_capabilities": preferred_capabilities,
+                "excluded_agents": excluded_agents,
+            },
+        )
+
+    def preview_reviewer_routing(
+        self, project: str, task_id: str, requested_reviewer: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Read-only: the advisory reviewer routing would pick for the snapshot.
+
+        Uses the project's reviewer policy only; nothing is persisted.
+        """
+        return self.request(
+            "GET",
+            f"/reviewer-routing/{urllib.parse.quote(project, safe='')}/"
+            f"{urllib.parse.quote(task_id, safe='')}/preview",
+            params={"requested_reviewer": (requested_reviewer or "").strip() or "auto"},
+        )
+
     def snapshot_workspace(self, project: str, workspace_id: str) -> Dict[str, Any]:
         """Review: freeze a validated workspace as an immutable snapshot commit."""
         return self.request("POST", f"/workspaces/{project}/{workspace_id}/snapshot", data={})
