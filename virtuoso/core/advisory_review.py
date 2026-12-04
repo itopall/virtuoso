@@ -54,6 +54,18 @@ class FindingCategory(str, Enum):
     OTHER = "other"
 
 
+def _record_fields(payload: object, label: str) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return dict(payload)
+
+
+def _required(values: dict, name: str) -> object:
+    if name not in values:
+        raise ValueError(f"Missing required field: {name}")
+    return values[name]
+
+
 @dataclass(frozen=True)
 class ReviewFinding:
     finding_id: str
@@ -74,9 +86,9 @@ class ReviewFinding:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "ReviewFinding":
-        values = dict(payload)
-        values["severity"] = FindingSeverity(values["severity"])
-        values["category"] = FindingCategory(values["category"])
+        values = _record_fields(payload, "Advisory review finding")
+        values["severity"] = FindingSeverity(_required(values, "severity"))
+        values["category"] = FindingCategory(_required(values, "category"))
         return cls(**values)
 
 
@@ -130,9 +142,9 @@ class ReviewSuggestion:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "ReviewSuggestion":
-        values = dict(payload)
-        values["status"] = AdvisoryReviewStatus(values["status"])
-        values["verdict"] = AdvisoryVerdict(values["verdict"])
+        values = _record_fields(payload, "Advisory review suggestion")
+        values["status"] = AdvisoryReviewStatus(_required(values, "status"))
+        values["verdict"] = AdvisoryVerdict(_required(values, "verdict"))
         values["findings"] = tuple(
             ReviewFinding.from_dict(item) for item in values.get("findings", ())
         )
