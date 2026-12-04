@@ -11,7 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from virtuoso.agent_home import PROFILES, RunHome, read_home_file
+from virtuoso.agent_home import (
+    AGENT_CREDENTIALS_MISSING, PROFILES, AgentCredentialsMissing, RunHome, login_source,
+    read_home_file,
+)
 from virtuoso.agents.claude import ClaudeAdapter
 from virtuoso.agents.environment import AgentEnvironmentPolicy
 from virtuoso.configuration import Settings
@@ -96,8 +99,11 @@ class RunHomeContentTests(RunHomeCase):
         secret = write(self.base / "operator-secret", "SECRET")
         self.credential.unlink()
         self.credential.symlink_to(secret)
-        with self.open() as run:
-            self.assertFalse((run.path / ".claude/.credentials.json").exists())
+        # Not followed, so there is no login: the run is refused, not started
+        # without one (#172).
+        with self.assertRaises(AgentCredentialsMissing):
+            self.open()
+        self.assertFalse((self.runs / "runs").exists() and any((self.runs / "runs").iterdir()))
 
 
 class WriteBackTests(RunHomeCase):
@@ -192,6 +198,71 @@ class ProfileTests(RunHomeCase):
         self.assertIsNotNone(read_home_file(self.home, ".claude/.credentials.json", max_bytes=1024))
 
 
+class LoginRequiredTests(RunHomeCase):
+    """#172: a login kept in a keyring never reaches a run home or the box,
+    so a run without a credential file or login variable is refused before
+    the agent starts instead of reaching the model unauthenticated."""
+
+    def keyring_codex_home(self):
+        # The host codex keeps its login in the keyring: config, no auth.json.
+        write(self.home / ".codex" / "config.toml", 'cli_auth_credentials_store = "keyring"\n')
+
+    def test_codex_without_auth_json_is_refused_before_a_run_home_exists(self):
+        self.keyring_codex_home()
+        with self.assertRaises(AgentCredentialsMissing) as raised:
+            self.open(CODEX)
+        self.assertIn(str(self.home / ".codex" / "auth.json"), str(raised.exception))
+        self.assertIn("keyring", str(raised.exception))
+        self.assertFalse((self.runs / "runs").exists())
+
+    def test_a_virtuoso_codex_home_with_a_file_login_is_used(self):
+        # The chosen fix: CODEX_HOME names a Virtuoso-only home with a file login.
+        self.keyring_codex_home()
+        codex_home = self.base / "virtuoso-codex-home"
+        write(codex_home / "auth.json", {"token": "a"})
+        environment = {**self.environment, "CODEX_HOME": str(codex_home)}
+        self.assertEqual(login_source(CODEX, environment), ".codex/auth.json")
+        with self.open(CODEX, environment) as run:
+            self.assertTrue((run.path / ".codex/auth.json").is_file())
+
+    def test_codex_home_without_a_login_is_refused(self):
+        codex_home = self.base / "virtuoso-codex-home"
+        codex_home.mkdir()
+        write(self.home / ".codex" / "auth.json", {"token": "host"})
+        environment = {**self.environment, "CODEX_HOME": str(codex_home)}
+        with self.assertRaises(AgentCredentialsMissing) as raised:
+            self.open(CODEX, environment)
+        self.assertIn(str(codex_home / "auth.json"), str(raised.exception))
+
+    def test_a_login_variable_is_a_login(self):
+        for name in ("OPENAI_API_KEY",):
+            environment = {**self.environment, name: "configured"}
+            self.assertEqual(login_source(CODEX, environment), "environment")
+            with self.open(CODEX, environment):
+                pass
+
+    def test_a_location_variable_is_not_a_login(self):
+        environment = {**self.environment, "OPENAI_BASE_URL": "https://example.invalid"}
+        self.assertIsNone(login_source(CODEX, environment))
+
+    def test_the_login_file_is_found_without_reading_it(self):
+        credential = write(self.home / ".codex" / "auth.json", {"token": "a"})
+        credential.chmod(0)
+        self.addCleanup(credential.chmod, 0o600)
+        self.assertEqual(login_source(CODEX, self.environment), ".codex/auth.json")
+
+    def test_a_directory_or_oversized_file_is_not_a_login(self):
+        (self.home / ".codex" / "auth.json").mkdir(parents=True)
+        self.assertIsNone(login_source(CODEX, self.environment))
+        big = self.base / "big-home"
+        write(big / ".codex" / "auth.json", "x" * (1024 * 1024 + 1))
+        self.assertIsNone(login_source(CODEX, {**self.environment, "HOME": str(big)}))
+
+    def test_agy_does_not_require_a_login_file(self):
+        with self.open(AGY):
+            pass
+
+
 class AdapterRunHomeTests(RunHomeCase):
     def adapter(self, root, runner):
         bin_dir = self.base / "bin"
@@ -244,6 +315,23 @@ class AdapterRunHomeTests(RunHomeCase):
         result = adapter.execute(self.task(), self.workspace)
         self.assertFalse(result.success)
         self.assertEqual(result.error_type, "agent_home_unavailable")
+        self.assertEqual(spawned, [])
+
+    def test_a_missing_login_fails_closed_before_the_agent_starts(self):
+        self.credential.unlink()
+        spawned = []
+
+        class Runner:
+            def run(self, argv, **kwargs):
+                if list(argv)[-1] == "--version":
+                    return ExecutionResult(True, "claude", 0, stdout="2.0.0 (Claude Code)")
+                spawned.append(argv)
+                return ExecutionResult(True, "claude", 0)
+
+        result = self.adapter(str(self.runs), Runner()).execute(self.task(), self.workspace)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_type, AGENT_CREDENTIALS_MISSING)
+        self.assertIn("Agent login missing", result.stderr)
         self.assertEqual(spawned, [])
 
     def test_without_run_homes_the_agent_uses_home(self):

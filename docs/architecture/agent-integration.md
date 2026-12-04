@@ -38,6 +38,30 @@ projects need their own `AGENTS.md` plus entry files (the project-bootstrap
 These are security properties of ADR 0029, not gaps. Any change that widens
 one of them needs its own ADR.
 
+### Agent login (#172)
+
+A run home carries only a **file** login: the profile's credential file at
+the persistent home (`~/.claude/.credentials.json`, `$CODEX_HOME/auth.json`
+or `~/.codex/auth.json`) or a configured login variable
+(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_TOKEN`). A login kept in a keyring (Secret Service, for
+example codex `cli_auth_credentials_store = "keyring"`) never reaches it:
+the box has neither `/run/user/<uid>` nor the host network namespace, so
+no D-Bus, and codex runs with `--ignore-user-config`.
+
+- Without a login, claude and codex runs are refused before the agent
+  starts with `error_type = agent_credentials_missing`; the CLI probe
+  (`GET /agents/{agent}/probe`) then reports `logged_in: false` and
+  `run_home_login: false` even when the host CLI itself is logged in.
+- Codex with a keyring login on the host: give Virtuoso its own codex home
+  with a file login, kept apart from the operator's `~/.codex`. Log in once
+  with `CODEX_HOME=<virtuoso codex home> codex login` (a 0700 directory
+  outside any project), then pass that directory to the daemon as
+  `CODEX_HOME` with `VIRTUOSO_AGENT_CREDENTIALS_CODEX=CODEX_HOME`.
+  Runs copy its `auth.json` in and write a refreshed login back there. This
+  is a separate grant, revocable on its own; its token is stored on disk
+  (0600), the operator's own codex login stays in the keyring.
+
 ## Memory
 
 Memory is off for this repository in both modes. Interactive sessions take

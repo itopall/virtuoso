@@ -664,6 +664,9 @@ class AdapterLayout(TempCase):
         self.daemon_home = self.root / "daemon-home"
         (self.daemon_home / ".claude").mkdir(parents=True)
         (self.daemon_home / ".claude" / ".credentials.json").write_text(json.dumps({"login": "x"}))
+        # Codex runs need a file login too (#172).
+        (self.daemon_home / ".codex").mkdir()
+        (self.daemon_home / ".codex" / "auth.json").write_text(json.dumps({"login": "x"}))
         self.projects = self.root / "projects"
         self.project = self.projects / "demo"
         self.project.mkdir(parents=True)

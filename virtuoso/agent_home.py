@@ -53,6 +53,23 @@ class AgentHomeError(OSError):
     """A run home cannot be prepared safely; the agent must not start."""
 
 
+# ExecutionResult.error_type of a run refused for a missing login.
+AGENT_CREDENTIALS_MISSING = "agent_credentials_missing"
+
+
+class AgentCredentialsMissing(AgentHomeError):
+    """The CLI has no login a run home can carry: no credential file at the
+    persistent home and no login variable in the agent environment. A login
+    kept in a keyring (Secret Service) never reaches a run home or the box."""
+
+
+# Agent environment variables that are a login by themselves (a base URL or
+# CODEX_HOME only says where to go or look).
+LOGIN_VARIABLES = (
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+)
+
+
 Render = Callable[[Optional[bytes], Optional[Path]], bytes]
 
 
@@ -69,6 +86,9 @@ class HomeProfile:
     # under ``prefix`` live in that directory instead of the persistent home,
     # and the run gets ``variable`` pointing at its own ``prefix``.
     redirect: Optional[Tuple[str, str]] = None
+    # The CLI cannot run without a login: a run home is refused before the
+    # agent starts when neither a credential file nor a login variable exists.
+    login_required: bool = False
 
 
 def _json(value) -> bytes:
@@ -112,6 +132,7 @@ PROFILES: Dict[str, HomeProfile] = {
     "claude": HomeProfile(
         "claude",
         credentials=(".claude/.credentials.json",),
+        login_required=True,
         templates={
             ".claude/settings.json": lambda existing, workspace: _json({}),
             ".claude.json": _claude_state,
@@ -122,6 +143,7 @@ PROFILES: Dict[str, HomeProfile] = {
         credentials=(".codex/auth.json",),
         templates={".codex/config.toml": _codex_config},
         redirect=("CODEX_HOME", ".codex"),
+        login_required=True,
     ),
     "agy": HomeProfile(
         "agy",
@@ -352,6 +374,62 @@ def _persistent_location(
     return home, relative
 
 
+def _is_credential_file(home: Path, relative: str) -> bool:
+    """``home/relative`` is a regular file of at most MAX_CREDENTIAL_BYTES
+    reached without following a link below ``home``; its content is not read."""
+    parts = _parts(relative)
+    try:
+        root = _open_root(home, follow=True)
+    except OSError:
+        return False
+    try:
+        parent = _walk_parent(root, parts, create=False)
+    finally:
+        os.close(root)
+    if parent is None:
+        return False
+    try:
+        status = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        return False
+    finally:
+        os.close(parent)
+    return stat.S_ISREG(status.st_mode) and status.st_size <= MAX_CREDENTIAL_BYTES
+
+
+def login_source(profile: HomeProfile, environment: Mapping[str, str]) -> Optional[str]:
+    """Where a run of ``profile`` would get its login from: ``"environment"``,
+    the credential path (relative to the persistent home) or None. Only
+    names and file types are looked at, never a value."""
+    if any(environment.get(name) for name in LOGIN_VARIABLES):
+        return "environment"
+    if not environment.get("HOME"):
+        return None
+    for relative in profile.credentials:
+        directory, path = _persistent_location(profile, relative, environment)
+        if _is_credential_file(directory, path):
+            return relative
+    return None
+
+
+def require_login(profile: HomeProfile, environment: Mapping[str, str]) -> None:
+    """Raise AgentCredentialsMissing when ``profile`` needs a login and none exists."""
+    if not profile.login_required or login_source(profile, environment) is not None:
+        return
+    expected = ", ".join(
+        str(directory / path)
+        for directory, path in (
+            _persistent_location(profile, relative, environment)
+            for relative in profile.credentials
+        )
+    )
+    raise AgentCredentialsMissing(
+        f"{profile.name} has no login for its run home: no credential file at {expected} "
+        f"and no login variable in the agent environment (a keyring-stored login does not "
+        f"reach the run home; see docs/architecture/agent-integration.md)"
+    )
+
+
 def _write_back(
     run: Path, profile: HomeProfile, environment: Mapping[str, str],
     started: Mapping[str, Optional[str]],
@@ -409,6 +487,7 @@ class RunHome:
     ) -> "RunHome":
         if not environment.get("HOME"):
             raise AgentHomeError("agent environment has no HOME")
+        require_login(profile, environment)
         runs_root = Path(runs_root)
         try:
             runs_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -565,6 +644,7 @@ def _try_lock(path: Path) -> Optional[int]:
 
 
 __all__ = [
-    "AgentHomeError", "HomeProfile", "PROFILES", "RunHome", "clean_stale_runs",
-    "home_profile", "read_home_file", "write_home_file",
+    "AGENT_CREDENTIALS_MISSING", "AgentCredentialsMissing", "AgentHomeError", "HomeProfile",
+    "LOGIN_VARIABLES", "PROFILES", "RunHome", "clean_stale_runs", "home_profile",
+    "login_source", "read_home_file", "require_login", "write_home_file",
 ]

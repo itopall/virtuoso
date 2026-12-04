@@ -2047,7 +2047,11 @@ class CoordinationService:
 
     def probe_agent_cli(self, agent: str, *, principal: Optional[Principal] = None) -> dict:
         """Daemon-side CLI presence/login probe; never calls a model (#91)."""
-        from virtuoso.core.agent_telemetry import AGENT_KEYS, probe_agent_cli
+        from virtuoso.core.agent_telemetry import (
+            AGENT_KEYS,
+            apply_run_home_login,
+            probe_agent_cli,
+        )
 
         key = (agent or "").lower().replace("_", "-")
         if principal is not None:
@@ -2059,7 +2063,8 @@ class CoordinationService:
             )
         if key not in AGENT_KEYS:
             raise ValueError(f"Unknown agent: {agent!r}")
-        return {"agent": key, **probe_agent_cli(key)}
+        policy = getattr(self.agent_registry, "environment_policy", None)
+        return {"agent": key, **apply_run_home_login(probe_agent_cli(key), key, policy)}
 
     def list_agent_sessions(
         self,

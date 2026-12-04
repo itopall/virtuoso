@@ -26,7 +26,10 @@ from virtuoso.agent_box import (
     box_environment,
     unboxed,
 )
-from virtuoso.agent_home import AgentHomeError, RunHome, home_profile, write_home_file
+from virtuoso.agent_home import (
+    AGENT_CREDENTIALS_MISSING, AgentCredentialsMissing, AgentHomeError, RunHome, home_profile,
+    write_home_file,
+)
 from virtuoso.agent_network import box_launcher
 from virtuoso.process import ProcessControl, ProcessRunner
 from virtuoso.skill_bundle import (
@@ -311,8 +314,16 @@ class BaseAgentAdapter(ABC):
                 success=False,
                 agent=self.key,
                 exit_code=None,
-                stderr=f"Agent run home unavailable: {error}",
-                error_type="agent_home_unavailable",
+                stderr=(
+                    f"Agent login missing: {error}"
+                    if isinstance(error, AgentCredentialsMissing)
+                    else f"Agent run home unavailable: {error}"
+                ),
+                error_type=(
+                    AGENT_CREDENTIALS_MISSING
+                    if isinstance(error, AgentCredentialsMissing)
+                    else "agent_home_unavailable"
+                ),
                 workspace_access=access_evidence,
                 box_evidence=BoxEvidence(
                     box_mode=self.box_policy.mode,

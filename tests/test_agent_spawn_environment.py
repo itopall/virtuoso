@@ -377,7 +377,13 @@ class RealChildEnvIMinusTests(unittest.TestCase):
             agent.write_text(FAKE_AGENT.format(python=sys.executable, version=version))
             agent.chmod(0o700)
             task, project = workspace(tmp)
-            env = daemon_environment(bin_dir, LC_ALL="C.UTF-8")
+            # A file login at the daemon home: a run without any login is
+            # refused before the agent starts (#172).
+            daemon_home = Path(tmp) / "daemon-home"
+            for login in (".claude/.credentials.json", ".codex/auth.json"):
+                (daemon_home / login).parent.mkdir(parents=True, exist_ok=True)
+                (daemon_home / login).write_text("{}")
+            env = daemon_environment(bin_dir, LC_ALL="C.UTF-8", HOME=str(daemon_home))
             settings = Settings.from_environment({
                 "VIRTUOSO_REPOSITORY_ROOT": tmp, "VIRTUOSO_PROJECTS_ROOT": tmp, **settings_env,
             })
