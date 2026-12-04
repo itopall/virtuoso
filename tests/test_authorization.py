@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from virtuoso.agents.registry import AgentRegistry, default_agent_config_path
 from virtuoso.bootstrap import create_service
@@ -332,6 +333,43 @@ class AuthorizationModelTests(unittest.TestCase):
             ))
         self.assertEqual(denied.exception.status_code, 403)
         self.assertEqual(service.list_tasks(), [])
+
+    def test_web_maintenance_by_non_operator_principal_is_403_not_500(self):
+        service_principal = Principal(
+            "service:maintainer", PrincipalType.SERVICE, "Maintainer",
+            PrincipalSource.SYSTEM, True,
+        )
+        authorization = AuthorizationService(policy(
+            [(service_principal, ("maintainer",), ("*",))],
+            {"maintainer": ["observability.read", "operations.maintenance"]},
+        ))
+        service = CoordinationService(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_registry=AgentRegistry.from_file(default_agent_config_path()),
+            authorization=authorization,
+        )
+        with self.assertRaises(AuthorizationDenied) as denied:
+            service.set_maintenance_state(True, "overreach", principal=service_principal)
+        self.assertEqual(denied.exception.decision.reason, "maintenance_requires_human_operator")
+        self.assertFalse(denied.exception.decision.allowed)
+        settings = Settings(
+            repository_root=self.root,
+            projects_root=self.root / "projects",
+            agent_config=default_agent_config_path(),
+            plugin_root=self.root / "plugins",
+            web_principal="service:maintainer",
+        )
+        client = TestClient(
+            create_app(settings=settings, service=service),
+            raise_server_exceptions=False,
+        )
+        response = client.post(
+            "/operations/pilot/maintenance",
+            data={"enabled": "true", "confirm": "enter_maintenance", "reason": "overreach"},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertIsNone(service.get_maintenance_state(principal=service_principal))
 
     def test_high_risk_service_signatures_require_principal(self):
         for method in (
