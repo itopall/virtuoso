@@ -915,7 +915,7 @@ class AgentsView(QWidget):
         top_bar.addStretch()
 
         self.lbl_summary_kpi = QLabel(
-            "<b>Filo:</b> 3 Ajan | <b>CLI:</b> 3 Kurulu | <b>Geçmiş Kota Olayı:</b> 2 | <b>Fallback:</b> 2",
+            "<b>Telemetri:</b> Yükleniyor…",
             self,
         )
         self.lbl_summary_kpi.setStyleSheet("background-color: #161e2e; color: #38bdf8; padding: 5px 12px; border-radius: 6px; font-size: 11px; border: 1px solid #243047;")
