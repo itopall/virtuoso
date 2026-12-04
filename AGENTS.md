@@ -20,8 +20,9 @@ Bu depo Proje Pusulası panelinde izlenir. Bu talimat, depoda çalışan yapay z
 
 Proje Pusulası bu deponun README ve PROJECT_STATUS.md dosyalarını, açık issue/PR'ları, milestone'ları ve son commit'leri otomatik okur. Panelde elle kayıt girilmesi beklenmez.
 
-## GitHub Actions kotası (CI dakikaları)
-Depo private; Actions ücretsiz kotası (aylık 2.000 dk) sınırlıdır. Tek bir CI çalışması yaklaşık 25-30 faturalanan dakika tutar.
+## GitHub Actions (CI süresi)
+Depo 2026-12-04'ten beri public; standart GitHub runner dakikaları ücretsiz. Yine de tek bir CI çalışması yaklaşık 25-30 dakika sürer, bu yüzden aşağıdaki disiplin geçerli.
+- İşler birkaç saniyede ve hiçbir adımı başarısız olmadan düşerse sebep kod değil hesap engelidir (faturalama, harcama limiti): `gh run view <run-id>` notlarını oku, kullanıcıya bildir ve engel kalkana kadar yeniden çalıştırma.
 - Push'tan önce ilgili testleri, `ruff` ve `pyright`'ı yerelde çalıştır. CI'ı hata ayıklama aracı olarak kullanma.
 - Küçük commit'leri tek push'ta topla. Aynı PR'a art arda push, her seferinde yeni bir CI çalışması demektir.
 - PR'ı önce **taslak (draft)** aç. Taslak PR'da `production-tests.yml` atlanır. Yerel doğrulama bitince "ready for review" yap; CI o anda tam olarak çalışır.
