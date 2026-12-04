@@ -30,7 +30,7 @@ projects need their own `AGENTS.md` plus entry files (the project-bootstrap
 |---|---|---|
 | Isolated home | `virtuoso/agent_home.py`: fresh run home per run; only the CLI login is copied in and written back. Claude gets `.claude/settings.json = {}` and a `.claude.json` reduced to `CLAUDE_STATE_KEYS`; Codex runs `--ignore-user-config --ephemeral` | No global rules, skills, hooks, plugins, MCP servers or history reach the run |
 | Tool allowlist | `virtuoso/agents/claude.py` passes `--tools Read,Glob,Grep,Edit,Write,Bash` (read-only tasks: `Read,Glob,Grep`) | The `Skill` and `Agent` tools are unavailable |
-| Filesystem | `virtuoso/agent_box.py` (bubblewrap): binds only the task worktree and the run home | Symlinks into the operator home (for example installed skills) resolve to nothing inside the box |
+| Filesystem | `virtuoso/agent_box.py` (bubblewrap): binds only the task worktree and the run home; `/etc/virtuoso` and `/etc/claude-code` (Claude Code managed settings) are empty in the box | Symlinks into the operator home (for example installed skills) resolve to nothing inside the box; host managed hooks (git-guard) do not apply to a boxed run (#173) |
 | Network | slirp4netns user-mode network; no host loopback, no LAN | Cameras (ISAPI/RTSP), Jetson (SSH) and the Virtuoso API are unreachable |
 | Git | Worktree index/stage allowed; refs, repository config, hooks and commit objects are not writable (ADR 0029) | Branch, worktree and commit creation belong to Virtuoso's review/publish flow. Virtuoso's own git never runs repository hooks; its remote delivery push applies the shared pre-push rules in process (ADR 0031) |
 | Memory | Run home carries no memory plugin or database | Memory stays off by construction |

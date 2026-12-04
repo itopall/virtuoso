@@ -8,7 +8,8 @@ home, ``/run/user/<uid>``, the host ``/tmp``, the control socket's
 directory, every project but the task's own and Virtuoso's state under
 ``<projects>/.virtuoso`` except the openings the spec names. Directories
 under the system paths that hold Virtuoso's own configuration
-(``/etc/virtuoso``) are covered by an empty tmpfs.
+(``/etc/virtuoso``) or Claude Code's managed settings (``/etc/claude-code``)
+are covered by an empty tmpfs.
 
 The box always has its own network namespace: abstract unix sockets (X11,
 dbus) belong to the network namespace, so a box sharing the host's network
@@ -49,8 +50,11 @@ CODEX_BOXED_NETWORK_MODES = (CODEX_BOXED_NETWORK_OFF, CODEX_BOXED_NETWORK_ON)
 
 SYSTEM_PATHS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt")
 # Inside the system paths, covered by an empty tmpfs when they exist:
-# Virtuoso's own configuration (its EnvironmentFile holds tokens).
-HIDDEN_PATHS = ("/etc/virtuoso",)
+# Virtuoso's own configuration (its EnvironmentFile holds tokens), and Claude
+# Code's managed settings: they override the run home's empty settings, and
+# the host hooks they name fail closed in the box (its root is not root-owned
+# there), so the boxed agent could neither write nor run anything (#173).
+HIDDEN_PATHS = ("/etc/virtuoso", "/etc/claude-code")
 # $HOME of a box without a home of its own: inside the box's /tmp tmpfs.
 EPHEMERAL_HOME = "/tmp/home"
 

@@ -15,6 +15,7 @@ Introduce an operating system isolation box powered by `bubblewrap` (`bwrap`) an
    - Filesystem isolation restricts the process view to only its dedicated workspace and its per-execution run home.
    - Network isolation ensures the process cannot access the host network namespace, host loopback, or internal LAN addresses. DNS is served through a dedicated slirp4netns resolver.
    - Git operations inside the box are confined to the task worktree: worktree index/stage operations are allowed, but refs, repository configuration, hooks, and commit objects cannot be written.
+   - Host-level agent configuration does not reach the box. The run home carries no global rules, hooks or plugins, and `/etc/claude-code` (Claude Code's managed settings, which outrank the run home's empty `settings.json`) is covered by an empty tmpfs like `/etc/virtuoso`. Host hooks that assume root-owned paths fail closed in the box, whose `/` is owned by the agent's user inside its user namespace (#173); the box's binds, not those hooks, are the boundary there. With `VIRTUOSO_AGENT_BOX=off` the managed settings and their hooks apply as on the host.
 
 2. **Default Off**:
    - `VIRTUOSO_AGENT_BOX` defaults to `off` for backwards compatibility and ease of local evaluation.
