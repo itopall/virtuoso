@@ -134,6 +134,29 @@ class AntigravityContractRunner:
         return ExecutionResult(True, "antigravity", 0, stdout="completed")
 
 
+class CodexFailureRunner(CodexContractRunner):
+    """Passes the 0.147 contract probes, then fails the exec call."""
+
+    def __init__(self, *, stdout="", stderr=""):
+        super().__init__()
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def run(self, argv, **kwargs):
+        arguments = list(argv)
+        if arguments[-1] in ("--help", "--version"):
+            return super().run(argv, **kwargs)
+        self.calls.append((arguments, kwargs))
+        return ExecutionResult(
+            False,
+            "codex",
+            1,
+            stdout=self.stdout,
+            stderr=self.stderr,
+            error_type="nonzero_exit",
+        )
+
+
 class ClaudeFailureRunner:
     def __init__(self, *, stdout="", stderr=""):
         self.stdout = stdout
@@ -199,6 +222,62 @@ class AgentTests(unittest.TestCase):
         for streams, expected in cases:
             with self.subTest(streams=streams):
                 result = self._claude_failure(**streams)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_type, expected)
+
+    def _codex_failure(self, *, stdout="", stderr=""):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        project = Path(temporary.name).resolve()
+        task = project / "task.md"
+        task.write_text("Modify code.\n", encoding="utf-8")
+        adapter = CodexAdapter(
+            "codex",
+            "Codex",
+            sys.executable,
+            1,
+            process_runner=CodexFailureRunner(stdout=stdout, stderr=stderr),
+        )
+        return adapter.execute(
+            task,
+            project,
+            workspace_access=WorkspaceAccessPolicy.for_workspace(
+                project, mutation_required=True
+            ),
+        )
+
+    def test_codex_usage_limit_is_quota_from_stdout_or_stderr(self):
+        # Wording observed from codex-cli 0.147.0 in the M3 pilot (issue #13).
+        message = (
+            "ERROR: You've hit your usage limit. Upgrade to Pro "
+            "(https://chatgpt.com/explore/pro), visit "
+            "https://chatgpt.com/codex/settings/usage to purchase more "
+            "credits or try again at 5:15 PM.\n"
+        )
+
+        for channel in ("stdout", "stderr"):
+            with self.subTest(channel=channel):
+                result = self._codex_failure(**{channel: message})
+                self.assertFalse(result.success)
+                self.assertEqual(result.exit_code, 1)
+                self.assertEqual(result.error_type, "quota")
+
+    def test_codex_quota_markers_do_not_match_echoed_prompt_text(self):
+        cases = (
+            ({"stderr": "Account quota exhausted"}, "quota"),
+            ({"stdout": "Rate limit exceeded"}, "quota"),
+            # codex echoes the prompt to stderr; a task that merely talks
+            # about usage limits must not be classified as quota.
+            (
+                {"stderr": "Task: add a per-user usage limit endpoint.\n"
+                           "Compilation failed"},
+                "nonzero_exit",
+            ),
+        )
+
+        for streams, expected in cases:
+            with self.subTest(streams=streams):
+                result = self._codex_failure(**streams)
                 self.assertFalse(result.success)
                 self.assertEqual(result.error_type, expected)
 

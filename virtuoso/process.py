@@ -74,6 +74,10 @@ class ProcessRunner:
             env=env,
             shell=False,
             start_new_session=os.name == "posix",
+            # Never inherit the caller's stdin: CLIs such as `codex exec`
+            # read stdin to EOF when it is not a TTY, so an inherited open
+            # pipe blocks the child until the run timeout.
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
