@@ -125,6 +125,17 @@ class ControlledDelegationTests(unittest.TestCase):
         # Conflicting deterministic task identity is preserved and quarantined.
         (journal.root/op.operation_id/"commit.json").unlink();state=TaskStore(self.project).get_task(link.delegated_task_id).state;state.delegation_id="delegation_conflict";(task_root/"state.json").write_text(json.dumps(state.to_dict()));self.service.reconcile_delegations("demo");self.assertTrue(any(x["record_type"]=="filesystem_operation_ambiguous" for x in self.service.list_issues()))
 
+    def test_journal_reconcile_skips_other_services_in_flight_operations(self):
+        # Remote delivery and policy activation write to the same journal and
+        # reconcile themselves; an in-flight one is not a delegation conflict (#180).
+        from virtuoso.storage.operation_journal import FilesystemOperation
+        journal=FilesystemOperationJournal(self.project)
+        for kind in ("remote_delivery_push","remote_pr_create","policy_activation"):
+            journal.start(FilesystemOperation(1,f"operation_{kind}",kind,f"subject_{kind}",{"kind":kind},"2026-01-01T00:00:00+00:00"))
+        self.assertEqual(self.service.reconcile_delegations("demo"),[])
+        self.assertFalse([x for x in self.service.list_issues() if x["record_type"]=="filesystem_operation_ambiguous"])
+        self.assertTrue(all(x.status=="started" for x in journal.scan()[0]))
+
     def test_continuation_journal_forward_recovers_exact_handoff(self):
         self._install();parent,p=self._execute_parent_proposal();_,link=self._approve(parent,p);self._run_specialist(link);artifact=self.service.get_task_artifacts("demo",link.delegated_task_id,principal=self.operator)["artifacts"][0];self._accept_task(link.delegated_task_id);self.service.decide_artifact("demo",link.delegated_task_id,artifact["artifact_id"],"accepted",principal=self.operator)
         continuation=self.service.continue_parent_with_delegation("demo",parent.task_id,p["delegation_id"],[artifact["artifact_id"]],principal=self.operator);journal=FilesystemOperationJournal(self.project);operation=next(x for x in journal.scan()[0] if x.subject_id==continuation.continuation_id);(journal.root/operation.operation_id/"commit.json").unlink();handoff_dir=self.project.tasks_dir/parent.task_id/"artifact-handoffs";handoff_path=next(handoff_dir.glob("handoff_*.json"));handoff_id=handoff_path.stem;handoff_path.unlink()
