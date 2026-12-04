@@ -125,6 +125,16 @@ class AgentsViewApiBoundaryTests(unittest.TestCase):
         self.assertIn("Daemon yanıtı yok", view.lbl_summary_kpi.text())
         view.deleteLater()
 
+    def test_initial_summary_is_loading_not_invented_numbers(self):
+        view = AgentsView(SessionsPanel(), api_client=FakeClient(), auto_probe=False)
+        try:
+            text = view.lbl_summary_kpi.text()
+            self.assertIn("Yükleniyor", text)
+            for invented in ("Geçmiş Kota Olayı", "Fallback", "Kurulu", "Aktif Run"):
+                self.assertNotIn(invented, text)
+        finally:
+            dispose_widget(view)
+
 
 class ErrorTextRedactionTests(unittest.TestCase):
     @classmethod
