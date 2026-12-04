@@ -92,6 +92,14 @@ class BwrapArgvTests(unittest.TestCase):
         self.assertEqual(argv[hidden - 1], "--tmpfs")
         self.assertGreater(hidden, etc, "the tmpfs must cover /etc/virtuoso after /etc is bound")
 
+    def test_claude_code_managed_settings_are_hidden(self):
+        # #173: the host's managed settings carry hooks that fail closed in the box.
+        with mock.patch.object(agent_box.os.path, "isdir", side_effect=lambda p: str(p) == "/etc/claude-code"):
+            argv = bwrap_argv(spec(), ["x"])
+        hidden = argv.index("/etc/claude-code")
+        self.assertEqual(argv[hidden - 1], "--tmpfs")
+        self.assertGreater(hidden, argv.index("/etc"))
+
     def test_fresh_proc_dev_and_tmp_come_before_the_binds(self):
         argv = bwrap_argv(spec(), ["x"])
         first_bind = argv.index("--bind")
@@ -386,6 +394,17 @@ class RealBoxTests(unittest.TestCase):
             self.assertIn("/etc/virtuoso", argv)
             result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.stdout.strip(), "0")
+
+    def test_claude_code_managed_settings_are_absent(self):
+        # #173: Claude Code's managed settings (/etc/claude-code) override the
+        # run home's empty settings; the box must not show them.
+        if not os.path.isdir("/etc/claude-code"):
+            self.skipTest("no /etc/claude-code on this host")
+        result = self.run_boxed(
+            "ls -A /etc/claude-code | wc -l; if test -e /etc/claude-code/managed-settings.json; then echo VISIBLE; fi"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0")
 
 
 class BoxEvidenceModelTests(unittest.TestCase):
