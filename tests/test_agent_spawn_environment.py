@@ -212,7 +212,10 @@ class FakeRunnerSpawnTests(unittest.TestCase):
         _, runner, env = self.execute(AntigravityAdapter, policy)
         for argv, kwargs in runner.calls:
             self.assertIs(kwargs["inherit_environment"], False)
-            self.assertEqual(set(kwargs["environment"]), set(BASE_EXPECTED))
+            # agy's only extra is its auto-updater switch (#207), no credential.
+            self.assertEqual(set(kwargs["environment"]),
+                             set(BASE_EXPECTED) | {"AGY_CLI_DISABLE_AUTO_UPDATE"})
+            self.assertEqual(kwargs["environment"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
 
     def test_operator_proxy_replaces_injected_proxy(self):
         policy = AgentEnvironmentPolicy(proxy="http://proxy.internal:3128", no_proxy="localhost,127.0.0.1")

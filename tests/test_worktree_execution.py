@@ -334,7 +334,7 @@ class AntigravityExecutionRunner:
     def run(self, argv, **kwargs):
         arguments = list(argv)
         if arguments[1:] == ["--version"]:
-            return ExecutionResult(True, "antigravity", 0, stdout="1.5.24")
+            return ExecutionResult(True, "antigravity", 0, stdout="1.5.25")
         if arguments[1:] == ["--help"]:
             return ExecutionResult(
                 True,
@@ -348,7 +348,7 @@ class AntigravityExecutionRunner:
                 ),
             )
         if arguments[-1] == "--version":
-            return ExecutionResult(True, "antigravity", 0, stdout="1.5.24")
+            return ExecutionResult(True, "antigravity", 0, stdout="1.5.25")
 
         self.execution_calls.append((arguments, kwargs))
         if self.outcome == "authentication_failure":

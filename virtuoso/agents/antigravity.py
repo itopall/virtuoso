@@ -17,10 +17,14 @@ class AntigravityAdapter(BaseAgentAdapter):
     workspace_access_contract = "antigravity:exact-cwd+sandbox+mode"
     home_profile = "agy"
     credential_kind = "agy"
+    # agy updates itself in place by default; the version below is pinned and
+    # a new one is taken deliberately, so no spawn may start the updater (#207).
+    fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 
-    # 1.5.24 fixes non-strict modes bypassing sensitive-path protections and
-    # still passes the parser probes below without a model call (#207).
-    _supported_version = re.compile(r"^1\.5\.24$")
+    # 1.5.24 fixed non-strict modes bypassing sensitive-path protections; 1.5.25
+    # (reviewed changelog, #207) parses the argv below the same way and passes
+    # the parser probes without a model call.
+    _supported_version = re.compile(r"^1\.5\.25$")
     _help_contract = (
         "--mode",
         "accept-edits",
@@ -108,13 +112,17 @@ class AntigravityAdapter(BaseAgentAdapter):
             )
 
         for mode in modes:
+            # The exact build_command argv with a probe prompt; the trailing
+            # version flag exits before provider execution, after the parser
+            # has taken the value after --print (#207: a flag order the CLI
+            # rejects must fail here, not at execution).
             arguments = [
-                "--output-format", "text", "--print", "--sandbox",
-                "--mode", mode, "--version",
+                "--output-format", "text", "--sandbox", "--mode", mode,
+                "--print", "parser contract probe", "--version",
             ]
             if structured_read_only:
                 # The trailing version flag exits before provider execution while
-                # still making the 1.1.12 parser consume the value after --print.
+                # still making the parser consume the value after --print.
                 arguments = [
                     "--output-format", "json",
                     "--json-schema", '{"type":"object"}',
@@ -189,15 +197,17 @@ class AntigravityAdapter(BaseAgentAdapter):
                 "Antigravity workspace binding must match the exact execution root"
             )
         # BaseAgentAdapter passes this same normalized path as process cwd. Agy
-        # 1.1.12 treats cwd as its primary workspace; --add-dir would duplicate it.
+        # treats cwd as its primary workspace; --add-dir would duplicate it.
         mode = "accept-edits" if workspace_access.mutation_required else "plan"
+        # agy 1.5.24's --print takes the prompt as its value: anything right
+        # after it is the prompt, and a flag there is refused (#207).
         return [
             executable,
             "--output-format",
             "text",
-            "--print",
             "--sandbox",
             "--mode",
             mode,
+            "--print",
             prompt,
         ]

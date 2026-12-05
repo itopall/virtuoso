@@ -17,7 +17,7 @@ from virtuoso.core.plan_critic import (
 from virtuoso.process import ProcessRunner
 
 
-# Antigravity 1.5.24 authenticates through its HOME-owned provider state. The
+# Antigravity 1.5.25 authenticates through its HOME-owned provider state. The
 # remaining entries are limited to executable/runtime lookup, locale, temporary
 # files, and system TLS trust. Provider/API key variables and service-specific
 # variables are intentionally not inherited.
@@ -142,11 +142,14 @@ class AntigravityPlanCritic(PlanCritic):
     @staticmethod
     def sanitized_environment(source=None):
         values = os.environ if source is None else source
-        return {
+        environment = {
             key: values[key]
             for key in ANTIGRAVITY_CRITIC_ENVIRONMENT_ALLOWLIST
             if key in values
         }
+        # Same pinned-version rule as the agent adapter (#207).
+        environment.update(AntigravityAdapter.fixed_environment)
+        return environment
 
     def build_output_schema(self, context):
         text_limit = self.definition.max_finding_chars

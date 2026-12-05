@@ -154,7 +154,7 @@ PROFILES: Dict[str, HomeProfile] = {
     ),
     "agy": HomeProfile(
         "agy",
-        # agy 1.5.24 writes its OAuth token (JSON) here when it has no D-Bus
+        # agy (1.5.24+) writes its OAuth token (JSON) here when it has no D-Bus
         # session bus, i.e. after a file login into AGY_HOME (#207).
         credentials=(".gemini/antigravity-cli/antigravity-oauth-token",),
         templates={".gemini/antigravity-cli/settings.json": _agy_settings},

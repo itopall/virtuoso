@@ -842,7 +842,7 @@ same registry.
 Verified local non-interactive contracts at implementation time:
 
 - Claude Code 2.1.228: `claude --print --output-format text <prompt>`
-- Antigravity 1.5.24 (pinned since #207; was 1.1.12): `agy --output-format text --print <prompt>`
+- Antigravity 1.5.25 (pinned since #207; was 1.1.12, then 1.5.24): `agy --output-format text --sandbox --mode <plan|accept-edits> --print <prompt>` (`--print` takes the prompt as its value), spawned with `AGY_CLI_DISABLE_AUTO_UPDATE=1`
 - Codex CLI 0.147.0: `codex exec --cd <project> --color never <prompt>`
 
 These were verified from local `--help`/version output without a live API call.

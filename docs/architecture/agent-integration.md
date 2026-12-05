@@ -62,7 +62,7 @@ no D-Bus, and codex runs with `--ignore-user-config`.
   Runs copy its `auth.json` in and write a refreshed login back there. This
   is a separate grant, revocable on its own; its token is stored on disk
   (0600), the operator's own codex login stays in the keyring.
-- Antigravity (`agy` 1.5.24, #207) keeps the host login in the keyring and
+- Antigravity (`agy` 1.5.24+, #207) keeps the host login in the keyring and
   finds the session bus at `/run/user/<uid>/bus` even without
   `DBUS_SESSION_BUS_ADDRESS`; without a bus it uses a file token. Give
   Virtuoso its own agy home (0700, outside any project) and log in once with
@@ -76,6 +76,12 @@ no D-Bus, and codex runs with `--ignore-user-config`.
   (`.config/google-chrome`); only the token file reaches a run, but the
   browser profile can be removed afterwards. agy is still disabled in
   `config/agents.json` until the live checks in #207 pass.
+- agy updates itself in place by default, and the adapter accepts exactly one
+  version (`AntigravityAdapter._supported_version`). Virtuoso spawns agy with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=1`; set the same variable for the operator's
+  own interactive agy (e.g. `export AGY_CLI_DISABLE_AUTO_UPDATE=1` in the
+  shell profile), otherwise an update makes the agent `unsupported` until the
+  pin is reviewed and moved.
 
 ## Memory
 
