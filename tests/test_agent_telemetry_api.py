@@ -28,6 +28,7 @@ from virtuoso.core.models import ExecutionResult
 from web_legacy_fixture import legacy_create_app as create_app
 
 SECRET_LINE = f"ERROR: usage limit reached ANTHROPIC_API_KEY={SECRETS[0]}"
+AGY_TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token"
 
 
 def _assert_no_secret(case, payload):
@@ -142,12 +143,40 @@ class RunHomeLoginProbeTests(unittest.TestCase):
         for agent, policy in (
             ("codex", self.policy(run_homes_root=None)),
             ("codex", None),
-            ("antigravity", self.policy()),
+            ("unknown-cli", self.policy()),
         ):
             self.assertEqual(apply_run_home_login(self.host_logged_in, agent, policy),
                              self.host_logged_in)
         missing = {"available": False, "logged_in": False}
         self.assertEqual(apply_run_home_login(missing, "codex", self.policy()), missing)
+
+    def test_agy_keyring_login_without_agy_home_is_no_login(self):
+        # #207: the host agy is logged in through the keyring; no token file.
+        for agent in ("antigravity", "agy"):
+            result = apply_run_home_login(self.host_logged_in, agent, self.policy())
+            self.assertFalse(result["logged_in"], agent)
+            self.assertFalse(result["run_home_login"], agent)
+
+    def test_agy_home_with_a_file_login_is_a_login(self):
+        agy_home = self.base / "agy-home"
+        token = agy_home / AGY_TOKEN
+        token.parent.mkdir(parents=True)
+        token.write_text("{}")
+        policy = self.policy(credentials=(("agy", ("AGY_HOME",)),))
+        with mock.patch.dict("os.environ", {"AGY_HOME": str(agy_home)}):
+            result = apply_run_home_login(self.host_logged_in, "antigravity", policy)
+        self.assertTrue(result["logged_in"])
+        self.assertTrue(result["run_home_login"])
+
+    def test_agy_home_without_a_token_is_no_login_even_with_one_at_home(self):
+        host_token = self.home / AGY_TOKEN
+        host_token.parent.mkdir(parents=True)
+        host_token.write_text("{}")
+        (self.base / "agy-home").mkdir()
+        policy = self.policy(credentials=(("agy", ("AGY_HOME",)),))
+        with mock.patch.dict("os.environ", {"AGY_HOME": str(self.base / "agy-home")}):
+            result = apply_run_home_login(self.host_logged_in, "antigravity", policy)
+        self.assertFalse(result["run_home_login"])
 
 
 class ProbeAgentCliTests(unittest.TestCase):
