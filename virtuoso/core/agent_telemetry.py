@@ -380,6 +380,9 @@ RUN_HOME_LOGIN_PROFILES = {
     "claude-code": ("claude", "claude"),
     "codex": ("codex", "codex"),
     "openai-codex": ("codex", "codex"),
+    # agy keeps the host login in the keyring too; runs need AGY_HOME (#207).
+    "antigravity": ("agy", "agy"),
+    "agy": ("agy", "agy"),
 }
 
 
