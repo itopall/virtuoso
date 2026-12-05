@@ -24,7 +24,7 @@ Bu belge, Ubuntu / Linux ortamında `virtuoso-desktop` uygulamasının temiz kur
 
 | Yol | İçerik |
 |---|---|
-| `~/.local/share/virtuoso/releases/<commit>/` | `git archive` ile alınmış uygulama + sürüme özel venv |
+| `~/.local/share/virtuoso/releases/<commit>/` | `git archive` ile alınmış uygulama + sürüme özel venv (bağımlılıklar `requirements-ci.txt` kısıtıyla, CI'ın test ettiği sabit sürümlerle kurulur) |
 | `~/.local/share/virtuoso/current`, `previous` | Etkin ve bir önceki sürüm (atomik symlink) |
 | `~/.local/share/virtuoso/backups/` | Her kurulum/yükseltme/geri almadan önce projeler arşivi + SHA-256 manifesti |
 | `~/.config/virtuoso/virtuoso.env` | `0600`; ilk kurulumda bir kez yazılır, sonra asla üzerine yazılmaz |

@@ -404,6 +404,46 @@ class HelperTests(unittest.TestCase):
             ["changed: b", "missing: c", "added: d"],
         )
 
+    def test_dependency_install_is_constrained_to_the_ci_pins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory)
+            (app / "requirements-ci.txt").write_text("fastapi==0.141.1\n", encoding="utf-8")
+            command = installer.dependency_install_command(Path("/venv/bin/python"), app)
+        self.assertEqual(command[:4], ["/venv/bin/python", "-m", "pip", "install"])
+        self.assertEqual(command[-2:], ["-c", str(app / "requirements-ci.txt")])
+        self.assertIn(str(app / "requirements.txt"), command)
+        self.assertIn(str(app / "requirements-desktop.txt"), command)
+        # constraints only: the CI file must never be installed as requirements
+        self.assertNotIn(["-r", str(app / "requirements-ci.txt")],
+                         [command[i:i + 2] for i in range(len(command) - 1)])
+
+    def test_dependency_install_without_ci_pins_warns_and_uses_ranges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                command = installer.dependency_install_command(Path("/venv/bin/python"), Path(directory))
+        self.assertNotIn("-c", command)
+        self.assertIn("warning: requirements-ci.txt missing", output.getvalue())
+
+    def test_every_direct_dependency_is_pinned_in_the_ci_constraints(self):
+        root = Path(__file__).resolve().parents[1]
+
+        def names(file_name):
+            found = {}
+            for line in (root / file_name).read_text(encoding="utf-8").splitlines():
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    name = line.split("==" if "==" in line else ";", 1)[0]
+                    for operator in "<>=!~[ ":
+                        name = name.split(operator, 1)[0]
+                    found[name.lower().replace("_", "-")] = line
+            return found
+
+        pins = names("requirements-ci.txt")
+        self.assertTrue(all("==" in line for line in pins.values()), pins)
+        direct = {**names("requirements.txt"), **names("requirements-desktop.txt")}
+        self.assertEqual(sorted(set(direct) - set(pins)), [])
+
     def test_agent_path_lists_agent_dirs_then_system_dirs_without_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             bin_dir = Path(directory) / "bin"
