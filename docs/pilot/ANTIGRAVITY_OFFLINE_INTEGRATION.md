@@ -51,6 +51,7 @@ The script runs through the real `ProcessRunner`, `AgentRouter`,
 | Success (mutation) | `accept-edits`, `cwd` = task worktree, changed files recorded, canonical checkout untouched |
 | Success (read-only) | `plan`, no writes |
 | Exit 0 without required changes | `no_required_changes`, task FAILED. Never a silent success |
+| Exit 0 with `jetski: no output produced …` on stderr (a tool denied in headless mode, #207) | `agent_tool_denied`, task FAILED, read-only or mutation, not retried |
 | Non-zero exit | `nonzero_exit`, stderr propagated, task FAILED |
 | Output with `rate limit` or `quota` | `quota`. Falls back to Codex only when `fallback_on` is configured |
 | Timeout | Process group killed, `timeout`, eligible for automatic retry (`RETRY_WAIT`) |
@@ -91,9 +92,13 @@ live before anyone relies on them:
 6. A prompt passed as the final positional argument after `--mode <mode>` is
    accepted. Only `--version` is used in its place in the parser probes.
 7. In print mode, `agy` may ask for a command such as `agy --help` and have it
-   refused (AGENT_RUNTIME.md). It is unknown whether this returns exit 0.
-   Completion evidence (`no_required_changes`) is the only guard against that
-   case for mutation tasks. Read-only tasks have no such guard.
+   refused (AGENT_RUNTIME.md). Observed live with 1.5.25 in the box (#207):
+   the command is auto-denied, agy prints `jetski: no output produced — a tool
+   required the "command" permission that headless mode cannot prompt for, so
+   it was auto-denied.` on stderr, does nothing and exits **0** within seconds
+   (no hang). The adapter classifies that stderr as `agent_tool_denied`
+   (`denied_tool_markers`), so read-only tasks fail too instead of passing
+   with an empty answer.
 
 ## 4. Live validation: preconditions and manual checklist (not done now)
 

@@ -55,6 +55,11 @@ from virtuoso.skill_bundle import (
 
 from .environment import AgentEnvironmentError, AgentEnvironmentPolicy
 
+# ExecutionResult.error_type of a run whose CLI stopped because a tool it
+# needed was denied (BaseAgentAdapter.denied_tool_markers). Not retryable: the
+# same prompt meets the same permission rules.
+AGENT_TOOL_DENIED = "agent_tool_denied"
+
 
 @dataclass(frozen=True)
 class AgentCapability:
@@ -69,6 +74,10 @@ class AgentCapability:
 class BaseAgentAdapter(ABC):
     version_arguments: Sequence[str] = ("--version",)
     quota_error_markers: Sequence[str] = ("rate limit", "quota")
+    # Lower-case stderr text with which the CLI reports that it stopped because
+    # a tool it needed was denied (it may still exit 0): such a run did no work
+    # and fails as AGENT_TOOL_DENIED. Taken only from observed CLI output.
+    denied_tool_markers: Sequence[str] = ()
     bounded_workspace_write_supported = False
     workspace_access_contract = "read-only"
     # Selects which operator-configured credentials this adapter may receive
@@ -500,6 +509,10 @@ class BaseAgentAdapter(ABC):
         if any(marker in combined for marker in self.quota_error_markers):
             result.success = False
             result.error_type = "quota"
+        denied = (result.stderr or "").lower()
+        if any(marker in denied for marker in self.denied_tool_markers):
+            result.success = False
+            result.error_type = AGENT_TOOL_DENIED
         self._reject_skill_violation(result)
         return result
 
