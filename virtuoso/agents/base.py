@@ -90,6 +90,10 @@ class BaseAgentAdapter(ABC):
     # Constant, non-secret variables every spawn of this CLI gets on top of
     # the allowlisted environment (e.g. agy's auto-updater switch, #207).
     fixed_environment: Mapping[str, str] = {}
+    # Resolved argv of the service's validation checks, set by the registry
+    # (AgentRegistry.use_validation_commands); adapters that derive a command
+    # allowlist from them read it (ADR 0035).
+    validation_commands: Tuple[Tuple[str, ...], ...] = ()
     # Whether the CLI needs a tool switched on to use delivered skills
     # (Claude's ``Skill`` tool); CLIs that read skills from their home do not.
     skill_tool_supported = False

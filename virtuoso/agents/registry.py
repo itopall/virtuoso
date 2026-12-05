@@ -75,6 +75,7 @@ class AgentRegistry:
         self._environment_policy: Optional[AgentEnvironmentPolicy] = None
         self._box_policy = None
         self._skill_policy = None
+        self._validation_commands: tuple = ()
         for definition in definitions:
             if definition.key in self._definitions:
                 raise AgentConfigError(f"Duplicate agent key: {definition.key}")
@@ -227,6 +228,17 @@ class AgentRegistry:
             raise AgentConfigError("Skill bundle policy must be set before adapters are created")
         self._skill_policy = policy
 
+    def use_validation_commands(self, commands) -> None:
+        """Hand every adapter the resolved argv of the service's validation
+        checks (ADR 0035: agy's run-home allowlist is derived from them); must
+        be called before any adapter is created."""
+        normalized = tuple(tuple(str(part) for part in command) for command in commands)
+        if any(not command for command in normalized):
+            raise AgentConfigError("Validation command is empty")
+        if self._adapters:
+            raise AgentConfigError("Validation commands must be set before adapters are created")
+        self._validation_commands = normalized
+
     @property
     def skill_policy(self):
         from virtuoso.skill_bundle import off
@@ -256,13 +268,16 @@ class AgentRegistry:
                 options["box_policy"] = self._box_policy
             if self._skill_policy is not None:
                 options["skill_policy"] = self._skill_policy
-            self._adapters[key] = adapter_class(
+            adapter = adapter_class(
                 key=definition.key,
                 display_name=definition.display_name,
                 executable=definition.executable,
                 timeout_seconds=definition.timeout_seconds,
                 **options,
             )
+            if self._validation_commands:
+                adapter.validation_commands = self._validation_commands
+            self._adapters[key] = adapter
         return self._adapters[key]
 
     def detect(self, key: str):

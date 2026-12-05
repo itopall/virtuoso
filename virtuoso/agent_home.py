@@ -131,8 +131,21 @@ def _codex_config(existing: Optional[bytes], workspace: Optional[Path]) -> bytes
     return f'[projects.{json.dumps(str(workspace))}]\ntrust_level = "trusted"\n'.encode("utf-8")
 
 
+def agy_settings(
+    existing: Optional[bytes], workspace: Optional[Path],
+    permissions: Optional[Mapping[str, List[str]]] = None,
+) -> bytes:
+    """agy's run-home settings.json: the trusted workspace and, when given,
+    the ADR 0035 ``permissions`` block. Never built from ``existing``."""
+    del existing
+    settings: Dict[str, object] = {"trustedWorkspaces": [str(workspace)] if workspace else []}
+    if permissions:
+        settings["permissions"] = {key: list(value) for key, value in permissions.items()}
+    return _json(settings)
+
+
 def _agy_settings(existing: Optional[bytes], workspace: Optional[Path]) -> bytes:
-    return _json({"trustedWorkspaces": [str(workspace)] if workspace else []})
+    return agy_settings(existing, workspace)
 
 
 PROFILES: Dict[str, HomeProfile] = {
@@ -662,6 +675,6 @@ def _try_lock(path: Path) -> Optional[int]:
 
 __all__ = [
     "AGENT_CREDENTIALS_MISSING", "AgentCredentialsMissing", "AgentHomeError", "HomeProfile",
-    "LOGIN_VARIABLES", "PROFILES", "RunHome", "clean_stale_runs", "home_profile",
-    "login_source", "read_home_file", "require_login", "write_home_file",
+    "LOGIN_VARIABLES", "PROFILES", "RunHome", "agy_settings", "clean_stale_runs",
+    "home_profile", "login_source", "read_home_file", "require_login", "write_home_file",
 ]

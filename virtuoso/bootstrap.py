@@ -62,15 +62,17 @@ def create_service(
         if settings.workspace_mode == "worktree"
         else None
     )
-    validation_pipeline = (
-        ValidationPipeline(
-            ValidationProfile.from_file(
-                settings.validation_config
-                or settings.repository_root / "config" / "validation.json"
-            ),
-            workspace_manager,
+    validation_profile = (
+        ValidationProfile.from_file(
+            settings.validation_config
+            or settings.repository_root / "config" / "validation.json"
         )
         if workspace_manager is not None
+        else None
+    )
+    validation_pipeline = (
+        ValidationPipeline(validation_profile, workspace_manager)
+        if validation_profile is not None and workspace_manager is not None
         else None
     )
     integration_root = settings.integration_root or (
@@ -107,6 +109,11 @@ def create_service(
                 release_policy_path=selected_agent_baseline,
             ),
             settings,
+            validation_commands=(
+                [check.command for check in validation_profile.checks]
+                if validation_profile is not None
+                else ()
+            ),
         ),
         plugin_roots=[settings.plugin_root],
         vcs=selected_vcs,
@@ -196,14 +203,17 @@ def create_supervisor(
     )
 
 
-def _with_agent_environment(registry, settings: Settings):
+def _with_agent_environment(registry, settings: Settings, *, validation_commands=()):
     """Bind the configured environment policy to every agent spawn.
 
     Adapters build each agent's environment from the policy (``env -i`` plus
     the allowlist and that agent kind's credentials). In allowlist mode the
     controlled runner additionally guarantees that no agent call path can
-    fall back to inheriting the daemon environment.
+    fall back to inheriting the daemon environment. ``validation_commands``
+    (the active validation profile's resolved argv) reach adapters that derive
+    a command allowlist from them (ADR 0035).
     """
+    registry.use_validation_commands(validation_commands)
     policy = settings.agent_environment_policy()
     if policy.insecure:
         _LOGGER.warning(

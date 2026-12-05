@@ -49,7 +49,7 @@ The script runs through the real `ProcessRunner`, `AgentRouter`,
 | Auto routing, Antigravity unavailable or unsupported | Another eligible agent is selected; the Antigravity candidate is recorded with reason `unavailable` or `unsupported` |
 | Explicit `agent=antigravity`, unavailable | Task **BLOCKED** (`no_eligible_agent`, "requested agent antigravity is unavailable"), no process started |
 | Success (mutation) | `accept-edits`, `cwd` = task worktree, changed files recorded, canonical checkout untouched |
-| Success (read-only) | `plan`, no writes |
+| Success (read-only) | Under `VIRTUOSO_AGENT_BOX=required`: `accept-edits` in a read-only workspace bind (ADR 0035); without the required box: `plan`. No writes |
 | Exit 0 without required changes | `no_required_changes`, task FAILED. Never a silent success |
 | Exit 0 with `jetski: no output produced …` on stderr (a tool denied in headless mode, #207) | `agent_tool_denied`, task FAILED, read-only or mutation, not retried |
 | Non-zero exit | `nonzero_exit`, stderr propagated, task FAILED |
