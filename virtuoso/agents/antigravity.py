@@ -16,8 +16,11 @@ class AntigravityAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "antigravity:exact-cwd+sandbox+mode"
     home_profile = "agy"
+    credential_kind = "agy"
 
-    _supported_version = re.compile(r"^1\.1\.12$")
+    # 1.5.24 fixes non-strict modes bypassing sensitive-path protections and
+    # still passes the parser probes below without a model call (#207).
+    _supported_version = re.compile(r"^1\.5\.24$")
     _help_contract = (
         "--mode",
         "accept-edits",
