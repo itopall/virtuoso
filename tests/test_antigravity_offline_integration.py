@@ -4,7 +4,7 @@ Model-free and Antigravity-free. No real ``agy`` binary, Antigravity service,
 quota/entitlement endpoint or model is ever called. The only "Antigravity" is
 ``FAKE_AGY`` below: a test-only Python script installed as ``agy`` in a
 temporary directory. It implements exactly the argv contract that
-``AntigravityAdapter`` already pins for ``agy`` 1.1.12 (see
+``AntigravityAdapter`` already pins for ``agy`` 1.5.24 (see
 docs/pilot/ANTIGRAVITY_OFFLINE_INTEGRATION.md). Its stdout/stderr text, exit
 codes and failure modes are fake fixtures chosen by these tests; they are NOT
 evidence of real Antigravity CLI behaviour.
@@ -31,7 +31,7 @@ from fakes import ScriptAdapter
 from virtuoso.agents.antigravity import AntigravityAdapter
 from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
-from virtuoso.agents.environment import AgentEnvironmentPolicy
+from virtuoso.agents.environment import CREDENTIAL_VARIABLES, AgentEnvironmentPolicy
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
 from virtuoso.core.models import TaskStatus, WorkspaceAccessPolicy
 from virtuoso.core.routing import AgentRouter, RoutingRequest
@@ -47,8 +47,9 @@ FAKE_GEMINI = "FAKE-agy-offline-gemini-2222"
 FAKE_GOOGLE = "FAKE-agy-offline-google-3333"
 FAKE_SECRETS = (FAKE_ANTHROPIC, FAKE_OPENAI, FAKE_GEMINI, FAKE_GOOGLE)
 
-# Operator configures credentials for Claude and Codex only. Antigravity has no
-# credential kind (its auth contract is not verified), so it must get none.
+# Operator configures credentials for Claude and Codex only here. Antigravity's
+# credential kind carries only AGY_HOME (a login directory, #207); with none
+# configured it must get no credential variable at all.
 CREDENTIALS = (
     ("claude", ("ANTHROPIC_API_KEY",)),
     ("codex", ("OPENAI_API_KEY",)),
@@ -70,7 +71,7 @@ def sidecar(name, default):
 args = sys.argv[1:]
 with (HERE / "agy.calls.jsonl").open("a") as log:
     log.write(json.dumps({{"argv": args, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\n")
-version = sidecar("agy.version", "1.1.12")
+version = sidecar("agy.version", "1.5.24")
 if args == ["--version"]:
     print(version); sys.exit(0)
 if args == ["--help"]:
@@ -249,7 +250,7 @@ class AdapterContractTests(FakeAgyTestCase):
         capability = adapter().detect()
         self.assertTrue(capability.available, capability.reason)
         self.assertTrue(capability.supported, capability.reason)
-        self.assertEqual(capability.version, "1.1.12")
+        self.assertEqual(capability.version, "1.5.24")
         self.assertEqual(capability.executable, str(self.agy.path))
         probes = [item["argv"] for item in self.agy.calls()]
         self.assertIn(["--version"], probes)
@@ -591,8 +592,24 @@ class ShippedPolicyTests(unittest.TestCase):
                 for key, values in agents.items():
                     self.assertNotIn("antigravity", values.get("fallback", []))
 
-    def test_antigravity_has_no_credential_kind(self):
-        self.assertIsNone(AntigravityAdapter.credential_kind)
+    def test_antigravity_credential_kind_carries_only_its_login_home(self):
+        # #207: agy has no secret variable; its only credential name is
+        # AGY_HOME, the directory of a file login, and no other kind gets it.
+        self.assertEqual(AntigravityAdapter.credential_kind, "agy")
+        self.assertEqual(CREDENTIAL_VARIABLES["agy"], ("AGY_HOME",))
+        for kind, names in CREDENTIAL_VARIABLES.items():
+            if kind != "agy":
+                self.assertNotIn("AGY_HOME", names)
+        policy = AgentEnvironmentPolicy(credentials=(("agy", ("AGY_HOME",)),))
+        source = {"PATH": "/usr/bin", "HOME": "/home/operator", "LANG": "C.UTF-8",
+                  "AGY_HOME": "/srv/agy-home", "OPENAI_API_KEY": FAKE_OPENAI}
+        agy = policy.build_for_agent("agy", include_credentials=True, source=source)
+        assert agy is not None
+        self.assertEqual(agy["AGY_HOME"], "/srv/agy-home")
+        self.assertNotIn("OPENAI_API_KEY", agy)
+        codex = policy.build_for_agent("codex", include_credentials=True, source=source)
+        assert codex is not None
+        self.assertNotIn("AGY_HOME", codex)
 
 
 if __name__ == "__main__":

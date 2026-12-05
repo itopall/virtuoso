@@ -42,14 +42,15 @@ one of them needs its own ADR.
 
 A run home carries only a **file** login: the profile's credential file at
 the persistent home (`~/.claude/.credentials.json`, `$CODEX_HOME/auth.json`
-or `~/.codex/auth.json`) or a configured login variable
+or `~/.codex/auth.json`, `$AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token`
+or the same path under `~`) or a configured login variable
 (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 `CLAUDE_CODE_OAUTH_TOKEN`). A login kept in a keyring (Secret Service, for
 example codex `cli_auth_credentials_store = "keyring"`) never reaches it:
 the box has neither `/run/user/<uid>` nor the host network namespace, so
 no D-Bus, and codex runs with `--ignore-user-config`.
 
-- Without a login, claude and codex runs are refused before the agent
+- Without a login, claude, codex and agy runs are refused before the agent
   starts with `error_type = agent_credentials_missing`; the CLI probe
   (`GET /agents/{agent}/probe`) then reports `logged_in: false` and
   `run_home_login: false` even when the host CLI itself is logged in.
@@ -61,6 +62,20 @@ no D-Bus, and codex runs with `--ignore-user-config`.
   Runs copy its `auth.json` in and write a refreshed login back there. This
   is a separate grant, revocable on its own; its token is stored on disk
   (0600), the operator's own codex login stays in the keyring.
+- Antigravity (`agy` 1.5.24, #207) keeps the host login in the keyring and
+  finds the session bus at `/run/user/<uid>/bus` even without
+  `DBUS_SESSION_BUS_ADDRESS`; without a bus it uses a file token. Give
+  Virtuoso its own agy home (0700, outside any project) and log in once with
+  the bus pointed nowhere:
+  `env HOME=<virtuoso agy home> DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus agy`.
+  The token lands at `.gemini/antigravity-cli/antigravity-oauth-token`
+  (0600, JSON). Pass the directory to the daemon as `AGY_HOME` with
+  `VIRTUOSO_AGENT_CREDENTIALS_AGY=AGY_HOME`. agy itself reads only `HOME`;
+  `AGY_HOME` is Virtuoso's and the run sees it pointing at its own run home.
+  The browser that sign-in opens writes its own profile into that home
+  (`.config/google-chrome`); only the token file reaches a run, but the
+  browser profile can be removed afterwards. agy is still disabled in
+  `config/agents.json` until the live checks in #207 pass.
 
 ## Memory
 

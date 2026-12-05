@@ -23,6 +23,7 @@ from virtuoso.core.models import ExecutionResult
 CLAUDE = PROFILES["claude"]
 CODEX = PROFILES["codex"]
 AGY = PROFILES["agy"]
+AGY_TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token"
 LOGIN = {"claudeAiOauth": {"accessToken": "old"}}
 
 
@@ -181,6 +182,7 @@ class ProfileTests(RunHomeCase):
         self.assertEqual(json.loads((codex_home / "auth.json").read_text()), {"token": "b"})
 
     def test_agy_bin_is_copied_without_links(self):
+        write(self.home / AGY_TOKEN, {"token": "a"})
         bin_dir = self.home / ".gemini/antigravity-cli/bin"
         write(bin_dir / "agentapi", "#!/bin/sh\n").chmod(0o755)
         (bin_dir / "link").symlink_to(self.base / "operator-secret")
@@ -191,6 +193,38 @@ class ProfileTests(RunHomeCase):
             self.assertFalse(os.path.lexists(copied / "link"))
             write(copied / "agentapi", "tampered")
         self.assertEqual((bin_dir / "agentapi").read_text(), "#!/bin/sh\n")
+
+    def test_agy_home_names_the_whole_persistent_home(self):
+        # #207: agy keeps the host login in the keyring; AGY_HOME names a
+        # separate home with a file login. Everything persistent comes from
+        # there, and the agent never sees the host path.
+        agy_home = self.base / "agy-home"
+        write(agy_home / AGY_TOKEN, {"token": "a"})
+        write(agy_home / ".gemini/antigravity-cli/bin/agentapi", "#!/bin/sh\n")
+        write(self.home / AGY_TOKEN, {"token": "host"})
+        environment = {**self.environment, "AGY_HOME": str(agy_home)}
+        self.assertEqual(login_source(AGY, environment), AGY_TOKEN)
+        with self.open(AGY, environment) as run:
+            overrides = run.environment_overrides()
+            self.assertEqual(overrides, {"HOME": str(run.path), "AGY_HOME": str(run.path)})
+            self.assertNotIn(str(agy_home), json.dumps(overrides))
+            self.assertEqual(json.loads((run.path / AGY_TOKEN).read_text()), {"token": "a"})
+            self.assertTrue((run.path / ".gemini/antigravity-cli/bin/agentapi").is_file())
+            write(run.path / AGY_TOKEN, {"token": "refreshed"})
+        self.assertEqual(json.loads((agy_home / AGY_TOKEN).read_text()), {"token": "refreshed"})
+        self.assertEqual(json.loads((self.home / AGY_TOKEN).read_text()), {"token": "host"})
+
+    def test_without_agy_home_agy_uses_home(self):
+        write(self.home / AGY_TOKEN, {"token": "a"})
+        with self.open(AGY) as run:
+            self.assertEqual(run.environment_overrides(), {"HOME": str(run.path)})
+            self.assertTrue((run.path / AGY_TOKEN).is_file())
+
+    def test_agy_home_is_ignored_by_other_profiles(self):
+        environment = {**self.environment, "AGY_HOME": str(self.base / "agy-home")}
+        with self.open(CLAUDE, environment) as run:
+            self.assertEqual(run.environment_overrides(), {"HOME": str(run.path)})
+            self.assertTrue((run.path / ".claude/.credentials.json").is_file())
 
     def test_read_home_file_refuses_a_linked_directory(self):
         (self.home / "linked").symlink_to(self.home / ".claude")
@@ -258,9 +292,22 @@ class LoginRequiredTests(RunHomeCase):
         write(big / ".codex" / "auth.json", "x" * (1024 * 1024 + 1))
         self.assertIsNone(login_source(CODEX, {**self.environment, "HOME": str(big)}))
 
-    def test_agy_does_not_require_a_login_file(self):
-        with self.open(AGY):
-            pass
+    def test_agy_without_a_file_login_is_refused_before_a_run_home_exists(self):
+        # #207: the host agy login sits in the keyring; with no token file at
+        # HOME (or AGY_HOME) the run is refused instead of starting agy.
+        with self.assertRaises(AgentCredentialsMissing) as raised:
+            self.open(AGY)
+        self.assertIn(str(self.home / AGY_TOKEN), str(raised.exception))
+        self.assertFalse((self.runs / "runs").exists())
+
+    def test_agy_home_without_a_login_is_refused(self):
+        agy_home = self.base / "agy-home"
+        agy_home.mkdir()
+        write(self.home / AGY_TOKEN, {"token": "host"})
+        environment = {**self.environment, "AGY_HOME": str(agy_home)}
+        with self.assertRaises(AgentCredentialsMissing) as raised:
+            self.open(AGY, environment)
+        self.assertIn(str(agy_home / AGY_TOKEN), str(raised.exception))
 
 
 class AdapterRunHomeTests(RunHomeCase):

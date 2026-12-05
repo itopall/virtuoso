@@ -87,6 +87,11 @@ domain state, and explicit human action still apply.
 
 ## Antigravity mutation status
 
+Status 2026-12-05 (#207): the adapter now pins `agy` 1.5.24 and agy has a
+file-login home (`AGY_HOME`), but the decision below stands until the live
+model checks in #207 (shell-command request in print mode, write boundary,
+quota and cancel) pass on 1.5.24. agy stays disabled in `config/agents.json`.
+
 Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
 and bound to an exact task worktree while still being unsuitable for controlled
 headless mutation. In print mode it may request a command such as `agy --help`

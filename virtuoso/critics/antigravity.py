@@ -17,7 +17,7 @@ from virtuoso.core.plan_critic import (
 from virtuoso.process import ProcessRunner
 
 
-# Antigravity 1.1.12 authenticates through its HOME-owned provider state. The
+# Antigravity 1.5.24 authenticates through its HOME-owned provider state. The
 # remaining entries are limited to executable/runtime lookup, locale, temporary
 # files, and system TLS trust. Provider/API key variables and service-specific
 # variables are intentionally not inherited.

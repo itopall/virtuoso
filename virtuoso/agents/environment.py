@@ -86,6 +86,11 @@ CREDENTIAL_VARIABLES: Dict[str, Tuple[str, ...]] = {
         "OPENAI_BASE_URL",
         "CODEX_HOME",
     ),
+    # agy reads only HOME; AGY_HOME is Virtuoso's: the separate file-login
+    # home its run homes copy the token from (virtuoso/agent_home.py, #207).
+    "agy": (
+        "AGY_HOME",
+    ),
 }
 
 PROXY_VARIABLES: Tuple[str, ...] = (

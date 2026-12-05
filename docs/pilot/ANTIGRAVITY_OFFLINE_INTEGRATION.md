@@ -45,7 +45,7 @@ The script runs through the real `ProcessRunner`, `AgentRouter`,
 | Behaviour | Result |
 |---|---|
 | Binary missing | `available=False`, reason `Executable not found: agy`, no spawn |
-| Version other than 1.1.12 | `supported=False`, execute → `unsupported`, no execution |
+| Version other than 1.5.24 (pinned since #207; was 1.1.12) | `supported=False`, execute → `unsupported`, no execution |
 | Auto routing, Antigravity unavailable or unsupported | Another eligible agent is selected; the Antigravity candidate is recorded with reason `unavailable` or `unsupported` |
 | Explicit `agent=antigravity`, unavailable | Task **BLOCKED** (`no_eligible_agent`, "requested agent antigravity is unavailable"), no process started |
 | Success (mutation) | `accept-edits`, `cwd` = task worktree, changed files recorded, canonical checkout untouched |
@@ -75,10 +75,13 @@ live before anyone relies on them:
    fallback.
 3. The `--sandbox` and `--mode plan|accept-edits` flags actually confine
    execution, and the process `cwd` is the primary workspace. The current
-   evidence is only the 1.1.12 help text and a parser probe.
-4. `agy` authenticates from files under `HOME` and needs no environment
-   variable. No Antigravity credential kind is defined. One must not be
-   invented until the real auth flow is documented.
+   evidence is only the 1.5.24 help text and parser probes (#207).
+4. Observed for 1.5.24 (#207): `agy` reads only `HOME`. With a D-Bus session
+   bus it uses the keyring (it finds `/run/user/<uid>/bus` by itself);
+   without one, as in the box, it uses the JSON token file
+   `.gemini/antigravity-cli/antigravity-oauth-token`, which alone is enough.
+   The `agy` credential kind carries only `AGY_HOME`, the directory of a file
+   login (docs/architecture/agent-integration.md); no secret variable exists.
 5. SIGTERM, then SIGKILL, to the process group terminates `agy` and its
    children cleanly.
 6. A prompt passed as the final positional argument after `--mode <mode>` is
@@ -103,9 +106,12 @@ Do not change the pilot policy upper bound as part of validation.
 
 Checklist:
 
-- [ ] `agy --version` output, and whether `_supported_version` must change
-- [ ] `agy --help` still lists `--mode`, `plan`, `accept-edits`, `--print`, `--sandbox`
-- [ ] Authentication works under the P0.2 allowlist (`env -i` + HOME). Record which HOME files are required.
+Model-free items done 2026-12-05 for 1.5.24 (#207; installed at
+`~/.local/bin/agy`, not yet at the pilot runtime path):
+
+- [x] `agy --version` output, and whether `_supported_version` must change (1.5.24; pin changed)
+- [x] `agy --help` still lists `--mode`, `plan`, `accept-edits`, `--print`, `--sandbox`
+- [x] Authentication works under the P0.2 allowlist (`env -i` + HOME). Record which HOME files are required (box, file login: only `.gemini/antigravity-cli/antigravity-oauth-token`).
 - [ ] Read-only `plan` run: no file changes, exit code, stdout format
 - [ ] `accept-edits` run in a worktree: writes stay inside `cwd`; an attempt to write outside is refused
 - [ ] Shell-command request in print mode: exit code and message (assumption 7)

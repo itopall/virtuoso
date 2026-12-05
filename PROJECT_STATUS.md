@@ -7,7 +7,6 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 <!-- Açık, etiketlenmemiş işler gerekiyorsa: - [ ] Kısa görev -->
 - [ ] Operatör: master dal korumasında `unittest` (iki matris ayağı), `typecheck` ve `invariants` zorunlu kontrol olsun (depo 2026-12-04'te public yapıldı; GitHub Free'de dal koruması artık açılabilir, henüz açılmadı)
 - [ ] Operatör: Dependabot haftalık güncelleme (`github-actions` ve `pip` / `requirements-ci.txt`)
-- [ ] Operatör: kurulu serviste codex için ayrı `CODEX_HOME` login'i (`CODEX_HOME=<dizin> codex login`, servis ortamına `CODEX_HOME` ve `VIRTUOSO_AGENT_CREDENTIALS_CODEX=CODEX_HOME`); yapılana kadar kutudaki codex görevleri `agent_credentials_missing` ile biter (#172)
 
 ## Eksik
 

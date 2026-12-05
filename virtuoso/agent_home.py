@@ -7,8 +7,9 @@ the next run of any task in any project. So each run gets its own home under
 ``<runs root>/<cli>-<id>/`` (0700):
 
 * the CLI's credential file is copied in from the persistent home (the
-  agent environment's HOME, or ``CODEX_HOME`` for codex), read without
-  following a symlink below that home and bounded;
+  agent environment's HOME, ``CODEX_HOME`` for codex, or ``AGY_HOME`` for
+  agy when the operator configured it), read without following a symlink
+  below that home and bounded;
 * the CLI's configuration files are written from a template (claude's
   onboarding/account keys are kept, nothing else);
 * nothing else: no hook, MCP server, skill or history reaches the run.
@@ -86,6 +87,12 @@ class HomeProfile:
     # under ``prefix`` live in that directory instead of the persistent home,
     # and the run gets ``variable`` pointing at its own ``prefix``.
     redirect: Optional[Tuple[str, str]] = None
+    # When the agent environment has this variable, it names the whole
+    # persistent home of this CLI in place of HOME (a separate login home: agy
+    # keeps the host login in the keyring, which no box reaches). The run gets
+    # the variable pointing at its own home, so the host path never reaches
+    # the agent. The CLI itself does not read it.
+    home_variable: Optional[str] = None
     # The CLI cannot run without a login: a run home is refused before the
     # agent starts when neither a credential file nor a login variable exists.
     login_required: bool = False
@@ -147,11 +154,15 @@ PROFILES: Dict[str, HomeProfile] = {
     ),
     "agy": HomeProfile(
         "agy",
+        # agy 1.5.24 writes its OAuth token (JSON) here when it has no D-Bus
+        # session bus, i.e. after a file login into AGY_HOME (#207).
         credentials=(".gemini/antigravity-cli/antigravity-oauth-token",),
         templates={".gemini/antigravity-cli/settings.json": _agy_settings},
         # Executables agy installs itself (agentapi, ...); copied, not shared,
         # so a run cannot change the next run's copy.
         kept_trees=(".gemini/antigravity-cli/bin",),
+        home_variable="AGY_HOME",
+        login_required=True,
     ),
 }
 
@@ -366,6 +377,8 @@ def _persistent_location(
 ) -> Tuple[Path, str]:
     """(directory, path in it) where ``relative`` lives persistently."""
     home = Path(environment["HOME"])
+    if profile.home_variable is not None and environment.get(profile.home_variable):
+        home = Path(environment[profile.home_variable])
     if profile.redirect is not None:
         variable, prefix = profile.redirect
         redirected = environment.get(variable)
@@ -474,6 +487,10 @@ class RunHome:
 
     def environment_overrides(self) -> Dict[str, str]:
         overrides = {"HOME": str(self.path)}
+        if self.profile.home_variable is not None and self._environment.get(
+            self.profile.home_variable
+        ):
+            overrides[self.profile.home_variable] = str(self.path)
         if self.profile.redirect is not None:
             variable, prefix = self.profile.redirect
             if self._environment.get(variable):
