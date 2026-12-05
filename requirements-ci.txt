@@ -3,6 +3,9 @@
 # Generated from a clean venv (pip install -r requirements-dev.txt httpx ruff pyright coverage diff-cover; pip freeze),
 # plus the desktop stack from requirements-desktop.txt at the locally verified versions.
 # Keep within the ranges in requirements.txt; bump deliberately.
+# Also the pip constraints file (-c) for the desktop installer's release venv
+# (scripts/install_desktop_user.py, #204): every direct runtime dependency and
+# its transitive deps must be pinned here, so installs match what CI tested.
 annotated-doc==0.0.6
 annotated-types==0.8.0
 anyio==4.16.0
@@ -20,6 +23,7 @@ idna==3.20
 Jinja2==3.1.6
 MarkupSafe==3.0.4
 nodeenv==1.12.0
+opentelemetry-api==1.45.3
 pluggy==1.7.0
 psutil==7.2.2
 pydantic==2.14.3
@@ -34,6 +38,7 @@ python-telegram-bot==22.8
 ruff==0.17.5
 shiboken6==6.11.3
 starlette==1.6.0
+tomli==2.5.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 uvicorn==0.52.1

@@ -368,6 +368,28 @@ def resolve_commit(source: Path, ref: str) -> str:
     return run(["git", "-C", str(source), "rev-parse", "--verify", f"{ref}^{{commit}}"]).stdout.strip()
 
 
+def dependency_install_command(python: Path, app: Path) -> List[str]:
+    """pip command for the release venv, pinned to the versions CI tested.
+
+    requirements.txt / requirements-desktop.txt only give ranges, so pip would
+    pick the newest release in each range; requirements-ci.txt holds the exact
+    set the production-tests workflow runs against (#182, #204). It is passed as
+    a constraints file: it pins versions without installing the CI-only tools
+    (ruff, pyright, coverage) it also lists. A commit older than that file
+    falls back to the ranges, with a warning.
+    """
+    command = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+               "-r", str(app / "requirements.txt"),
+               "-r", str(app / "requirements-desktop.txt")]
+    constraints = app / "requirements-ci.txt"
+    if constraints.is_file():
+        command += ["-c", str(constraints)]
+    else:
+        log(f"warning: {constraints.name} missing in this commit; installing unpinned "
+            "dependency ranges that CI did not test")
+    return command
+
+
 def build_release(layout: Layout, source: Path, commit: str, *, python: str, offline: bool,
                   env_values: Mapping[str, str]) -> Path:
     version = commit[:12]
@@ -393,10 +415,7 @@ def build_release(layout: Layout, source: Path, commit: str, *, python: str, off
         run(venv_command + [str(staging / "venv")])
         if not offline:
             log("installing Python dependencies into the release venv (network)")
-            run([str(staging / "venv" / "bin" / "python"), "-m", "pip", "install",
-                 "--disable-pip-version-check", "--no-input",
-                 "-r", str(staging / "app" / "requirements.txt"),
-                 "-r", str(staging / "app" / "requirements-desktop.txt")])
+            run(dependency_install_command(staging / "venv" / "bin" / "python", staging / "app"))
         (staging / "RELEASE.json").write_text(json.dumps({
             "schema_version": 1,
             "commit": commit,

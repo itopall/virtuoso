@@ -12,7 +12,6 @@ Bu dosyayı projede çalışan ajanlar günceller. Yalnızca gerçekten açık v
 ## Eksik
 
 <!-- Doğrulanmış hata, engel veya eksikler gerekiyorsa: - [ ] Kısa açıklama -->
-- [ ] Masaüstü kurulumu (`scripts/install_desktop_user.py`) release venv'ine `requirements.txt` aralıklarından en yeni sürümleri kuruyor; CI ise `requirements-ci.txt` ile sabit sürüm (ör. `fastapi==0.141.1`) test ediyor. Kurulu sürümler CI'dakinden ayrışabiliyor (#182'deki `opentelemetry-api` 1.46.0 kırığı yalnız `<1.46` sınırıyla kapatıldı); kurulum CI'ın test ettiği sabit bağımlılık kümesini kullanmalı
 
 ## Yol haritası
 
