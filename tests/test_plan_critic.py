@@ -147,7 +147,7 @@ class FakeCritic(PlanCritic):
 
 class ContractRunner:
     def __init__(
-        self, output=None, *, failure=None, version="1.5.24",
+        self, output=None, *, failure=None, version="1.5.25",
         omit_help_token=None,
     ):
         self.output = output
@@ -587,7 +587,7 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
     def definition(self):
         return CriticDefinition(
             "antigravity-plan-critic", "virtuoso.critics.antigravity:AntigravityPlanCritic",
-            True, "agy", 2, "1.5.24",
+            True, "agy", 2, "1.5.25",
             ("plan.review", "dependency.analyze", "risk.analyze"),
         )
 
@@ -690,6 +690,8 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
             )
             self.assertNotIn("VIRTUOSO_SERVICE_SECRET", options["environment"])
             self.assertNotIn("GEMINI_API_KEY", options["environment"])
+            # #207: the critic's agy never starts its auto-updater either.
+            self.assertEqual(options["environment"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
 
     def test_provider_envelope_status_and_shape_fail_closed(self):
         context = self.context()
@@ -980,9 +982,9 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
                 )
 
     def test_installed_parser_and_builder_deliver_prompt_after_print(self):
-        executable = installed_agy("1.5.24")
+        executable = installed_agy("1.5.25")
         if executable is None:
-            self.skipTest("No installed agy at the pinned version 1.5.24")
+            self.skipTest("No installed agy at the pinned version 1.5.25")
         context = self.context()
         definition = replace(self.definition(), executable=str(executable))
         critic = AntigravityPlanCritic(definition)
@@ -995,7 +997,7 @@ class AntigravityPlanCriticContractTests(unittest.TestCase):
             environment=environment, inherit_environment=False,
         )
         self.assertTrue(capability.supported, capability.reason)
-        self.assertEqual(capability.version, "1.5.24")
+        self.assertEqual(capability.version, "1.5.25")
         prompt = critic.build_prompt(context)
         access = WorkspaceAccessPolicy.for_workspace(
             Path(context.project_path), mutation_required=False,

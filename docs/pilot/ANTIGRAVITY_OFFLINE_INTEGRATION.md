@@ -45,7 +45,7 @@ The script runs through the real `ProcessRunner`, `AgentRouter`,
 | Behaviour | Result |
 |---|---|
 | Binary missing | `available=False`, reason `Executable not found: agy`, no spawn |
-| Version other than 1.5.24 (pinned since #207; was 1.1.12) | `supported=False`, execute → `unsupported`, no execution |
+| Version other than 1.5.25 (pinned since #207; was 1.1.12, then 1.5.24) | `supported=False`, execute → `unsupported`, no execution |
 | Auto routing, Antigravity unavailable or unsupported | Another eligible agent is selected; the Antigravity candidate is recorded with reason `unavailable` or `unsupported` |
 | Explicit `agent=antigravity`, unavailable | Task **BLOCKED** (`no_eligible_agent`, "requested agent antigravity is unavailable"), no process started |
 | Success (mutation) | `accept-edits`, `cwd` = task worktree, changed files recorded, canonical checkout untouched |
@@ -75,7 +75,11 @@ live before anyone relies on them:
    fallback.
 3. The `--sandbox` and `--mode plan|accept-edits` flags actually confine
    execution, and the process `cwd` is the primary workspace. The current
-   evidence is only the 1.5.24 help text and parser probes (#207).
+   evidence is only the 1.5.24/1.5.25 help text and parser probes (#207).
+   Since 1.5.24 `--print` takes the prompt as its value; the adapter puts the
+   prompt right after it (`--sandbox --mode <m> --print <prompt>`). The parser
+   probes end in `--version` and so cannot see a misplaced prompt: the real
+   CLI accepted the old order there and refused it only at execution.
 4. Observed for 1.5.24 (#207): `agy` reads only `HOME`. With a D-Bus session
    bus it uses the keyring (it finds `/run/user/<uid>/bus` by itself);
    without one, as in the box, it uses the JSON token file

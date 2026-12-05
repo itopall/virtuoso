@@ -94,7 +94,7 @@ class CodexContractRunner:
 
 
 class AntigravityContractRunner:
-    def __init__(self, *, version="1.5.24", omit_help_token=None):
+    def __init__(self, *, version="1.5.25", omit_help_token=None):
         self.version = version
         self.omit_help_token = omit_help_token
         self.calls = []
@@ -115,11 +115,15 @@ class AntigravityContractRunner:
                 output = output.replace(self.omit_help_token, "")
             return ExecutionResult(True, "antigravity", 0, stdout=output)
         if arguments[-1] == "--version":
+            # agy 1.5.25: --print takes the next argument as the prompt and
+            # refuses a flag there (#207).
             valid = (
-                arguments[1:5]
-                == ["--output-format", "text", "--print", "--sandbox"]
-                and arguments[5] == "--mode"
-                and arguments[6] in {"plan", "accept-edits"}
+                arguments[1:4] == ["--output-format", "text", "--sandbox"]
+                and arguments[4] == "--mode"
+                and arguments[5] in {"plan", "accept-edits"}
+                and arguments[6] == "--print"
+                and len(arguments) == 9
+                and not arguments[7].startswith("--")
                 and "--add-dir" not in arguments
                 and "--dangerously-skip-permissions" not in arguments
             )
@@ -418,10 +422,10 @@ class AgentTests(unittest.TestCase):
                 "agy",
                 "--output-format",
                 "text",
-                "--print",
                 "--sandbox",
                 "--mode",
                 "accept-edits",
+                "--print",
                 "work",
             ],
         )
@@ -582,16 +586,16 @@ class AgentTests(unittest.TestCase):
         self.assertIn("contract", incomplete.reason)
 
     def test_installed_antigravity_parser_accepts_generated_contract(self):
-        executable = installed_agy("1.5.24")
+        executable = installed_agy("1.5.25")
         if executable is None:
-            self.skipTest("No installed agy at the pinned version 1.5.24")
+            self.skipTest("No installed agy at the pinned version 1.5.25")
         adapter = AntigravityAdapter(
             "antigravity", "Antigravity", str(executable), 1
         )
 
         capability = adapter.detect()
 
-        self.assertEqual(capability.version, "1.5.24")
+        self.assertEqual(capability.version, "1.5.25")
         self.assertTrue(capability.supported, capability.reason)
         workspace = Path.cwd().resolve()
         for mutation_required in (False, True):
@@ -609,7 +613,7 @@ class AgentTests(unittest.TestCase):
                 timeout_seconds=10,
             )
             self.assertTrue(parsed.success, parsed.stderr)
-            self.assertEqual(parsed.stdout.strip(), "1.5.24")
+            self.assertEqual(parsed.stdout.strip(), "1.5.25")
 
     def test_claude_variadic_tool_options_cannot_consume_markdown_prompt(self):
         root = Path("/project")
@@ -682,6 +686,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(codex_argv[codex_argv.index("--cd") + 1], "/project")
         self.assertEqual(codex_argv.count(prompt), 1)
         self.assertEqual(antigravity_argv.count(prompt), 1)
+        # #207: agy 1.5.25's --print takes the prompt as its value.
+        self.assertEqual(antigravity_argv[antigravity_argv.index("--print") + 1], prompt)
         self.assertNotIn("--add-dir", antigravity_argv)
 
     def test_antigravity_rejects_a_workspace_binding_mismatch(self):

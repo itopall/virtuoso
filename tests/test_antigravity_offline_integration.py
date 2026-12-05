@@ -4,7 +4,7 @@ Model-free and Antigravity-free. No real ``agy`` binary, Antigravity service,
 quota/entitlement endpoint or model is ever called. The only "Antigravity" is
 ``FAKE_AGY`` below: a test-only Python script installed as ``agy`` in a
 temporary directory. It implements exactly the argv contract that
-``AntigravityAdapter`` already pins for ``agy`` 1.5.24 (see
+``AntigravityAdapter`` already pins for ``agy`` 1.5.25 (see
 docs/pilot/ANTIGRAVITY_OFFLINE_INTEGRATION.md). Its stdout/stderr text, exit
 codes and failure modes are fake fixtures chosen by these tests; they are NOT
 evidence of real Antigravity CLI behaviour.
@@ -71,15 +71,23 @@ def sidecar(name, default):
 args = sys.argv[1:]
 with (HERE / "agy.calls.jsonl").open("a") as log:
     log.write(json.dumps({{"argv": args, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\n")
-version = sidecar("agy.version", "1.5.24")
+version = sidecar("agy.version", "1.5.25")
 if args == ["--version"]:
     print(version); sys.exit(0)
 if args == ["--help"]:
     print("FAKE agy help\n--mode accept-edits plan\n--print\n--sandbox\n--output-format")
     sys.exit(0)
+# Like agy 1.5.25: --print takes the next argument as the prompt and refuses
+# a flag there (#207).
+if "--print" in args:
+    value = args[args.index("--print") + 1:args.index("--print") + 2]
+    if not value or value[0].startswith("--"):
+        print("Error: --print took a flag as its prompt", file=sys.stderr); sys.exit(2)
 prefix_ok = (
-    len(args) == 7 and args[:4] == ["--output-format", "text", "--print", "--sandbox"]
-    and args[4] == "--mode" and args[5] in ("plan", "accept-edits")
+    args[:3] == ["--output-format", "text", "--sandbox"]
+    and args[3] == "--mode" and args[4] in ("plan", "accept-edits")
+    and args[5] == "--print"
+    and (len(args) == 7 or (len(args) == 8 and args[7] == "--version"))
 )
 if not prefix_ok:
     print("FAKE agy: unexpected argv", file=sys.stderr); sys.exit(2)
@@ -87,9 +95,9 @@ if args[-1] == "--version":
     print(version); sys.exit(0)
 mode = sidecar("agy.mode", "success")
 if mode == "success":
-    if args[5] == "accept-edits":
+    if args[4] == "accept-edits":
         Path("agy_output.py").write_text("VALUE = 42\n")
-    print("FAKE agy completed in " + args[5]); sys.exit(0)
+    print("FAKE agy completed in " + args[4]); sys.exit(0)
 if mode == "fail":
     print("FAKE agy simulated failure", file=sys.stderr); sys.exit(3)
 if mode == "quota":
@@ -234,6 +242,8 @@ class FakeAgyTestCase(unittest.TestCase):
     def assert_allowlisted(self, env):
         expected = {name: os.environ[name] for name in BASE_EXPECTED}
         expected["PATH"] = str(self.agy.bin)
+        # The only addition: the auto-updater switch (#207), never a secret.
+        expected["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
         self.assertEqual(env, expected)
 
 
@@ -250,14 +260,15 @@ class AdapterContractTests(FakeAgyTestCase):
         capability = adapter().detect()
         self.assertTrue(capability.available, capability.reason)
         self.assertTrue(capability.supported, capability.reason)
-        self.assertEqual(capability.version, "1.5.24")
+        self.assertEqual(capability.version, "1.5.25")
         self.assertEqual(capability.executable, str(self.agy.path))
         probes = [item["argv"] for item in self.agy.calls()]
         self.assertIn(["--version"], probes)
         self.assertIn(["--help"], probes)
         for mode in ("plan", "accept-edits"):
             self.assertIn(
-                ["--output-format", "text", "--print", "--sandbox", "--mode", mode, "--version"],
+                ["--output-format", "text", "--sandbox", "--mode", mode,
+                 "--print", "parser contract probe", "--version"],
                 probes,
             )
 
@@ -302,7 +313,8 @@ class AdapterContractTests(FakeAgyTestCase):
         self.assertTrue(result.process_success)
         self.assertFalse(result.workspace_access.policy.mutation_required)
         [call] = self.agy.executions()
-        self.assertEqual(call["argv"][4:6], ["--mode", "plan"])
+        self.assertEqual(call["argv"][3:5], ["--mode", "plan"])
+        self.assertEqual(call["argv"][5], "--print")
         self.assertEqual(Path(call["cwd"]).resolve(), project.resolve())
         self.assertFalse((project / "agy_output.py").exists())
 
@@ -312,7 +324,7 @@ class AdapterContractTests(FakeAgyTestCase):
         result = adapter().execute(task, project, workspace_access=access)
         self.assertTrue(result.success, result.stderr)
         [call] = self.agy.executions()
-        self.assertEqual(call["argv"][4:6], ["--mode", "accept-edits"])
+        self.assertEqual(call["argv"][3:5], ["--mode", "accept-edits"])
         self.assertNotIn("--add-dir", call["argv"])
         self.assertNotIn("--dangerously-skip-permissions", call["argv"])
         self.assertEqual((project / "agy_output.py").read_text(), "VALUE = 42\n")
@@ -479,7 +491,7 @@ class TaskManagementEndToEndTests(FakeAgyTestCase):
         [call] = self.agy.executions()
         workspace = self.manager.workspace_path(details.workspaces[-1]).resolve()
         self.assertEqual(Path(call["cwd"]).resolve(), workspace)
-        self.assertEqual(call["argv"][5], "accept-edits")
+        self.assertEqual(call["argv"][4], "accept-edits")
         self.assert_allowlisted(call["env"])
         self.assertIn("FAKE agy completed", outcome.result.stdout)
         attempts, issues = TaskStore(self.project).scan_attempts(task_id)

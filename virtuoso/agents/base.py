@@ -6,7 +6,7 @@ import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from virtuoso.core.models import (
     BOX_RUNTIME_BWRAP,
@@ -78,6 +78,9 @@ class BaseAgentAdapter(ABC):
     # The CLI's home profile (virtuoso.agent_home.PROFILES): with run homes
     # enabled, each execution gets a fresh home holding only its login.
     home_profile: Optional[str] = None
+    # Constant, non-secret variables every spawn of this CLI gets on top of
+    # the allowlisted environment (e.g. agy's auto-updater switch, #207).
+    fixed_environment: Mapping[str, str] = {}
     # Whether the CLI needs a tool switched on to use delivered skills
     # (Claude's ``Skill`` tool); CLIs that read skills from their home do not.
     skill_tool_supported = False
@@ -127,6 +130,8 @@ class BaseAgentAdapter(ABC):
         environment = self.environment_policy.build_for_agent(
             self.credential_kind, include_credentials=include_credentials
         )
+        if environment is not None and self.fixed_environment:
+            environment = {**environment, **self.fixed_environment}
         return environment, environment is None
 
     def _which(self, environment: Optional[dict]) -> Optional[str]:

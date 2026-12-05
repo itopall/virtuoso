@@ -439,7 +439,7 @@ class _UniversalFakeRunner:
             if name == "codex":
                 return ExecutionResult(True, "codex", 0, stdout="codex-cli 0.147.0")
             if name == "agy":
-                return ExecutionResult(True, "antigravity", 0, stdout="1.5.24")
+                return ExecutionResult(True, "antigravity", 0, stdout="1.5.25")
             return ExecutionResult(True, name, 0, stdout="1.0.0")
         if arguments[-1] == "--help":
             if name == "codex":
