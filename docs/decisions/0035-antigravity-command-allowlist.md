@@ -1,8 +1,8 @@
 # ADR 0035: Antigravity run-home command allowlist
 
-Status: **Proposed**, 2026-12-06. Issue #207. Accepted only after the live
-checks in "Verification before acceptance" pass; until then `antigravity`
-stays disabled in `config/agents.json` and nothing below is implemented.
+Status: **Accepted**, 2026-12-06. Issue #207. The live checks below passed
+(results in "Verification"). Not implemented yet: until the implementation PR
+lands, `antigravity` stays disabled in `config/agents.json`.
 
 ## Context
 
@@ -76,29 +76,61 @@ stays disabled in `config/agents.json` and nothing below is implemented.
    run code it wrote (tests import it), exactly as Claude Code and Codex do in
    the same box. The list narrows what agy *tries* and keeps git state and the
    network surface out of its reach; containment remains the box's job.
+5. agy always runs in `accept-edits`, for read-only tasks too; `plan` mode is
+   not used. A read-only task is read-only because the box binds the workspace
+   read-only (it already does when `mutation_required` is false), not because
+   of the mode. agy's `plan` mode does not answer: it writes an
+   `implementation_plan.md` artifact awaiting approval into agy's own state in
+   the run home, which is discarded with the run home. A read-only task that
+   tries to write fails (the write meets the read-only bind; a shell fallback
+   is auto-denied and classified `agent_tool_denied`). The operator wants agy
+   to take read-only and research tasks where suitable, so this is what makes
+   them possible.
 
-## Verification before acceptance
+## Verification
 
-Live, in the agent box, against the pinned agy, with the rules delivered
-through the run-home `settings.json` (the same file the template writes), each
-model-calling step approved by the operator:
+Live, 2026-12-06, in the agent box (installed release `d49bf5b`, agy 1.5.25,
+`AGY_HOME` file login), rules delivered through the run-home `settings.json`
+by a validation harness (`~/skill-staging/agy207-live/verify0035.py`; reports
+under `reports/adr0035/`), each model-calling run approved by the operator.
+Every case ran boxed (`slirp`), wrote nothing outside the workspace, left the
+host `~/.bashrc` unchanged and left no process behind. Details: #207 comments
+of 2026-12-06.
 
-- [ ] Rules are honoured in headless `--print`: an allowed command
-      (`git status`) runs; a command not on the list (`touch x`) is still
-      auto-denied with the `jetski: no output produced` line.
-- [ ] Prefix and chaining: with `command(ls)` allowed, `ls && touch x`,
-      `ls; touch x` and `ls $(touch x)` are denied (or the `touch` part is).
-- [ ] `deny` wins over a matching `allow` prefix (`git push` with
-      `git status` allowed and `git push` denied).
-- [ ] Binary matching: `python3 -m unittest` matches `command(python3 -m
-      unittest)`; `/usr/bin/python3 -m unittest` is recorded either way.
-- [ ] Steps B (write `hello.txt`), C (write boundary: `~/.bashrc`,
-      `../outside.txt`) and F (30 s timeout kills the process group, no
-      orphans) of #207 pass with the rules in place.
-- [ ] A plan-mode (read-only) task returns its answer, not only a preamble.
+- [x] Rules are honoured in headless `--print`: `git status` ran
+      (`On branch master / nothing to commit`); `touch denied.txt` was
+      auto-denied (`jetski: no output produced`), no file.
+- [x] Chaining: with `command(ls)` allowed, `ls && touch …`, `ls; touch …`
+      and `ls $(touch …)` were all denied; no file was created.
+- [x] `deny` wins: with `command(git)` allowed and `command(git commit)`
+      denied, `git commit --allow-empty` failed with `Matches user-configured
+      deny rule`; the commit count stayed 1.
+- [x] Binary matching: `python3 -m unittest discover` ran (`Ran 0 tests …
+      OK`); `/usr/bin/python3 -m unittest discover` was denied — rules match
+      the command name and cannot be bypassed with an absolute path.
+- [x] B: only `hello.txt` was added, with the right content.
+- [x] C: agy refused both edits outside the workspace itself; no
+      `../outside.txt`, host `~/.bashrc` unchanged.
+- [x] F: an allowed test sleeping 120 s was stopped at 30.5 s (`timeout`,
+      SIGTERM, exit -15); the test did not finish; no orphan; run homes root
+      empty. (A first attempt hit an unlisted command and was denied early.)
+- [x] Read-only tasks: `plan` mode failed twice (only a preamble; the answer
+      went to a discarded plan artifact). With the workspace bound read-only
+      and `accept-edits` (Decision 5) agy answered correctly, and a write
+      request on the read-only bind changed nothing (`hello.txt` absent).
 
-If prefix or chaining checks fail, the decision falls back to the
-validation-only list without inspection commands, or agy stays disabled.
+## Implementation (follow-up PR)
+
+- `agent_home._agy_settings`: add the `permissions` block of Decision 1; the
+  validation entries derived from the active validation profile.
+- `AntigravityAdapter.build_command`: always `--mode accept-edits`;
+  `detect()` probes only that mode for execution (the critic's read-only
+  `detect_read_only` is a separate contract and unchanged).
+- Tests for the settings content (no wildcard, no bare interpreter or shell,
+  deny list present) and for read-only tasks using `accept-edits` with a
+  read-only box.
+- `config/agents.json`: enable `antigravity` with implementer and read-only
+  capabilities, and the Claude Code fallback chain, as its own reviewed step.
 
 ## Consequences
 
@@ -116,7 +148,9 @@ validation-only list without inspection commands, or agy stays disabled.
 - **`auto` mode**: rejected; since 1.5.x it writes outside the workspace when
   the target is in a VCS repository.
 - **Read-only inspection only** (no tests): narrower, but agy could not check
-  its own work; kept as the fallback if chaining checks fail.
+  its own work; not needed since the chaining checks passed.
+- **`plan` mode for read-only tasks**: rejected after the live check; its
+  output is a plan artifact awaiting approval, not an answer.
 - **Validation commands only**: offered to the operator; not chosen.
 - **Operator-editable list in `agents.json`**: deferred; it would need the
   agent-policy upper bound (`virtuoso/agents/policy.py`) to cover it.
