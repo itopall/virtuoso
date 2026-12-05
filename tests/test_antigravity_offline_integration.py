@@ -29,7 +29,7 @@ from unittest import mock
 
 from fakes import ScriptAdapter
 from virtuoso.agents.antigravity import AntigravityAdapter
-from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
+from virtuoso.agents.base import AGENT_TOOL_DENIED, AgentCapability, BaseAgentAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
 from virtuoso.agents.environment import CREDENTIAL_VARIABLES, AgentEnvironmentPolicy
 from virtuoso.agents.registry import AgentDefinition, AgentRegistry
@@ -102,6 +102,17 @@ if mode == "fail":
     print("FAKE agy simulated failure", file=sys.stderr); sys.exit(3)
 if mode == "quota":
     print("FAKE agy: rate limit reached", file=sys.stderr); sys.exit(1)
+if mode == "denied":
+    # The exact stderr agy 1.5.25 printed in the box (#207), exit 0.
+    print('jetski: no output produced — a tool required the "command" permission '
+          'that headless mode cannot prompt for, so it was auto-denied.', file=sys.stderr)
+    sys.exit(0)
+if mode == "denied-quoted":
+    # The phrase only inside the agent's own answer: not a denial.
+    if args[4] == "accept-edits":
+        Path("agy_output.py").write_text("VALUE = 42\n")
+    print("The CLI may print 'jetski: no output produced' when a tool is denied.")
+    sys.exit(0)
 if mode == "silent-noop":
     print("FAKE agy completed"); sys.exit(0)
 if mode == "hang":
@@ -345,6 +356,28 @@ class AdapterContractTests(FakeAgyTestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error_type, "quota")
 
+    def test_denied_tool_with_exit_zero_fails_for_read_only_and_mutation(self):
+        # #207: agy exits 0 after a headless permission denial and did nothing.
+        self.agy.set(mode="denied")
+        task, project = self.task()  # the denied fake writes nothing: shared
+        for mutation_required in (False, True):
+            with self.subTest(mutation_required=mutation_required):
+                access = WorkspaceAccessPolicy.for_workspace(
+                    project.resolve(), mutation_required=mutation_required)
+                result = adapter().execute(task, project, workspace_access=access)
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_type, AGENT_TOOL_DENIED)
+                self.assertEqual(result.exit_code, 0)
+                self.assertTrue(result.process_success)
+                self.assertIn("auto-denied", result.stderr)
+
+    def test_the_denial_phrase_in_the_answer_is_not_a_denial(self):
+        self.agy.set(mode="denied-quoted")
+        task, project = self.task()
+        result = adapter().execute(task, project)
+        self.assertTrue(result.success, result.stderr)
+        self.assertIsNone(result.error_type)
+
     def test_timeout_kills_the_fake_and_reports_timeout(self):
         self.agy.set(mode="hang")
         task, project = self.task()
@@ -550,6 +583,17 @@ class TaskManagementEndToEndTests(FakeAgyTestCase):
         self.assertFalse(outcome.success)
         self.assertEqual(outcome.result.error_type, "nonzero_exit")
         self.assertEqual(service.get_task("demo", task_id).state.status, TaskStatus.FAILED)
+        self.assert_canonical_untouched()
+
+    def test_denied_tool_fails_task_without_retry(self):
+        self.agy.set(mode="denied")
+        service = self.service(max_retries=1)
+        task_id = self.submit(service, "antigravity")
+        outcome = service.execute_task("demo", task_id)
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.result.error_type, AGENT_TOOL_DENIED)
+        self.assertEqual(service.get_task("demo", task_id).state.status, TaskStatus.FAILED)
+        self.assertEqual(len(self.agy.executions()), 1)
         self.assert_canonical_untouched()
 
     def test_exit_zero_without_required_changes_is_not_silent_success(self):

@@ -20,6 +20,12 @@ class AntigravityAdapter(BaseAgentAdapter):
     # agy updates itself in place by default; the version below is pinned and
     # a new one is taken deliberately, so no spawn may start the updater (#207).
     fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+    # Observed with 1.5.25 in the box (#207): when a tool needs a permission
+    # headless mode cannot ask for, agy prints this on stderr, does nothing
+    # and exits 0, e.g. `jetski: no output produced — a tool required the
+    # "command" permission that headless mode cannot prompt for, so it was
+    # auto-denied.`
+    denied_tool_markers = ("jetski: no output produced",)
 
     # 1.5.24 fixed non-strict modes bypassing sensitive-path protections; 1.5.25
     # (reviewed changelog, #207) parses the argv below the same way and passes
