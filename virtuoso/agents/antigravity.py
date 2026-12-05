@@ -1,15 +1,82 @@
 """Antigravity CLI adapter."""
 
+import dataclasses
 import os
 import re
 import shutil
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence
 
+from virtuoso.agent_home import RunHome, agy_settings, home_profile
 from virtuoso.core.models import WorkspaceAccessPolicy
 
 from .base import AgentCapability, BaseAgentAdapter
 from .environment import AgentEnvironmentError
+
+# ADR 0035: the command rules every agy run home gets. Read-only inspection
+# and the validation checks are allowed; git's network and state-changing
+# subcommands are denied. Verified live against agy 1.5.25 (#207): rules apply
+# in headless --print, chained commands are denied, deny wins over allow, and
+# rules match the command name (an absolute path does not bypass them).
+INSPECTION_COMMANDS = (
+    "ls", "cat", "head", "tail", "wc", "grep",
+    "git status", "git diff", "git log", "git show",
+)
+DENIED_GIT_SUBCOMMANDS = (
+    "push", "fetch", "pull", "clone", "remote", "config", "commit",
+    "reset", "checkout", "switch", "rebase", "merge",
+)
+# Never a rule, with or without arguments: a shell, launcher or general
+# interpreter runs anything (`bash -c …`, `env …`, `xargs …`), find -exec does
+# too, and git's own rules are the fixed ones above (ADR 0035, Decision 2).
+_NEVER_RULE = frozenset({
+    "bash", "sh", "zsh", "dash", "fish", "env", "sudo", "xargs", "find",
+    "node", "perl", "ruby", "git", "npx", "uvx", "pipx",
+})
+_PYTHON = re.compile(r"python[0-9.]*")
+
+
+def validation_rule(command: Sequence[str]) -> List[str]:
+    """``command(...)`` targets for one validation check's argv: the
+    executable's name, then its flags and a ``-m`` module, stopping at the
+    first other argument. Python is allowed only as ``python -m <module>``
+    (never ``-c``) and gives both ``python3`` and ``python``. Empty for a
+    shell, launcher or other never-rule command, a bare name, or a wildcard."""
+    if not command:
+        return []
+    name = os.path.basename(str(command[0]))
+    if not name or name in _NEVER_RULE:
+        return []
+    parts = [name]
+    previous = ""
+    for argument in command[1:]:
+        argument = str(argument)
+        if argument.startswith("-") or previous == "-m":
+            parts.append(argument)
+            previous = argument
+            continue
+        break
+    if any("*" in part or not part for part in parts):
+        return []
+    if _PYTHON.fullmatch(name):
+        flags = parts[1:]
+        if "-c" in flags or "-m" not in flags or flags[-1] == "-m":
+            return []
+        return [" ".join(["python3", *flags]), " ".join(["python", *flags])]
+    return [" ".join(parts)]
+
+
+def command_permissions(validation_commands: Sequence[Sequence[str]] = ()) -> Dict[str, List[str]]:
+    """The run-home ``permissions`` block of ADR 0035."""
+    allowed: List[str] = list(INSPECTION_COMMANDS)
+    for command in validation_commands:
+        for target in validation_rule(command):
+            if target not in allowed:
+                allowed.append(target)
+    return {
+        "allow": [f"command({target})" for target in allowed],
+        "deny": [f"command(git {name})" for name in DENIED_GIT_SUBCOMMANDS],
+    }
 
 
 class AntigravityAdapter(BaseAgentAdapter):
@@ -190,6 +257,31 @@ class AntigravityAdapter(BaseAgentAdapter):
             self.bounded_workspace_write_supported,
         )
 
+    def _mode(self, workspace_access: WorkspaceAccessPolicy) -> str:
+        """ADR 0035, Decision 5: under the required agent box agy always runs
+        accept-edits; a read-only task is read-only because the box binds its
+        workspace read-only. agy's plan mode answers with a plan artifact that
+        the run home discards. Without the required box nothing binds the
+        workspace read-only, so a read-only task keeps plan mode."""
+        if workspace_access.mutation_required or self.box_policy.required:
+            return "accept-edits"
+        return "plan"
+
+    def _open_run_home(self, environment: Optional[dict], workspace: Path) -> Optional[RunHome]:
+        """The agy run home with ADR 0035's command rules in its settings.json."""
+        root = self.environment_policy.run_homes_root
+        profile = home_profile(self.home_profile)
+        if root is None or profile is None or environment is None:
+            return None
+        permissions = command_permissions(self.validation_commands)
+        templates = dict(profile.templates)
+        templates[".gemini/antigravity-cli/settings.json"] = (
+            lambda existing, workspace_path: agy_settings(existing, workspace_path, permissions)
+        )
+        return RunHome.open(
+            Path(root), dataclasses.replace(profile, templates=templates), environment, workspace,
+        )
+
     def build_command(
         self,
         executable: str,
@@ -204,7 +296,7 @@ class AntigravityAdapter(BaseAgentAdapter):
             )
         # BaseAgentAdapter passes this same normalized path as process cwd. Agy
         # treats cwd as its primary workspace; --add-dir would duplicate it.
-        mode = "accept-edits" if workspace_access.mutation_required else "plan"
+        mode = self._mode(workspace_access)
         # agy 1.5.24's --print takes the prompt as its value: anything right
         # after it is the prompt, and a flag there is refused (#207).
         return [

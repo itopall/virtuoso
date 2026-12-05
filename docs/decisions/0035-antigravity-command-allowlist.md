@@ -1,8 +1,9 @@
 # ADR 0035: Antigravity run-home command allowlist
 
 Status: **Accepted**, 2026-12-06. Issue #207. The live checks below passed
-(results in "Verification"). Not implemented yet: until the implementation PR
-lands, `antigravity` stays disabled in `config/agents.json`.
+(results in "Verification"). Implemented (see "Implementation"); enabling
+`antigravity` in `config/agents.json` is a separate reviewed step, until then
+it stays disabled.
 
 ## Context
 
@@ -119,18 +120,29 @@ of 2026-12-06.
       and `accept-edits` (Decision 5) agy answered correctly, and a write
       request on the read-only bind changed nothing (`hello.txt` absent).
 
-## Implementation (follow-up PR)
+## Implementation
 
-- `agent_home._agy_settings`: add the `permissions` block of Decision 1; the
-  validation entries derived from the active validation profile.
-- `AntigravityAdapter.build_command`: always `--mode accept-edits`;
-  `detect()` probes only that mode for execution (the critic's read-only
-  `detect_read_only` is a separate contract and unchanged).
-- Tests for the settings content (no wildcard, no bare interpreter or shell,
-  deny list present) and for read-only tasks using `accept-edits` with a
-  read-only box.
-- `config/agents.json`: enable `antigravity` with implementer and read-only
-  capabilities, and the Claude Code fallback chain, as its own reviewed step.
+- `virtuoso/agents/antigravity.py`: `command_permissions()` builds the block
+  of Decision 1 (`INSPECTION_COMMANDS`, `DENIED_GIT_SUBCOMMANDS`);
+  `validation_rule()` derives the validation entries and returns nothing for a
+  shell, launcher or general interpreter (`bash`, `sh`, `env`, `sudo`,
+  `xargs`, `find`, `node`, `perl`, `ruby`, `npx`, `uvx`, `pipx`), for `git`,
+  for python other than `-m <module>` (never `-c`) and for a wildcard.
+  `AntigravityAdapter._open_run_home` writes the block into the run home's
+  `settings.json` through `agent_home.agy_settings`; the persistent home's
+  settings never reach it.
+- `AntigravityAdapter._mode`: `accept-edits` for every task when the agent
+  box is `required`; without the required box a read-only task keeps `plan`,
+  since nothing would then bind its workspace read-only. `detect()` keeps
+  probing both modes for that reason.
+- `AgentRegistry.use_validation_commands` and `bootstrap._with_agent_environment`
+  hand the active validation profile's resolved argv to every adapter
+  (`BaseAgentAdapter.validation_commands`); without a worktree validation
+  profile only the inspection commands are allowed.
+- Tests: `tests/test_antigravity_allowlist.py`.
+- Still to do as its own reviewed step: enable `antigravity` in
+  `config/agents.json` with implementer and read-only capabilities and the
+  Claude Code fallback chain.
 
 ## Consequences
 
