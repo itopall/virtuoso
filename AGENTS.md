@@ -24,6 +24,7 @@ Proje Pusulası bu deponun README ve PROJECT_STATUS.md dosyalarını, açık iss
 Depo 2026-12-04'ten beri public; standart GitHub runner dakikaları ücretsiz. Yine de tek bir CI çalışması yaklaşık 25-30 dakika sürer, bu yüzden aşağıdaki disiplin geçerli.
 - İşler birkaç saniyede ve hiçbir adımı başarısız olmadan düşerse sebep kod değil hesap engelidir (faturalama, harcama limiti): `gh run view <run-id>` notlarını oku, kullanıcıya bildir ve engel kalkana kadar yeniden çalıştırma.
 - Push'tan önce ilgili testleri, `ruff` ve `pyright`'ı yerelde çalıştır. CI'ı hata ayıklama aracı olarak kullanma.
+- Tam yerel paket (`python3 -B -m unittest discover -s tests`, ~2.000 test) 7-9 dakika sürer: arka planda çalıştır ve beklenen süreyi başlamadan kullanıcıya söyle. Komut ve ortam değişkenlerinin kaynağı `production-tests.yml`'dir.
 - Küçük commit'leri tek push'ta topla. Aynı PR'a art arda push, her seferinde yeni bir CI çalışması demektir.
 - PR'ı önce **taslak (draft)** aç. Taslak PR'da `production-tests.yml` atlanır. Yerel doğrulama bitince "ready for review" yap; CI o anda tam olarak çalışır.
 - Ready'den önce değişen dosyaların `production-tests.yml` içindeki `paths` listesine girip girmediğine bak. Yalnızca listenin dışındaki dosyaları (ör. kökteki `.md` belgeleri) değiştiren bir PR CI tetiklemez; ready yapmak kota harcamaz ve merge için check beklenmez.
