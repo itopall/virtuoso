@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fakes import FakeAdapter
+from fakes import FakeAdapter, installed_agy
 from virtuoso.agents.antigravity import AntigravityAdapter
 from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
 from virtuoso.agents.capabilities import AgentTaskCapability
@@ -94,7 +94,7 @@ class CodexContractRunner:
 
 
 class AntigravityContractRunner:
-    def __init__(self, *, version="1.1.12", omit_help_token=None):
+    def __init__(self, *, version="1.5.24", omit_help_token=None):
         self.version = version
         self.omit_help_token = omit_help_token
         self.calls = []
@@ -566,7 +566,7 @@ class AgentTests(unittest.TestCase):
             "Antigravity",
             "agy",
             1,
-            process_runner=AntigravityContractRunner(version="1.1.13"),
+            process_runner=AntigravityContractRunner(version="1.1.12"),
         ).detect()
         incomplete = AntigravityAdapter(
             "antigravity",
@@ -581,17 +581,17 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(incomplete.supported)
         self.assertIn("contract", incomplete.reason)
 
-    def test_installed_antigravity_1112_parser_accepts_generated_contract(self):
-        executable = Path("/usr/local/bin/agy")
-        if not executable.is_file():
-            self.skipTest("Pilot Antigravity runtime is not installed")
+    def test_installed_antigravity_parser_accepts_generated_contract(self):
+        executable = installed_agy("1.5.24")
+        if executable is None:
+            self.skipTest("No installed agy at the pinned version 1.5.24")
         adapter = AntigravityAdapter(
             "antigravity", "Antigravity", str(executable), 1
         )
 
         capability = adapter.detect()
 
-        self.assertEqual(capability.version, "1.1.12")
+        self.assertEqual(capability.version, "1.5.24")
         self.assertTrue(capability.supported, capability.reason)
         workspace = Path.cwd().resolve()
         for mutation_required in (False, True):
@@ -609,7 +609,7 @@ class AgentTests(unittest.TestCase):
                 timeout_seconds=10,
             )
             self.assertTrue(parsed.success, parsed.stderr)
-            self.assertEqual(parsed.stdout.strip(), "1.1.12")
+            self.assertEqual(parsed.stdout.strip(), "1.5.24")
 
     def test_claude_variadic_tool_options_cannot_consume_markdown_prompt(self):
         root = Path("/project")

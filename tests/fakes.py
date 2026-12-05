@@ -1,9 +1,36 @@
 from pathlib import Path
+import subprocess
 import sys
-from typing import List
+from typing import List, Optional
 
 from virtuoso.agents.base import AgentCapability, BaseAgentAdapter
 from virtuoso.core.models import ExecutionResult
+
+# Where an operator installs a real agy (user install, legacy system install,
+# pilot runtime). CI has none of them.
+AGY_INSTALL_PATHS = (
+    Path.home() / ".local" / "bin" / "agy",
+    Path("/usr/local/bin/agy"),
+    Path("/opt/virtuoso-agent-runtime/bin/agy"),
+)
+
+
+def installed_agy(version: str) -> Optional[Path]:
+    """The first installed agy that reports ``version`` (``--version`` only:
+    no login, no model call), or None so the caller skips."""
+    for path in AGY_INSTALL_PATHS:
+        if not path.is_file():
+            continue
+        try:
+            result = subprocess.run(
+                [str(path), "--version"], capture_output=True, text=True, timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if (result.stdout or result.stderr).strip().splitlines()[:1] == [version]:
+            return path
+    return None
 
 
 class FakeAdapter(BaseAgentAdapter):
