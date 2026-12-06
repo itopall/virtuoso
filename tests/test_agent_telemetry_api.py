@@ -12,9 +12,11 @@ from test_web_live_task_view import SECRETS
 from virtuoso.agents.environment import AgentEnvironmentPolicy
 from virtuoso.configuration import Settings
 from virtuoso.core.agent_telemetry import (
+    DISABLED_BADGE,
     QUOTA_SHORT_MAX_CHARS,
     TaskTelemetryInput,
     aggregate_agent_telemetry,
+    apply_registry_state,
     apply_run_home_login,
     probe_agent_cli,
 )
@@ -177,6 +179,41 @@ class RunHomeLoginProbeTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"AGY_HOME": str(self.base / "agy-home")}):
             result = apply_run_home_login(self.host_logged_in, "antigravity", policy)
         self.assertFalse(result["run_home_login"])
+
+
+class RegistryStateBadgeTests(unittest.TestCase):
+    """#207: the probe badge follows the agent policy, not a fixed string."""
+
+    def registry(self):
+        from virtuoso.agents.registry import AgentDefinition, AgentRegistry
+
+        return AgentRegistry([
+            AgentDefinition("claude-code", "virtuoso.agents.claude:ClaudeAdapter", "Claude", True, "claude", 60),
+            AgentDefinition("codex", "virtuoso.agents.codex:CodexAdapter", "Codex", False, "codex", 60),
+            AgentDefinition("antigravity", "virtuoso.agents.antigravity:AntigravityAdapter",
+                            "Antigravity", True, "agy", 60),
+        ], default_agent="claude-code")
+
+    def ready(self):
+        return {"available": True, "status_badge": "CLI HAZIR (Oturum Açık)", "badge_color": "#10b981"}
+
+    def test_disabled_agent_shows_disabled_and_enabled_keeps_the_probe(self):
+        registry = self.registry()
+        for key in ("codex", "openai_codex"):
+            self.assertEqual(apply_registry_state(self.ready(), key, registry)["status_badge"],
+                             DISABLED_BADGE)
+        for key in ("antigravity", "agy", "claude-code"):
+            self.assertEqual(apply_registry_state(self.ready(), key, registry), self.ready())
+
+    def test_no_registry_or_unknown_agent_leaves_the_probe(self):
+        self.assertEqual(apply_registry_state(self.ready(), "codex", None), self.ready())
+        self.assertEqual(apply_registry_state(self.ready(), "other", self.registry()), self.ready())
+        self.assertEqual(apply_registry_state(self.ready(), "codex", object()), self.ready())
+
+    def test_installed_agy_probe_is_no_longer_fixed_disabled(self):
+        run = mock.Mock(return_value=SimpleNamespace(stdout="1.5.25\n", stderr=""))
+        result = probe_agent_cli("antigravity", which=lambda name: f"/opt/{name}", run=run)
+        self.assertNotEqual(result["status_badge"], DISABLED_BADGE)
 
 
 class ProbeAgentCliTests(unittest.TestCase):

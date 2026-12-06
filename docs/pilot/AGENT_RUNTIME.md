@@ -99,10 +99,17 @@ documentation, `research.perform`, `architecture.analyze`, `review.suggest`;
 never `shell.execute` (agy runs only the allowlisted commands). Claude Code
 falls back to Antigravity; Codex is disabled there (no file login).
 
+agy learns the run-home command rules only when one refuses a command, and in
+headless `--print` that first refusal ends the run. The first live tasks
+through the service (#207) failed that way: after a correct edit agy asked for
+`rm -rf __pycache__ && python3 -m unittest … && git status --short`. The
+adapter therefore appends the allowed commands and the one-command-per-call
+rule to every agy prompt, and runs agy with `PYTHONDONTWRITEBYTECODE=1` so an
+allowed test run leaves no `__pycache__` behind. The run-home rules remain the
+enforcement.
+
 The **pilot** policy (`config/agents.pilot.example.json`) is unchanged: the
 decision below still applies to it and Antigravity stays disabled there.
-
-Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
 
 Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
 and bound to an exact task worktree while still being unsuitable for controlled

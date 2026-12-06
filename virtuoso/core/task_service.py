@@ -2091,6 +2091,7 @@ class CoordinationService:
         """Daemon-side CLI presence/login probe; never calls a model (#91)."""
         from virtuoso.core.agent_telemetry import (
             AGENT_KEYS,
+            apply_registry_state,
             apply_run_home_login,
             probe_agent_cli,
         )
@@ -2106,7 +2107,8 @@ class CoordinationService:
         if key not in AGENT_KEYS:
             raise ValueError(f"Unknown agent: {agent!r}")
         policy = getattr(self.agent_registry, "environment_policy", None)
-        return {"agent": key, **apply_run_home_login(probe_agent_cli(key), key, policy)}
+        result = apply_run_home_login(probe_agent_cli(key), key, policy)
+        return {"agent": key, **apply_registry_state(result, key, self.agent_registry)}
 
     def list_agent_sessions(
         self,
