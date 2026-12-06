@@ -131,9 +131,10 @@ class CommandContractTests(unittest.TestCase):
         self.assertIn("task.md", prompt)
         self.assertTrue(prompt.endswith(command_contract((SERVICE_UNITTEST,))))
 
-    def test_agy_runs_without_bytecode_files(self):
-        self.assertEqual(AntigravityAdapter.fixed_environment.get("PYTHONDONTWRITEBYTECODE"), "1")
-        self.assertEqual(AntigravityAdapter.fixed_environment.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "1")
+    def test_fixed_environment_is_only_the_updater_switch(self):
+        # 8ebea5e added PYTHONDONTWRITEBYTECODE here; the controlled runner
+        # refuses PYTHON* names and every route failed (#207).
+        self.assertEqual(dict(AntigravityAdapter.fixed_environment), {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"})
 
 
 class RunHomeSettingsTests(unittest.TestCase):

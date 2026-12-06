@@ -104,9 +104,12 @@ headless `--print` that first refusal ends the run. The first live tasks
 through the service (#207) failed that way: after a correct edit agy asked for
 `rm -rf __pycache__ && python3 -m unittest … && git status --short`. The
 adapter therefore appends the allowed commands and the one-command-per-call
-rule to every agy prompt, and runs agy with `PYTHONDONTWRITEBYTECODE=1` so an
-allowed test run leaves no `__pycache__` behind. The run-home rules remain the
-enforcement.
+rule to every agy prompt, including leaving generated files such as
+`__pycache__` alone (Virtuoso already excludes bytecode from product changes).
+The run-home rules remain the enforcement. An adapter's fixed environment never
+carries a denied name (`PYTHON*`, `LD_*`, …): `8ebea5e` briefly set
+`PYTHONDONTWRITEBYTECODE` for agy, the controlled process runner refused it
+and every task's routing failed, so that release was rolled back.
 
 The **pilot** policy (`config/agents.pilot.example.json`) is unchanged: the
 decision below still applies to it and Antigravity stays disabled there.
