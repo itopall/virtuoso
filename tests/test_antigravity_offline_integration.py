@@ -253,8 +253,9 @@ class FakeAgyTestCase(unittest.TestCase):
     def assert_allowlisted(self, env):
         expected = {name: os.environ[name] for name in BASE_EXPECTED}
         expected["PATH"] = str(self.agy.bin)
-        # The only addition: the auto-updater switch (#207), never a secret.
+        # The only additions: agy's fixed switches (#207), never a secret.
         expected["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        expected["PYTHONDONTWRITEBYTECODE"] = "1"
         self.assertEqual(env, expected)
 
 

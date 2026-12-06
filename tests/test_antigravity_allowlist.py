@@ -15,6 +15,7 @@ from virtuoso.agents.antigravity import (
     DENIED_GIT_SUBCOMMANDS,
     INSPECTION_COMMANDS,
     AntigravityAdapter,
+    command_contract,
     command_permissions,
     validation_rule,
 )
@@ -103,6 +104,36 @@ class ModeTests(unittest.TestCase):
         adapter = AntigravityAdapter("antigravity", "Antigravity", "agy", 1)
         self.assertEqual(self.mode(adapter, False), "plan")
         self.assertEqual(self.mode(adapter, True), "accept-edits")
+
+
+class CommandContractTests(unittest.TestCase):
+    """#207 live finding: agy asked for `rm -rf __pycache__ && …` after a
+    correct edit, and the first refusal ended the run. The prompt now states
+    the rules; the run home still enforces them."""
+
+    def test_contract_lists_exactly_the_allowed_commands(self):
+        contract = command_contract([SERVICE_UNITTEST])
+        for rule in command_permissions([SERVICE_UNITTEST])["allow"]:
+            self.assertIn(f"`{rule[len('command('):-1]}`", contract)
+        self.assertNotIn("`rm", contract)
+        for name in DENIED_GIT_SUBCOMMANDS:
+            self.assertNotIn(f"`git {name}`", contract)
+
+    def test_contract_forbids_chaining_and_deleting(self):
+        contract = command_contract(())
+        for phrase in ("one command per call", "`&&`", "pipes", "Never", "delete", "__pycache__"):
+            self.assertIn(phrase, contract)
+
+    def test_every_prompt_ends_with_the_contract(self):
+        adapter = AntigravityAdapter("antigravity", "Antigravity", "agy", 1)
+        adapter.validation_commands = (SERVICE_UNITTEST,)
+        prompt = adapter.build_prompt(Path("task.md"))
+        self.assertIn("task.md", prompt)
+        self.assertTrue(prompt.endswith(command_contract((SERVICE_UNITTEST,))))
+
+    def test_agy_runs_without_bytecode_files(self):
+        self.assertEqual(AntigravityAdapter.fixed_environment.get("PYTHONDONTWRITEBYTECODE"), "1")
+        self.assertEqual(AntigravityAdapter.fixed_environment.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "1")
 
 
 class RunHomeSettingsTests(unittest.TestCase):

@@ -350,8 +350,10 @@ def probe_agent_cli(
             "auth_status": "Sistem Ortamı Yetkisi",
             "live_quota_status": "Bilinmiyor (Veri yok)",
             "plan": None,
-            "status_badge": "DEVRE DIŞI (Config)",
-            "badge_color": "#64748b",
+            # Enabled or not is the registry's answer (apply_registry_state);
+            # the run-home overlay turns this off when no login reaches a run.
+            "status_badge": "CLI HAZIR (Oturum Açık)",
+            "badge_color": "#10b981",
             "last_check": now,
             "data_source": f"Yerel CLI ({exe} --version) & config/agents.json",
         }
@@ -432,3 +434,31 @@ def apply_run_home_login(result: Dict[str, Any], agent_key: str, policy: Any) ->
         )
     return updated
 
+
+DISABLED_BADGE = "DEVRE DIŞI (Config)"
+_REGISTRY_KEYS = {
+    "claude": "claude-code",
+    "openai-codex": "codex",
+    "agy": "antigravity",
+}
+
+
+def apply_registry_state(result: Dict[str, Any], agent_key: str, registry: Any) -> Dict[str, Any]:
+    """An agent the active agent policy disables shows as disabled.
+
+    The CLI probe only sees the executable and its login; whether Virtuoso
+    routes to the agent is the registry's decision (config/agents.json under
+    the policy upper bound). Unknown agents and a missing registry leave the
+    probe as it is."""
+    if registry is None:
+        return result
+    key = (agent_key or "").lower().replace("_", "-")
+    key = _REGISTRY_KEYS.get(key, key)
+    try:
+        known = set(registry.keys(enabled_only=False))
+        enabled = set(registry.keys(enabled_only=True))
+    except Exception:
+        return result
+    if key not in known or key in enabled:
+        return result
+    return {**result, "status_badge": DISABLED_BADGE, "badge_color": "#64748b"}

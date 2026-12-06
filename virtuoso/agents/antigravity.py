@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from virtuoso.agent_home import RunHome, agy_settings, home_profile
+from virtuoso.core.artifacts import ExecutionContextDelivery
 from virtuoso.core.models import WorkspaceAccessPolicy
 
 from .base import AgentCapability, BaseAgentAdapter
@@ -79,6 +80,28 @@ def command_permissions(validation_commands: Sequence[Sequence[str]] = ()) -> Di
     }
 
 
+def command_contract(validation_commands: Sequence[Sequence[str]] = ()) -> str:
+    """The prompt section that tells agy the run home's command rules.
+
+    agy does not know the ADR 0035 rules until one refuses a command, and in
+    headless --print the first refusal ends the whole run (#207: after a
+    correct edit agy asked for `rm -rf __pycache__ && python3 -m unittest …
+    && git status --short`). The rules stay the enforcement; this only states
+    them so a run does not end on a command it would never be granted."""
+    allowed = [rule[len("command("):-1] for rule in command_permissions(validation_commands)["allow"]]
+    listed = ", ".join(f"`{target}`" for target in allowed)
+    return (
+        "\n\nCommand rules for this run (enforced; any other command is refused "
+        "and the refusal ends the run): you may run only these commands, each "
+        f"followed by its own arguments: {listed}. Run exactly one command per "
+        "call: no `&&`, `||`, `;`, pipes, redirection or subshells. Never "
+        "delete, move or clean up files or directories (leave generated "
+        "files such as `__pycache__` alone). Read, search and edit files with "
+        "your file tools, not with commands. Never run git commands that "
+        "change the repository or reach a network."
+    )
+
+
 class AntigravityAdapter(BaseAgentAdapter):
     bounded_workspace_write_supported = True
     workspace_access_contract = "antigravity:exact-cwd+sandbox+mode"
@@ -86,7 +109,9 @@ class AntigravityAdapter(BaseAgentAdapter):
     credential_kind = "agy"
     # agy updates itself in place by default; the version below is pinned and
     # a new one is taken deliberately, so no spawn may start the updater (#207).
-    fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+    # PYTHONDONTWRITEBYTECODE: an allowed test run must not leave
+    # `__pycache__` in the workspace, which agy then tries to delete (#207).
+    fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     # Observed with 1.5.25 in the box (#207): when a tool needs a permission
     # headless mode cannot ask for, agy prints this on stderr, does nothing
     # and exits 0, e.g. `jetski: no output produced — a tool required the
@@ -266,6 +291,22 @@ class AntigravityAdapter(BaseAgentAdapter):
         if workspace_access.mutation_required or self.box_policy.required:
             return "accept-edits"
         return "plan"
+
+    def build_prompt(
+        self,
+        relative_task: Path,
+        *,
+        execution_root: Optional[Path] = None,
+        execution_context: Optional[ExecutionContextDelivery] = None,
+        workspace_access: Optional[WorkspaceAccessPolicy] = None,
+    ) -> str:
+        """The base prompt plus the command rules agy runs under (#207)."""
+        return super().build_prompt(
+            relative_task,
+            execution_root=execution_root,
+            execution_context=execution_context,
+            workspace_access=workspace_access,
+        ) + command_contract(self.validation_commands)
 
     def _open_run_home(self, environment: Optional[dict], workspace: Path) -> Optional[RunHome]:
         """The agy run home with ADR 0035's command rules in its settings.json."""
