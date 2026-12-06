@@ -87,12 +87,22 @@ domain state, and explicit human action still apply.
 
 ## Antigravity mutation status
 
-Status 2026-12-05 (#207): the adapter now pins `agy` 1.5.25 (spawned with
-`AGY_CLI_DISABLE_AUTO_UPDATE=1`; the operator's own agy updated itself from
-1.5.24 the same day) and agy has a file-login home (`AGY_HOME`), but the
-decision below stands until the live model checks in #207 (shell-command
-request in print mode, write boundary, quota and cancel) pass on the pinned
-version. agy stays disabled in `config/agents.json`.
+Status 2026-12-06 (#207, ADR 0035): the **desktop** policy
+(`config/agents.json`, the `desktop` baseline's upper bound) enables
+Antigravity. The live checks passed on the pinned 1.5.25: in headless
+`--print` a command that needs approval is auto-denied (bounded, no hang), the
+run-home allowlist of ADR 0035 is honoured (chaining denied, deny wins, no
+absolute-path bypass), writes stay in the workspace, the timeout kills the
+process group, and a read-only task answers in `accept-edits` under a
+read-only box bind. Desktop capabilities: code and test writing,
+documentation, `research.perform`, `architecture.analyze`, `review.suggest`;
+never `shell.execute` (agy runs only the allowlisted commands). Claude Code
+falls back to Antigravity; Codex is disabled there (no file login).
+
+The **pilot** policy (`config/agents.pilot.example.json`) is unchanged: the
+decision below still applies to it and Antigravity stays disabled there.
+
+Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
 
 Antigravity `agy` 1.1.12 can be installed, discovered, authenticated, sandboxed,
 and bound to an exact task worktree while still being unsuitable for controlled

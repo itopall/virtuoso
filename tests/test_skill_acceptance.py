@@ -146,8 +146,11 @@ class ClaudeAdapterGuardTests(AdapterLayout):
 
 
 class ClaudeDefaultRoutingTests(AdapterLayout):
-    """The shipped config/agents.json: Claude Code default, Codex fallback.
-    The production Claude gate is closed here."""
+    """Claude Code default with the Codex skill fallback (ADR 0030). Since
+    #207 the desktop config/agents.json falls back to Antigravity and turns
+    Codex off; the pilot keeps Claude Code -> Codex. These tests keep the
+    shipped definitions but route Claude Code -> Codex with Codex on, as the
+    pilot does. The production Claude gate is closed here."""
 
     claude_enforcement_verified = False
 
@@ -157,8 +160,16 @@ class ClaudeDefaultRoutingTests(AdapterLayout):
         codex.write_text("#!/bin/sh\nexit 0\n")
         codex.chmod(0o755)
 
-    def registry(self, *, fallback_on=None, skill_policy=None):
+    def registry(self, *, fallback_on=None, skill_policy=None, shipped=False):
         registry = AgentRegistry.from_file(REPO / "config" / "agents.json")
+        if not shipped:
+            registry = AgentRegistry(
+                [replace(d, fallback=["codex"]) if d.key == "claude-code"
+                 else replace(d, enabled=True) if d.key == "codex"
+                 else d
+                 for d in registry.definitions(enabled_only=False)],
+                default_agent=registry.default_agent,
+            )
         if fallback_on is not None:
             registry = AgentRegistry(
                 [replace(d, fallback_on=list(fallback_on)) if d.key == "claude-code" else d
@@ -225,7 +236,22 @@ class ClaudeDefaultRoutingTests(AdapterLayout):
         self.assertIn(SKILL_AGENT_UNVERIFIED, claude.fallback_on)
         self.assertNotIn(SKILL_POLICY_VIOLATION, claude.fallback_on)
         self.assertNotIn("skill_bundle_unavailable", claude.fallback_on)
-        self.assertEqual(claude.fallback, ["codex"])
+        # Desktop policy since #207 (ADR 0035): Antigravity, Codex off.
+        self.assertEqual(claude.fallback, ["antigravity"])
+
+    def test_desktop_skill_task_fails_closed_on_antigravity(self):
+        # #207: agy has no skill target (ADR 0030 covers Claude and Codex
+        # only), so skills are never delivered to it: a skill task that leaves
+        # Claude fails closed instead of running without its skills.
+        from virtuoso.skill_bundle import SkillBundleError
+
+        with self.assertRaises(SkillBundleError) as refused:
+            self.skill_policy.prepare(("code.debug",), "agy")
+        self.assertEqual(refused.exception.code, "profile_unsupported")
+        outcome, started = self.run_task(self.registry(shipped=True), ("code.debug",))
+        self.assertFalse(outcome.success)
+        self.assertEqual(started, [])
+        self.assertEqual(outcome.attempts[0].error_type, SKILL_AGENT_UNVERIFIED)
 
     def test_skill_task_moves_to_codex_before_claude_starts(self):
         outcome, started = self.run_task(self.registry(), ("code.debug",))

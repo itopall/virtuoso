@@ -453,22 +453,22 @@ class TestAgentControlCenter(unittest.TestCase):
         view.deleteLater()
 
     def test_simulated_isolated_fallback_flow_without_paid_calls(self):
-        """Simulate Claude Code -> Codex -> Operator fallback transitions in an isolated harness."""
+        """Simulate Claude Code -> Antigravity -> Operator fallback transitions in an isolated harness (desktop policy since #207)."""
         from virtuoso.agents.registry import AgentRegistry
         from virtuoso.core.routing import AgentRouter, RoutingRequest
         from virtuoso.agents.capabilities import parse_agent_capabilities
 
         registry = AgentRegistry.from_file(Path("config/agents.json"))
         claude_def = registry.get_definition("claude-code")
-        codex_def = registry.get_definition("codex")
+        fallback_def = registry.get_definition("antigravity")
 
         # Fallback chain definition
-        self.assertEqual(claude_def.fallback, ["codex"])
+        self.assertEqual(claude_def.fallback, ["antigravity"])
         self.assertIn("quota", claude_def.fallback_on)
         self.assertIn("unavailable", claude_def.fallback_on)
 
-        # Codex is terminal in fallback chain
-        self.assertEqual(codex_def.fallback, [])
+        # Antigravity is terminal in the fallback chain
+        self.assertEqual(fallback_def.fallback, [])
 
         # Verify fallback candidate detection under deterministic CLI presence & capability conditions
         router = AgentRouter(registry)
@@ -491,12 +491,12 @@ class TestAgentControlCenter(unittest.TestCase):
 
         # When claude-code encounters 'quota', orchestrator evaluates fallback target
         target = claude_def.fallback[0]
-        self.assertEqual(target, "codex")
+        self.assertEqual(target, "antigravity")
         self.assertTrue(registry.supports(target, req.required_capabilities))
 
-        # Codex fails -> fallback chain ends -> human operator barrier
-        codex_targets = codex_def.fallback
-        self.assertEqual(len(codex_targets), 0)  # Human approval barrier reached!
+        # Antigravity fails -> fallback chain ends -> human operator barrier
+        fallback_targets = fallback_def.fallback
+        self.assertEqual(len(fallback_targets), 0)  # Human approval barrier reached!
 
     def test_agents_view_integration(self):
         sessions_panel = SessionsPanel()

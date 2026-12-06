@@ -285,7 +285,9 @@ class AgentTests(unittest.TestCase):
                 self.assertFalse(result.success)
                 self.assertEqual(result.error_type, expected)
 
-    def test_claude_session_limit_falls_back_to_codex(self):
+    def test_claude_session_limit_falls_back_to_antigravity(self):
+        # The desktop policy's Claude Code fallback is Antigravity (#207). It is
+        # replaced by a fake: a test must never reach a real agy on PATH.
         config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
         registry = AgentRegistry.from_file(config)
         definitions = {
@@ -307,9 +309,9 @@ class AgentTests(unittest.TestCase):
             ),
         )
         registry.register_instance(
-            definitions["codex"],
+            definitions["antigravity"],
             FakeAdapter(
-                "codex", [ExecutionResult(True, "codex", 0, stdout="done")]
+                "antigravity", [ExecutionResult(True, "antigravity", 0, stdout="done")]
             ),
         )
 
@@ -336,58 +338,57 @@ class AgentTests(unittest.TestCase):
             )
 
         self.assertTrue(outcome.success, outcome)
-        self.assertEqual(outcome.completed_by, "codex")
+        self.assertEqual(outcome.completed_by, "antigravity")
         self.assertEqual(
             [(item.agent, item.error_type) for item in outcome.attempts],
-            [("claude-code", "quota"), ("codex", None)],
+            [("claude-code", "quota"), ("antigravity", None)],
         )
 
     def test_default_registry_is_config_driven(self):
+        # Desktop policy (#207, ADR 0035): Antigravity on with writing and
+        # research but no shell.execute, Claude Code falls back to it, Codex off.
         registry = AgentRegistry.from_file(default_agent_config_path())
-        self.assertEqual(registry.keys(), ["claude-code", "codex"])
+        self.assertEqual(registry.keys(), ["claude-code", "antigravity"])
         definitions = {
             item.key: item for item in registry.definitions(enabled_only=False)
         }
-        self.assertFalse(definitions["antigravity"].enabled)
-        self.assertEqual(definitions["antigravity"].capabilities, ())
-        self.assertEqual(definitions["claude-code"].fallback, ["codex"])
-        self.assertNotIn("antigravity", definitions["claude-code"].fallback)
-        self.assertIsInstance(registry.get("codex"), CodexAdapter)
+        antigravity = definitions["antigravity"]
+        self.assertTrue(antigravity.enabled)
+        self.assertNotIn("shell.execute", antigravity.capabilities)
+        for capability in ("code.modify", "test.write", "research.perform"):
+            self.assertIn(capability, antigravity.capabilities)
+        self.assertEqual(definitions["claude-code"].fallback, ["antigravity"])
+        self.assertFalse(definitions["codex"].enabled)
+        self.assertIsInstance(registry.get("antigravity"), AntigravityAdapter)
 
-    def test_default_and_pilot_agent_policy_have_the_same_safe_routing_matrix(self):
+    def test_desktop_policy_differs_from_pilot_only_where_planned(self):
+        # The pilot keeps Antigravity off and Claude Code -> Codex; the desktop
+        # policy changes exactly Antigravity, Claude Code's fallback and Codex.
         root = Path(__file__).resolve().parents[1]
         default = AgentRegistry.from_file(root / "config" / "agents.json")
         pilot = AgentRegistry.from_file(
             root / "config" / "agents.pilot.example.json"
         )
 
-        for key in ("claude-code", "antigravity", "codex"):
-            default_definition = next(
-                item
-                for item in default.definitions(enabled_only=False)
-                if item.key == key
+        def matrix(registry, key):
+            item = next(
+                item for item in registry.definitions(enabled_only=False) if item.key == key
             )
-            pilot_definition = next(
-                item
-                for item in pilot.definitions(enabled_only=False)
-                if item.key == key
-            )
-            self.assertEqual(
-                (
-                    default_definition.enabled,
-                    default_definition.capabilities,
-                    default_definition.fallback,
-                    default_definition.fallback_on,
-                    default_definition.priority,
-                ),
-                (
-                    pilot_definition.enabled,
-                    pilot_definition.capabilities,
-                    pilot_definition.fallback,
-                    pilot_definition.fallback_on,
-                    pilot_definition.priority,
-                ),
-            )
+            # Executables differ by design (the pilot pins /opt paths).
+            return (item.enabled, item.capabilities, item.fallback,
+                    item.fallback_on, item.priority)
+
+        pilot_antigravity = matrix(pilot, "antigravity")
+        self.assertFalse(pilot_antigravity[0])
+        self.assertEqual(pilot_antigravity[1], ())
+        self.assertEqual(matrix(pilot, "claude-code")[2], ["codex"])
+        desktop_claude, pilot_claude = matrix(default, "claude-code"), matrix(pilot, "claude-code")
+        self.assertEqual(desktop_claude[2], ["antigravity"])
+        self.assertEqual(desktop_claude[:2] + desktop_claude[3:], pilot_claude[:2] + pilot_claude[3:])
+        desktop_codex, pilot_codex = matrix(default, "codex"), matrix(pilot, "codex")
+        self.assertFalse(desktop_codex[0])
+        self.assertEqual(desktop_codex[1:], pilot_codex[1:])
+        self.assertEqual(matrix(default, "antigravity")[3:], pilot_antigravity[3:])
 
     def test_commands_match_verified_noninteractive_help(self):
         claude = ClaudeAdapter("claude-code", "Claude", "claude", 1)

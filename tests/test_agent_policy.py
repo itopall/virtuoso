@@ -233,9 +233,14 @@ class AgentPolicyCompatibilityTests(unittest.TestCase):
             default_agent_config_path().read_text(encoding="utf-8")
         )
         cases = {
-            "enabled_expansion": lambda payload: payload["agents"]["antigravity"].update(
-                {"enabled": True, "capabilities": ["code.modify"]}
+            # Codex is off in the desktop policy since #207; turning it on
+            # widens the policy. Antigravity is on but may never claim a shell.
+            "enabled_expansion": lambda payload: payload["agents"]["codex"].update(
+                {"enabled": True}
             ),
+            "antigravity_shell_expansion": lambda payload: payload["agents"]["antigravity"][
+                "capabilities"
+            ].append("shell.execute"),
             "capability_expansion": lambda payload: payload["agents"]["codex"][
                 "capabilities"
             ].append("research.perform"),
@@ -286,9 +291,11 @@ class AgentPolicyCompatibilityTests(unittest.TestCase):
         self.assertEqual(
             settings.sanitized_summary()["agent_policy_baseline"], "pilot"
         )
+        # The desktop copy still breaks the pilot's executable contract, and
+        # since #207 it also enables Antigravity, which the pilot never allows.
         with self.assertRaisesRegex(
             AgentPolicyCompatibilityError,
-            "executable_contract_changed.*runtime_requirement_removed",
+            "agent_enabled_expansion.*executable_contract_changed",
         ):
             create_service(settings, auto_vcs=False)
         self.assertFalse(projects_dir.exists())
