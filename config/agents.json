@@ -23,25 +23,36 @@
       ],
       "priority": 60,
       "roles": ["architect", "researcher", "reviewer", "generalist"],
-      "fallback": ["codex"],
+      "fallback": ["antigravity"],
       "fallback_on": ["quota", "unavailable", "skill_agent_unverified"]
     },
     "antigravity": {
       "adapter": "virtuoso.agents.antigravity:AntigravityAdapter",
       "display_name": "Antigravity",
-      "enabled": false,
+      "enabled": true,
       "executable": "agy",
       "timeout_seconds": 900,
-      "capabilities": [],
+      "capabilities": [
+        "code.generate",
+        "code.modify",
+        "code.refactor",
+        "code.debug",
+        "test.write",
+        "test.fix",
+        "documentation.write",
+        "research.perform",
+        "architecture.analyze",
+        "review.suggest"
+      ],
       "priority": 40,
-      "roles": ["implementer"],
+      "roles": ["implementer", "researcher"],
       "fallback": [],
       "fallback_on": []
     },
     "codex": {
       "adapter": "virtuoso.agents.codex:CodexAdapter",
       "display_name": "Codex",
-      "enabled": true,
+      "enabled": false,
       "executable": "codex",
       "timeout_seconds": 900,
       "capabilities": [

@@ -89,6 +89,23 @@ def registry_with(*entries):
 
 
 class RoutingTests(unittest.TestCase):
+    def pilot_registry(self):
+        """The shipped pilot policy's routing facts (enabled, capabilities,
+        fallback) without its host runtime requirements (/opt paths a test
+        host lacks). Since #207 the desktop policy (config/agents.json)
+        differs from the pilot, so pilot routing is tested on the pilot file."""
+        payload = json.loads(
+            (Path(__file__).resolve().parents[1] / "config" / "agents.pilot.example.json")
+            .read_text(encoding="utf-8")
+        )
+        for agent in payload["agents"].values():
+            agent.pop("runtime_requirements", None)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "pilot-agents.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return AgentRegistry.from_file(path)
+
     def request(self, required, preferred=(), requested="auto", excluded=()):
         return RoutingRequest(
             "task_1",
@@ -226,8 +243,7 @@ class RoutingTests(unittest.TestCase):
             self.assertNotIn("work", routed[0]["payload"])
 
     def test_pilot_mutation_routing_uses_only_claude_or_codex(self):
-        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
-        registry = AgentRegistry.from_file(config)
+        registry = self.pilot_registry()
         definitions = {
             item.key: item for item in registry.definitions(enabled_only=False)
         }
@@ -256,8 +272,7 @@ class RoutingTests(unittest.TestCase):
     def test_explicit_pilot_antigravity_mutation_fails_before_workspace_or_process(
         self,
     ):
-        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
-        registry = AgentRegistry.from_file(config)
+        registry = self.pilot_registry()
         definitions = {
             item.key: item for item in registry.definitions(enabled_only=False)
         }
@@ -301,8 +316,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(antigravity.execute_calls, 0)
 
     def test_pilot_claude_quota_falls_back_to_codex_not_antigravity(self):
-        config = Path(__file__).resolve().parents[1] / "config" / "agents.json"
-        registry = AgentRegistry.from_file(config)
+        registry = self.pilot_registry()
         definitions = {
             item.key: item for item in registry.definitions(enabled_only=False)
         }

@@ -206,7 +206,7 @@ class RealStoreNoMutationTests(unittest.TestCase):
         )
         operator = self.service.authorization.resolve_principal("operator:local")
         seeded = self.service.submit_task(
-            "seeded task", principal=operator, agent="codex", source="test"
+            "seeded task", principal=operator, agent="claude-code", source="test"
         )
         self.project, self.task_id = seeded.project, seeded.task_id
         self.routes = (
@@ -217,7 +217,7 @@ class RealStoreNoMutationTests(unittest.TestCase):
             f"/remote/{self.project}/deliveries/dlv_1/push",
             f"/projects/{self.project}/policy/pol_1/activate",
         )
-        self.fields = {"description": "intruder task", "agent": "codex", "decision": "approve"}
+        self.fields = {"description": "intruder task", "agent": "claude-code", "decision": "approve"}
 
     def tearDown(self):
         self.tmp.cleanup()

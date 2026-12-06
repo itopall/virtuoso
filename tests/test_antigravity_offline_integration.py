@@ -635,18 +635,28 @@ class TaskManagementEndToEndTests(FakeAgyTestCase):
 
 
 class ShippedPolicyTests(unittest.TestCase):
-    """Offline integration must not silently enable Antigravity in shipped config."""
+    """Shipped config: the pilot keeps Antigravity off; the desktop policy
+    enables it exactly as decided in #207 / ADR 0035."""
 
-    def test_shipped_configs_keep_antigravity_disabled_and_out_of_fallbacks(self):
-        root = Path(__file__).resolve().parents[1] / "config"
-        for name in ("agents.json", "agents.pilot.example.json"):
-            with self.subTest(config=name):
-                payload = json.loads((root / name).read_text())
-                agents = payload["agents"]
-                self.assertFalse(agents["antigravity"]["enabled"])
-                self.assertEqual(agents["antigravity"]["capabilities"], [])
-                for key, values in agents.items():
-                    self.assertNotIn("antigravity", values.get("fallback", []))
+    ROOT = Path(__file__).resolve().parents[1] / "config"
+
+    def test_pilot_keeps_antigravity_disabled_and_out_of_fallbacks(self):
+        agents = json.loads((self.ROOT / "agents.pilot.example.json").read_text())["agents"]
+        self.assertFalse(agents["antigravity"]["enabled"])
+        self.assertEqual(agents["antigravity"]["capabilities"], [])
+        for values in agents.values():
+            self.assertNotIn("antigravity", values.get("fallback", []))
+
+    def test_desktop_enables_antigravity_without_shell_as_claude_fallback_only(self):
+        agents = json.loads((self.ROOT / "agents.json").read_text())["agents"]
+        antigravity = agents["antigravity"]
+        self.assertTrue(antigravity["enabled"])
+        self.assertNotIn("shell.execute", antigravity["capabilities"])
+        self.assertIn("research.perform", antigravity["capabilities"])
+        self.assertEqual(antigravity["fallback"], [])
+        falling_back = sorted(k for k, v in agents.items() if "antigravity" in v.get("fallback", []))
+        self.assertEqual(falling_back, ["claude-code"])
+        self.assertFalse(agents["codex"]["enabled"])
 
     def test_antigravity_credential_kind_carries_only_its_login_home(self):
         # #207: agy has no secret variable; its only credential name is
