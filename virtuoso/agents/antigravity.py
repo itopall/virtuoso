@@ -109,9 +109,11 @@ class AntigravityAdapter(BaseAgentAdapter):
     credential_kind = "agy"
     # agy updates itself in place by default; the version below is pinned and
     # a new one is taken deliberately, so no spawn may start the updater (#207).
-    # PYTHONDONTWRITEBYTECODE: an allowed test run must not leave
-    # `__pycache__` in the workspace, which agy then tries to delete (#207).
-    fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    # Never a PYTHON*/LD_*/... name: the controlled runner refuses denied
+    # variables, and the refusal broke every route (#207, 8ebea5e). Bytecode
+    # left by an allowed test run is excluded from product changes anyway,
+    # and the command contract tells agy to leave `__pycache__` alone.
+    fixed_environment = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
     # Observed with 1.5.25 in the box (#207): when a tool needs a permission
     # headless mode cannot ask for, agy prints this on stderr, does nothing
     # and exits 0, e.g. `jetski: no output produced — a tool required the

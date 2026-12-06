@@ -23,6 +23,8 @@ from virtuoso.agents.environment import (
     CREDENTIAL_VARIABLES,
     AgentEnvironmentError,
     AgentEnvironmentPolicy,
+    EnvironmentControlledProcessRunner,
+    is_denied,
 )
 from virtuoso.agents.registry import AgentConfigError, AgentDefinition, AgentRegistry
 from virtuoso.bootstrap import _with_agent_environment
@@ -212,10 +214,9 @@ class FakeRunnerSpawnTests(unittest.TestCase):
         _, runner, env = self.execute(AntigravityAdapter, policy)
         for argv, kwargs in runner.calls:
             self.assertIs(kwargs["inherit_environment"], False)
-            # agy's only extras are its fixed switches (#207), no credential.
+            # agy's only extra is its auto-updater switch (#207), no credential.
             self.assertEqual(set(kwargs["environment"]),
-                             set(BASE_EXPECTED) | {"AGY_CLI_DISABLE_AUTO_UPDATE",
-                                                   "PYTHONDONTWRITEBYTECODE"})
+                             set(BASE_EXPECTED) | {"AGY_CLI_DISABLE_AUTO_UPDATE"})
             self.assertEqual(kwargs["environment"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
 
     def test_operator_proxy_replaces_injected_proxy(self):
@@ -449,6 +450,42 @@ class RealChildEnvIMinusTests(unittest.TestCase):
             "claude", "virtuoso.agents.claude:ClaudeAdapter", "claude", "2.0.0 (Claude Code)", {},
         )
         self.assertEqual(seen, {name: env[name] for name in (*BASE_EXPECTED, "LC_ALL")})
+
+
+class FixedEnvironmentThroughControlledRunnerTests(unittest.TestCase):
+    """#207: 8ebea5e gave agy PYTHONDONTWRITEBYTECODE as a fixed variable.
+    The fake runners above accept any name, so only the installed service
+    found that EnvironmentControlledProcessRunner refuses it: agy's detect
+    raised during routing and every task failed. These run the real
+    controlled runner with only the process spawn faked."""
+
+    def test_no_adapter_fixes_a_denied_variable(self):
+        for adapter_class in (ClaudeAdapter, CodexAdapter, AntigravityAdapter):
+            for name in adapter_class.fixed_environment:
+                with self.subTest(adapter=adapter_class.__name__, name=name):
+                    self.assertFalse(is_denied(name))
+
+    def test_agy_detect_passes_the_controlled_runner(self):
+        def spawn(runner, argv, **kwargs):
+            arguments = list(argv)
+            if arguments[-1] == "--help":
+                return ExecutionResult(True, "fake", 0, stdout="--mode accept-edits plan --print --sandbox")
+            return ExecutionResult(True, "fake", 0, stdout="1.5.25")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            make_executable(tmp, "agy")
+            policy = AgentEnvironmentPolicy(path=tmp)
+            adapter = AntigravityAdapter(
+                "antigravity", "Antigravity", "agy", 5,
+                process_runner=EnvironmentControlledProcessRunner(policy),
+                environment_policy=policy,
+            )
+            with mock.patch.object(ProcessRunner, "run", autospec=True, side_effect=spawn) as spawned:
+                capability = adapter.detect()
+        self.assertTrue(capability.supported, capability.reason)
+        for call in spawned.call_args_list:
+            self.assertEqual(call.kwargs["environment"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+            self.assertFalse(any(is_denied(name) for name in call.kwargs["environment"]))
 
 
 class RegistryBindingTests(unittest.TestCase):
