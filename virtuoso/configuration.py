@@ -125,6 +125,7 @@ class Settings:
     telegram_token: Optional[str] = field(default=None, repr=False)
     allowed_user_id: int = 0
     telegram_default_agent: Optional[str] = None
+    telegram_notifications: bool = False
     agent_environment_mode: str = "allowlist"
     agent_environment_passthrough: Tuple[str, ...] = ()
     agent_path: Optional[str] = None
@@ -621,5 +622,8 @@ class Settings:
             allowed_user_id=int(values.get("ALLOWED_USER_ID", "0")),
             telegram_default_agent=(
                 values.get("VIRTUOSO_TELEGRAM_DEFAULT_AGENT") or None
+            ),
+            telegram_notifications=_boolean(
+                values.get("VIRTUOSO_TELEGRAM_NOTIFICATIONS", "false")
             ),
         )
