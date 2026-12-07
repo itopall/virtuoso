@@ -422,6 +422,25 @@ class TestDesktopV2(unittest.TestCase):
         finally:
             settings_view.deleteLater()
 
+    def test_settings_view_scrolls_instead_of_squeezing_rows(self):
+        """#221: on a 768 px screen the rows kept their height and the page scrolls."""
+        settings_view = SettingsView(self.mock_client, refresh_interval_ms=5000)
+        try:
+            settings_view.resize(1150, 600)
+            settings_view.show()
+            QApplication.processEvents()
+            self.assertGreater(settings_view.scroll_area.verticalScrollBar().maximum(), 0)
+            for widget in (
+                settings_view.server_url_input,
+                settings_view.btn_test_conn,
+                settings_view.lbl_policy_baseline,
+                settings_view.lbl_release_version,
+            ):
+                self.assertGreaterEqual(widget.height(), widget.minimumSizeHint().height())
+        finally:
+            settings_view.close()
+            settings_view.deleteLater()
+
     def test_web_preview_widget_fallback(self):
         """Verify fallback HTML renderer is safely selected in headless CI / offscreen mode."""
         preview = WebPreviewWidget()

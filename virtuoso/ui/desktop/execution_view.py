@@ -43,16 +43,6 @@ from virtuoso.core.redaction import ConservativeContextRedactor
 from virtuoso.core.task_redaction import redact_task_text
 
 
-# Agent to model lookup fallback table
-AGENT_MODEL_MAP = {
-    "claude-code": "claude-3-5-sonnet",
-    "claude": "claude-3-5-sonnet",
-    "codex": "gpt-6.1-sol",
-    "openai-codex": "gpt-6.1-sol",
-    "antigravity": "gemini-3.8-flash",
-    "agy": "gemini-3.8-flash",
-}
-
 
 def resolve_canonical_run(
     detail: Dict[str, Any],
@@ -127,8 +117,9 @@ def resolve_canonical_run(
             if m:
                 model = m.group(1)
 
-    if not model or model == "-":
-        model = AGENT_MODEL_MAP.get(agent, "-")
+    if not model:
+        # Unknown stays unknown: no per-agent guess (#221).
+        model = "-"
 
     # 5. Resolve provider
     provider_map = {

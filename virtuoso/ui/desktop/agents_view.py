@@ -317,8 +317,7 @@ class AgentFleetCard(QFrame):
             self.lbl_last_error.setStyleSheet("color: #94a3b8; font-size: 11px;")
 
         model = stats.get("model")
-        if model:
-            self.lbl_model.setText(str(model))
+        self.lbl_model.setText(str(model) if model else "-")
 
         # Distinct past quota event record (explicitly marked as historical)
         past_record = past_quota_str or stats.get("past_quota_event") or NO_QUOTA_HISTORY

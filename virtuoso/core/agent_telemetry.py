@@ -23,12 +23,6 @@ AGENT_KEYS = ("claude-code", "codex", "antigravity")
 PROBE_TIMEOUT_SECONDS = 4
 PROBE_TEXT_MAX_CHARS = 200
 QUOTA_SHORT_MAX_CHARS = 70
-
-_DEFAULT_MODELS = {
-    "claude-code": "claude-3-5-sonnet",
-    "codex": "gpt-6.1-sol",
-    "antigravity": "gemini-3.8-flash",
-}
 _NO_TOKEN_SOURCE = {
     "claude-code": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
     "codex": "Veri yok (Sağlayıcı token sayacı döndürmedi)",
@@ -73,7 +67,8 @@ def empty_agent_stats() -> Dict[str, Dict[str, Any]]:
             "has_token_data": False,
             "token_source": _NO_TOKEN_SOURCE[agent],
             "active_runs": [],
-            "model": _DEFAULT_MODELS[agent],
+            # Only a model the run itself reported; no per-agent guess (#221).
+            "model": None,
             "past_quota_event": None,
         }
         for agent in AGENT_KEYS
