@@ -1,5 +1,6 @@
 """Telegram gateway backed by the shared CoordinationService."""
 
+import asyncio
 import platform
 from pathlib import Path
 from typing import Optional, cast
@@ -35,6 +36,10 @@ from virtuoso.core.workspaces import WorkspaceError
 from virtuoso.storage.review_store import InvalidReviewTransition
 from virtuoso.storage.task_store import InvalidTaskTransition, TaskNotFoundError
 from virtuoso.gateways.identity import TelegramPrincipalResolver
+from virtuoso.gateways.telegram_notifications import (
+    NotificationLedger,
+    notification_loop,
+)
 
 # /analyze tasks use a capability outside MUTATION_REQUIRED_CAPABILITIES, so a
 # zero-diff run completes instead of failing with no_required_changes (#45).
@@ -775,6 +780,37 @@ async def _deny(update: Update) -> None:
         await _message(update).reply_text("Bu işlem için yetkiniz yok.")
 
 
+NOTIFICATION_TASK_KEY = "notification_task"
+
+
+async def _start_notifications(application: Application) -> None:
+    """Start the #218 outbox poll next to the command handlers."""
+    settings = application.bot_data["settings"]
+    service = application.bot_data["coordination"]
+    principal = TelegramPrincipalResolver(service.authorization).resolve(
+        settings.allowed_user_id
+    )
+    ledger = NotificationLedger.for_projects_root(service.projects_root)
+
+    async def send_text(text: str) -> None:
+        await application.bot.send_message(chat_id=settings.allowed_user_id, text=text)
+
+    application.bot_data[NOTIFICATION_TASK_KEY] = asyncio.create_task(
+        notification_loop(service, principal, ledger, send_text)
+    )
+
+
+async def _stop_notifications(application: Application) -> None:
+    task = application.bot_data.pop(NOTIFICATION_TASK_KEY, None)
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 def build_application(
     *,
     settings: Optional[Settings] = None,
@@ -786,7 +822,12 @@ def build_application(
     if not selected_settings.allowed_user_id:
         raise RuntimeError("ALLOWED_USER_ID ortam değişkeni tanımlanmalıdır")
     coordination = service or create_service(selected_settings)
-    application = ApplicationBuilder().token(selected_settings.telegram_token).build()
+    builder = ApplicationBuilder().token(selected_settings.telegram_token)
+    if getattr(selected_settings, "telegram_notifications", False):
+        builder = builder.post_init(_start_notifications).post_shutdown(
+            _stop_notifications
+        )
+    application = builder.build()
     application.bot_data["settings"] = selected_settings
     application.bot_data["coordination"] = coordination
     application.bot_data["current_project"] = None
