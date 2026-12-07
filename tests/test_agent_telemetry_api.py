@@ -18,6 +18,7 @@ from virtuoso.core.agent_telemetry import (
     aggregate_agent_telemetry,
     apply_registry_state,
     apply_run_home_login,
+    empty_agent_stats,
     probe_agent_cli,
 )
 from virtuoso.core.authorization import (
@@ -40,6 +41,12 @@ def _assert_no_secret(case, payload):
 
 
 class AggregateTelemetryTests(unittest.TestCase):
+    def test_model_is_unknown_without_run_evidence(self):
+        """#221: no per-agent guessed model name."""
+        stats = empty_agent_stats()
+        self.assertEqual({agent: item["model"] for agent, item in stats.items()},
+                         {agent: None for agent in stats})
+
     def test_quota_message_is_redacted(self):
         payload = aggregate_agent_telemetry([
             TaskTelemetryInput(

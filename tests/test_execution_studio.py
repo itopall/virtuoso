@@ -248,11 +248,12 @@ class TestExecutionStudio(unittest.TestCase):
         self.studio.load_task(detail, logs, project, task_id)
 
         # 1. Verify Active Agent & Model in Details Panel
-        # In real task, attempt 3 is active/latest with claude-code and claude-3-5-sonnet
+        # In real task, attempt 3 is active/latest with claude-code; its record
+        # names no model, so the panel shows "-" rather than a guess (#221).
         panel = self.studio.details_panel
         self.assertIn("Attempt 3", panel.lbl_attempt.text())
         self.assertEqual(panel.lbl_agent.text(), "claude-code")
-        self.assertEqual(panel.lbl_model.text(), "claude-3-5-sonnet")
+        self.assertEqual(panel.lbl_model.text(), "-")
 
         # In Attempt 2, Codex ran with gpt-6.1-sol (verified via canonical run isolation)
         canon_2 = resolve_canonical_run(detail, logs, target_attempt=2)
@@ -572,7 +573,8 @@ class TestExecutionStudio(unittest.TestCase):
         canon_3 = resolve_canonical_run(detail, logs, target_attempt=3)
         self.assertEqual(canon_3["attempt"], 3)
         self.assertEqual(canon_3["agent"], "claude-code")
-        self.assertEqual(canon_3["model"], "claude-3-5-sonnet")  # Sourced strictly for claude-code
+        # No model in attempt 3's own record: unknown, never a per-agent guess (#221)
+        self.assertEqual(canon_3["model"], "-")
         self.assertNotEqual(canon_3["model"], "gpt-6.1-sol")
         self.assertEqual(canon_3["exit_code"], "0")
 
@@ -587,7 +589,7 @@ class TestExecutionStudio(unittest.TestCase):
         # Test panel display for Attempt 3
         self.studio.details_panel.update_run_details(detail, logs, "e2e-desktop-test", detail["state"]["id"])
         self.assertEqual(self.studio.details_panel.lbl_agent.text(), "claude-code")
-        self.assertEqual(self.studio.details_panel.lbl_model.text(), "claude-3-5-sonnet")
+        self.assertEqual(self.studio.details_panel.lbl_model.text(), "-")
         self.assertNotEqual(self.studio.details_panel.lbl_model.text(), "gpt-6.1-sol")
         self.assertEqual(self.studio.details_panel.lbl_attempt.text(), "Attempt 3")
 
